@@ -19,10 +19,12 @@ term list):
   through their cancellations, the McICA samples bit for bit,
   ``rrtmgp_test.py::TestRRTMGPColumnMinor``). Both handle TOA-first ↔
   surface-first reordering, a pressure halo that encodes the model's exact
-  boundary-layer Δp, and a float32-end-to-end library boundary with a scoped
-  ``jax.enable_x64(False)`` so they are bit-consistent on x64 hosts (pySES /
-  MAM4-JAX); the McICA rank draws are float32 in either precision mode for the
-  same reason. See {doc}`../design/rrtmgp_gpu_performance`.
+  boundary-layer Δp, and a float32 library boundary by default, with a scoped
+  ``jax.enable_x64(False)`` so the default is bit-consistent on x64 hosts
+  (pySES / MAM4-JAX). For sensitivity work, ``solve_dtype="float64"`` selects
+  float64 tables and arithmetic in both layouts; see *Solve precision* below.
+  The McICA rank draws stay float32 in either precision mode to keep the
+  cloud samples unchanged. See {doc}`../design/rrtmgp_gpu_performance`.
 - **SPEEDY SW/LW** (``jcm/physics/radiation/speedy_shortwave.py``,
   ``speedy_longwave.py`` — 4-band LW). See *SPEEDY radiation* below for
   where jcm's SPEEDY departs from ``radsw``/``radlw``.
@@ -471,11 +473,36 @@ cover it reports is the adjacent-layer Geleyn-Hollingsworth product
   shrinks with the ice content until it reaches the table floor. The
   identically-zero MACv2-SP longwave aerosol inputs also keep the one-sided
   secants apart. The other is the float32 primal: the library runs in float32
-  by construction (see ``radiation_scheme_rrtmgp``), and the heating of the
+  by default (see ``radiation_scheme_rrtmgp``), and the heating of the
   top few-Pa layers is a difference of two large fluxes, whose float32
   rounding (6·10⁻⁸ to 3·10⁻⁷ K/s at the 1 and 4 Pa levels) does not shrink
   with the step as the response does. AD itself is unaffected: jvp and vjp
   agree to float32 reduction order, which is the check the harness applies.
+
+**Solve precision.** For small-perturbation sensitivity work, enable JAX x64
+before constructing the inputs and radiation term, then select
+``RRTMGPRadiation(solve_dtype="float64")`` or
+``radiation_scheme_rrtmgp(..., solve_dtype="float64")``. The ECHAM factory
+accepts ``radiation_solve_dtype="float64"``. Hydra overrides are
+``physics.terms.rrtmgp_radiation.solve_dtype=float64`` for term-list presets
+and ``physics.radiation_solve_dtype=float64`` for factory presets, with
+``JAX_ENABLE_X64=1`` set in the environment.
+
+This option uses separate float64 lookup tables and keeps the gas optics,
+transport, flux sums and heating calculation in float64. Casting float32
+fluxes after the solve cannot recover input rounding or digits already lost
+when subtracting fluxes in a thin layer (#1222). The default stays float32.
+Requesting float64 with JAX x64 disabled raises an error.
+
+Create the physics inputs and stored radiation diagnostics in float64 too.
+The term preserves the dtype of its stored diagnostics on fresh and cached
+steps, and returns tendencies in the state dtype. In particular, the pySES
+runner uses float32 physics even with a float64 dynamical core; changing only
+the solve option does not change that state or storage. Float64 also leaves
+the physical clips, table-cell slope changes and McICA sampling boundaries
+in place. It does not make those boundaries smooth. The small synthetic-column
+checks in ``rrtmgp_precision_test.py`` cover thin-layer finite differences,
+forward/reverse derivatives, flux-to-heating consistency and both solve layouts.
 
 **Status & known limitations.**
 - **The packaged NN emulator was trained on exponential overlap.** Its training

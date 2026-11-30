@@ -47,6 +47,8 @@ radiation_scheme: rrtmgp
 # docs/source/design/rrtmgp_gpu_performance.md); ``noscat`` is RTE's
 # no-scattering LW solver (a selectable alternative, not the default).
 radiation_lw_solver: two_stream
+# Float64 sensitivity solves require JAX_ENABLE_X64=1 and float64 physics.
+radiation_solve_dtype: float32
 radiation_gas_optics_mode: all_gpts
 radiation_gpt_chunk: 64
 radiation_use_scan: true

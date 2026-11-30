@@ -33,6 +33,7 @@ class RRTMGPWithX64HostTest(unittest.TestCase):
             _make_inputs(nlev=10),
         )
         tendencies, _ = radiation_scheme_rrtmgp(**inputs)
+        self.assertEqual(tendencies.temperature_tendency.dtype, jnp.float32)
         self.assertTrue(
             bool(np.all(np.isfinite(np.asarray(
                 tendencies.temperature_tendency)))),

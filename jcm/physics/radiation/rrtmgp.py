@@ -68,9 +68,9 @@ from rrtmgp.rrtmgp import RRTMGP
 
 
 # ---------------------------------------------------------------------------
-# Module-level RRTMGP instance (created once at import time)
+# RRTMGP instances, loaded lazily for each solve precision
 # ---------------------------------------------------------------------------
-_GLOBAL_RRTMGP_INSTANCE = None
+_GLOBAL_RRTMGP_INSTANCES = {}
 
 
 logger = logging.getLogger(__name__)
@@ -86,11 +86,25 @@ def _greenhouse_gas_mole_fractions(chemistry, forcing):
     )
 
 
-def _ensure_rrtmgp():
-    """Lazily initialise the global RRTMGP instance on first use."""
-    global _GLOBAL_RRTMGP_INSTANCE
-    if _GLOBAL_RRTMGP_INSTANCE is not None:
-        return _GLOBAL_RRTMGP_INSTANCE
+def _check_solve_dtype(solve_dtype):
+    if solve_dtype not in ("float32", "float64"):
+        raise ValueError("solve_dtype must be 'float32' or 'float64'.")
+    if solve_dtype == "float64" and not jax.config.jax_enable_x64:
+        raise ValueError("solve_dtype='float64' requires JAX_ENABLE_X64=1.")
+
+
+def _cast_solve_inputs(tree, solve_dtype):
+    return jax.tree.map(
+        lambda x: (jnp.asarray(x, dtype=solve_dtype)
+                   if jnp.issubdtype(jnp.result_type(x), jnp.floating) else x),
+        tree)
+
+
+def _ensure_rrtmgp(solve_dtype="float32"):
+    """Lazily load lookup tables in the requested solve precision."""
+    _check_solve_dtype(solve_dtype)
+    if solve_dtype in _GLOBAL_RRTMGP_INSTANCES:
+        return _GLOBAL_RRTMGP_INSTANCES[solve_dtype]
 
     rrtmgp_root = Path(rrtmgp.__path__[0])
     rrtmgp_data_path = rrtmgp_root / "optics" / "rrtmgp_data"
@@ -103,12 +117,10 @@ def _ensure_rrtmgp():
             "calls. Install a current release:\n"
             "    pip install 'jax-rrtmgp>=0.8.0'\n"
             "and remove any older jax-rrtmgp checkout from PYTHONPATH.")
-    # Constructed under scoped x64-off so the lookup tables load float32 even
-    # on x64 hosts (pySES / MAM4-JAX) — see the compute_heating_rate call in
-    # ``radiation_scheme_rrtmgp`` for the full rationale.
-    with warnings.catch_warnings(), jax.enable_x64(False):
+    # Table loading and the solve must agree on dtype, independent of call order.
+    with warnings.catch_warnings(), jax.enable_x64(solve_dtype == "float64"):
         warnings.simplefilter("ignore")
-        _GLOBAL_RRTMGP_INSTANCE = RRTMGP(
+        instance = RRTMGP(
             radiative_transfer_cfg=radiative_transfer.RadiativeTransfer(
                 optics=radiative_transfer.OpticsParameters(
                     optics=radiative_transfer.RRTMOptics(
@@ -160,7 +172,8 @@ def _ensure_rrtmgp():
                 "toa_lw_flux_outgoing_aerosolfree_clearsky_2d_xy",
             ),
         )
-    return _GLOBAL_RRTMGP_INSTANCE
+    _GLOBAL_RRTMGP_INSTANCES[solve_dtype] = instance
+    return instance
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +305,7 @@ def _visible_cloud_optical_depth(
     rrtmgp_instance,
     r_eff_liq_um, r_eff_ice_um,
     in_cloud_liq_path, in_cloud_ice_path,
+    solve_dtype="float32",
 ) -> jnp.ndarray:
     """Per-layer in-cloud liquid + ice extinction optical depth at 550 nm.
 
@@ -310,11 +324,11 @@ def _visible_cloud_optical_depth(
     """
     ibnd = _sw_band_containing(rrtmgp_instance, COVER_TAU_WAVELENGTH_NM)
     props = rrtmgp_instance.optics_lib.cloud_properties_fn(ibnd, is_lw=False)
-    f32 = lambda a: jnp.asarray(a).astype(jnp.float32)  # noqa: E731
-    with jax.enable_x64(False):
+    cast = lambda a: jnp.asarray(a, dtype=solve_dtype)  # noqa: E731
+    with jax.enable_x64(solve_dtype == "float64"):
         out = props(
-            f32(r_eff_liq_um) * 1e-6, f32(in_cloud_liq_path),
-            f32(r_eff_ice_um) * 1e-6, f32(in_cloud_ice_path),
+            cast(r_eff_liq_um) * 1e-6, cast(in_cloud_liq_path),
+            cast(r_eff_ice_um) * 1e-6, cast(in_cloud_ice_path),
         )
     return out["optical_depth"]
 
@@ -341,8 +355,7 @@ def _sw_band_is_nir_mask(rrtmgp_instance) -> np.ndarray:
     ``jnp.where(mask, nir, vis)`` per column, where NumPy broadcasts against
     the traced per-column scalars exactly as a JAX array would, with no
     tracing overhead for a value that can never change mid-run. Cached at
-    module scope (keyed implicitly on the one process-global RRTMGP
-    instance, ``_ensure_rrtmgp``) rather than recomputed every call.
+    module scope: both solve precisions use the same spectral bands.
     """
     global _SW_BAND_IS_NIR
     if _SW_BAND_IS_NIR is None:
@@ -790,6 +803,7 @@ def radiation_scheme_rrtmgp(
     use_scan: bool = DEFAULT_USE_SCAN,
     solve_geometry: bool = False,
     aerosol_free: bool = False,
+    solve_dtype: str = "float32",
 ) -> Tuple[RadiationTendencies, RadiationData]:
     """RRTMGP radiation scheme — canonical McICA partial-cloud treatment.
 
@@ -813,6 +827,9 @@ def radiation_scheme_rrtmgp(
     fluxes) to drop even that.
 
     Args (additions over the previous beam-split signature):
+        solve_dtype: library arithmetic and table dtype, ``"float32"`` by
+            default or ``"float64"`` for small-perturbation sensitivity work.
+            Float64 requires x64 enabled and inputs formed in float64.
         column_index: integer global index of the column being computed,
             used to seed the stochastic sub-column generator
             deterministically. Vmapped over the column axis upstream.
@@ -997,7 +1014,7 @@ def radiation_scheme_rrtmgp(
 
     # Stochastic sub-column generation (LW / SW use separate keys
     # because their g-point counts and resulting masks differ).
-    rrtmgp_instance = _ensure_rrtmgp()
+    rrtmgp_instance = _ensure_rrtmgp(solve_dtype)
     n_gpt_lw = rrtmgp_instance.optics_lib.n_gpt_lw
     n_gpt_sw = rrtmgp_instance.optics_lib.n_gpt_sw
 
@@ -1050,6 +1067,7 @@ def radiation_scheme_rrtmgp(
         rrtmgp_instance, r_eff_liq_um, r_eff_ice_um,
         resolvable_path(icon_state.cloud_water_path),
         resolvable_path(icon_state.cloud_ice_path),
+        solve_dtype=solve_dtype,
     )
     total_cloud_cover_tau = optically_thick_cover(
         jnp.concatenate([masks_lw, masks_sw], axis=0), tau_layer,
@@ -1309,33 +1327,9 @@ def radiation_scheme_rrtmgp(
     sfc_alb_dif = _per_band_surface_albedo(
         surface_albedo_vis_dif, surface_albedo_nir_dif, nir_mask)
 
-    # The library call is float32 end-to-end regardless of the host's x64
-    # state, in two coordinated steps (either alone is insufficient — the
-    # first two derecho pySES JAM smoke runs failed on each half separately):
-    #
-    # 1. Every floating leaf crossing the library boundary is cast to
-    #    float32. On ``jax_enable_x64`` hosts (pySES CAM-SE, MAM4-JAX)
-    #    float64 leaks into *some* of these upstream (hybrid pressure
-    #    tables, solar-geometry scalars), and one mixed-dtype leaf is a
-    #    trace-time TypeError inside the library's gas-optics ``lax.cond``
-    #    branches.
-    # 2. The call itself runs under a scoped ``jax.enable_x64(False)``
-    #    context so the library's own dtype-less internals (``jnp.float_``
-    #    gas tables in ``get_vmr``, dtype-less literals) also come out
-    #    float32 instead of float64.
-    #
-    # Together they reproduce exactly the float32 radiation the scheme is
-    # validated with on non-x64 hosts, without touching the host's global
-    # flag (upstream issue class: runs/UPSTREAM_ISSUE_jax-rrtmgp.md).
-    def _f32_leaves(tree):
-        return jax.tree_util.tree_map(
-            lambda x: (x.astype(jnp.float32)
-                       if isinstance(x, jnp.ndarray)
-                       and jnp.issubdtype(x.dtype, jnp.floating) else x),
-            tree,
-        )
-
-    lib_in = _f32_leaves(dict(
+    # Cast every floating input and scope the library's dtype-less arrays to
+    # the same precision: mixed dtypes break its gas-optics cond branches.
+    lib_in = _cast_solve_inputs(dict(
         zenith=zenith_angle, irrad=irrad_val,
         sfc_alb=sfc_alb_broadband, sfc_emis=surface_emissivity,
         sfc_alb_dir=sfc_alb_dir, sfc_alb_dif=sfc_alb_dif,
@@ -1353,12 +1347,12 @@ def radiation_scheme_rrtmgp(
         cloud_tau_scale_liq=zinhoml,
         cloud_tau_scale_ice=zinhomi,
         **rrtmgp_input,
-    ))
+    ), solve_dtype)
     # ``compute_cre`` is a Python bool, so whether the library is asked for the
     # clear-sky fluxes is decided at trace time.
     # ``aerosol_free`` likewise: it asks the same call for the aerosol-free
     # twin of every problem it solves (the AeroCom ``*noa`` fluxes, jax-gcm#583).
-    with jax.enable_x64(False):
+    with jax.enable_x64(solve_dtype == "float64"):
         rrtmgp_output = rrtmgp_instance.compute_heating_rate(
             **lib_in, clear_sky_fluxes=compute_cre, lw_solver=lw_solver,
             gas_optics_mode=gas_optics_mode, gpt_chunk=gpt_chunk,
@@ -1541,6 +1535,7 @@ def _radiation_col_minor_rrtmgp(
     gpt_chunk: int = DEFAULT_GPT_CHUNK,
     solve_geometry: bool = False,
     aerosol_free: bool = False,
+    solve_dtype: str = "float32",
 ) -> Tuple[RadiationTendencies, RadiationData]:
     """All columns at once, in the host's own ``(nlev, nc)`` layout.
 
@@ -1611,7 +1606,7 @@ def _radiation_col_minor_rrtmgp(
         jnp.maximum(cloud_ice_in_cloud, 0.0) * air_density * layer_thickness
     )
 
-    rrtmgp_instance = _ensure_rrtmgp()
+    rrtmgp_instance = _ensure_rrtmgp(solve_dtype)
     n_gpt_lw = rrtmgp_instance.optics_lib.n_gpt_lw
     n_gpt_sw = rrtmgp_instance.optics_lib.n_gpt_sw
 
@@ -1656,6 +1651,7 @@ def _radiation_col_minor_rrtmgp(
         rrtmgp_instance, r_eff_liq_um, r_eff_ice_um,
         resolvable_path(cloud_water_path),
         resolvable_path(cloud_ice_path),
+        solve_dtype=solve_dtype,
     )
     tau_3d = tau_layer[:, jnp.newaxis, :]
     zero_tau = jnp.zeros((), dtype=tau_layer.dtype)
@@ -1789,15 +1785,7 @@ def _radiation_col_minor_rrtmgp(
         nir_mask, nir_dif[jnp.newaxis, :], vis_dif[jnp.newaxis, :],
     )
 
-    def _f32_leaves(tree):
-        return jax.tree_util.tree_map(
-            lambda x: (x.astype(jnp.float32)
-                       if isinstance(x, jnp.ndarray)
-                       and jnp.issubdtype(x.dtype, jnp.floating) else x),
-            tree,
-        )
-
-    lib_in = _f32_leaves(dict(
+    lib_in = _cast_solve_inputs(dict(
         zenith=zenith_1d,
         irrad=direct_irradiance,
         sfc_alb=sfc_alb_broadband,
@@ -1811,9 +1799,9 @@ def _radiation_col_minor_rrtmgp(
         cloud_tau_scale_ice=zinhomi,
         **cloud_lib_kwargs,
         **rrtmgp_input,
-    ))
+    ), solve_dtype)
 
-    with jax.enable_x64(False):
+    with jax.enable_x64(solve_dtype == "float64"):
         rrtmgp_output = rrtmgp_instance.compute_heating_rate_zc(
             **lib_in, clear_sky_fluxes=compute_cre, lw_solver=lw_solver,
             gpt_chunk=gpt_chunk, aerosol_free_fluxes=aerosol_free,
@@ -2331,11 +2319,16 @@ class RRTMGPRadiation(PhysicsTerm):
         gpt_chunk: int = DEFAULT_GPT_CHUNK,
         use_scan: bool = DEFAULT_USE_SCAN,
         column_block: int | str | None = DEFAULT_COLUMN_BLOCK,
+        solve_dtype: str = "float32",
     ):
         """Hold the scheme-native :class:`RadiationParameters`.
 
         Args:
             params: scheme-native ``RadiationParameters``.
+            solve_dtype: library arithmetic and table dtype. ``"float32"``
+                preserves the production default; ``"float64"`` resolves
+                smaller perturbations on an x64 host. The state and radiation
+                carry must also be float64 to retain that precision.
             base_seed: McICA PRNG base seed. The generator folds this
                 with ``model_step`` and the per-column index, so the
                 same ``base_seed`` always produces the same stochastic
@@ -2518,6 +2511,8 @@ class RRTMGPRadiation(PhysicsTerm):
         self._lw_solver = lw_solver
         # Static at trace time, like ``lw_solver``: both select the program.
         self._gas_optics_mode = gas_optics_mode
+        _check_solve_dtype(solve_dtype)
+        self._solve_dtype = solve_dtype
         self._gpt_chunk, self._use_scan = _check_library_options(
             gas_optics_mode, gpt_chunk, use_scan)
         # Static at trace time: it selects the column-loop program. The mesh
@@ -2559,7 +2554,7 @@ class RRTMGPRadiation(PhysicsTerm):
         # ``load_data`` leak as ``UnexpectedTracerError`` — fatal for
         # ``output_averages=True`` runs in particular. Doing it here
         # forces a single non-traced load at term-construction time.
-        _ensure_rrtmgp()
+        _ensure_rrtmgp(self._solve_dtype)
 
     def legacy_surface_albedo_quartet(self, vis, nir):
         """``(vis, nir)`` -> the ``(vis_dir, vis_dif, nir_dir, nir_dif)`` this
@@ -2866,7 +2861,8 @@ class RRTMGPRadiation(PhysicsTerm):
             ) if n_bnd_lw > 0 else None
             scheme = functools.partial(
                 _radiation_col_minor_rrtmgp, lw_solver=self._lw_solver,
-                gpt_chunk=gpt_chunk, solve_geometry=True)
+                gpt_chunk=gpt_chunk, solve_geometry=True,
+                solve_dtype=self._solve_dtype)
             # Mapped over the trailing column axis, or passed whole (None).
             _in_axes = (
                 -1, -1, -1, -1, -1,
@@ -2997,7 +2993,7 @@ class RRTMGPRadiation(PhysicsTerm):
                 radiation_scheme_rrtmgp, lw_solver=self._lw_solver,
                 gas_optics_mode=self._gas_optics_mode,
                 gpt_chunk=gpt_chunk, use_scan=self._use_scan,
-                solve_geometry=True)
+                solve_geometry=True, solve_dtype=self._solve_dtype)
             _in_axes = (
                 0, 0, 0, 0, 0,
                 0, 0, 0, 0,

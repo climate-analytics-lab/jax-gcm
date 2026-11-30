@@ -243,6 +243,7 @@ def echam_physics(
     radiation_gpt_chunk: int = DEFAULT_GPT_CHUNK,
     radiation_use_scan: bool = DEFAULT_USE_SCAN,
     radiation_column_block: int | str | None = DEFAULT_COLUMN_BLOCK,
+    radiation_solve_dtype: str = "float32",
     cloud_scheme: str = "1m",
     aerosol_module: str = "macv2sp",
     natural_aerosol: bool | None = None,
@@ -498,6 +499,9 @@ def echam_physics(
             :class:`~jcm.physics.radiation.rrtmgp.RRTMGPRadiation`).
             Rejected (not silently ignored) when set away from the default
             with any other radiation scheme.
+        radiation_solve_dtype: RRTMGP only — ``"float32"`` (default) or
+            ``"float64"`` for sensitivity work on an x64 host. State and
+            radiation carry must also be float64 to retain that precision.
         radiation_column_block: RRTMGP only — how the column solve is laid
             out: an integer B (B columns per device per scan step, strided
             across the mesh devices), ``None`` (one vmap) or ``"auto"``
@@ -875,12 +879,14 @@ def echam_physics(
             radiation_gas_optics_mode != DEFAULT_GAS_OPTICS_MODE
             or radiation_gpt_chunk != DEFAULT_GPT_CHUNK
             or radiation_use_scan != DEFAULT_USE_SCAN
-            or radiation_column_block != DEFAULT_COLUMN_BLOCK):
+            or radiation_column_block != DEFAULT_COLUMN_BLOCK
+            or radiation_solve_dtype != "float32"):
         raise ValueError(
             f"radiation_gas_optics_mode={radiation_gas_optics_mode!r} / "
             f"radiation_gpt_chunk={radiation_gpt_chunk!r} / "
             f"radiation_use_scan={radiation_use_scan!r} / "
-            f"radiation_column_block={radiation_column_block!r} are RRTMGP "
+            f"radiation_column_block={radiation_column_block!r} / "
+            f"radiation_solve_dtype={radiation_solve_dtype!r} are RRTMGP "
             "options — radiation_scheme="
             f"{radiation_scheme!r} would ignore them.")
 
@@ -1185,6 +1191,7 @@ def echam_physics(
             gpt_chunk=radiation_gpt_chunk,
             use_scan=radiation_use_scan,
             column_block=radiation_column_block,
+            solve_dtype=radiation_solve_dtype,
             **defaults_flag_kwargs(RRTMGPRadiation, radiation_are_defaults))
     elif radiation_scheme == "emulated":
         # "auto" (default) resolves the packaged trained checkpoint

@@ -408,6 +408,16 @@ launch- and gather-bound call, so it is not pursued. The Planck tables, the
 shortwave cloud single-scattering-albedo tables (which need a `1 - ssa`
 reformulation) and `vmr_ref` must not be stored in plain half precision.
 
+## Float64 sensitivity solves
+
+``solve_dtype="float64"`` selects float64 library inputs, lookup tables and
+arithmetic in both solve layouts (#1222). It requires JAX x64 and float64
+physics inputs and stored radiation diagnostics to retain the extra precision;
+see *Solve precision* in {doc}`../science/radiation`. Each dtype has its own
+cached library instance. Loading both keeps both sets of tables in memory.
+The performance measurements on this page describe the float32 default;
+float64 throughput and memory use have not been measured here.
+
 ## Provenance
 
 The column-minor comparison: November 2026, on the shared development

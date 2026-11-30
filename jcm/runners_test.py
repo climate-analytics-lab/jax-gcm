@@ -3946,6 +3946,16 @@ class TestRadiationLwSolverBuilderPath(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "radiation_column_block"):
             self._build(radiation_scheme="emulated", radiation_column_block=4)
 
+    def test_solve_precision_reaches_the_term_and_is_rejected_elsewhere(self):
+        import jax
+
+        self.assertEqual(self._rad_term(self._build())._solve_dtype, "float32")
+        with jax.enable_x64(True):
+            term = self._rad_term(self._build(radiation_solve_dtype="float64"))
+            self.assertEqual(term._solve_dtype, "float64")
+        with self.assertRaisesRegex(ValueError, "radiation_solve_dtype"):
+            self._build(radiation_scheme="emulated", radiation_solve_dtype="float64")
+
 
 class TestRadiationLibraryOptionsThroughHydra(unittest.TestCase):
     """The documented command-line overrides of the RRTMGP solver options.
@@ -3959,7 +3969,7 @@ class TestRadiationLibraryOptionsThroughHydra(unittest.TestCase):
     """
 
     OPTIONS = ("lw_solver", "gas_optics_mode", "gpt_chunk", "use_scan",
-               "column_block")
+               "column_block", "solve_dtype")
 
     @staticmethod
     def _term(overrides):
@@ -4004,8 +4014,18 @@ class TestRadiationLibraryOptionsThroughHydra(unittest.TestCase):
             cfg = _compose([*_NULL_EMISSIONS, f"physics={preset}"])
             for option in ("radiation_lw_solver", "radiation_gas_optics_mode",
                            "radiation_gpt_chunk", "radiation_use_scan",
-                           "radiation_column_block"):
+                           "radiation_column_block", "radiation_solve_dtype"):
                 self.assertIn(option, cfg.physics, msg=f"{preset}: {option}")
+
+    def test_float64_solve_override_needs_no_plus(self):
+        import jax
+
+        with jax.enable_x64(True):
+            for overrides in (
+                ["physics=echam-forced-flux", "physics.radiation_solve_dtype=float64"],
+                ["physics=echam", "physics.terms.rrtmgp_radiation.solve_dtype=float64"],
+            ):
+                self.assertEqual(self._term(overrides)._solve_dtype, "float64")
 
 
 class TestFactoryPresetParameterOverrides(unittest.TestCase):
