@@ -2973,7 +2973,11 @@ def run_chunked(
         nonlocal last_params
         host_t0 = time.perf_counter()
         elapsed_sim_days = job.elapsed_seconds / 86400.0
-        ds = job.preds.to_xarray()
+        # One device-to-host transfer for the whole chunk, before anything is
+        # laid out. Everything below reads the chunk's fields while the next
+        # chunk holds the device, and fetched one variable at a time each
+        # read queued behind that integration.
+        ds = job.preds.on_host().to_xarray()
         # Feed the monthly stream before provenance attrs (which carry the
         # per-chunk wall time) are stamped on the chunk dataset.
         closed_months = (accumulator.update(_monthly_input(ds))
@@ -3450,14 +3454,24 @@ def _monthly_input(ds):
             == {"mean"}]
     import numpy as np
 
+    # The shallow copy has its own Variable objects (sharing the data), so
+    # the buffers swapped in below do not reach ``ds``.
     out = ds[keep].copy(deep=False)
-    # ``to_xarray`` hands back JAX-backed arrays; on those ``astype(float64)``
-    # is silently float32 when x64 is off, so the accumulator's float64 sums
-    # (and a restart's bit-identity) need plain NumPy buffers.
-    for name in list(out.data_vars) + [c for c in out.coords
-                                       if c not in out.indexes]:
-        if not isinstance(out[name].data, np.ndarray):
-            out[name] = out[name].copy(data=np.asarray(out[name].values))
+    # The accumulator's float64 sums (and a restart's bit-identity) need
+    # plain NumPy buffers: on a JAX array ``astype(float64)`` is silently
+    # float32 when x64 is off. The chunk loop fetches a chunk to the host
+    # before converting it, so its Dataset is NumPy already; one built from
+    # device arrays (``ModelPredictions.to_xarray`` without ``on_host``) is
+    # not. Any device arrays are fetched together and set on their Variables
+    # directly. Assigning them through the Dataset one name at a time
+    # re-merges every variable on each assignment, which is quadratic in the
+    # variable count, and transfers them one by one.
+    variables = [var for name, var in out.variables.items()
+                 if name not in out.indexes
+                 and not isinstance(var.data, np.ndarray)]
+    for var, data in zip(variables,
+                         jax.device_get([var.data for var in variables])):
+        var.data = np.asarray(data)
     out.attrs = {}
     return out
 
