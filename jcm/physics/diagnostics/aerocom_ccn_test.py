@@ -10,6 +10,7 @@ from jcm.physics.aerosol.jam import mass_name, number_name
 from jcm.physics.aerosol.jam.jam_state import JamAerosolState
 from jcm.physics.aerosol.jam.microphysics.m7_data import M7_SPEC
 from jcm.physics.diagnostics.aerocom import (
+    _CCN_OUTPUT_ATTRS,
     _CCN_PROVIDES,
     _SIZE_BINS_M,
     AerocomDiagnostics,
@@ -223,3 +224,18 @@ class HeightSamplingTest(unittest.TestCase):
         c = np.asarray(out["aerocom_ccn03"])
         # Identical columns in the synthetic state -> bl equals the common value.
         np.testing.assert_allclose(np.asarray(out["aerocom_ccn03bl"]), c[0], rtol=1e-5)
+
+
+class OutputAttrsTest(unittest.TestCase):
+
+    def test_every_key_has_units_and_long_name(self):
+        for k in _CCN_PROVIDES:
+            self.assertIn(k, _CCN_OUTPUT_ATTRS, k)
+            self.assertIn(k, AerocomDiagnostics.output_attrs, k)
+            a = AerocomDiagnostics.output_attrs[k]
+            self.assertTrue(a["units"] and a["long_name"], k)
+        self.assertEqual(AerocomDiagnostics.output_attrs["aerocom_ccn03vi"]["units"], "m-2")
+        self.assertEqual(AerocomDiagnostics.output_attrs["aerocom_ccn03sf"]["units"], "m-3")
+        self.assertIn("0.3 %", AerocomDiagnostics.output_attrs["aerocom_ccn03bl"]["long_name"])
+        self.assertIn("dry diameter 30 to 50 nm",
+                      AerocomDiagnostics.output_attrs["aerocom_conccn30_50sf"]["long_name"])

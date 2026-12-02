@@ -420,6 +420,43 @@ _CCN_PROVIDES = (
 )
 
 
+def _build_ccn_output_attrs():
+    attrs = {}
+    pct = {"01": "0.1", "03": "0.3", "05": "0.5"}
+    for t, p in pct.items():
+        attrs[f"aerocom_ccn{t}"] = {
+            "units": "m-3",
+            "long_name": f"CCN number concentration at supersaturation {p} %"}
+        attrs[f"aerocom_ccn{t}sf"] = {
+            "units": "m-3",
+            "long_name": (f"CCN number concentration at supersaturation {p} % "
+                          "at the lowest model level")}
+    for t in ("01", "03"):
+        p = pct[t]
+        attrs[f"aerocom_ccn{t}bl"] = {
+            "units": "m-3",
+            "long_name": (f"CCN number concentration at supersaturation {p} % "
+                          "at 1 km above the surface")}
+        attrs[f"aerocom_ccn{t}vi"] = {
+            "units": "m-2",
+            "long_name": (f"Column-integrated CCN number concentration at "
+                          f"supersaturation {p} %")}
+    for key, (lo, hi) in _SIZE_BINS_M.items():
+        attrs[key] = {
+            "units": "m-3",
+            "long_name": (f"Aerosol number concentration, dry diameter "
+                          f"{lo * 1e9:.0f} to {hi * 1e9:.0f} nm, at the lowest "
+                          "model level")}
+    attrs[_SIZE_VI_KEY] = {
+        "units": "m-2",
+        "long_name": (f"Column-integrated aerosol number concentration, dry "
+                      f"diameter above {_SIZE_VI_DIAMETER_M * 1e9:.0f} nm")}
+    return attrs
+
+
+_CCN_OUTPUT_ATTRS = _build_ccn_output_attrs()
+
+
 def _ccn_critical_diameter(a_coef, b_coef, supersaturation):
     """Dry diameter [m] above which a particle activates at ``supersaturation``.
 
@@ -596,7 +633,7 @@ class AerocomDiagnostics(PhysicsTerm):
         *_CCN_PROVIDES,
     )
     output_attrs: ClassVar[dict[str, dict[str, str]]] = {
-        **_MMPPE_OUTPUT_ATTRS, **_MMPPE_CLOUD_OUTPUT_ATTRS}
+        **_MMPPE_OUTPUT_ATTRS, **_MMPPE_CLOUD_OUTPUT_ATTRS, **_CCN_OUTPUT_ATTRS}
 
     ALL_GROUPS: ClassVar[tuple[str, ...]] = (
         "cloud", "column", "plev", "aerosol", "nearsurface", "mmppe", "mmppe3d",
