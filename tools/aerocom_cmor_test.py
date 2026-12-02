@@ -714,7 +714,8 @@ class RunModeTest(unittest.TestCase):
             ds["od550aer"] = ds["od550aer"] + 10.0 * day
             ds.to_netcdf(self.run / f"r_day{day}_snapshots.nc")
         for m in (1, 2):
-            d = _stream_frame(["radiation.toa_sw_up", "aerocom_burden_so4"], 1,
+            d = _stream_frame(["radiation.toa_sw_up", "aerocom_burden_so4",
+                               "radiation.surface_sw_down"], 1,
                               start=np.datetime64(f"2010-0{m}-16T12:00"))
             d["time_bounds"] = (("time", "bounds"), np.array(
                 [[np.datetime64(f"2010-0{m}-01"), np.datetime64(f"2010-0{m+1}-01")]]))
@@ -790,6 +791,61 @@ class RunModeTest(unittest.TestCase):
             xr.testing.assert_identical(xr.open_dataset(f),
                                         xr.open_dataset(b / f.name))
 
+    def test_fractional_day_suffixes_are_discovered_in_numeric_order(self):
+        d = self.tmp / "frac"
+        d.mkdir()
+        # the names jcm.runners writes with ``_day{days:.12g}``
+        for name in ("0.5", "1", "1.25", "10", "2"):
+            _stream_frame(["od550aer"], 1, tname="snap_time").to_netcdf(
+                d / f"r_day{name}_snapshots.nc")
+        (d / "r_day3_snapshots.nc.tmp").write_bytes(b"")
+        (d / "r_day4_obs_x.nc").write_bytes(b"")
+        got = [f.name for f in cmor.list_stream_files(d / "r", "snapshots")]
+        self.assertEqual(got, [f"r_day{n}_snapshots.nc"
+                               for n in ("0.5", "1", "1.25", "2", "10")])
+
+    def test_gap_in_a_stream_is_reported_loudly(self):
+        # drop day 2: day 1 ends 2010-12-31 00:00, day 3 starts 2011-01-01
+        (self.run / "r_day2_snapshots.nc").unlink()
+        with self.assertWarnsRegex(UserWarning, "not contiguous"):
+            rep = cmor.convert_run(self.run / "r", "snapshots", "JCM-t", "X",
+                                   2010, self.tmp / "o")
+        self.assertEqual(len(rep.gaps), 1)
+        # monthly: January then March (February's file missing)
+        d = xr.open_dataset(self.run / "r_monthly_2010-02.nc").load()
+        d.close()
+        (self.run / "r_monthly_2010-02.nc").unlink()
+        d = d.assign_coords(time=[np.datetime64("2010-03-16T12:00")])
+        d["time_bounds"] = (("time", "bounds"), np.array(
+            [[np.datetime64("2010-03-01"), np.datetime64("2010-04-01")]]))
+        d["time"].attrs["bounds"] = "time_bounds"
+        d.to_netcdf(self.run / "r_monthly_2010-03.nc")
+        with self.assertWarnsRegex(UserWarning, "not contiguous"):
+            rep = cmor.convert_run(self.run / "r", "monthly", "JCM-t", "X",
+                                   2010, self.tmp / "o2")
+        self.assertEqual(len(rep.gaps), 1)
+
+    def test_contiguous_stream_has_no_gap(self):
+        rep = cmor.convert_run(self.run / "r", "snapshots", "JCM-t", "X", 2010,
+                               self.tmp / "o")
+        self.assertEqual(rep.gaps, [])
+
+    def test_all_mapped_keeps_non_protocol_variables_in_whole_run_mode(self):
+        d = {}
+        for kw, sub in ((dict(), "p"), (dict(protocol_only=False), "a")):
+            out = self.tmp / sub
+            cmor.convert_run(self.run / "r", "monthly", "JCM-t", "MMPPE", 2010,
+                             out, convention="mmppe", simulation="PD", **kw)
+            d[sub] = {f.name for f in out.glob("*.nc")}
+        self.assertLess(d["p"], d["a"])
+        single = self.tmp / "s"
+        ds = xr.open_dataset(self.run / "r_monthly_2010-01.nc", decode_times=False)
+        written, _ = cmor.convert(ds, "JCM-t", "MMPPE", "2010", "monthly", single,
+                                  convention="mmppe", simulation="PD",
+                                  ensemble_id="ens000", protocol_only=False)
+        self.assertEqual({w.replace("_2010_monthly", "") for w in written},
+                         {n.replace("_2010_monthly", "") for n in d["a"]})
+
     def test_wrong_year_and_bad_ensemble_id_are_refused(self):
         with self.assertRaises(SystemExit):
             cmor.convert_run(self.run / "r", "snapshots", "JCM-t", "X", 1999,
@@ -799,6 +855,58 @@ class RunModeTest(unittest.TestCase):
                              self.tmp / "o", convention="mmppe",
                              simulation="PD", ensemble_id="ens1",
                              six_hourly=True)
+
+
+class FlipLevelsTest(unittest.TestCase):
+    """--flip-levels reverses level AND level_i, by coordinate."""
+
+    def _ds(self):
+        nlev = 3
+        lev = np.array([0.9, 0.5, 0.1])
+        levi = np.array([1.0, 0.7, 0.3, 0.0])
+        t = np.arange(nlev, dtype=float)
+        ti = np.arange(nlev + 1, dtype=float)
+        ds = xr.Dataset(
+            {"temperature": (("time", "level", "lat", "lon"),
+                             np.broadcast_to(t[None, :, None, None], (1, nlev, 2, 2)).copy()),
+             "pressure_half": (("time", "level_i", "lat", "lon"),
+                               np.broadcast_to(ti[None, :, None, None], (1, nlev + 1, 2, 2)).copy())},
+            coords={"time": [np.datetime64("2010-01-16")], "level": lev,
+                    "level_i": levi, "lat": [-10.0, 10.0], "lon": [0.0, 180.0]})
+        ds["level_i"].attrs["positive"] = "down"
+        return ds
+
+    def test_interface_fields_flip_with_full_levels(self):
+        for mode in ("single", "run"):
+            tmp = pathlib.Path(tempfile.mkdtemp())
+            if mode == "single":
+                cmor.convert(self._ds(), "JCM-t", "X", "2010", "monthly", tmp,
+                             convention="mmppe", simulation="PD",
+                             ensemble_id="ens000", flip_levels=True,
+                             protocol_only=False)
+            else:
+                run = tmp / "run"
+                run.mkdir()
+                d = self._ds()
+                d["time_bounds"] = (("time", "bounds"), np.array(
+                    [[np.datetime64("2010-01-01"), np.datetime64("2010-02-01")]]))
+                d["time"].attrs["bounds"] = "time_bounds"
+                d.to_netcdf(run / "r_monthly_2010-01.nc")
+                cmor.convert_run(run / "r", "monthly", "JCM-t", "X", 2010,
+                                 tmp / "o", convention="mmppe",
+                                 simulation="PD", flip_levels=True,
+                                 protocol_only=False)
+                tmp = tmp / "o"
+            for var, dim in (("phalf", "level_i"), ("ta", "level")):
+                f = next(tmp.glob(f"*_{var}_*.nc"))
+                got = xr.open_dataset(f)
+                self.assertEqual(got.attrs["level_order"], "TOA-first")
+                # TOA first: the coordinate values ascend and the data are
+                # the reversed (TOA-first) profile, selected by value
+                self.assertTrue(got[dim].to_index().is_monotonic_increasing, (mode, var))
+                top = got[var].isel({dim: 0}).values.ravel()[0]
+                lo = got[var].sel({dim: got[dim].max()}).values.ravel()[0]
+                self.assertEqual((top, lo), ((3.0, 0.0) if var == "phalf" else (2.0, 0.0)))
 
 
 if __name__ == "__main__":

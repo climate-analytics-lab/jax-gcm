@@ -64,6 +64,7 @@ import operator
 import pathlib
 import re
 import sys
+import warnings
 from collections.abc import Callable
 
 import numpy as np
@@ -1295,8 +1296,8 @@ def convert(
     for cmor, o in sorted((k, v) for k, v in outs.items() if not v.is_hist):
         assert o.vert in VALID_VERT, o.vert
         da = o.fn(ds)
-        if flip_levels and "level" in da.dims:
-            da = da.isel(level=slice(None, None, -1))
+        if flip_levels:
+            da = _flip_vertical(da)
         da = da.rename(cmor)
         # ``standard_name`` must be a real CF standard name, not the short
         # CMOR id (``ta`` is not a standard name; ``air_temperature`` is), or
@@ -1352,7 +1353,12 @@ def convert(
 # --- whole-run mode: one file per variable per year ------------------------
 
 _MONTHLY_RE = re.compile(r"_monthly_(\d{4})-(\d{2})\.nc$")
-_SNAP_RE = re.compile(r"_day(\d+)_snapshots\.nc$")
+# jcm.runners writes every chunk-stream file as ``_day{elapsed_days:.12g}``
+# (``_day30``, ``_day0.5``, ``_day1.25``; ``g`` switches to ``1e+12`` only
+# beyond 12 digits), so the suffix is a general non-negative decimal and is
+# ordered by its numeric value, never as an integer or a string.
+_DAY_NUM = r"(\d+(?:\.\d+)?(?:e[+-]?\d+)?)"
+_SNAP_RE = re.compile(rf"_day{_DAY_NUM}_snapshots\.nc$")
 _ENS_RE = re.compile(r"ens\d{3}")
 
 
@@ -1369,7 +1375,50 @@ def list_stream_files(prefix: str | pathlib.Path, stream: str) -> list[pathlib.P
         return sorted(files, key=lambda f: _MONTHLY_RE.search(f.name).groups())
     files = [f for f in base.glob(f"{stem}*_snapshots.nc")
              if _SNAP_RE.search(f.name)]
-    return sorted(files, key=lambda f: int(_SNAP_RE.search(f.name).group(1)))
+    return sorted(files, key=lambda f: float(_SNAP_RE.search(f.name).group(1)))
+
+
+def _flip_vertical(da):
+    """Reverse every vertical axis the array carries, by dimension name.
+
+    Output is surface-first on both ``level`` (mid-levels) and ``level_i``
+    (interfaces; ``pressure_half``/``height_half``) (see
+    docs/source/design/output_vertical_conventions.md), so a TOA-first file
+    must reverse both or interface profiles disagree with the level profiles
+    they are paired with.  ``isel`` reverses the coordinate values with the
+    data, and ``positive`` (the direction the coordinate *values* increase)
+    is unchanged by storage order.
+    """
+    for dim in ("level", "level_i"):
+        if dim in da.dims:
+            da = da.isel({dim: slice(None, None, -1)})
+    return da
+
+
+def _stream_gaps(stream: str, per_file: list[pd.DatetimeIndex]) -> list[str]:
+    """Describe every break in a stream's time axis (empty when contiguous).
+
+    Files are in model-day order, so a missing, truncated or unreadable file
+    shows up as a step bigger than the stream's own cadence (snapshots: the
+    smallest step seen; monthly: one calendar month) or as a non-increasing
+    step (a duplicated chunk).  Without this a year assembled from an
+    incomplete stream would be written without comment.
+    """
+    t = per_file[0].append(per_file[1:]) if len(per_file) > 1 else per_file[0]
+    out = []
+    if stream == "monthly":
+        m = np.asarray(t.year * 12 + t.month)
+        for i in np.flatnonzero(np.diff(m) != 1):
+            out.append(f"month {t[i]:%Y-%m} is followed by {t[i + 1]:%Y-%m}")
+        return out
+    if len(t) < 2:
+        return out
+    dt = np.diff(t.values)
+    step = dt[dt > np.timedelta64(0)].min() if (dt > np.timedelta64(0)).any() else None
+    for i in np.flatnonzero((dt <= np.timedelta64(0)) | (dt != step)):
+        out.append(f"sample {t[i]} is followed by {t[i + 1]} "
+                   f"(cadence {pd.Timedelta(step)})")
+    return out
 
 
 def _time_name(ds: xr.Dataset) -> str:
@@ -1402,6 +1451,7 @@ class RunReport:
     not_produced: list[str]
     dropped_samples: int = 0
     notes: list[str] = dataclasses.field(default_factory=list)
+    gaps: list[str] = dataclasses.field(default_factory=list)
 
 
 def convert_run(
@@ -1435,10 +1485,12 @@ def convert_run(
     # which samples of which file belong to the year (and the 6-hourly set)
     selected: list[tuple[pathlib.Path, np.ndarray]] = []
     dropped = 0
+    all_times: list[pd.DatetimeIndex] = []
     for f in files:
         with xr.open_dataset(f) as d:
             t = d[_time_name(d)].values
         tt = pd.DatetimeIndex(t)
+        all_times.append(tt)
         mask = tt.year == year
         dropped += int((~mask).sum())
         if six_hourly:
@@ -1448,6 +1500,11 @@ def convert_run(
     if not selected:
         raise SystemExit(f"no samples dated {year} in {len(files)} {stream} file(s)")
     nsamp = sum(len(ix) for _, ix in selected)
+    gaps = _stream_gaps(stream, all_times)
+    for g in gaps:
+        warnings.warn(f"{stream} stream is not contiguous: {g}; the {year} "
+                      "files will be SHORT (missing samples are not filled)",
+                      stacklevel=2)
     freq = ("monthly" if stream == "monthly"
             else "6hourly" if six_hourly else "3hourly")
     if convention == "mmppe" and freq == "3hourly":
@@ -1460,9 +1517,12 @@ def convert_run(
         outs, _consumed = _plan(ds0, convention, na_aliases, protocol_only)
         field_names = [str(v) for v in ds0.data_vars]
         # frequency filter for MMPPE: monthly files carry the "M" rows, the
-        # 6-hourly stream the "6H" rows
+        # 6-hourly stream the "6H" rows.  It is part of protocol filtering,
+        # so --all-mapped (protocol_only=False) skips it exactly as
+        # single-file mode does; ``_plan`` resolves None to "protocol only"
+        # for MMPPE.
         conv = _convention(convention)
-        if conv["protocol"] == "mmppe":
+        if conv["protocol"] == "mmppe" and protocol_only is not False:
             want = protocol_names("mmppe", "M" if stream == "monthly" else "6H")
             outs = {k: v for k, v in outs.items() if k in want}
         if only:
@@ -1509,8 +1569,8 @@ def convert_run(
                     else:
                         data = xr.concat(pieces, "time", coords="minimal",
                                          compat="override").rename(n)
-                    if flip_levels and "level" in data.dims:
-                        data = data.isel(level=slice(None, None, -1))
+                    if flip_levels:
+                        data = _flip_vertical(data)
                     vert = "Column" if (o.is_hist) else o.vert
                     if isinstance(data, xr.DataArray):
                         data.attrs.update(_attrs_for(n, o.units, vert, stream,
@@ -1549,7 +1609,7 @@ def convert_run(
         _QUIET_COMPANION_WARNINGS = False
     notes = sorted(f"{n}: {o.note}" for n, o in outs.items() if o.note)
     return RunReport(len(selected), nsamp, len(field_names), sorted(written),
-                     skipped, missing, dropped, notes)
+                     skipped, missing, dropped, notes, gaps)
 
 
 def _finish_and_write(out, name, vert, stream, freq, model, experiment, year,
@@ -1664,6 +1724,9 @@ def main(argv=None) -> int:
             args.ensemble_id, args.six_hourly, args.flip_levels, protocol_only,
             set(args.only.split(",")) if args.only else None, args.complevel,
             args.batch_gb, args.dry_run, args.na_aliases, args.max_files)
+        for g in rep.gaps:
+            print(f"WARNING: non-contiguous {args.stream} stream: {g}",
+                  file=sys.stderr)
         print(f"{'would write' if args.dry_run else 'wrote'} {len(rep.written)} "
               f"file(s) to {args.out}: {rep.fields_in} fields in, "
               f"{rep.files_in} input file(s), {rep.samples} samples "
