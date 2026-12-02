@@ -1837,6 +1837,7 @@ class TestModeDispatch(unittest.TestCase):
                     params=None,
                     to_xarray=lambda: dataset,
                 )
+                predictions.on_host = lambda: predictions
                 import jax_datetime as jdt
                 model = types.SimpleNamespace(
                     dt_si=types.SimpleNamespace(m=1800.0),
@@ -1889,6 +1890,7 @@ class TestModeDispatch(unittest.TestCase):
 
         predictions = types.SimpleNamespace(
             _predictions={}, params=None, to_xarray=lambda: _Dataset())
+        predictions.on_host = lambda: predictions
         import jax_datetime as jdt
         model = types.SimpleNamespace(
             dt_si=types.SimpleNamespace(m=1800.0),
@@ -1937,6 +1939,7 @@ class TestModeDispatch(unittest.TestCase):
 
         predictions = types.SimpleNamespace(
             _predictions={}, params=None, to_xarray=lambda: _Dataset())
+        predictions.on_host = lambda: predictions
         start = jdt.to_datetime("2001-01-01")
         state = types.SimpleNamespace(time=start)
         chunks = []
@@ -7254,6 +7257,122 @@ class TestMonthlyMeansConfig(unittest.TestCase):
         self.assertEqual(float(cfg.run.save_interval), 1.0)
 
 
+class TestMonthlyInput(unittest.TestCase):
+    """``_monthly_input`` hands the accumulator NumPy interval means.
+
+    A chunk Dataset whose variables are still device arrays is the case the
+    function converts: every kept variable must come back as NumPy, fetched
+    together, without the Dataset being rebuilt once per variable (that is
+    quadratic in the variable count, and a full aerosol output has ~1,500).
+    """
+
+    @staticmethod
+    def _chunk():
+        import jax.numpy as jnp
+
+        day = np.timedelta64(1, "D")
+        start = np.datetime64("2000-01-01", "ms")
+        bounds = np.stack([start + np.arange(2) * day,
+                           start + np.arange(1, 3) * day], axis=1)
+        ds = xr.Dataset(
+            {
+                "mean_field": (
+                    ("time", "lat"),
+                    jnp.arange(6, dtype=jnp.float32).reshape(2, 3),
+                    {"cell_methods": "time: mean", "units": "K"}),
+                "area_mean": (
+                    ("time",), jnp.asarray([1.5, 2.5], dtype=jnp.float32),
+                    {"cell_methods": "area: mean time: mean"}),
+                "instantaneous": (
+                    ("time", "lat"), jnp.zeros((2, 3), dtype=jnp.float32),
+                    {"cell_methods": "time: point"}),
+                "static": (("lat",), jnp.asarray([10.0, 20.0, 30.0],
+                                                 dtype=jnp.float32)),
+                "time_bounds": (("time", "bounds"), bounds),
+            },
+            coords={
+                "time": bounds[:, 0] + day // 2,
+                "lat": [-45.0, 0.0, 45.0],
+                "cell_area": (("lat",), jnp.asarray([1.0, 2.0, 1.0],
+                                                    dtype=jnp.float32)),
+            },
+            attrs={"wall_seconds": "12.0"},
+        )
+        ds["time"].attrs["bounds"] = "time_bounds"
+        ds["mean_field"].encoding["dtype"] = "float32"
+        return ds
+
+    def test_interval_means_come_back_as_numpy_and_the_chunk_is_untouched(self):
+        from jcm.runners import _monthly_input
+
+        ds = self._chunk()
+        out = _monthly_input(ds)
+
+        self.assertEqual(
+            list(out.data_vars),
+            ["mean_field", "area_mean", "static", "time_bounds"])
+        self.assertEqual(out.attrs, {})
+        self.assertEqual(
+            [name for name, var in out.variables.items()
+             if not isinstance(var.data, np.ndarray)], [])
+        for name in ("mean_field", "area_mean", "static", "cell_area"):
+            np.testing.assert_array_equal(
+                out[name].values, np.asarray(ds[name].data), err_msg=name)
+            self.assertEqual(out[name].dtype, np.float32, name)
+        self.assertEqual(out["mean_field"].attrs,
+                         {"cell_methods": "time: mean", "units": "K"})
+        self.assertEqual(out["mean_field"].encoding, {"dtype": "float32"})
+        # What the accumulator needs NumPy for: a real float64 widening.
+        self.assertEqual(out["mean_field"].astype("float64").dtype, np.float64)
+
+        # The chunk Dataset itself still holds its device arrays and attrs:
+        # it goes on to the health check and the chunk file.
+        self.assertIsInstance(ds["mean_field"].data, jax.Array)
+        self.assertIsInstance(ds["cell_area"].data, jax.Array)
+        self.assertEqual(ds.attrs, {"wall_seconds": "12.0"})
+
+    def test_device_arrays_are_fetched_together_without_rebuilding_the_dataset(self):
+        from jcm.runners import _monthly_input
+
+        ds = self._chunk()
+        fetches = []
+        device_get = jax.device_get
+
+        def recording_device_get(tree):
+            fetches.append(tree)
+            return device_get(tree)
+
+        def per_variable_assignment(self, key, value):
+            raise AssertionError(
+                f"_monthly_input assigned {key!r} through the Dataset; that "
+                "re-merges every variable on each assignment")
+
+        with mock.patch.object(jax, "device_get", recording_device_get), \
+                mock.patch.object(xr.Dataset, "__setitem__",
+                                  per_variable_assignment):
+            out = _monthly_input(ds)
+
+        # mean_field, area_mean, static and the cell_area coordinate.
+        self.assertEqual([len(tree) for tree in fetches], [4])
+        self.assertEqual(out["area_mean"].values.tolist(), [1.5, 2.5])
+
+    def test_a_numpy_chunk_passes_through_with_its_buffers_shared(self):
+        """The chunk loop's own Dataset (fetched first): nothing to convert."""
+        from jcm.runners import _monthly_input
+
+        ds = self._chunk()
+        for name, var in ds.variables.items():
+            if name not in ds.indexes:
+                var.data = np.asarray(var.data)
+        out = _monthly_input(ds)
+
+        self.assertEqual(
+            list(out.data_vars),
+            ["mean_field", "area_mean", "static", "time_bounds"])
+        self.assertTrue(np.shares_memory(out["mean_field"].values,
+                                         ds["mean_field"].values))
+
+
 class TestChunkedProgressBar(unittest.TestCase):
     """Opt-in progress bar through the chunked CLI runner (#320).
 
@@ -7333,10 +7452,15 @@ class TestChunkHostWorkOverlap(unittest.TestCase):
         events, lock = [], threading.Lock()
         real_health, real_resume = diagnostics.check_health, Model.resume
 
+        on_device = []
+
         def slow_health(ds, chunk_idx, days, **kwargs):
             with lock:
                 events.append(("health", chunk_idx,
                                threading.current_thread().name))
+                on_device.extend(
+                    name for name, var in ds.variables.items()
+                    if not isinstance(var.data, np.ndarray))
             # Long enough that the next chunk's integration is certainly
             # dispatched first if the work is overlapped.
             time.sleep(3.0)
@@ -7361,6 +7485,9 @@ class TestChunkHostWorkOverlap(unittest.TestCase):
                         health)
         integrations = [i for i, e in enumerate(events) if e == ("integrate",)]
         self.assertEqual(len(integrations), 3)
+        # The chunk was fetched to the host before its Dataset was built, so
+        # nothing the I/O thread reads has to wait for the device.
+        self.assertEqual(on_device, [])
         self.assertLess(integrations[1], events.index(("health done", 0)))
         self.assertLess(integrations[2], events.index(("health done", 1)))
         self.assertEqual(sorted(_monthly_files(prefix)), ["2000-02", "2000-03"])

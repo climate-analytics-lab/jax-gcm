@@ -140,6 +140,20 @@ Performance
   A column axis sharded over several GPUs or TPU chips is solved per device,
   with no collectives. See :doc:`design/rrtmgp_gpu_performance`.
 
+- **A chunked run with many output variables is no longer host-bound.**
+  The chunk loop fetches each chunk from the device once, as a whole
+  (the new ``ModelPredictions.on_host``), before converting it; it used to
+  convert device arrays, at one device operation per variable and one
+  device-to-host transfer per later read, each queued behind the next
+  chunk's integration. The monthly-mean stream's input conversion no longer
+  rebuilds the Dataset once per variable, which was quadratic in the variable
+  count. With the 1,472 variables of a T63L47 JAM-M7 run with the AeroCom
+  diagnostics and COSP in 1-day chunks, a chunk's host work falls from
+  91–99 s to 32–36 s on one A100, below the 45 s the chunk takes to
+  integrate, so the run goes from 38 to 78 simulated days per hour. Output
+  and restart files are unchanged, and so is ``to_xarray``. See
+  :doc:`design/chunked_run_io_overlap`.
+
 Dependencies
 ^^^^^^^^^^^^
 

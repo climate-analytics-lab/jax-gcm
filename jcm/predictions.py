@@ -8,6 +8,7 @@ analysis-ready :class:`xarray.Dataset`. Returned by :meth:`jcm.model.Model.run`,
 
 from __future__ import annotations
 
+import copy
 import logging
 
 import numpy as np
@@ -624,6 +625,32 @@ class ModelPredictions:
             ds.attrs.update(stamp)
             datasets[obs.name] = ds
         return datasets
+
+    def on_host(self):
+        """Return this trajectory with its arrays fetched to the host.
+
+        One ``jax.device_get`` of the whole prediction tree, for a caller
+        about to read most of it. :meth:`to_xarray` on device arrays costs a
+        device operation per variable when the physics fields are named and
+        reshaped, and every later read of a variable is its own
+        device-to-host transfer; a caller that reads them while the device is
+        busy (the chunked run's I/O thread, beside the next chunk's
+        integration) waits its turn for each one. Fetching once first makes
+        the conversion and every read after it host work
+        (``docs/source/design/chunked_run_io_overlap.md``).
+
+        The Dataset :meth:`to_xarray` builds from the result has the same
+        variables, values and dtypes, backed by the fetched host arrays
+        (read-only, as ``jax.device_get`` returns them). Everything but the
+        arrays is shared with ``self``, whose own arrays stay on the device.
+
+        Returns:
+            A :class:`ModelPredictions` holding host copies of the arrays.
+
+        """
+        host = copy.copy(self)
+        host._predictions = jax.device_get(self._predictions)
+        return host
 
     def to_xarray(self):
         """Convert the full prediction trajectory to an xarray.Dataset.
