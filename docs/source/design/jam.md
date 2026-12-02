@@ -204,6 +204,25 @@ height/thickness and primary-SO₄ fraction are per-super-sector differentiable
 `EmissionParameters`, defaulting to the HAMMOZ values, so they can be calibrated
 by gradient through the model.
 
+### Emission perturbation scales (AeroCom MMPPE)
+
+`EmissionParameters`, `SeaSaltParameters` and `DustParameters` carry the
+emission perturbations of the AeroCom multi-model perturbed parameter ensemble
+under the protocol's own names; every one defaults to today's behaviour (scales
+1, sizes at HAM's 30 and 75 nm) and is set with `++physics.<block>.<field>=`:
+
+| field (block) | acts on |
+| --- | --- |
+| `emi_ant_so2`, `emi_ant_bc`, `emi_ant_oc` (`anthropogenic_params`) | the surface, elevated-industrial and shipping super-sectors and their residential/energy subset channels; the primary-sulfate share is a fraction of the scaled SO2, so it follows `emi_ant_so2` |
+| `emi_bb_so2`, `emi_bb_bc`, `emi_bb_oc` (`anthropogenic_params`) | the `biomass_burning` super-sector, as above |
+| `emi_cmr_ff`, `emi_cmr_bb` (`anthropogenic_params`, M7 only) | emitted count median **radius** [nm] of BC and OC for the fossil-like classes (default 30) and the biomass-like classes, which include the residential subset (default 75); mass is unchanged, the emitted number scales as (default / value)³. Primary sulfate and biogenic OC keep their own sizes |
+| `emi_ss_acc`, `emi_ss_coa` (`seasalt`, Long scheme only) | HAM's accumulation and coarse class, mass and number together |
+| `emi_du` (`dust`) | the whole dust mass and number flux, linearly, after every threshold and gate |
+
+Biogenic OC (`emis_biogenic_oc`) is in neither the anthropogenic nor the
+biomass-burning group and is not scaled by any of them. The existing overall
+`scale` still multiplies everything it multiplied before, on top of these.
+
 ### Emissions-file contract
 
 The model is driven by a user-supplied file on (or already interpolated to) the
