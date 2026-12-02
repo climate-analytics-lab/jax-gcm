@@ -7,6 +7,17 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
+- **ERA5 nudging targets after January 2023.** ``nudging=era5`` and
+  ``init=era5`` read WeatherBench2, which stops on 10 January 2023. A run
+  whose window ends later now takes the target from Google's public
+  ARCO-ERA5 store (anonymous read) automatically, on the same 13 pressure
+  levels and through the same regridding, so a date that both stores hold
+  gives the same T63L47 target to interpolation rounding. Windows that end
+  before that date still use WeatherBench2 and their cache files are
+  unchanged. ``jcm.data.era5.dataset_on_model_grid`` and ``nudging_target``
+  take ``source="auto"|"wb2"|"arco"``, and the prefetch command
+  ``python -m jcm.data.era5`` takes ``--source``.
+
 - **The COSP satellite diagnostics have gradients.** Every simulated cloud
   cover, histogram and occurrence frequency the COSP term publishes
   (``cltmodis``, ``clmodis``, ``cltisccp``, ``cltcalipso``, the CloudSat

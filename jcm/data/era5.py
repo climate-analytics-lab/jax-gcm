@@ -2,12 +2,22 @@ r"""WeatherBench2 cloud ERA5 → model-grid nudging targets and initial states.
 
 WeatherBench2 hosts public, pre-regridded ERA5 on GCS
 (``gs://weatherbench2/datasets/era5``, anonymous access) — 6-hourly,
-1959–2023, on 13 pressure levels (50–1000 hPa) at several resolutions.
+1959 to 2023-01-10, on 13 pressure levels (50–1000 hPa) at several resolutions.
 This module pulls a run's window from the smallest store that still
 oversamples the model grid, interpolates to the model's horizontal grid
 and hybrid/sigma levels, caches the result locally, and hands back
 either a :class:`jcm.nudging.NudgingTarget` or an initial
 :class:`jcm.physics_interface.PhysicsState` (issue #610).
+
+Dates after the WB2 stores end (2023-01-10): the same interface falls back to
+Google's public ARCO-ERA5 analysis-ready store (``gs://gcp-public-data-
+arco-era5/ar/``, anonymous, 0.25 deg hourly, 37 pressure levels), selected
+automatically when the window ends after :data:`WB2_LAST_DATE` or by
+``source="arco"``. The 13 WB2 pressure levels are taken and the 0.25 deg
+fields are area-averaged (conservatively) onto the same pole-inclusive
+grid the matching WB2 store uses, after which the very same regridding
+code runs, so the two sources give the same target to interpolation
+rounding. The store lags real time; see :func:`arco_coverage`.
 
 Vertical extent: the 13-level stores stop at 50 hPa, so interpolated
 fields **clamp to the 50 hPa value above it**. Initial states spin up a
@@ -36,6 +46,7 @@ from __future__ import annotations
 import logging
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -55,6 +66,27 @@ WB2_ERA5_STORES = (
           "1959-2023_01_10-6h-360x181_equiangular_with_poles_conservative"
           ".zarr"),
 )
+
+#: Last date the WB2 stores hold. Windows ending after it use ARCO-ERA5.
+WB2_LAST_DATE = "2023-01-10"
+
+#: Google ARCO-ERA5 analysis-ready store (anonymous read; zarr v3,
+#: 1-hourly, 0.25 deg, 37 levels, one time step per chunk).
+ARCO_ERA5_STORE = ("gs://gcp-public-data-arco-era5/ar/"
+                   "full_37-1h-0p25deg-chunk-1.zarr-v3")
+
+#: The 13 pressure levels of the WB2 stores, taken from ARCO's 37.
+ARCO_LEVELS_HPA = (50, 100, 150, 200, 250, 300, 400, 500, 600, 700,
+                   850, 925, 1000)
+
+_ARCO_RENAME = {
+    "u_component_of_wind": "u",
+    "v_component_of_wind": "v",
+    "temperature": "T",
+    "specific_humidity": "q",
+    "geopotential": "z",
+    "surface_pressure": "sp",
+}
 
 _RENAME = {
     "latitude": "lat",
@@ -99,6 +131,181 @@ def _open_store(model_nlon: int) -> xr.Dataset:
                       storage_options={"token": "anon"})
     return ds.rename({k: v for k, v in _RENAME.items()
                       if k in ds or k in ds.coords})
+
+
+def select_source(start: str, end: str, source: str = "auto") -> str:
+    """Which store family serves a window: ``"wb2"`` or ``"arco"``.
+
+    ``"auto"`` picks WeatherBench2 unless the window ends after
+    :data:`WB2_LAST_DATE`, in which case it picks ARCO-ERA5 for the whole
+    window (so a window spanning the boundary comes from one source).
+    """
+    if source not in ("auto", "wb2", "arco"):
+        raise ValueError(f"source {source!r} not in auto/wb2/arco")
+    if source != "auto":
+        return source
+    return "arco" if str(end)[:10] > WB2_LAST_DATE else "wb2"
+
+
+def _arco_target_nlon(model_nlon: int) -> int:
+    """Longitude count of the pole-inclusive WB2 grid ARCO is averaged to."""
+    return 240 if model_nlon <= 240 else 360
+
+
+def _overlap_matrix(src_edges: np.ndarray, tgt_edges: np.ndarray,
+                    period: float | None = None) -> np.ndarray:
+    """Row-normalised overlap of target cells with source cells.
+
+    Edges are ascending 1-D arrays (``n + 1`` long). With ``period`` the
+    target cells wrap, so a cell beyond the seam picks up the cells on the
+    other side.
+    """
+    shifts = (0.0,) if period is None else (-period, 0.0, period)
+    w = np.zeros((tgt_edges.size - 1, src_edges.size - 1))
+    for sh in shifts:
+        lo = np.maximum(tgt_edges[:-1, None], src_edges[None, :-1] + sh)
+        hi = np.minimum(tgt_edges[1:, None], src_edges[None, 1:] + sh)
+        w += np.clip(hi - lo, 0.0, None)
+    return w / w.sum(axis=1, keepdims=True)
+
+
+def _conservative_weights(n_src_lat: int, n_src_lon: int, n_lat: int,
+                          n_lon: int) -> tuple[np.ndarray, np.ndarray]:
+    """Area-average weights from an equiangular grid with poles to another.
+
+    Both grids have nodes at the poles and at longitude 0, with cells
+    centred on the nodes (polar cells are half-width). Latitude overlaps
+    are measured in ``sin(lat)`` so they are proportional to sphere area.
+    Returns ``(w_lat (n_lat, n_src_lat), w_lon (n_lon, n_src_lon))`` for
+    latitude ascending from -90.
+    """
+    def lat_edges(n):
+        c = np.linspace(-90.0, 90.0, n)
+        e = np.concatenate([[-90.0], 0.5 * (c[1:] + c[:-1]), [90.0]])
+        return np.sin(np.deg2rad(e))
+
+    def lon_edges(n):
+        step = 360.0 / n
+        return (np.arange(n + 1) - 0.5) * step
+
+    return (_overlap_matrix(lat_edges(n_src_lat), lat_edges(n_lat)),
+            _overlap_matrix(lon_edges(n_src_lon), lon_edges(n_lon),
+                            period=360.0))
+
+
+def _arco_coarsen(field: np.ndarray, n_lat: int, n_lon: int) -> np.ndarray:
+    """Area-average ``(..., lat, lon)`` (lat ascending) to ``(n_lat, n_lon)``."""
+    w_lat, w_lon = _conservative_weights(field.shape[-2], field.shape[-1],
+                                         n_lat, n_lon)
+    return np.einsum("ay,...yx,bx->...ab", w_lat, field, w_lon,
+                     optimize=True).astype(np.float32)
+
+
+def _open_arco() -> xr.Dataset:
+    """Open the ARCO-ERA5 pressure-level store (anonymous, lazy)."""
+    logger.info("era5: opening %s", ARCO_ERA5_STORE)
+    ds = xr.open_zarr(ARCO_ERA5_STORE, chunks=None,
+                      storage_options={"token": "anon"})
+    return ds
+
+
+def arco_coverage() -> dict:
+    """Return the valid time range of the ARCO store, from its own metadata.
+
+    The time axis runs to 2050 but is only filled to ``valid_time_stop``
+    (final ERA5) or ``valid_time_stop_era5t`` (preliminary ERA5T).
+    """
+    attrs = _open_arco().attrs
+    return {k: attrs.get(k) for k in
+            ("valid_time_start", "valid_time_stop", "valid_time_stop_era5t",
+             "last_updated")}
+
+
+def _arco_step(ds: xr.Dataset, t, variables: tuple[str, ...],
+               n_lat: int, n_lon: int) -> dict[str, np.ndarray]:
+    """One time step of the named variables, averaged and lat-ascending."""
+    inv = {v: k for k, v in _ARCO_RENAME.items()}
+    out = {}
+    for name in tuple(variables) + ("sp",):
+        da = ds[inv[name]].sel(time=t)
+        if "level" in da.dims:
+            da = da.sel(level=list(ARCO_LEVELS_HPA))
+        arr = np.asarray(da.values)[..., ::-1, :]  # lat descending -> ascending
+        out[name] = _arco_coarsen(arr, n_lat, n_lon)
+    if not np.isfinite(out["sp"]).all():
+        raise ValueError(
+            f"ARCO-ERA5 has no data at {np.datetime_as_string(t)}: past "
+            f"the filled part of the store ({arco_coverage()})")
+    return out
+
+
+def _arco_piece_path(nlon: int, start, end, variables, step: int) -> Path:
+    s = np.datetime_as_string(start, unit="h")
+    e = np.datetime_as_string(end, unit="h")
+    return (cache_dir() / "arco_coarse" /
+            f"arco_{nlon}_{s}_{e}_{step}h_{'-'.join(variables)}.nc")
+
+
+def _arco_coarse_window(start: str, end: str, model_nlon: int,
+                        variables: tuple[str, ...], *, cache: bool = True,
+                        offsets: tuple[int, ...] = (0, 6),
+                        workers: int = 48) -> xr.Dataset:
+    """Fetch the window at 6-hourly sampling on the WB2-style coarse grid.
+
+    ``offsets`` are the hours (0 and/or 6) within each 12 h that are
+    fetched: ``(0, 6)`` gives 00/06/12/18, ``(0,)`` only 00/12. Fetched a
+    calendar month and offset at a time; each piece is cached as its own
+    file under ``<cache>/arco_coarse`` so an interrupted download resumes
+    where it stopped and a 6-hourly target reuses the 12-hourly one's
+    pieces.
+    Returns the renamed ``(time, level, lat, lon)`` layout of
+    :func:`_open_store`, with ``lat`` ascending.
+    """
+    import pandas as pd
+
+    n_lon = _arco_target_nlon(model_nlon)
+    n_lat = n_lon // 2 + 1
+    t0 = pd.Timestamp(start)
+    t1 = pd.Timestamp(end) + pd.Timedelta(hours=23)
+    times = pd.date_range(t0, t1, freq="6h")
+    times = times[np.isin(times.hour % 12, offsets)]
+    lat = np.linspace(-90.0, 90.0, n_lat)
+    lon = np.arange(n_lon) * 360.0 / n_lon
+    pieces = []
+    ds = None
+    for _, grp in pd.Series(times, index=times).groupby(
+            [times.year, times.month, times.hour % 12]):
+        tt = grp.index.values
+        path = _arco_piece_path(n_lon, tt[0], tt[-1], variables, 12)
+        if cache and path.exists():
+            logger.info("era5: arco cache hit %s", path)
+            pieces.append(xr.open_dataset(path).load())
+            continue
+        if ds is None:
+            ds = _open_arco()
+        with ThreadPoolExecutor(workers) as ex:
+            steps = list(ex.map(
+                lambda t: _arco_step(ds, t, variables, n_lat, n_lon), tt))
+        coords = {"time": tt, "level": np.asarray(ARCO_LEVELS_HPA, float),
+                  "lat": lat, "lon": lon}
+        data = {}
+        for name in variables:
+            data[name] = (("time", "level", "lat", "lon"),
+                          np.stack([s[name] for s in steps]))
+        data["sp"] = (("time", "lat", "lon"),
+                      np.stack([s["sp"] for s in steps]))
+        piece = xr.Dataset(data, coords=coords)
+        if cache:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".tmp{uuid.uuid4().hex}.nc")
+            try:
+                piece.to_netcdf(tmp)
+                tmp.replace(path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            logger.info("era5: arco cached %s", path)
+        pieces.append(piece)
+    return xr.concat(pieces, dim="time").sortby("time")
 
 
 def _model_latlon_deg(coords) -> tuple[np.ndarray, np.ndarray]:
@@ -183,7 +390,7 @@ def _to_model_grid(ds: xr.Dataset, coords,
 
 
 def _window_key(coords, start: str, end: str, freq: str,
-                variables: tuple[str, ...]) -> str:
+                variables: tuple[str, ...], prefix: str = "wb2") -> str:
     import hashlib
 
     nlon, nlat = coords.horizontal.nodal_shape
@@ -200,15 +407,21 @@ def _window_key(coords, start: str, end: str, freq: str,
     for arr in (np.asarray(coords.horizontal.latitudes),
                 np.asarray(coords.horizontal.longitudes), *vert):
         h.update(np.ascontiguousarray(arr, dtype=np.float64).tobytes())
-    return (f"wb2_{nlon}x{nlat}_l{nlev}_{h.hexdigest()[:8]}_"
+    return (f"{prefix}_{nlon}x{nlat}_l{nlev}_{h.hexdigest()[:8]}_"
             f"{start}_{end}_{freq}_{'-'.join(variables)}.nc")
 
 
 def dataset_on_model_grid(coords, start: str, end: str, *,
                           freq: str = "6h",
                           variables: tuple[str, ...] = ("u", "v", "T"),
-                          cache: bool = True) -> xr.Dataset:
+                          cache: bool = True,
+                          source: str = "auto") -> xr.Dataset:
     """Return the regridded ERA5 window ``[start, end]``, cached locally.
+
+    ``source`` is ``"auto"`` (WeatherBench2 unless the window ends after
+    :data:`WB2_LAST_DATE`, then ARCO-ERA5), ``"wb2"`` or ``"arco"``.
+    ARCO results are cached as ``arco_...`` files, WB2 ones keep their
+    ``wb2_...`` names.
 
     ``freq`` subsamples the 6-hourly store (``"6h"``, ``"12h"``,
     ``"1d"``). The cache key covers grid, levels, window, frequency and
@@ -216,23 +429,35 @@ def dataset_on_model_grid(coords, start: str, end: str, *,
     """
     if freq not in _FREQ_STEPS:
         raise ValueError(f"freq {freq!r} not in {sorted(_FREQ_STEPS)}")
-    path = cache_dir() / _window_key(coords, start, end, freq, variables)
+    which = select_source(start, end, source)
+    path = cache_dir() / _window_key(coords, start, end, freq, variables,
+                                     which)
     if cache and path.exists():
         logger.info("era5: cache hit %s", path)
         return xr.open_dataset(path)
 
     nlon, _ = coords.horizontal.nodal_shape
-    ds = _open_store(int(nlon))
-    window = ds.sel(time=slice(start, end)) \
-        .isel(time=slice(None, None, _FREQ_STEPS[freq]))
-    if window.time.size == 0:
-        raise ValueError(
-            f"ERA5 window [{start}, {end}] is empty — the WB2 stores "
-            f"cover {str(ds.time.values[0])[:10]} to "
-            f"{str(ds.time.values[-1])[:10]}")
-    out = _to_model_grid(window[list(variables) + ["sp"]], coords,
-                         variables)
-    out.attrs["source"] = select_store(int(nlon))
+    if which == "arco":
+        # Only the 00/12 UTC samples are fetched unless 6-hourly is asked.
+        offsets = (0, 6) if freq == "6h" else (0,)
+        coarse = _arco_coarse_window(start, end, int(nlon), variables,
+                                     cache=cache, offsets=offsets)
+        stride = _FREQ_STEPS[freq] // (1 if freq == "6h" else 2)
+        window = coarse.isel(time=slice(None, None, stride))
+        out = _to_model_grid(window, coords, variables)
+        out.attrs["source"] = ARCO_ERA5_STORE
+    else:
+        ds = _open_store(int(nlon))
+        window = ds.sel(time=slice(start, end)) \
+            .isel(time=slice(None, None, _FREQ_STEPS[freq]))
+        if window.time.size == 0:
+            raise ValueError(
+                f"ERA5 window [{start}, {end}] is empty — the WB2 stores "
+                f"cover {str(ds.time.values[0])[:10]} to "
+                f"{str(ds.time.values[-1])[:10]}")
+        out = _to_model_grid(window[list(variables) + ["sp"]], coords,
+                             variables)
+        out.attrs["source"] = select_store(int(nlon))
     if cache:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Globally-unique temp name + atomic replace: concurrent runs may
@@ -256,10 +481,11 @@ def dataset_on_model_grid(coords, start: str, end: str, *,
 
 
 def nudging_target(coords, start: str, end: str, *, freq: str = "6h",
-                   cache: bool = True):
+                   cache: bool = True, source: str = "auto"):
     """Build a time-varying :class:`~jcm.nudging.NudgingTarget` for the window."""
     from jcm.nudging import NudgingTarget
-    ds = dataset_on_model_grid(coords, start, end, freq=freq, cache=cache)
+    ds = dataset_on_model_grid(coords, start, end, freq=freq, cache=cache,
+                               source=source)
     return NudgingTarget.from_dataset(ds)
 
 
@@ -304,6 +530,10 @@ def _main(argv=None) -> int:
     ap.add_argument("--start", required=True)
     ap.add_argument("--end", required=True)
     ap.add_argument("--freq", default="6h", choices=sorted(_FREQ_STEPS))
+    ap.add_argument("--source", default="auto",
+                    choices=("auto", "wb2", "arco"),
+                    help="auto: WeatherBench2 unless the window ends "
+                         "after 2023, then ARCO-ERA5")
     ap.add_argument("--init", action="store_true",
                     help="also prefetch the initial-state variables at "
                          "--start")
@@ -324,7 +554,8 @@ def _main(argv=None) -> int:
                                config_dir=str(config_dir)):
         cfg = compose(config_name="config", overrides=[f"grid={args.grid}"])
     coords = build_coords(cfg)
-    ds = dataset_on_model_grid(coords, args.start, args.end, freq=args.freq)
+    ds = dataset_on_model_grid(coords, args.start, args.end, freq=args.freq,
+                               source=args.source)
     print(f"nudging window cached: {ds.time.size} steps")
     if args.init:
         initial_state(coords, args.start)

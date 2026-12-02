@@ -236,6 +236,237 @@ class TestLiveWb2(unittest.TestCase):
         self.assertLess(np.abs(u).max(), 150.0)
 
 
+class TestSourceSelection(unittest.TestCase):
+    def test_auto_follows_the_end_date(self):
+        self.assertEqual(era5.select_source("2010-01-01", "2010-12-31"),
+                         "wb2")
+        self.assertEqual(era5.select_source("2022-12-30", "2023-01-10"),
+                         "wb2")
+        self.assertEqual(era5.select_source("2024-06-30", "2026-01-02"),
+                         "arco")
+
+    def test_window_spanning_the_boundary_uses_one_source(self):
+        self.assertEqual(era5.select_source("2022-12-01", "2023-02-01"),
+                         "arco")
+
+    def test_explicit_source_wins_and_bad_one_is_rejected(self):
+        self.assertEqual(era5.select_source("2010-01-01", "2010-01-02",
+                                            "arco"), "arco")
+        self.assertEqual(era5.select_source("2025-01-01", "2025-01-02",
+                                            "wb2"), "wb2")
+        with self.assertRaises(ValueError):
+            era5.select_source("2010-01-01", "2010-01-02", "cds")
+
+    def test_wb2_cache_names_are_unchanged(self):
+        key = era5._window_key(_fake_coords(), "2010-01-01", "2010-01-02",
+                               "6h", ("u", "v", "T"))
+        self.assertTrue(key.startswith("wb2_64x32_l8_"))
+        arco = era5._window_key(_fake_coords(), "2010-01-01", "2010-01-02",
+                                "6h", ("u", "v", "T"), "arco")
+        self.assertTrue(arco.startswith("arco_64x32_l8_"))
+        self.assertEqual(key[3:], arco[4:])
+
+
+class TestArcoCoarsening(unittest.TestCase):
+    def test_weights_rows_sum_to_one(self):
+        w_lat, w_lon = era5._conservative_weights(37, 72, 19, 36)
+        np.testing.assert_allclose(w_lat.sum(axis=1), 1.0)
+        np.testing.assert_allclose(w_lon.sum(axis=1), 1.0)
+
+    def test_longitude_weights_are_the_half_cell_stencil(self):
+        # Source nodes every 0.25 of the target spacing (factor 4): target
+        # j averages source 4j-2..4j+2 with half weight on the two ends.
+        _, w_lon = era5._conservative_weights(5, 48, 3, 12)
+        j = 3
+        want = np.zeros(48)
+        for k, wt in zip(range(4 * j - 2, 4 * j + 3),
+                         (0.5, 1, 1, 1, 0.5)):
+            want[k % 48] += wt / 4
+        np.testing.assert_allclose(w_lon[j], want, atol=1e-12)
+
+    def test_longitude_wraps_over_the_seam(self):
+        _, w_lon = era5._conservative_weights(5, 48, 3, 12)
+        self.assertGreater(w_lon[0, 47], 0.0)
+        self.assertGreater(w_lon[0, 46], 0.0)
+
+    def test_constant_preserved_and_area_mean_conserved(self):
+        rng = np.random.default_rng(1)
+        n_lat, n_lon = 37, 72
+        field = rng.normal(size=(2, n_lat, n_lon)) + 5.0
+        out = era5._arco_coarsen(field, 19, 36)
+        self.assertEqual(out.shape, (2, 19, 36))
+        np.testing.assert_allclose(
+            era5._arco_coarsen(np.full((1, n_lat, n_lon), 3.0), 19, 36),
+            3.0, rtol=1e-6)
+
+        def area_mean(f):
+            n = f.shape[-2]
+            c = np.linspace(-90.0, 90.0, n)
+            e = np.concatenate([[-90.0], 0.5 * (c[1:] + c[:-1]), [90.0]])
+            wt = np.diff(np.sin(np.deg2rad(e)))
+            return (f.mean(axis=-1) * wt).sum(axis=-1) / wt.sum()
+
+        np.testing.assert_allclose(area_mean(out), area_mean(field),
+                                   rtol=1e-5)
+
+
+def _fake_arco(ntime=48, nlat=61, nlon=120, nan_from=None):
+    """Tiny ARCO-shaped dataset: hourly, lat descending, 37 levels."""
+    levels = np.array([1, 2, 3, 5, 7, 10, 20, 30, 50, 70, 100, 125, 150,
+                       175, 200, 225, 250, 300, 350, 400, 450, 500, 550,
+                       600, 650, 700, 750, 775, 800, 825, 850, 875, 900,
+                       925, 950, 975, 1000])
+    time = np.datetime64("2024-07-01T00") + np.arange(ntime) * np.timedelta64(
+        1, "h")
+    lat = np.linspace(90.0, -90.0, nlat)
+    lon = np.arange(nlon) * 360.0 / nlon
+    shp = (ntime, levels.size, nlat, nlon)
+    sp = np.full((ntime, nlat, nlon), 1.0e5, dtype=np.float32)
+    if nan_from is not None:
+        sp[nan_from:] = np.nan
+    ds = xr.Dataset(
+        {"u_component_of_wind": (("time", "level", "latitude", "longitude"),
+                                 np.full(shp, 7.0, dtype=np.float32)),
+         "v_component_of_wind": (("time", "level", "latitude", "longitude"),
+                                 np.full(shp, -2.0, dtype=np.float32)),
+         "temperature": (("time", "level", "latitude", "longitude"),
+                         np.full(shp, 250.0, dtype=np.float32)),
+         "surface_pressure": (("time", "latitude", "longitude"), sp)},
+        coords={"time": time, "level": levels, "latitude": lat,
+                "longitude": lon})
+    ds.attrs.update(valid_time_stop="2026-07-31",
+                    valid_time_stop_era5t="2026-11-26")
+    return ds
+
+
+class TestArcoPath(unittest.TestCase):
+    """The ARCO branch on a synthetic store: no network."""
+
+    def setUp(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        patcher = mock.patch.dict(os.environ,
+                                  {"JCM_ERA5_CACHE": self._tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.opened = 0
+
+    def _patch_store(self, ds):
+        from unittest import mock
+
+        def fake():
+            self.opened += 1
+            return ds
+        p = mock.patch.object(era5, "_open_arco", fake)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _coords(self):
+        from dinosaur.sigma_coordinates import SigmaCoordinates
+
+        from jcm.utils import get_coords
+        return get_coords(SigmaCoordinates.equidistant(8),
+                          spectral_truncation=21)
+
+    def test_auto_selects_arco_and_regrids_constants_exactly(self):
+        self._patch_store(_fake_arco())
+        coords = self._coords()
+        out = era5.dataset_on_model_grid(coords, "2024-07-01", "2024-07-01")
+        self.assertEqual(out.time.size, 4)  # 6-hourly
+        np.testing.assert_array_equal(
+            out.time.values,
+            np.datetime64("2024-07-01T00")
+            + np.arange(4) * np.timedelta64(6, "h"))
+        nlon, nlat = coords.horizontal.nodal_shape
+        self.assertEqual(out["u"].shape, (4, 8, nlon, nlat))
+        np.testing.assert_allclose(out["u"].values, 7.0, rtol=1e-5)
+        np.testing.assert_allclose(out["v"].values, -2.0, rtol=1e-5)
+        np.testing.assert_allclose(out["T"].values, 250.0, rtol=1e-5)
+        np.testing.assert_allclose(out["sp"].values, 1.0e5, rtol=1e-6)
+        self.assertEqual(out.attrs["source"], era5.ARCO_ERA5_STORE)
+
+    def test_12h_subsample_and_cache_reuse_without_reopening(self):
+        self._patch_store(_fake_arco())
+        coords = self._coords()
+        a = era5.dataset_on_model_grid(coords, "2024-07-01", "2024-07-02",
+                                       freq="6h")
+        self.assertEqual(a.time.size, 8)
+        self.assertEqual(self.opened, 1)
+        b = era5.dataset_on_model_grid(coords, "2024-07-01", "2024-07-02",
+                                       freq="12h")
+        # Same coarse pieces, no second download.
+        self.assertEqual(self.opened, 1)
+        self.assertEqual(b.time.size, 4)
+        np.testing.assert_array_equal(b.time.values, a.time.values[::2])
+
+    def test_unfilled_part_of_the_store_is_an_error(self):
+        self._patch_store(_fake_arco(nan_from=6))
+        with self.assertRaisesRegex(ValueError, "no data"):
+            era5.dataset_on_model_grid(self._coords(), "2024-07-01",
+                                       "2024-07-01", cache=False)
+
+    def test_window_that_ends_in_2022_never_touches_arco(self):
+        from unittest import mock
+        coords = _fake_coords()
+        boom = mock.Mock(side_effect=AssertionError("ARCO opened"))
+        with mock.patch.object(era5, "_open_arco", boom), \
+                mock.patch.object(era5, "_open_store",
+                                  side_effect=RuntimeError("wb2 path")):
+            with self.assertRaisesRegex(RuntimeError, "wb2 path"):
+                era5.dataset_on_model_grid(coords, "2022-06-01",
+                                           "2022-06-01", cache=False)
+
+    def test_arco_levels_are_the_wb2_levels(self):
+        self.assertEqual(era5.ARCO_LEVELS_HPA,
+                         (50, 100, 150, 200, 250, 300, 400, 500, 600, 700,
+                          850, 925, 1000))
+
+
+class TestRegridEquivalence(unittest.TestCase):
+    """ARCO-derived coarse fields feed the unchanged WB2 regridder.
+
+    A smooth analytic field is evaluated on a fine ARCO-like grid and on
+    the WB2-like coarse grid; after the conservative average the two
+    agree to the truncation error of the average, and the model-grid
+    results of the shared ``_to_model_grid`` agree likewise.
+    """
+
+    @staticmethod
+    def _field(lat, lon):
+        la, lo = np.deg2rad(lat)[:, None], np.deg2rad(lon)[None, :]
+        return 20.0 * np.cos(la) ** 2 * np.cos(lo) + 5.0 * np.sin(la)
+
+    def test_coarsened_fine_field_matches_direct_coarse_field(self):
+        fine = self._field(np.linspace(-90, 90, 361),
+                           np.arange(720) * 0.5)
+        got = era5._arco_coarsen(fine[None], 121, 240)[0]
+        want = self._field(np.linspace(-90, 90, 121),
+                           np.arange(240) * 1.5)
+        # Cell average of a smooth field differs from the centre value by
+        # O(h^2) curvature; well below the field amplitude.
+        self.assertLess(np.abs(got - want).max(), 0.2)
+        self.assertLess(np.sqrt(((got - want) ** 2).mean()), 0.05)
+
+
+@pytest.mark.slow
+@pytest.mark.requires_extra("era5")
+class TestLiveArcoMetadata(unittest.TestCase):
+    """Metadata-only read of the public ARCO-ERA5 store (network required)."""
+
+    def test_store_reaches_past_2025(self):
+        try:
+            cov = era5.arco_coverage()
+        except ImportError:
+            raise
+        except Exception as e:  # noqa: BLE001 — no network on this node
+            self.skipTest(f"ARCO-ERA5 store unreachable: {e}")
+        self.assertGreaterEqual(cov["valid_time_stop"], "2025-12-31")
+
+
 if __name__ == "__main__":
     unittest.main()
 
