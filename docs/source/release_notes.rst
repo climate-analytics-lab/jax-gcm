@@ -7,6 +7,11 @@ dev (unreleased)
 Bug fixes
 ^^^^^^^^^
 
+- **McICA sub-columns are the same with ``jax_enable_x64`` on or off.** The
+  rank draws are float32 in every precision mode. They were the session's
+  default float, so a run with x64 enabled (importing ``mam4_jax`` enables it)
+  sampled a different cloud stream from the same run without.
+  
 - **The global mean reduces only the horizontal axes** (#1233).
   ``jcm.analysis.global_mean`` used to reduce every dimension not on a list
   of known non-horizontal ones. That list missed the SLIM ``soil_layer`` and
@@ -38,6 +43,38 @@ Performance
   ``step_all_soa`` on separate per-component fields, and the MAM4 core builds
   its state in one stack instead of 45 full-grid scatters. Results change only
   by floating-point reassociation (:doc:`design/jam`, "Core execution").
+  
+- **The RRTMGP term solves all columns at once, column-minor.** With the
+  default placement it hands jax-rrtmgp every column in the model's own
+  ``(nlev, ncols)`` layout through ``RRTMGP.compute_heating_rate_zc``, with
+  the McICA masks of every column drawn in one vertical scan
+  (:func:`jcm.physics.radiation.mcica.generate_subcolumns_batch`) and passed
+  as 1-byte booleans. The per-column scheme remains the solver for any other
+  placement and for a column axis sharded over several CPU devices. Fluxes
+  and heating rates agree with it to float32 rounding, gradients to what
+  float32 resolves through their cancellations, and the sampled cloud covers
+  bit for bit. On an A100 the T63L47 radiation call
+  is about 10 % faster (98 to 89 ms) and compiles a quarter faster; the
+  model day is unchanged within run-to-run noise, since radiation runs every
+  two hours. On one many-core CPU device the call is 5x faster than the
+  per-column solver's default blocks (2048 columns: 12.3 to 2.3 s). On TPU, ``column_block="auto"`` cuts the solve
+  into 128-aligned blocks and the lowered program has no gathers or scatters.
+  A column axis sharded over several GPUs or TPU chips is solved per device,
+  with no collectives. See :doc:`design/rrtmgp_gpu_performance`.
+
+- **A chunked run with many output variables is no longer host-bound.**
+  The chunk loop fetches each chunk from the device once, as a whole
+  (the new ``ModelPredictions.on_host``), before converting it; it used to
+  convert device arrays, at one device operation per variable and one
+  device-to-host transfer per later read, each queued behind the next
+  chunk's integration. The monthly-mean stream's input conversion no longer
+  rebuilds the Dataset once per variable, which was quadratic in the variable
+  count. With the 1,472 variables of a T63L47 JAM-M7 run with the AeroCom
+  diagnostics and COSP in 1-day chunks, a chunk's host work falls from
+  91–99 s to 32–36 s on one A100, below the 45 s the chunk takes to
+  integrate, so the run goes from 38 to 78 simulated days per hour. Output
+  and restart files are unchanged, and so is ``to_xarray``. See
+  :doc:`design/chunked_run_io_overlap`.
 
 Dependencies
 ^^^^^^^^^^^^
@@ -46,6 +83,12 @@ Dependencies
   ``pip install jcm[m7]`` is the whole install for the default JAM
   configuration (``t63-echam-jam``), and ``tools/ci/extras_preinstall.txt``
   no longer carries a GitHub commit for it.
+  
+- **The radiation term calls jax-rrtmgp's column-minor entry point,**
+  ``RRTMGP.compute_heating_rate_zc``, which 0.8.0 (already the floor since
+  3.1.0) provides, and refuses to start on an older checkout with a message
+  that names the release.
+
 
 v3.1.0 (2026-11-24)
 -------------------
