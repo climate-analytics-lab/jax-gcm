@@ -521,7 +521,12 @@ def dataset_on_model_grid(coords, start: str, end: str, *,
                                      cache=cache, offsets=offsets)
         stride = _FREQ_STEPS[freq] // (1 if freq == "6h" else 2)
         window = coarse.isel(time=slice(None, None, stride))
-        out = _to_model_grid(window, coords, variables)
+        # Regrid in time blocks: one block per call keeps the interpolation
+        # temporaries small (a whole 18-month window needs tens of GB).
+        out = xr.concat([_to_model_grid(window.isel(time=slice(i, i + 120)),
+                                        coords, variables)
+                         for i in range(0, window.time.size, 120)],
+                        dim="time")
         out.attrs["source"] = ARCO_ERA5_STORE
     else:
         ds = _open_store(int(nlon))
