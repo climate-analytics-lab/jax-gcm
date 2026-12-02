@@ -7,6 +7,27 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
+- **The AeroCom MMPPE aerosol request is complete: a new ``mmppe`` diagnostic
+  group.** ``physics.aerocom_groups`` accepts ``mmppe``, which adds, with the
+  ``aerocom_`` prefix: ``od550aer_fine`` (nucleation, Aitken and accumulation
+  modes), ``ang440670aer``, ``ec355aer_<h>m`` (the 355 nm extinction
+  coefficient at 20, 200, 500, 1000, 2000, 3500, 6000 and 10000 m above
+  ground, linear in height, ready for ``run.snapshot_variables``),
+  ``so4sf``, ``so4bl`` (1 km above ground), ``bcsf``, ``pm1sf``, ``pm2p5sf``,
+  ``pm10sf`` (dry mass, aerodynamic cuts, the same treatment as the
+  model-level ``aerocom_PM1``/``aerocom_PM10``), ``loadoa``, ``loadaerh2o``
+  and the model-level mass mixing ratios ``mmrso4``, ``mmrbc``, ``mmroa``,
+  ``mmrdust``, ``mmrss`` and ``mmraerh2o`` (aerosol water, by the optics
+  term's own growth-factor rule). The group also publishes the settling flux
+  ``sed_<species>`` and the surface-collection flux ``turb_dry_<species>``
+  separately for sulfate, black carbon, organics and sea salt; their sum is
+  the existing ``dry_<species>``, which is unchanged (dust already had
+  ``sed_du`` and ``turb_dry_du``). The optics-derived fields need
+  ``aerocom_optics=true`` and update at the radiation cadence. Nothing is
+  computed or published without ``mmppe``, and no existing output changes.
+  jcm has no SO2 dry or wet deposition process, so ``dryso2`` and ``wetso2``
+  are not produced.
+
 - **The COSP satellite diagnostics have gradients.** Every simulated cloud
   cover, histogram and occurrence frequency the COSP term publishes
   (``cltmodis``, ``clmodis``, ``cltisccp``, ``cltcalipso``, the CloudSat

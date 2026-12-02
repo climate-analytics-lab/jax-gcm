@@ -51,6 +51,11 @@ import numpy as np
 
 import jcm.constants as c
 from jcm.forcing import ForcingData
+from jcm.physics.diagnostics.aerocom_mmppe import (
+    OUTPUT_ATTRS as _MMPPE_OUTPUT_ATTRS,
+    PROVIDES as _MMPPE_PROVIDES,
+    mmppe_group,
+)
 from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics.radiation.cloud_optics import post_physics_effective_radii
 from jcm.physics_interface import PhysicsState, PhysicsTendency
@@ -401,6 +406,16 @@ class AerocomDiagnostics(PhysicsTerm):
         split (``prcr``/``prcs``/``prsn``) and the activation cloud-base
         updraft ``wbase``.
 
+    ``mmppe``
+        The aerosol-side requests of the MMPPE protocol that no other group
+        carries: fine-mode AOD, the 440-670 nm Angstrom exponent, the 355 nm
+        extinction at eight heights above ground, surface and 1 km sulfate,
+        black carbon and PM1/PM2.5/PM10 mass concentrations, organic and
+        aerosol-water burdens and the species mass mixing ratios. See
+        :mod:`jcm.physics.diagnostics.aerocom_mmppe` for the conventions;
+        it also switches on the ``sed_*`` / ``turb_dry_*`` deposition split
+        in the JAM removal terms (``echam_physics`` wires that).
+
     Everything is emitted as grid-box means, per the protocol Q/A —
     in-cloud values are formed in the analysis, after time-averaging.
 
@@ -448,10 +463,13 @@ class AerocomDiagnostics(PhysicsTerm):
         # aerosol (per-tracer burdens are named from the active tracer set)
         "aerocom_N70", "aerocom_N100", "aerocom_PM1", "aerocom_PM10",
         *(f"aerocom_burden_{sp}" for sp in _BURDEN_SPECIES),
+        # mmppe (jcm.physics.diagnostics.aerocom_mmppe)
+        *_MMPPE_PROVIDES,
     )
+    output_attrs: ClassVar[dict[str, dict[str, str]]] = _MMPPE_OUTPUT_ATTRS
 
     ALL_GROUPS: ClassVar[tuple[str, ...]] = (
-        "cloud", "column", "plev", "aerosol", "nearsurface")
+        "cloud", "column", "plev", "aerosol", "nearsurface", "mmppe")
     # ``"thermo_run"`` is always same-step fresh (``MoistAirColumnState``
     # seeds it every step, first in the composition, and every temperature-
     # or-humidity-changing term upstream of this terminal diagnostic
@@ -577,6 +595,8 @@ class AerocomDiagnostics(PhysicsTerm):
         if "nearsurface" in self.groups:
             out.update(self._nearsurface_group(
                 state, diagnostics, terrain, temperature, p_full))
+        if "mmppe" in self.groups:
+            out.update(mmppe_group(self, state, diagnostics, p_half))
 
         tendency = PhysicsTendency(
             u_wind=jnp.zeros_like(state.u_wind),

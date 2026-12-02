@@ -728,8 +728,11 @@ def echam_physics(
             metrics). Diagnostic-only; adds no tendency. See
             ``jcm.physics.diagnostics.aerocom``.
         aerocom_groups: Which diagnostic groups to compute
-            (``cloud``/``column``/``plev``/``aerosol``); a run
-            pays only for the groups it selects.
+            (``cloud``/``column``/``plev``/``aerosol``/``nearsurface``/
+            ``mmppe``); a run pays only for the groups it selects. ``mmppe``
+            is the AeroCom MMPPE aerosol request that no other group
+            carries (``jcm.physics.diagnostics.aerocom_mmppe``); it also
+            switches on the ``sed_*`` / ``turb_dry_*`` deposition split.
         aerocom_optics: Add the AeroCom per-species / per-mode /
             spectral aerosol optics diagnostics (jax-gcm#584). Requires
             ``aerosol_module="jam"``; a second Mie sweep at the
@@ -1327,6 +1330,8 @@ def echam_physics(
             volcanic=jam_volcanic,
             convective_transport=jam_convective_transport,
             optics_diagnostics=aerocom_optics,
+            split_deposition_fluxes=(
+                enable_aerocom and "mmppe" in tuple(aerocom_groups)),
         )
         # The per-band Mie optics are only consumed by the interval-gated
         # radiation term, so the optics term skips recomputing them on the
