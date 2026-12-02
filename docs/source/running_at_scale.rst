@@ -625,7 +625,11 @@ step, one 6-hourly year is roughly 500 GB to fetch): prefetch it with
 ``python -m jcm.data.era5 --grid echam_t63_l47_hybrid --start 2024-06-30 --end
 2026-01-02 --freq 12h``. The fetch is cached per month, so an interrupted
 prefetch resumes, and a 6-hourly target reuses the pieces of a 12-hourly one.
-Set ``JCM_ERA5_CACHE`` to put the cache elsewhere.
+Both sources return the same samples for the same arguments: the 6-hourly
+00/06/12/18 UTC axis, ``start`` and ``end`` inclusive (a date-only bound covers
+its whole day, a timestamp is that instant), the first sample at or after
+``start``, then every ``freq`` step from it, so a ``start`` of 03:00 begins at
+06:00. Set ``JCM_ERA5_CACHE`` to put the cache elsewhere.
 
 Multi-device parallelization
 ----------------------------

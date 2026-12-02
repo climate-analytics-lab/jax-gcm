@@ -19,6 +19,14 @@ grid the matching WB2 store uses, after which the very same regridding
 code runs, so the two sources give the same target to interpolation
 rounding. The store lags real time; see :func:`arco_coverage`.
 
+Window contract (both sources): the samples lie on WeatherBench2's 6-hourly
+00/06/12/18 UTC axis. ``[start, end]`` is inclusive with pandas partial-string
+semantics (a date-only bound covers its whole day, a timestamp is that
+instant), the first sample is the first axis sample at or after ``start``, and
+``freq`` keeps every 1st/2nd/4th sample counted from that one. A ``start`` off
+the axis (03:00) therefore begins at the next axis sample, and ARCO's other
+hours are never used. See :func:`_sample_times`.
+
 Vertical extent: the 13-level stores stop at 50 hPa, so interpolated
 fields **clamp to the 50 hPa value above it**. Initial states spin up a
 real stratosphere within days; nudging must not relax toward the
@@ -37,7 +45,11 @@ Memory: the regrid (the prefetch, and any cache miss) runs over the time
 axis in chunks of ``time_chunk`` samples (default: a 4 GiB working-set
 budget, :data:`DEFAULT_CHUNK_BUDGET_BYTES`) and writes each chunk into the
 cache file as it is produced, so its peak host memory scales with the
-chunk, not the window. A *run* that attaches the target holds all of it in
+chunk, not the window. For ARCO the coarse (WB2-grid) samples are cached per
+month and read back lazily, one time sample per dask chunk, so the regrid
+holds one chunk of them too; the fetch itself holds a month of coarse samples
+plus the in-flight 0.25 degree steps (about 0.3 GB each, one per worker, 24
+workers). A *run* that attaches the target holds all of it in
 host memory for the whole run — ``3 vars × nlev × nlon × nlat × times``.
 At T63L47 that is ~15 GB per 6-hourly year; use ``freq="1d"``
 (~2.5 GB/year) or shorter windows where that bites.
@@ -323,66 +335,109 @@ def _arco_step(t, variables: tuple[str, ...], n_lat: int,
         arr = arr[..., ::-1, :]  # latitude descending -> ascending
         out[name] = _arco_coarsen(arr, n_lat, n_lon)
     if not np.isfinite(out["sp"]).all():
+        try:
+            coverage = arco_coverage()
+        except Exception as e:  # noqa: BLE001 — the message is a courtesy
+            # The store metadata only enriches the error; being offline (or
+            # missing the era5 extra) must not replace it with another one.
+            coverage = f"coverage unavailable: {type(e).__name__}"
         raise ValueError(
             f"ARCO-ERA5 has no data at {np.datetime_as_string(t)}: past "
-            f"the filled part of the store ({arco_coverage()})")
+            f"the filled part of the store ({coverage})")
     return out
 
 
-def _arco_piece_path(nlon: int, start, end, variables, step: int) -> Path:
+def _arco_piece_path(nlon: int, start, end, variables, spacing_h: int) -> Path:
     s = np.datetime_as_string(start, unit="h")
     e = np.datetime_as_string(end, unit="h")
     return (cache_dir() / "arco_coarse" /
-            f"arco_{nlon}_{s}_{e}_{step}h_{'-'.join(variables)}.nc")
+            f"arco_{nlon}_{s}_{e}_{spacing_h}h_{'-'.join(variables)}.nc")
+
+
+def _sample_times(start: str, end: str, freq: str):
+    """Return the sample times a window ``[start, end]`` at ``freq`` selects.
+
+    This is the contract of both sources. The native axis is WeatherBench2's:
+    6-hourly at 00/06/12/18 UTC. ``[start, end]`` is an inclusive window with
+    pandas partial-string semantics, exactly what ``Dataset.sel`` applies to
+    the WB2 time axis: a date-only bound covers its whole day (``end`` =
+    ``"2024-07-01"`` includes 18 UTC), a timestamp bound is that instant. The
+    first selected axis sample is the first sample at or after ``start``
+    (a ``start`` of 03:00 begins at 06:00), and ``freq`` then keeps every
+    ``_FREQ_STEPS[freq]``-th sample counted from that first one, so a 12-hourly
+    window from 06:00 holds 06 and 18 UTC. The target therefore always lies on
+    the 6-hourly axis with uniform spacing, which the nudging time
+    interpolation relies on, whichever store serves it.
+    """
+    import pandas as pd
+
+    t0, t1 = pd.Timestamp(start), pd.Timestamp(end)
+    axis = pd.date_range(t0.normalize(),
+                         t1.normalize() + pd.Timedelta(hours=23),
+                         freq=f"{_STORE_HOURS}h")
+    return axis[axis.slice_indexer(start, end)][::_FREQ_STEPS[freq]]
 
 
 def _arco_coarse_window(start: str, end: str, model_nlon: int,
-                        variables: tuple[str, ...], *, cache: bool = True,
-                        offsets: tuple[int, ...] = (0, 6),
+                        variables: tuple[str, ...], *, freq: str = "6h",
+                        cache: bool = True,
                         workers: int = 24) -> xr.Dataset:
-    """Fetch the window at 6-hourly sampling on the WB2-style coarse grid.
+    """Fetch the window's samples (see :func:`_sample_times`) on the WB2 grid.
 
-    ``offsets`` are the hours (0 and/or 6) within each 12 h that are
-    fetched: ``(0, 6)`` gives 00/06/12/18, ``(0,)`` only 00/12. Fetched a
-    calendar month and offset at a time; each piece is cached as its own
-    file under ``<cache>/arco_coarse`` so an interrupted download resumes
-    where it stopped and a 6-hourly target reuses the 12-hourly one's
-    pieces.
     Returns the renamed ``(time, level, lat, lon)`` layout of
-    :func:`_open_store`, with ``lat`` ascending.
+    :func:`_open_store`, with ``lat`` ascending, on the pole-inclusive grid the
+    matching WB2 store uses, so that :func:`_regrid_window` treats it like a
+    WB2 window.
+
+    The samples are fetched a calendar month at a time, separately for each
+    hour of the day class ``hour % 12`` so that a piece is a regular sequence
+    (12-hourly, or 24-hourly for ``freq="1d"``). Each piece is cached as its
+    own file under ``<cache>/arco_coarse``, which makes an interrupted
+    download resume where it stopped and lets a 6-hourly target reuse the
+    pieces of a 12-hourly one. Their spacing is part of the file name, so
+    pieces of different spacing never collide.
+
+    With ``cache=True`` the result is dask-backed on the cached piece files
+    (one time sample per dask chunk), so the host holds a month of freshly
+    fetched samples and the chunk being regridded, never the whole window.
+    With ``cache=False`` the pieces stay in memory.
     """
     import pandas as pd
 
     n_lon = _arco_target_nlon(model_nlon)
     n_lat = n_lon // 2 + 1
-    t0 = pd.Timestamp(start)
-    t1 = pd.Timestamp(end) + pd.Timedelta(hours=23)
-    times = pd.date_range(t0, t1, freq="6h")
-    times = times[np.isin(times.hour % 12, offsets)]
+    times = _sample_times(start, end, freq)
+    if times.size == 0:
+        raise ValueError(
+            f"ERA5 window [{start}, {end}] at freq {freq!r} selects no "
+            f"sample on the 6-hourly 00/06/12/18 UTC axis")
     lat = np.linspace(-90.0, 90.0, n_lat)
     lon = np.arange(n_lon) * 360.0 / n_lon
     pieces = []
     for _, grp in pd.Series(times, index=times).groupby(
             [times.year, times.month, times.hour % 12]):
         tt = grp.index.values
-        path = _arco_piece_path(n_lon, tt[0], tt[-1], variables, 12)
+        spacing_h = (int((tt[1] - tt[0]) / np.timedelta64(1, "h"))
+                     if tt.size > 1 else 0)
+        path = _arco_piece_path(n_lon, tt[0], tt[-1], variables, spacing_h)
         if cache and path.exists():
             logger.info("era5: arco cache hit %s", path)
-            pieces.append(xr.open_dataset(path).load())
-            continue
-        with ThreadPoolExecutor(workers) as ex:
-            steps = list(ex.map(
-                lambda t: _arco_step(t, variables, n_lat, n_lon), tt))
-        coords = {"time": tt, "level": np.asarray(ARCO_LEVELS_HPA, float),
-                  "lat": lat, "lon": lon}
-        data = {}
-        for name in variables:
-            data[name] = (("time", "level", "lat", "lon"),
-                          np.stack([s[name] for s in steps]))
-        data["sp"] = (("time", "lat", "lon"),
-                      np.stack([s["sp"] for s in steps]))
-        piece = xr.Dataset(data, coords=coords)
-        if cache:
+        else:
+            with ThreadPoolExecutor(workers) as ex:
+                steps = list(ex.map(
+                    lambda t: _arco_step(t, variables, n_lat, n_lon), tt))
+            coords = {"time": tt,
+                      "level": np.asarray(ARCO_LEVELS_HPA, float),
+                      "lat": lat, "lon": lon}
+            data = {name: (("time", "level", "lat", "lon"),
+                           np.stack([s[name] for s in steps]))
+                    for name in variables}
+            data["sp"] = (("time", "lat", "lon"),
+                          np.stack([s["sp"] for s in steps]))
+            piece = xr.Dataset(data, coords=coords)
+            if not cache:
+                pieces.append(piece)
+                continue
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(f".tmp{uuid.uuid4().hex}.nc")
             try:
@@ -391,7 +446,7 @@ def _arco_coarse_window(start: str, end: str, model_nlon: int,
             finally:
                 tmp.unlink(missing_ok=True)
             logger.info("era5: arco cached %s", path)
-        pieces.append(piece)
+        pieces.append(xr.open_dataset(path, chunks={"time": 1}))
     return xr.concat(pieces, dim="time").sortby("time")
 
 
@@ -636,12 +691,8 @@ def dataset_on_model_grid(coords, start: str, end: str, *,
 
     nlon, _ = coords.horizontal.nodal_shape
     if which == "arco":
-        # Only the 00/12 UTC samples are fetched unless 6-hourly is asked.
-        offsets = (0, 6) if freq == "6h" else (0,)
-        coarse = _arco_coarse_window(start, end, int(nlon), variables,
-                                     cache=cache, offsets=offsets)
-        stride = _FREQ_STEPS[freq] // (1 if freq == "6h" else 2)
-        window = coarse.isel(time=slice(None, None, stride))
+        window = _arco_coarse_window(start, end, int(nlon), variables,
+                                     freq=freq, cache=cache)
         attrs = {"source": ARCO_ERA5_STORE}
     else:
         ds = _open_store(int(nlon))

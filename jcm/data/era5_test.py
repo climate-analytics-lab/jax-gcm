@@ -310,13 +310,14 @@ class TestArcoCoarsening(unittest.TestCase):
                                    rtol=1e-5)
 
 
-def _fake_arco(ntime=48, nlat=61, nlon=120, nan_from=None):
+def _fake_arco(ntime=48, nlat=61, nlon=120, nan_from=None,
+               t0="2024-07-01T00"):
     """Tiny ARCO-shaped dataset: hourly, lat descending, 37 levels."""
     levels = np.array([1, 2, 3, 5, 7, 10, 20, 30, 50, 70, 100, 125, 150,
                        175, 200, 225, 250, 300, 350, 400, 450, 500, 550,
                        600, 650, 700, 750, 775, 800, 825, 850, 875, 900,
                        925, 950, 975, 1000])
-    time = np.datetime64("2024-07-01T00") + np.arange(ntime) * np.timedelta64(
+    time = np.datetime64(t0) + np.arange(ntime) * np.timedelta64(
         1, "h")
     lat = np.linspace(90.0, -90.0, nlat)
     lon = np.arange(nlon) * 360.0 / nlon
@@ -365,6 +366,12 @@ class TestArcoPath(unittest.TestCase):
         p = mock.patch.object(era5, "_arco_read_chunk", fake)
         p.start()
         self.addCleanup(p.stop)
+        # The missing-data message asks the store for its coverage; keep
+        # every synthetic test offline and independent of the era5 extra.
+        c = mock.patch.object(era5, "arco_coverage",
+                              lambda: dict(ds.attrs))
+        c.start()
+        self.addCleanup(c.stop)
 
     def _coords(self):
         from dinosaur.sigma_coordinates import SigmaCoordinates
@@ -410,6 +417,81 @@ class TestArcoPath(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no data"):
             era5.dataset_on_model_grid(self._coords(), "2024-07-01",
                                        "2024-07-01", cache=False)
+
+    def test_error_message_survives_unreachable_coverage_metadata(self):
+        from unittest import mock
+
+        self._patch_store(_fake_arco(nan_from=6))
+        with mock.patch.object(era5, "arco_coverage",
+                               side_effect=OSError("offline")):
+            with self.assertRaisesRegex(ValueError, "coverage unavailable"):
+                era5.dataset_on_model_grid(self._coords(), "2024-07-01",
+                                           "2024-07-01", cache=False)
+
+    def _times(self, start, end, freq):
+        out = era5.dataset_on_model_grid(self._coords(), start, end,
+                                         freq=freq)
+        return [str(x)[:16] for x in out.time.values]
+
+    def test_timestamp_window_keeps_its_bounds_and_phase(self):
+        self._patch_store(_fake_arco())
+        self.assertEqual(
+            self._times("2024-07-01T06:00", "2024-07-01T18:00", "12h"),
+            ["2024-07-01T06:00", "2024-07-01T18:00"])
+
+    def test_start_off_the_axis_begins_at_the_next_axis_sample(self):
+        self._patch_store(_fake_arco())
+        self.assertEqual(
+            self._times("2024-07-01T03:00", "2024-07-01T18:00", "6h"),
+            ["2024-07-01T06:00", "2024-07-01T12:00", "2024-07-01T18:00"])
+
+    def test_date_only_windows_cover_whole_days(self):
+        self._patch_store(_fake_arco())
+        self.assertEqual(self._times("2024-07-01", "2024-07-02", "1d"),
+                         ["2024-07-01T00:00", "2024-07-02T00:00"])
+        self.assertEqual(len(self._times("2024-07-01", "2024-07-01", "6h")),
+                         4)
+        # 12h then 1d in one cache: pieces of different spacing coexist.
+        self.assertEqual(len(self._times("2024-07-01", "2024-07-02", "12h")),
+                         4)
+
+    def test_window_with_no_axis_sample_is_an_error(self):
+        self._patch_store(_fake_arco())
+        with self.assertRaisesRegex(ValueError, "selects no sample"):
+            era5.dataset_on_model_grid(self._coords(), "2024-07-01T01:00",
+                                       "2024-07-01T05:00", cache=False)
+
+    def test_samples_equal_what_wb2_selects(self):
+        """The contract: ARCO selects exactly ``sel(slice).isel(::step)``."""
+        axis = np.datetime64("2022-12-30T00") + np.arange(
+            24 * 4) * np.timedelta64(6, "h")
+        wb2 = xr.Dataset(coords={"time": axis})
+        cases = [("2023-01-09", "2023-01-12"), ("2023-01-09T06:00",
+                                                "2023-01-10T12:00"),
+                 ("2023-01-09T03:00", "2023-01-11T20:00"),
+                 ("2022-12-31", "2023-01-02T00:00")]
+        for start, end in cases:
+            for freq, step in era5._FREQ_STEPS.items():
+                want = wb2.sel(time=slice(start, end)).isel(
+                    time=slice(None, None, step)).time.values
+                got = era5._sample_times(start, end, freq).values
+                np.testing.assert_array_equal(got, want)
+
+    def test_window_spanning_the_wb2_end_date_comes_from_arco(self):
+        self._patch_store(_fake_arco(ntime=96, t0="2023-01-09T00"))
+        self.assertEqual(era5.select_source("2023-01-09", "2023-01-12"),
+                         "arco")
+        out = era5.dataset_on_model_grid(self._coords(), "2023-01-09",
+                                         "2023-01-12")
+        self.assertEqual(out.time.size, 16)
+        self.assertEqual(out.attrs["source"], era5.ARCO_ERA5_STORE)
+        self.assertEqual(str(out.time.values[-1])[:13], "2023-01-12T18")
+
+    def test_cached_coarse_window_is_lazy(self):
+        self._patch_store(_fake_arco())
+        coarse = era5._arco_coarse_window("2024-07-01", "2024-07-02", 64,
+                                          ("u",))
+        self.assertIsNotNone(coarse["u"].chunks)
 
     def test_window_that_ends_in_2022_never_touches_arco(self):
         from unittest import mock
