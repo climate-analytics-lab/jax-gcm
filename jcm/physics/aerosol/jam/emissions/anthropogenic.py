@@ -311,6 +311,13 @@ class AnthropogenicEmissions(PhysicsTerm):
             add_mass(number_name(mode.short),
                      flux2d * mode.number_factor / density, weights)
 
+        # MMPPE per-species scales, by group. Each field is read by name so
+        # the unread-parameter guard (jcm/parameter_fields_test.py) sees it.
+        group_scale = {
+            "ant": {"so2": p.emi_ant_so2, "bc": p.emi_ant_bc,
+                    "oc": p.emi_ant_oc},
+            "bb": {"so2": p.emi_bb_so2, "bc": p.emi_bb_bc, "oc": p.emi_bb_oc},
+        }
         emi_bb: dict[str, jnp.ndarray] = {}
         for i, sector in enumerate(SUPER_SECTORS):
             weights = gaussian_injection_weights(
@@ -318,8 +325,8 @@ class AnthropogenicEmissions(PhysicsTerm):
                 p.injection_height[i], p.injection_thickness[i],
             )
             # MMPPE per-species scale of this super-sector's group.
-            grp = "bb" if sector == "biomass_burning" else "ant"
-            sp_scale = {sp: getattr(p, f"emi_{grp}_{sp}") for sp in ("so2", "bc", "oc")}
+            sp_scale = group_scale[
+                "bb" if sector == "biomass_burning" else "ant"]
             so2 = p.scale * self._flux(forcing, f"emis_{sector}_so2", ncols) * sp_scale["so2"]
             bc = p.scale * self._flux(forcing, f"emis_{sector}_bc", ncols) * sp_scale["bc"]
             oc = p.scale * self._flux(forcing, f"emis_{sector}_oc", ncols) * sp_scale["oc"]
