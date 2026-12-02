@@ -50,6 +50,20 @@ Bug fixes
 Performance
 ^^^^^^^^^^^
 
+- **The JAM microphysics cores share one execution layer, with optional cell
+  chunking.** ``M7JaxMicrophysics`` and ``Mam4JaxMicrophysics`` now run
+  through ``ModalMicrophysicsTerm``'s shared precision scope, tracer fetch
+  and ``_jam_state`` assembly. A new ``chunk_size`` option
+  (``physics.jam_microphysics_options.chunk_size``, or the
+  ``M7_JAX_CHUNK_SIZE``/``MAM4_JAX_CHUNK_SIZE``/``JAM_MICROPHYSICS_CHUNK_SIZE``
+  environment variable) integrates the cells in fixed blocks under
+  ``jax.lax.scan`` with ``jax.checkpoint``. That cuts a gradient's temporary
+  device memory by roughly an order of magnitude, for a slower forward step,
+  so it is off by default. The M7 core calls m7-jax's structure-of-arrays
+  ``step_all_soa`` on separate per-component fields, and the MAM4 core builds
+  its state in one stack instead of 45 full-grid scatters. Results change only
+  by floating-point reassociation (:doc:`design/jam`, "Core execution").
+  
 - **The RRTMGP term solves all columns at once, column-minor.** With the
   default placement it hands jax-rrtmgp every column in the model's own
   ``(nlev, ncols)`` layout through ``RRTMGP.compute_heating_rate_zc``, with
@@ -85,6 +99,11 @@ Performance
 Dependencies
 ^^^^^^^^^^^^
 
+- **The m7 extra installs from PyPI.** ``jcm[m7]`` pins ``m7-jax==0.2.0``, so
+  ``pip install jcm[m7]`` is the whole install for the default JAM
+  configuration (``t63-echam-jam``), and ``tools/ci/extras_preinstall.txt``
+  no longer carries a GitHub commit for it.
+  
 - **The radiation term calls jax-rrtmgp's column-minor entry point,**
   ``RRTMGP.compute_heating_rate_zc``, which 0.8.0 (already the floor since
   3.1.0) provides, and refuses to start on an older checkout with a message
