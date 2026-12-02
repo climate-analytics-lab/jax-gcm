@@ -185,7 +185,8 @@ def _build_core(core_cls, spec, options, name):
     raises, naming the core and the keys its constructor actually accepts
     (every ``__init__`` parameter but ``self``/``spec``) — e.g.
     ``nucleation_scheme``/``organic_scheme``/``coagulation``/``condensation``/
-    ``enable_x64``/``core_dtype``/``kappa_table`` for ``"m7_jax"``. Every
+    ``enable_x64``/``core_dtype``/``kappa_table``/``kappa_so4``/
+    ``n_so4_monolayers`` for ``"m7_jax"``. Every
     other core (``placeholder``, ``m7_placeholder``, ``mam4_jax`` today) takes
     no options, so any key is unknown for them.
     """

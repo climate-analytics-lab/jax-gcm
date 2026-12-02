@@ -389,6 +389,27 @@ class TestConfigurationsAcceptance(unittest.TestCase):
                 {"physics.jam_microphysics_options.nucleation_scheme": 1})
 
     @pytest.mark.requires_extra("m7")
+    def test_jam_m7_kappa_and_coating_overrides_reach_the_core(self):
+        """The two AeroCom MMPPE parameters of the M7 core are Hydra-settable.
+
+        ``++physics.jam_microphysics_options.kappa_so4=X`` (sulfate kappa) and
+        ``...n_so4_monolayers=X`` (ageing coating layers) merge into the
+        preset's options mapping, which keeps ``nucleation_scheme`` as given.
+        """
+        with mock.patch.dict(os.environ):
+            os.environ.pop("HAM_INPUT_DIR", None)
+            cfg = configurations._compose(
+                "t63-echam-jam",
+                ["physics.jam_microphysics_options.nucleation_scheme=1",
+                 "++physics.jam_microphysics_options.kappa_so4=0.45",
+                 "++physics.jam_microphysics_options.n_so4_monolayers=2.5"])
+            physics = runners.build_physics(cfg, _t63l47_coords())
+        core = next(t for t in physics.terms if t.name == "jam_m7_jax_microphysics")
+        self.assertEqual(core._mmppe_kwargs,
+                         {"sulfate_kappa": 0.45, "so4_coating_threshold": 2.5})
+        self.assertEqual(core._options["nucleation_scheme"], 1)
+
+    @pytest.mark.requires_extra("m7")
     def test_jam_m7_preset_carries_its_reference_settings(self):
         """The preset builds HAM's switches, not the MAM4 calibrations.
 
