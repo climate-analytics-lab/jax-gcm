@@ -730,13 +730,15 @@ def echam_physics(
             ``jcm.physics.diagnostics.aerocom``.
         aerocom_groups: Which diagnostic groups to compute
             (``cloud``/``column``/``plev``/``aerosol``/``nearsurface``/
-            ``mmppe``/``mmppe3d``); a run pays only for the groups it selects.
+            ``mmppe``/``mmppe3d``/``ccn``/``ccn3d``); a run pays only for
+            the groups it selects.
             ``mmppe`` is every 2-D field of the AeroCom MMPPE / aci-baseline
             request that no other group carries (aerosol side:
             ``jcm.physics.diagnostics.aerocom_mmppe``; cloud side:
             ``aerocom_mmppe_cloud``) and also switches on the ``sed_*`` /
             ``turb_dry_*`` deposition split. ``mmppe3d`` is every 3-D one
-            (``mmr*`` and ``wa``).
+            (``mmr*`` and ``wa``). ``ccn`` is the 2-D CCN and size-binned
+            number fields, ``ccn3d`` the 3-D CCN fields.
         aerocom_optics: Add the AeroCom per-species / per-mode /
             spectral aerosol optics diagnostics (jax-gcm#584). Requires
             ``aerosol_module="jam"``; a second Mie sweep at the
