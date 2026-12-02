@@ -198,6 +198,23 @@ Dependencies
   that names the release.
 
 
+Changed behaviour
+^^^^^^^^^^^^^^^^^
+
+- **The MACv2-SP total-column AOD output includes the natural background.**
+  Where the MACv2 natural aerosol background is composed with the MACv2-SP
+  plumes (by default in the ``echam`` 1M, ``echam-rrtmgp-2m`` and
+  ``echam-rrtmgp-2m-cosp`` packages, and in ``echam_physics()`` with the
+  simple plumes on RRTMGP), ``macsp.od550aer`` is the 550 nm optical depth
+  of the column the radiation sees, plumes plus background: 0.128 in the
+  global annual mean, where it was the plumes' 0.038 alone in 3.1. The
+  plumes' own column stays available as ``macsp.aod_anthropogenic``, and the
+  background's two modes as ``natural_od550_coarse`` and
+  ``natural_od550_fine``. The release health gate reads ``macsp.od550aer``,
+  so it now gates the total. No radiative flux changes: the field is
+  diagnostic. The four non-JAM ECHAM release-matrix bands are redrawn for
+  it. See the aerosol section of the model description.
+
 v3.1.0 (2026-11-24)
 -------------------
 

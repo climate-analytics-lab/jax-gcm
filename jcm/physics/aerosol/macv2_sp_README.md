@@ -58,8 +58,11 @@ and a Twomey effect without prognostic aerosol tracers.
 
 - The natural background is the reference's column scalar
   (`0.02 + fine-mode plume background`) feeding only `dNovrN`; it never
-  enters the radiative AOD/SSA/ASY profiles. `aod_total` is therefore the
-  **anthropogenic** column AOD (`caod_sp`).
+  enters the radiative AOD/SSA/ASY profiles. The `aod_total` this term
+  writes is therefore the **anthropogenic** column AOD (`caod_sp`);
+  `Macv2NaturalAerosol`, where it is composed after the plumes, adds the
+  MACv2 natural background's 550 nm columns to it, so the slot's `aod_total`
+  (output as `macsp.od550aer`) is then the total column.
 - `Nccn`/`get_CDNC` (absolute CCN for the SPA activation path) is a jcm
   extension using the AEROCOM-P1 fit — the reference only provides the
   relative factor `dNovrN`.

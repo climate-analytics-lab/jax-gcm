@@ -409,7 +409,9 @@ background that their packages compose by default. With it the net TOA is
 about 1 W/m² lower than the table's (30-day January A/Bs at T63: -1.4 and
 -1.3 W/m² in days 5-10, -1.0 and -0.8 over days 5-30, for the 1M and 2M), and
 the cloud values are kept ({doc}`../science/aerosol`, "MACv2 natural aerosol
-background").
+background"). The gate's AOD for these members is `macsp.od550aer`, the total
+column: with the background it is 0.128 in the annual mean (the plumes' 0.038
+of the table plus the background's 0.090).
 
 ## Levers and stages
 
