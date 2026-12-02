@@ -248,6 +248,35 @@ emis = read_anthropogenic_emissions(xr.open_dataset(emissions_file))
 forcing = forcing.copy(anthropogenic_emissions=emis)
 ```
 
+### A daily biomass-burning product beside a monthly anthropogenic one
+
+`forcing.emissions_file` may be a list, and each entry is read as its own
+product with its own time axis and alignment (the per-variable `TimeSeries`
+leaves merge; one variable may come from only one product). A daily fire
+inventory (GFED4s or GFED5.1 daily) therefore needs no new schema, only a
+second file:
+
+- **Anthropogenic product**: `emis_surface_combustion_*`, `emis_elevated_industrial_*`,
+  `emis_shipping_*` (and `emis_residential_*`, `emis_energy_*`, `emis_biogenic_oc`)
+  on a monthly `time` axis, as before. It must not carry `emis_biomass_burning_*`,
+  or the merge refuses the duplicate.
+- **Fire product**: `emis_biomass_burning_so2`, `emis_biomass_burning_bc`,
+  `emis_biomass_burning_oc`, dims `(time, lon, lat)` on the model grid, one record
+  per day, `time` stamped at **00:00 UTC** of the day it covers, values the daily
+  **mean flux rate** [kg m⁻² s⁻¹] with the units of the monthly contract (SO₂ as
+  SO₂, OC not OM). A record is held from its stamp to the next one (`by_date`);
+  daily fire emissions are not interpolated.
+- **Config**: `forcing.emissions_file=[<anthropogenic.nc>,<fire.nc>]` with one
+  alignment per product, e.g. `forcing.emissions_align=[by_date,by_date]`
+  (`wrap_year` for a 12-record climatology). A fire file per year may use the
+  `{year}` pattern with `forcing.years`. Out-of-range dates follow
+  `forcing.emissions_persist` (`strict` by default: the file must cover the run).
+
+In a chunked run a stream sampled more often than weekly is cut to the samples
+that bracket each chunk before it goes to the model, as the nudging target is,
+so a year of daily fields is not carried by every chunk; monthly streams are
+passed whole, as before. A year of daily T63 fields is about 27 MB per species.
+
 ### Preparing a file from a source product
 
 `jcm.data.emissions` regrids an arbitrary source onto the model grid and writes

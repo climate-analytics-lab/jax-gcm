@@ -165,6 +165,19 @@ def samples_per_span(target: NudgingTarget, span_seconds: float) -> int | None:
     return int(np.ceil(span_seconds / spacing)) + 2
 
 
+def finest_dated_spacing(tree) -> int | None:
+    """Return the finest sample spacing [s] of any dated leaf in ``tree``.
+
+    ``tree`` is any pytree holding :class:`TimeSeries` leaves (a
+    :class:`NudgingTarget`, or the ``anthropogenic_emissions`` mapping).
+    ``None`` when no leaf is dated or no dated leaf has two samples.
+    """
+    import numpy as np
+    spacings = [int(np.diff(_host_epoch_seconds(x.times)).min())
+                for x in _dated_leaves(tree) if x.values.shape[0] > 1]
+    return min(spacings, default=None)
+
+
 def window_target(target: NudgingTarget, start_seconds: int,
                   n_samples: int) -> NudgingTarget:
     """Return ``n_samples`` samples of each dated leaf from ``start_seconds`` on.

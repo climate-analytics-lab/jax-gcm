@@ -1012,6 +1012,10 @@ def _resolve_start_time(cfg: DictConfig):
     return to_datetime(str(raw), name="start_time")
 
 
+#: An emission stream sampled more often than this [s] is windowed per chunk
+#: (see the chunked run loop); coarser (monthly) streams go whole, as before.
+_EMISSION_WINDOW_BELOW_SECONDS = 7 * 86400
+
 _LOG_LEVEL_NAMES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
@@ -2827,7 +2831,7 @@ def run_chunked(
 
     from jcm.date import parse_duration_seconds
     from jcm.forcing import _host_epoch_seconds
-    from jcm.nudging import samples_per_span, window_target
+    from jcm.nudging import finest_dated_spacing, samples_per_span, window_target
 
     # All scheduling is in exact integer seconds of the model clock; days are
     # derived only for file names and reports. The save interval is handed to
@@ -3190,6 +3194,19 @@ def run_chunked(
                     start_s = int(_host_epoch_seconds(model.start_time))
                     chunk_forcing = forcing.copy(nudging_target=window_target(
                         nudge, start_s + elapsed_seconds, n_nudge))
+                # A sub-weekly dated emission stream (daily fire emissions)
+                # is windowed the same way, so a chunk carries its own
+                # samples rather than the run's whole year; monthly emission
+                # streams are not touched.
+                emis = getattr(forcing, "anthropogenic_emissions", None)
+                spacing = None if not emis else finest_dated_spacing(emis)
+                if spacing is not None and spacing < _EMISSION_WINDOW_BELOW_SECONDS:
+                    start_s = int(_host_epoch_seconds(model.start_time))
+                    n_emis = samples_per_span(
+                        emis, max(chunk_seconds, cur_chunk_seconds))
+                    chunk_forcing = chunk_forcing.copy(
+                        anthropogenic_emissions=window_target(
+                            emis, start_s + elapsed_seconds, n_emis))
 
                 t0 = time.perf_counter()
                 first_fresh_chunk = chunk_idx == 0 and not resumed_from_ckpt

@@ -34,6 +34,14 @@ New capabilities
   the current behaviour exactly: no output changes unless one is set. See
   :doc:`design/jam`.
 
+- **Daily biomass-burning emissions beside monthly anthropogenic ones.** A
+  second ``forcing.emissions_file`` product carrying
+  ``emis_biomass_burning_{so2,bc,oc}`` on a daily time axis, read ``by_date``,
+  is held per day while the anthropogenic product stays monthly. A chunked run
+  now hands each chunk only the samples that bracket it for any emission stream
+  sampled more often than weekly (as for the nudging target); monthly streams
+  are unchanged. See :doc:`design/jam`.
+
 Bug fixes
 ^^^^^^^^^
 
