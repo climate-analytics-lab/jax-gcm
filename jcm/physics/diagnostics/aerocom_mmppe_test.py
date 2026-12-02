@@ -37,7 +37,7 @@ def _column(values):
 
 
 def _scene():
-    """A synthetic M7 column: hydrostatic-ish geometry, seeded tracers."""
+    """Build a synthetic M7 column: simple geometry, seeded tracers."""
     p_half = jnp.linspace(2000.0, 101000.0, NLEV + 1)[:, None] * jnp.ones((1, NCOL))
     # TOA-first heights: 8 km layers down to the ground, surface half-level 0 m.
     z_half = _column(np.linspace(10000.0, 0.0, NLEV + 1))
