@@ -274,6 +274,7 @@ def echam_physics(
     cosp_ncolumns: int = 40,
     cosp_calipso: bool = False,
     cosp_modis: bool = False,
+    cosp_modis_extra: bool = False,
     cosp_isccp: bool = False,
     aerosol_free_interval: int | None = None,
     radiation_use_host_effective_radii: bool = False,
@@ -729,10 +730,13 @@ def echam_physics(
             ``jcm.physics.diagnostics.aerocom``.
         aerocom_groups: Which diagnostic groups to compute
             (``cloud``/``column``/``plev``/``aerosol``/``nearsurface``/
-            ``mmppe``); a run pays only for the groups it selects. ``mmppe``
-            is the AeroCom MMPPE aerosol request that no other group
-            carries (``jcm.physics.diagnostics.aerocom_mmppe``); it also
-            switches on the ``sed_*`` / ``turb_dry_*`` deposition split.
+            ``mmppe``/``mmppe3d``); a run pays only for the groups it selects.
+            ``mmppe`` is every 2-D field of the AeroCom MMPPE / aci-baseline
+            request that no other group carries (aerosol side:
+            ``jcm.physics.diagnostics.aerocom_mmppe``; cloud side:
+            ``aerocom_mmppe_cloud``) and also switches on the ``sed_*`` /
+            ``turb_dry_*`` deposition split. ``mmppe3d`` is every 3-D one
+            (``mmr*`` and ``wa``).
         aerocom_optics: Add the AeroCom per-species / per-mode /
             spectral aerosol optics diagnostics (jax-gcm#584). Requires
             ``aerosol_module="jam"``; a second Mie sweep at the
@@ -758,6 +762,12 @@ def echam_physics(
             the all-sky liquid and ice water paths as ESA Cloud_cci
             retrieves them, with their daylight companion
             ``cosp_sunlit_cci``.
+        cosp_modis_extra: With ``cosp_modis``, also write ``tautmodis`` (the
+            MODIS total cloud optical thickness, MMPPE ``codmodis``) and
+            ``clmodisice`` (the ice-topped optical-thickness / cloud-top-
+            pressure histogram the aci-baseline ERFaci decomposition asks
+            for). Off by default: the histogram is 49 further output fields
+            (see ``cosp_cloudsat``).
         cosp_isccp: Also run the ISCCP (ICARUS) simulator on that
             realization (``clisccp`` tau/CTP histogram and
             ``cltisccp``); see jax-gcm#597. Its products are daytime-only
@@ -1428,6 +1438,7 @@ def echam_physics(
         cosp_terms = [CloudsatCosp(ncolumns=cosp_ncolumns,
                                    enable_calipso=cosp_calipso,
                                    enable_modis=cosp_modis,
+                                   modis_extra=cosp_modis_extra,
                                    enable_isccp=cosp_isccp)]
 
     omega_terms: list[PhysicsTerm] = []

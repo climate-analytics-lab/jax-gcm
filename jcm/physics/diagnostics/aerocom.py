@@ -54,7 +54,14 @@ from jcm.forcing import ForcingData
 from jcm.physics.diagnostics.aerocom_mmppe import (
     OUTPUT_ATTRS as _MMPPE_OUTPUT_ATTRS,
     PROVIDES as _MMPPE_PROVIDES,
+    mmppe3d_group,
     mmppe_group,
+)
+from jcm.physics.diagnostics.aerocom_mmppe_cloud import (
+    OUTPUT_ATTRS as _MMPPE_CLOUD_OUTPUT_ATTRS,
+    PROVIDES as _MMPPE_CLOUD_PROVIDES,
+    cloud_mmppe3d_group,
+    cloud_mmppe_group,
 )
 from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics.radiation.cloud_optics import post_physics_effective_radii
@@ -407,14 +414,22 @@ class AerocomDiagnostics(PhysicsTerm):
         updraft ``wbase``.
 
     ``mmppe``
-        The aerosol-side requests of the MMPPE protocol that no other group
-        carries: fine-mode AOD, the 440-670 nm Angstrom exponent, the 355 nm
-        extinction at eight heights above ground, surface and 1 km sulfate,
-        black carbon and PM1/PM2.5/PM10 mass concentrations, organic and
-        aerosol-water burdens and the species mass mixing ratios. See
-        :mod:`jcm.physics.diagnostics.aerocom_mmppe` for the conventions;
-        it also switches on the ``sed_*`` / ``turb_dry_*`` deposition split
-        in the JAM removal terms (``echam_physics`` wires that).
+        Every 2-D request of the MMPPE / aci-baseline protocols that no other
+        group carries. Aerosol side: fine-mode AOD, the 440-670 nm Angstrom
+        exponent, the 355 nm extinction at eight heights above ground, surface
+        and 1 km sulfate, black carbon and PM1/PM2.5/PM10 mass concentrations,
+        organic and aerosol-water burdens (see
+        :mod:`jcm.physics.diagnostics.aerocom_mmppe`; the group also switches
+        on the ``sed_*`` / ``turb_dry_*`` deposition split in the JAM removal
+        terms, which ``echam_physics`` wires). Cloud side: ``lts1000``
+        (theta(700 hPa) - theta(1000 hPa)), ``n_liq_layer``, ``cbh`` and the
+        convective rain/snow split ``prc_rain``/``prc_snow`` (see
+        :mod:`jcm.physics.diagnostics.aerocom_mmppe_cloud`).
+    ``mmppe3d``
+        Every 3-D (model-level) request of the same protocols: the aerosol
+        mass mixing ratios ``mmrso4``/``mmrbc``/``mmroa``/``mmrdust``/
+        ``mmrss``/``mmraerh2o`` and the upward air velocity ``wa``. A separate
+        group so a run can take the 2-D set without the 3-D memory.
 
     Everything is emitted as grid-box means, per the protocol Q/A —
     in-cloud values are formed in the analysis, after time-averaging.
@@ -465,11 +480,13 @@ class AerocomDiagnostics(PhysicsTerm):
         *(f"aerocom_burden_{sp}" for sp in _BURDEN_SPECIES),
         # mmppe (jcm.physics.diagnostics.aerocom_mmppe)
         *_MMPPE_PROVIDES,
+        *_MMPPE_CLOUD_PROVIDES,
     )
-    output_attrs: ClassVar[dict[str, dict[str, str]]] = _MMPPE_OUTPUT_ATTRS
+    output_attrs: ClassVar[dict[str, dict[str, str]]] = {
+        **_MMPPE_OUTPUT_ATTRS, **_MMPPE_CLOUD_OUTPUT_ATTRS}
 
     ALL_GROUPS: ClassVar[tuple[str, ...]] = (
-        "cloud", "column", "plev", "aerosol", "nearsurface", "mmppe")
+        "cloud", "column", "plev", "aerosol", "nearsurface", "mmppe", "mmppe3d")
     # ``"thermo_run"`` is always same-step fresh (``MoistAirColumnState``
     # seeds it every step, first in the composition, and every temperature-
     # or-humidity-changing term upstream of this terminal diagnostic
@@ -574,8 +591,8 @@ class AerocomDiagnostics(PhysicsTerm):
         # the CMOR writer needs this rather than the raw CloudData field.
         # GRID-MEAN under both schemes, so the CMOR'd cdnc3d means one thing.
         out["aerocom_cdnc3d"] = cdnc_gm
-        if "cloud" in self.groups:
-            # The radii of the condensate this group reads, not the
+        if "cloud" in self.groups or "mmppe" in self.groups:
+            # The radii of the condensate these groups read, not the
             # radiation's (formed from the step-start condensate, before the
             # microphysics): see ``post_physics_effective_radii``.
             prognostic = "qnc" in state.tracers and "qni" in state.tracers
@@ -583,6 +600,7 @@ class AerocomDiagnostics(PhysicsTerm):
                 state, diagnostics, forcing, terrain, qc, qi,
                 clouds.cloud_fraction, temperature,
                 number_tracers=(qnc, qni) if prognostic else None)
+        if "cloud" in self.groups:
             out.update(self._cloud_group(clouds, temperature, p_half,
                                          cdnc_ic, qc, qi,
                                          r_liq_um * 1e-6, r_ice_um * 1e-6))
@@ -597,6 +615,12 @@ class AerocomDiagnostics(PhysicsTerm):
                 state, diagnostics, terrain, temperature, p_full))
         if "mmppe" in self.groups:
             out.update(mmppe_group(self, state, diagnostics, p_half))
+            out.update(cloud_mmppe_group(
+                state, diagnostics, clouds, temperature, p_half, p_full,
+                qc, qi, r_liq_um * 1e-6, r_ice_um * 1e-6))
+        if "mmppe3d" in self.groups:
+            out.update(mmppe3d_group(self, state, diagnostics, p_half))
+            out.update(cloud_mmppe3d_group(diagnostics, p_full))
 
         tendency = PhysicsTendency(
             u_wind=jnp.zeros_like(state.u_wind),

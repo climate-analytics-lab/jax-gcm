@@ -21,6 +21,7 @@ from jcm.physics.diagnostics.aerocom_mmppe import (
     EC355_HEIGHTS_M,
     PM_CUTS_M,
     interp_height_agl,
+    mmppe3d_group,
     mmppe_group,
 )
 
@@ -93,7 +94,14 @@ class HeightInterpolationTest(unittest.TestCase):
 class MmppeGroupTest(unittest.TestCase):
     def setUp(self):
         self.p_half, self.state, self.diag, self.z_full = _scene()
-        self.out = mmppe_group(_term(), self.state, self.diag, self.p_half)
+        self.out2d = mmppe_group(_term(), self.state, self.diag, self.p_half)
+        self.out3d = mmppe3d_group(_term(), self.state, self.diag, self.p_half)
+        self.out = {**self.out2d, **self.out3d}
+
+    def test_the_two_groups_split_the_keys_by_rank(self):
+        from jcm.physics.diagnostics.aerocom_mmppe import MMR_3D_KEYS
+        self.assertEqual(set(self.out3d), set(MMR_3D_KEYS))
+        self.assertFalse(set(self.out2d) & set(MMR_3D_KEYS))
 
     def test_every_provided_key_is_emitted_with_the_right_rank(self):
         from jcm.physics.diagnostics.aerocom_mmppe import MMR_3D_KEYS, PROVIDES
@@ -190,7 +198,7 @@ class MmppeGroupTest(unittest.TestCase):
         r = jnp.zeros((7, NLEV, NCOL)).at[0].set(1e-8)
         jam = self.diag["_jam_state"].copy(r_dry=r, r_wet=2.0 * r)
         diag = {**self.diag, "_jam_state": jam}
-        out = mmppe_group(_term(), _State(tracers), diag, self.p_half)
+        out = mmppe3d_group(_term(), _State(tracers), diag, self.p_half)
         v_dry = 1.841e-9 / M7_SPEC.species_props("so4").density
         np.testing.assert_allclose(
             np.asarray(out["aerocom_mmraerh2o"]), 1000.0 * v_dry * 7.0, rtol=1e-5)
@@ -199,7 +207,8 @@ class MmppeGroupTest(unittest.TestCase):
         p_half, state, diag, _ = _scene()
         for k in ("_jam_state", "ec355aer", "od440aer", "od670aer"):
             diag.pop(k)
-        out = mmppe_group(_term(), state, diag, p_half)
+        out = {**mmppe_group(_term(), state, diag, p_half),
+               **mmppe3d_group(_term(), state, diag, p_half)}
         for k in ("aerocom_mmraerh2o", "aerocom_pm10sf", "aerocom_ec355aer_20m",
                   "aerocom_ang440670aer"):
             self.assertFalse(np.asarray(out[k]).any(), k)
@@ -207,9 +216,9 @@ class MmppeGroupTest(unittest.TestCase):
 
 class GroupSelectionTest(unittest.TestCase):
     def test_group_is_known_and_off_by_default(self):
-        self.assertIn("mmppe", AerocomDiagnostics.ALL_GROUPS)
-        term = AerocomDiagnostics()
-        self.assertNotIn("mmppe", term.groups)
+        for g in ("mmppe", "mmppe3d"):
+            self.assertIn(g, AerocomDiagnostics.ALL_GROUPS)
+            self.assertNotIn(g, AerocomDiagnostics().groups)
 
     def test_off_means_no_deposition_split_keys(self):
         self.assertEqual(set(all_flux_keys()) & set(split_flux_keys()), set())
@@ -275,7 +284,7 @@ class MmppeEndToEndTest(unittest.TestCase):
                 aerosol_module="jam", cloud_scheme="2m",
                 jam_microphysics="m7_placeholder", jam_cloud_borne=False,
                 enable_aerocom=True, aerocom_optics=True,
-                aerocom_groups=("aerosol", "mmppe")))
+                aerocom_groups=("aerosol", "mmppe", "mmppe3d")))
         st = model.dycore.to_physics_state(
             model.initial_state(physics_state=None, random_seed=0))
         tr = dict(st.tracers)

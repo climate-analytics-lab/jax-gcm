@@ -1,11 +1,13 @@
-"""AeroCom MMPPE aerosol-side diagnostics (the ``mmppe`` group).
+"""AeroCom MMPPE aerosol-side diagnostics (the ``mmppe`` and ``mmppe3d`` groups).
 
 The MMPPE protocol (``Model Output Variables``) asks for a handful of aerosol
 quantities that no other :class:`~jcm.physics.diagnostics.aerocom.
 AerocomDiagnostics` group carries. They are collected here, as pure functions
 of the post-physics state and of keys that upstream terms already publish, and
-dispatched from the single ``mmppe`` group of that term. Off unless
-``physics.aerocom_groups`` lists ``mmppe``; nothing here runs otherwise.
+dispatched from the ``mmppe`` (2-D fields) and ``mmppe3d`` (3-D model-level
+fields) groups of that term. Off unless ``physics.aerocom_groups`` lists the
+group; nothing here runs otherwise. The cloud-side fields of the same two
+groups are in :mod:`jcm.physics.diagnostics.aerocom_mmppe_cloud`.
 
 Fields (all keys carry the ``aerocom_`` prefix, then the protocol name):
 
@@ -14,7 +16,7 @@ Fields (all keys carry the ``aerocom_`` prefix, then the protocol name):
     ``ang440670aer``, ``ec355aer_<h>m`` for the eight protocol heights above
     ground, ``so4sf``/``so4bl``/``bcsf``, ``pm1sf``/``pm2p5sf``/``pm10sf``,
     ``loadoa``, ``loadaerh2o``.
-3-D (model levels)
+3-D (model levels, group ``mmppe3d``)
     ``mmrso4``, ``mmrbc``, ``mmroa``, ``mmrdust``, ``mmrss``, ``mmraerh2o``.
 
 Conventions, stated once
@@ -218,8 +220,24 @@ def pm_surface_mass(state, diagnostics, spec, jam, sigmas, cut_m, level=-1):
     return total
 
 
+def mmppe3d_group(term, state, diagnostics, p_half) -> dict:
+    """Compute the aerosol 3-D (``mmppe3d``) fields: the ``mmr*`` set."""
+    from jcm.physics.aerosol.jam.microphysics.mam4_data import MAM4_SPEC
+    nlev = p_half.shape[0] - 1
+    zero3 = jnp.zeros((nlev,) + tuple(p_half.shape[1:]), dtype=p_half.dtype)
+    spec = term._jam_spec or MAM4_SPEC
+    jam = diagnostics.get("_jam_state")
+    out = {f"aerocom_mmr{k}": _species_mmr(state, diagnostics, sp, zero3)
+           for k, sp in (("so4", ("so4",)), ("bc", ("bc",)), ("oa", _ORGANIC),
+                         ("dust", ("du",)), ("ss", ("ss",)))}
+    out["aerocom_mmraerh2o"] = (
+        zero3 if jam is None
+        else aerosol_water_mmr(state, diagnostics, spec, jam, zero3))
+    return out
+
+
 def mmppe_group(term, state, diagnostics, p_half) -> dict:
-    """Compute the ``mmppe`` group for ``term`` (an ``AerocomDiagnostics``)."""
+    """Compute the 2-D ``mmppe`` aerosol fields for ``term`` (an ``AerocomDiagnostics``)."""
     from jcm.physics.aerosol.jam.microphysics.mam4_data import MAM4_SPEC
     out: dict[str, jnp.ndarray] = {}
     nlev = p_half.shape[0] - 1
@@ -260,16 +278,10 @@ def mmppe_group(term, state, diagnostics, p_half) -> dict:
     # ---- species mixing ratios, concentrations, burdens ----------------
     mmr = {k: _species_mmr(state, diagnostics, sp, zero3)
            for k, sp in _MMR_SPECIES.items()}
-    out["aerocom_mmrso4"] = mmr["so4"]
-    out["aerocom_mmrbc"] = mmr["bc"]
-    out["aerocom_mmroa"] = mmr["oa"]
-    out["aerocom_mmrdust"] = mmr["du"]
-    out["aerocom_mmrss"] = mmr["ss"]
     out["aerocom_loadoa"] = jnp.sum(mmr["oa"] * dm, axis=0)
 
     water = (zero3 if jam is None
              else aerosol_water_mmr(state, diagnostics, spec, jam, zero3))
-    out["aerocom_mmraerh2o"] = water
     out["aerocom_loadaerh2o"] = jnp.sum(water * dm, axis=0)
 
     conc = (lambda x: x * rho_air) if rho_air is not None else (lambda x: x * 0.0)
