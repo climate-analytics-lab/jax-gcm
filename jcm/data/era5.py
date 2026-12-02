@@ -79,6 +79,19 @@ ARCO_ERA5_STORE = ("gs://gcp-public-data-arco-era5/ar/"
 ARCO_LEVELS_HPA = (50, 100, 150, 200, 250, 300, 400, 500, 600, 700,
                    850, 925, 1000)
 
+#: ARCO's 37 pressure levels, in store order.
+ARCO_ALL_LEVELS_HPA = (1, 2, 3, 5, 7, 10, 20, 30, 50, 70, 100, 125, 150, 175,
+                       200, 225, 250, 300, 350, 400, 450, 500, 550, 600, 650,
+                       700, 750, 775, 800, 825, 850, 875, 900, 925, 950, 975,
+                       1000)
+
+#: Public HTTPS front of the same bucket, used for the bulk reads.
+_ARCO_HTTPS = ("https://storage.googleapis.com/gcp-public-data-arco-era5/ar/"
+               "full_37-1h-0p25deg-chunk-1.zarr-v3")
+_ARCO_NLAT, _ARCO_NLON = 721, 1440
+_ARCO_SURFACE_VARS = ("surface_pressure",)
+_RANGE_BYTES = 8 * 1024 * 1024
+
 _ARCO_RENAME = {
     "u_component_of_wind": "u",
     "v_component_of_wind": "v",
@@ -221,16 +234,83 @@ def arco_coverage() -> dict:
              "last_updated")}
 
 
-def _arco_step(ds: xr.Dataset, t, variables: tuple[str, ...],
-               n_lat: int, n_lon: int) -> dict[str, np.ndarray]:
+_http = None  # (session-per-thread holder, range pool), built on first use
+
+
+def _http_state():
+    import threading
+
+    global _http
+    if _http is None:
+        _http = (threading.local(), ThreadPoolExecutor(384))
+    return _http
+
+
+def _http_request(method: str, url: str, headers: dict | None = None,
+                  retries: int = 6):
+    """Anonymous HTTPS request with retries (one session per thread)."""
+    import time
+
+    import requests
+
+    local, _ = _http_state()
+    for attempt in range(retries):
+        try:
+            sess = getattr(local, "session", None)
+            if sess is None:
+                sess = local.session = requests.Session()
+            r = sess.request(method, url, headers=headers,
+                             timeout=(20, 120))
+            r.raise_for_status()
+            return r
+        except requests.RequestException:
+            local.session = None
+            if attempt == retries - 1:
+                raise
+            time.sleep(2.0 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+def _http_range(url: str, lo: int, hi: int) -> bytes:
+    return _http_request("GET", url,
+                         {"Range": f"bytes={lo}-{hi - 1}"}).content
+
+
+def _arco_read_chunk(var: str, t) -> np.ndarray:
+    """Read one hourly ARCO field as float32, latitude descending as stored.
+
+    A 3-D variable is ``(37, 721, 1440)``, a surface one ``(721, 1440)``.
+    Each stored chunk is one whole time step, ~100 MB compressed, and a
+    single connection to the bucket is slow, so the object is fetched as
+    parallel byte ranges (anonymous HTTPS; no credentials).
+    """
+    import numcodecs
+
+    hours = int((np.datetime64(t, "h") - np.datetime64("1900-01-01T00", "h"))
+                / np.timedelta64(1, "h"))
+    key = f"{hours}.0.0" if var in _ARCO_SURFACE_VARS else f"{hours}.0.0.0"
+    url = f"{_ARCO_HTTPS}/{var}/{key}"
+    size = int(_http_request("HEAD", url).headers["Content-Length"])
+    _, pool = _http_state()
+    futs = [pool.submit(_http_range, url, lo, min(lo + _RANGE_BYTES, size))
+            for lo in range(0, size, _RANGE_BYTES)]
+    raw = numcodecs.Blosc().decode(b"".join(f.result() for f in futs))
+    shape = ((_ARCO_NLAT, _ARCO_NLON) if var in _ARCO_SURFACE_VARS
+             else (len(ARCO_ALL_LEVELS_HPA), _ARCO_NLAT, _ARCO_NLON))
+    return np.frombuffer(raw, dtype="<f4").reshape(shape)
+
+
+def _arco_step(t, variables: tuple[str, ...], n_lat: int,
+               n_lon: int) -> dict[str, np.ndarray]:
     """One time step of the named variables, averaged and lat-ascending."""
     inv = {v: k for k, v in _ARCO_RENAME.items()}
+    levels = [ARCO_ALL_LEVELS_HPA.index(p) for p in ARCO_LEVELS_HPA]
     out = {}
     for name in tuple(variables) + ("sp",):
-        da = ds[inv[name]].sel(time=t)
-        if "level" in da.dims:
-            da = da.sel(level=list(ARCO_LEVELS_HPA))
-        arr = np.asarray(da.values)[..., ::-1, :]  # lat descending -> ascending
+        arr = _arco_read_chunk(inv[name], t)
+        if arr.ndim == 3:
+            arr = arr[levels]
+        arr = arr[..., ::-1, :]  # latitude descending -> ascending
         out[name] = _arco_coarsen(arr, n_lat, n_lon)
     if not np.isfinite(out["sp"]).all():
         raise ValueError(
@@ -249,7 +329,7 @@ def _arco_piece_path(nlon: int, start, end, variables, step: int) -> Path:
 def _arco_coarse_window(start: str, end: str, model_nlon: int,
                         variables: tuple[str, ...], *, cache: bool = True,
                         offsets: tuple[int, ...] = (0, 6),
-                        workers: int = 48) -> xr.Dataset:
+                        workers: int = 24) -> xr.Dataset:
     """Fetch the window at 6-hourly sampling on the WB2-style coarse grid.
 
     ``offsets`` are the hours (0 and/or 6) within each 12 h that are
@@ -272,7 +352,6 @@ def _arco_coarse_window(start: str, end: str, model_nlon: int,
     lat = np.linspace(-90.0, 90.0, n_lat)
     lon = np.arange(n_lon) * 360.0 / n_lon
     pieces = []
-    ds = None
     for _, grp in pd.Series(times, index=times).groupby(
             [times.year, times.month, times.hour % 12]):
         tt = grp.index.values
@@ -281,11 +360,9 @@ def _arco_coarse_window(start: str, end: str, model_nlon: int,
             logger.info("era5: arco cache hit %s", path)
             pieces.append(xr.open_dataset(path).load())
             continue
-        if ds is None:
-            ds = _open_arco()
         with ThreadPoolExecutor(workers) as ex:
             steps = list(ex.map(
-                lambda t: _arco_step(ds, t, variables, n_lat, n_lon), tt))
+                lambda t: _arco_step(t, variables, n_lat, n_lon), tt))
         coords = {"time": tt, "level": np.asarray(ARCO_LEVELS_HPA, float),
                   "lat": lat, "lon": lon}
         data = {}

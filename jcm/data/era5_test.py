@@ -356,12 +356,13 @@ class TestArcoPath(unittest.TestCase):
         self.opened = 0
 
     def _patch_store(self, ds):
+        """Serve chunk reads from ``ds`` (full 37 levels, lat descending)."""
         from unittest import mock
 
-        def fake():
+        def fake(var, t):
             self.opened += 1
-            return ds
-        p = mock.patch.object(era5, "_open_arco", fake)
+            return ds[var].sel(time=t).values
+        p = mock.patch.object(era5, "_arco_read_chunk", fake)
         p.start()
         self.addCleanup(p.stop)
 
@@ -395,11 +396,12 @@ class TestArcoPath(unittest.TestCase):
         a = era5.dataset_on_model_grid(coords, "2024-07-01", "2024-07-02",
                                        freq="6h")
         self.assertEqual(a.time.size, 8)
-        self.assertEqual(self.opened, 1)
+        reads = self.opened
+        self.assertGreater(reads, 0)
         b = era5.dataset_on_model_grid(coords, "2024-07-01", "2024-07-02",
                                        freq="12h")
         # Same coarse pieces, no second download.
-        self.assertEqual(self.opened, 1)
+        self.assertEqual(self.opened, reads)
         self.assertEqual(b.time.size, 4)
         np.testing.assert_array_equal(b.time.values, a.time.values[::2])
 
@@ -412,13 +414,23 @@ class TestArcoPath(unittest.TestCase):
     def test_window_that_ends_in_2022_never_touches_arco(self):
         from unittest import mock
         coords = _fake_coords()
-        boom = mock.Mock(side_effect=AssertionError("ARCO opened"))
-        with mock.patch.object(era5, "_open_arco", boom), \
+        boom = mock.Mock(side_effect=AssertionError("ARCO read"))
+        with mock.patch.object(era5, "_arco_read_chunk", boom), \
                 mock.patch.object(era5, "_open_store",
                                   side_effect=RuntimeError("wb2 path")):
             with self.assertRaisesRegex(RuntimeError, "wb2 path"):
                 era5.dataset_on_model_grid(coords, "2022-06-01",
                                            "2022-06-01", cache=False)
+
+    def test_chunk_key_and_level_table(self):
+        # Hour index counts from 1900-01-01, level table has 37 entries
+        # and contains every WB2 level.
+        self.assertEqual(len(era5.ARCO_ALL_LEVELS_HPA), 37)
+        self.assertTrue(set(era5.ARCO_LEVELS_HPA)
+                        <= set(era5.ARCO_ALL_LEVELS_HPA))
+        self.assertEqual(
+            int((np.datetime64("2022-06-01T00") - np.datetime64(
+                "1900-01-01T00")) / np.timedelta64(1, "h")), 1073064)
 
     def test_arco_levels_are_the_wb2_levels(self):
         self.assertEqual(era5.ARCO_LEVELS_HPA,
