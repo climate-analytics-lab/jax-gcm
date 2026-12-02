@@ -173,9 +173,8 @@ command is one validated configuration::
    python -m jcm.main +configuration=ma-t63-l95        # middle-atmosphere JAM sweep
 
 Some configurations need an **optional extra** on top of the base install: the
-default JAM recipe (``t63-echam-jam``, the M7 population) needs ``jcm[m7]``,
-after ``pip install "m7-jax @ git+https://github.com/reflective-org/M7-JAX.git@8fe0fa7496b86026523984d6c573c1555c86c90e"``
-(m7-jax is not on PyPI yet); the MAM4 JAM recipes (``t63-echam-jam-mam4``, ``*-jam-aerocom*``,
+default JAM recipe (``t63-echam-jam``, the M7 population) needs
+``pip install jcm[m7]``; the MAM4 JAM recipes (``t63-echam-jam-mam4``, ``*-jam-aerocom*``,
 ``ma-*``) select the MAM4-JAX core and need ``pip install jcm[mam4]``; the pySES recipes need ``jcm[pyses]``; the COSP
 satellite-simulator variant needs ``jcm[cosp]`` (its ``jax-cosp`` is not on
 PyPI yet: ``pip install "jax-cosp @ git+https://github.com/climate-analytics-lab/jax-cosp.git"``
@@ -403,13 +402,15 @@ when the working directory is ephemeral (a container, a scratch job) — and run
 unhealthy chunk instead of integrating a doomed state for hours; set it
 ``false`` to log and keep going.
 
-Beyond NaNs and the fixed absolute-blowup bounds, the gate also enforces two
-configurable ceilings, ``run.health.max_wind_speed`` (250 m/s) and
-``run.health.max_temperature`` (400 K) — loose enough that no validated
+Beyond NaNs and the fixed absolute-blowup bounds, the gate also enforces
+configurable ceilings, ``run.health.max_wind_speed`` (250 m/s),
+``run.health.max_temperature`` (400 K) and ``run.health.max_q_gkg``
+(100 g/kg; in a dry configuration q is a near-passive tracer, so one spike
+is not a blow-up signature) — loose enough that no validated
 configuration trips them, but tight enough to catch an unforced or
 underdamped dry core (no physics, or physics such as SSO drag that only ever
 removes energy/momentum) drifting arbitrarily far outside any physical
-regime without ever producing a NaN (#1145). Set either to ``null`` to
+regime without ever producing a NaN (#1145). Set any of them to ``null`` to
 disable it for a deliberately hot/windy experiment::
 
    python -m jcm.main +configuration=t63-echam-rrtmgp run=longrun \
