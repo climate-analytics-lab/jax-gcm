@@ -44,6 +44,7 @@ New capabilities
 - Added new hooks that downstream models had to patch ``jcm`` internals for
   (#1237); each is now a config key or a public argument, and every default
   leaves existing behaviour unchanged.
+
   - **A tracer can opt out of the semi-Lagrangian mass fixers.**
     ``TracerSpec(conserved=False)`` declares a tracer whose physics imposes a
     value (an age-of-air clock, a tracer relaxed to a profile). It is
