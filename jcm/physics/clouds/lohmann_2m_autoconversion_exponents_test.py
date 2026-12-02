@@ -118,3 +118,38 @@ def test_lwp_exponent_rejects_ambiguity_and_bad_values():
             base, {"ccraut_lwp_expo": 2.5, "exm1_1": 1.0}, scheme="t")
     with pytest.raises(ValueError, match="exceed 1"):
         with_field_overrides(base, {"ccraut_lwp_expo": 1.0}, scheme="t")
+
+
+def test_default_rate_is_the_old_expression_in_mixed_precision():
+    """Float32 parameters in an x64 call give the literal's rate, bit for bit.
+
+    Parameters are usually built with x64 off and may then be used with it
+    on (``lohmann_2m_freezing_test`` does). A float32 -1.79 widened to
+    float64 is -1.7899999619, so casting the parameter to the working dtype
+    moved the default rate by 8e-7.
+    """
+    p = CloudParams2M.default()
+    assert p.ccraut_cdnc_expo.dtype == jnp.float32
+    with jax.enable_x64(True):
+        f64 = jnp.float64
+        nc, qc = jnp.asarray(_NC, f64), jnp.asarray(_QC, f64)
+        ones = jnp.ones((_N,), f64)
+        *_, got, _acc = precip_formation_warm(
+            warm_precip_mask=jnp.ones((_N,), bool),
+            autoconversion_factor=ones,
+            cloud_fraction=ones,
+            minimum_cloud_precip_fraction=ones,
+            air_density=ones,
+            rain_water=jnp.zeros((_N,), f64),
+            minimum_droplet_number=jnp.full((_N,), 1e6, f64),
+            droplet_number=nc,
+            cloud_water=qc,
+            dt=jnp.full((_N,), 10.0, f64),
+            params=p,
+        )
+        assert got.dtype == f64
+        nc_cm3 = jnp.maximum(1e-6 * nc, 1.0)
+        ztmp = p.ccraut * 1350.0 * nc_cm3 ** (-1.79)
+        expected = jnp.minimum(qc, qc * (
+            1.0 - (1.0 + 10.0 * p.exm1_1 * ztmp * qc ** p.exm1_1) ** p.exp_1))
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))

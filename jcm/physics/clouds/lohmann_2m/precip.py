@@ -20,6 +20,11 @@ from ..cloud_utils import (
 )
 from .types import microphysics_dt_constants
 
+#: KK2000's droplet-number exponent, the default of
+#: ``CloudParams2M.ccraut_cdnc_expo``. Kept as a literal so the default rate
+#: does not depend on the dtype the parameter was built in.
+_KK2000_CDNC_EXPO = -1.79
+
 
 def sublimation_snow_and_ice_evaporation_rain(
     precip_mask: jnp.ndarray,                 # ld_precip
@@ -343,10 +348,17 @@ def precip_formation_warm(
     # its VJP amplifies parameter cotangents by ~1e40 and swamps the true
     # gradient. KK2000 is not valid below ~1 cm^-3 anyway.
     nc_cm3_safe = jnp.maximum(1e-6 * droplet_number, 1.0)
-    # The exponent takes the dtype of the number it raises, as the literal
-    # -1.79 it replaces did (a weak-typed scalar), so the default rate is
-    # unchanged whether or not x64 is on.
-    cdnc_expo = params.ccraut_cdnc_expo.astype(nc_cm3_safe.dtype)
+    # The exponent is the literal -1.79 plus the parameter's departure from
+    # it, with the departure taken in the parameter's own dtype. At the
+    # default that departure is exactly zero, so the rate is the literal's,
+    # bit for bit, in every precision mode. Casting the parameter instead
+    # is not: a float32 -1.79 widened to float64 is -1.7899999619, which
+    # moved the x64 reference of lohmann_2m_freezing_test by 8e-7.
+    expo_dtype = params.ccraut_cdnc_expo.dtype
+    cdnc_expo = _KK2000_CDNC_EXPO + (
+        params.ccraut_cdnc_expo
+        - jnp.asarray(_KK2000_CDNC_EXPO, expo_dtype)
+    ).astype(nc_cm3_safe.dtype)
     ztmp1 = params.ccraut * 1350.0 * nc_cm3_safe ** cdnc_expo
 
     # The expression below is a time-integrated sink form used in the Fortran.
