@@ -256,7 +256,9 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     "aerocom_prw": ("prw", "kg m-2", "Column", 1.0, 0.0),
     "aerocom_cdnum": ("cdnum", "m-2", "Column", 1.0, 0.0),
     "aerocom_icnum": ("icnum", "m-2", "Column", 1.0, 0.0),
-    "aerocom_albedo": ("albedo", "1", "Column", 1.0, 0.0),
+    # ``aerocom_albedo`` is deliberately NOT mapped: the model's field is 0 at
+    # night, so its time mean is not an albedo.  MMPPE's ``albsrfc`` is
+    # derived from the mean fluxes instead (see CONVENTIONS["mmppe"]["ratios"]).
     "aerocom_lts": ("lts", "K", "Surface", 1.0, 0.0),
     # 2-D fields on pressure surfaces: none of the AeroCom vertical-
     # coordinate words fits a 200 hPa wind exactly; "Column" (a 2-D field
@@ -273,6 +275,75 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     "aerocom_N100": ("N100", "m-3", "ModelLevel", 1.0, 0.0),
     "aerocom_PM1": ("PM1", "kg m-3", "ModelLevel", 1.0, 0.0),
     "aerocom_PM10": ("PM10", "kg m-3", "ModelLevel", 1.0, 0.0),
+    # --- fields added by the CCN, aerosol and cloud branches -------------
+    # Later rows win, so a model-provided field supersedes the earlier,
+    # cruder one for the same name.  Absent fields cost nothing.
+    # CCN (groups ccn, ccn3d).  Names follow aci-baseline (ccn0.1bl,
+    # colccn.1); the MMPPE names are renames in CONVENTIONS["mmppe"].
+    "aerocom_ccn01": ("ccn01", "m-3", "ModelLevel", 1.0, 0.0),
+    "aerocom_ccn03": ("ccn03", "m-3", "ModelLevel", 1.0, 0.0),
+    "aerocom_ccn05": ("ccn05", "m-3", "ModelLevel", 1.0, 0.0),
+    "aerocom_ccn01sf": ("ccn01sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_ccn03sf": ("ccn03sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_ccn05sf": ("ccn05sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_ccn01bl": ("ccn0.1bl", "m-3", "CustomLevel", 1.0, 0.0),
+    "aerocom_ccn03bl": ("ccn0.3bl", "m-3", "CustomLevel", 1.0, 0.0),
+    "aerocom_ccn01vi": ("colccn.1", "m-2", "Column", 1.0, 0.0),
+    "aerocom_ccn03vi": ("colccn.3", "m-2", "Column", 1.0, 0.0),
+    "aerocom_conccn30_50sf": ("conccn30_50sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_conccn50_100sf": ("conccn50_100sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_conccn100_500sf": ("conccn100_500sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_conccn250_500sf": ("conccn250_500sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_conccn500_800sf": ("conccn500_800sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_conccn150vi": ("conccn150vi", "m-2", "Column", 1.0, 0.0),
+    # aerosol (groups mmppe, mmppe3d)
+    "aerocom_od550aer_fine": ("od550aer_fine", "1", "Column", 1.0, 0.0),
+    "aerocom_ang440670aer": ("angstrm440_670", "1", "Column", 1.0, 0.0),
+    "aerocom_so4sf": ("so4sf", "kg m-3", "Surface", 1.0, 0.0),
+    "aerocom_so4bl": ("so4bl", "kg m-3", "CustomLevel", 1.0, 0.0),
+    "aerocom_bcsf": ("bcsf", "kg m-3", "Surface", 1.0, 0.0),
+    "aerocom_pm1sf": ("pm1sf", "kg m-3", "Surface", 1.0, 0.0),
+    "aerocom_pm2p5sf": ("pm2p5sf", "kg m-3", "Surface", 1.0, 0.0),
+    "aerocom_pm10sf": ("pm10sf", "kg m-3", "Surface", 1.0, 0.0),
+    "aerocom_loadoa": ("loadoa", "kg m-2", "Column", 1.0, 0.0),
+    "aerocom_loadaerh2o": ("loadaerh2o", "kg m-2", "Column", 1.0, 0.0),
+    "aerocom_mmrso4": ("mmrso4", "kg kg-1", "ModelLevel", 1.0, 0.0),
+    "aerocom_mmrbc": ("mmrbc", "kg kg-1", "ModelLevel", 1.0, 0.0),
+    "aerocom_mmroa": ("mmroa", "kg kg-1", "ModelLevel", 1.0, 0.0),
+    "aerocom_mmrdust": ("mmrdust", "kg kg-1", "ModelLevel", 1.0, 0.0),
+    "aerocom_mmrss": ("mmrss", "kg kg-1", "ModelLevel", 1.0, 0.0),
+    "aerocom_mmraerh2o": ("mmraerh2o", "kg kg-1", "ModelLevel", 1.0, 0.0),
+    # the gas tracers are mass mixing ratios (their column integral matches
+    # aerocom_burden_dms / _so2 on the AP4 smoke output)
+    "g_dms": ("mmrdms", "kg kg-1", "ModelLevel", 1.0, 0.0),
+    "g_so2": ("mmrso2", "kg kg-1", "ModelLevel", 1.0, 0.0),
+    "sed_so4": ("sedso4", "kg m-2 s-1", "Surface", 1.0, 0.0),
+    "sed_bc": ("sedbc", "kg m-2 s-1", "Surface", 1.0, 0.0),
+    "sed_ss": ("sedss", "kg m-2 s-1", "Surface", 1.0, 0.0),
+    "sed_oc": ("sedoc", "kg m-2 s-1", "Surface", 1.0, 0.0),
+    "sed_poa": ("sedpoa", "kg m-2 s-1", "Surface", 1.0, 0.0),
+    "sed_soa": ("sedsoa", "kg m-2 s-1", "Surface", 1.0, 0.0),
+    "sed_moa": ("sedmoa", "kg m-2 s-1", "Surface", 1.0, 0.0),
+    # cloud (groups mmppe, mmppe3d; COSP extras behind cosp_modis_extra)
+    "aerocom_lts1000": ("lts", "K", "Surface", 1.0, 0.0),
+    "aerocom_n_liq_layer": ("n_liq_layer", "1", "Column", 1.0, 0.0),
+    "aerocom_cbh": ("cbh", "m", "Surface", 1.0, 0.0),
+    "aerocom_prc_rain": ("prcr", "kg m-2 s-1", "Surface", 1.0, 0.0),
+    "aerocom_prc_snow": ("prcs", "kg m-2 s-1", "Surface", 1.0, 0.0),
+    "aerocom_wa": ("wa", "m s-1", "ModelLevel", 1.0, 0.0),
+    "tautmodis": ("tautmodis", "1", "Column", 1.0, 0.0),
+    # grid-mean droplet / ice number mixing ratio
+    "qnc": ("nmrcdnc", "kg-1", "ModelLevel", 1.0, 0.0),
+    "qni": ("nmricnc", "kg-1", "ModelLevel", 1.0, 0.0),
+    # land tile fraction (tile 2: surface_type "land" in the output attributes)
+    "surface_exchange.tile_fraction.2": ("sftlf", "%", "Surface", 100.0, 0.0),
+}
+
+# 2-D fields at fixed heights above ground, written as ONE file with a
+# ``height`` dimension (MMPPE "3-D (reduced levels)", CustomLevel).
+HEIGHT_STACKS: dict[str, tuple[str, tuple[int, ...], str]] = {
+    "ec355aer": ("aerocom_ec355aer_{h}m",
+                 (20, 200, 500, 1000, 2000, 3500, 6000, 10000), "m-1"),
 }
 
 # Deposition fluxes (dry_* from sedimentation, wet_* from scavenging),
@@ -366,7 +437,7 @@ CF_STANDARD_NAMES = {
     "ang4487aer": "angstrom_exponent_of_ambient_aerosol_in_air",
 }
 
-VALID_VERT = ("Surface", "TOA", "Column", "ModelLevel")
+VALID_VERT = ("Surface", "TOA", "Column", "ModelLevel", "CustomLevel")
 
 
 def _check_model_name(name: str) -> str:
@@ -448,6 +519,9 @@ _HISTOGRAMS = {
     "clisccp": ("tau", _TAU_CENTERS, _TAU_EDGES,
                 "plev7", _CTP_CENTERS_PA, _CTP_EDGES_PA,
                 "%", 100.0, "cloud_area_fraction_in_atmosphere_layer"),
+    "clmodisice": ("tau", _TAU_CENTERS, _TAU_EDGES,
+                   "plev7", _CTP_CENTERS_PA, _CTP_EDGES_PA,
+                   "%", 100.0, "cloud_area_fraction_in_atmosphere_layer"),
     "jpdftaureliqmodis": ("tau", _TAU_CENTERS, _TAU_EDGES,
                           "effectiveRadiusLiq", _centers(_REFF_LIQ_EDGES),
                           _REFF_LIQ_EDGES, "%", 100.0, None),
@@ -579,7 +653,7 @@ _SUNLIT_SCALARS = ("cltmodis", "clwmodis", "climodis", "cltisccp")
 # MODIS/ISCCP joint histograms needing the same ``cosp_sunlit`` correction,
 # applied per flattened ``<name>.<i>`` channel before histogram reassembly.
 _SUNLIT_HISTOGRAMS = ("clmodis", "jpdftaureliqmodis", "jpdftaureicemodis",
-                      "lwpreffmodis", "iwpreffmodis", "clisccp")
+                      "lwpreffmodis", "iwpreffmodis", "clisccp", "clmodisice")
 
 # MODIS in-cloud means -> the cloud-fraction companion they were stored
 # pre-weighted by (CMIP convention: reffclwmodis is weighted by clwmodis so
@@ -596,6 +670,8 @@ _SUNLIT_HISTOGRAMS = ("clmodis", "jpdftaureliqmodis", "jpdftaureicemodis",
 _INCLOUD_WEIGHT = {
     "tauwmodis": "clwmodis", "reffclwmodis": "clwmodis", "lwpmodis": "clwmodis",
     "tauimodis": "climodis", "reffclimodis": "climodis", "iwpmodis": "climodis",
+    # total-cloud MODIS optical thickness is weighted by the total cover
+    "tautmodis": "cltmodis",
 }
 
 # Below this, a companion's time mean is treated as "never valid/sunlit/
@@ -727,8 +803,11 @@ _SHARED_SUMS: dict[str, tuple[tuple[str, ...], bool, str, str]] = {
 _MMPPE_MODES = ("ns", "ks", "as", "cs", "ki", "ai", "ci")
 
 CONVENTIONS: dict[str, dict] = {
-    "aerocom": {"renames": {}, "sums": {}, "ratios": {}, "units": {},
-                "lowest": {}, "protocol": None},
+    # aci-baseline names the 10 m wind u10/v10 and the 550 nm AOD aod550aer
+    "aerocom": {"renames": {"uas": ("uas", "u10"), "vas": ("vas", "v10"),
+                            "od550aer": ("od550aer", "aod550aer")},
+                "sums": {}, "ratios": {}, "units": {},
+                "lowest": {}, "dry_split": None, "protocol": None},
     "aerocom4": {
         # AP4-CTRL Google sheet names (tab AeroCom-Phase4-outputrequest)
         "renames": {
@@ -743,7 +822,7 @@ CONVENTIONS: dict[str, dict] = {
             "iwp": ("iwp", "clivi"),
         },
         "sums": dict(_SHARED_SUMS),
-        "ratios": {},
+        "ratios": {}, "dry_split": None,
         "lowest": {},
         # the sheet asks for percent where jcm's default table has fractions
         "units": {"clt": ("%", 100.0), "lcc": ("%", 100.0),
@@ -759,7 +838,9 @@ CONVENTIONS: dict[str, dict] = {
             "zg": "zfull", "cdnc": "cdnctop", "cdr": "reffclwtop",
             "icr": "reffclitop", "codliq": "codclw", "codice": "codcli",
             "iwp": "clivi", "cdnum": "cdncvi", "icnum": "icncvi",
-            "albedo": "albsrfc", "wbase": "wb", "hdtcbl": "bldep",
+            "wbase": "wb", "tautmodis": "codmodis",
+            "ccn0.1bl": "ccn01bl", "ccn0.3bl": "ccn03bl",
+            "colccn.1": "ccn01vi", "colccn.3": "ccn03vi", "hdtcbl": "bldep",
             "uas": "ua10m", "vas": "va10m", "angstrm": "angstrm550_865",
             "clwmodis": "lccmodis", "climodis": "iccmodis",
             "tauwmodis": "codclwmodis", "tauimodis": "codclimodis",
@@ -772,9 +853,19 @@ CONVENTIONS: dict[str, dict] = {
             "od550aer_fine": (tuple(f"od550_mode_{m}" for m in
                                     ("ns", "ks", "as", "ki", "ai")),
                               True, "1", "Column"),
+            "sedoa": (tuple(f"sed{x}" for x in _OA), False, "kg m-2 s-1",
+                      "Surface"),
         },
-        # final name -> (numerator, denominator, units, vert)
-        "ratios": {"nmrcdnc": ("cdnc3d", "rho", "kg-1", "ModelLevel")},
+                # (numerator, denominator, units, vert, |denominator| below which the
+        # result is missing, or None).  Fallbacks only: a model field of the
+        # same name is preferred.
+        "ratios": {
+            "nmrcdnc": ("cdnc3d", "rho", "kg-1", "ModelLevel", None),
+            # albedo from the mean fluxes; the model's own albedo is 0 at night
+            "albsrfc": ("rsus", "rsds", "1", "Surface", 1.0e-3),
+        },
+        # preferred over the combined dry_* where the model splits it out
+        "dry_split": "turb_dry_",
         # final name -> (3-D source, units, vert): the lowest model level
         # (level 0, jcm output is surface-first)
         "lowest": {"pm1sf": ("PM1", "kg m-3", "Surface"),
@@ -803,6 +894,10 @@ CAVEATS: dict[str, str] = {
     "iccmodis": "MODIS ice cloud fraction (climodis) taken as ice-topped "
                 "cloud fraction",
     "nmrcdnc": "grid-mean droplet number concentration / air density",
+    "wb": "NOT the activation updraft: 0.7*sqrt(2*TKE) at the lowest cloudy "
+          "level (aerocom_wbase)",
+    "wbase": "NOT the activation updraft: 0.7*sqrt(2*TKE) at the lowest "
+             "cloudy level",
     "w500": "Pa s-1 (the AeroCom aci text says hPa s-1)",
     "w700": "Pa s-1 (the AeroCom aci text says hPa s-1)",
 }
@@ -819,15 +914,17 @@ NO_AEROCOM_NAME: dict[str, str] = {
 
 # Protocol names with a known reason they are not produced, for the report.
 PROTOCOL_NOTES: dict[str, str] = {
-    "so4sf": "needs the sulfate tracers summed over modes and air density",
+    "so4sf": "model field aerocom_so4sf (aerosol branch)",
+    "so4bl": "model field aerocom_so4bl (aerosol branch)",
+    "angstrm440_670": "model field aerocom_ang440670aer (aerosol branch); a "
+                      "ratio of monthly means would not be the mean exponent",
+    "wa": "model field aerocom_wa (cloud branch)",
     "ssa550": "not output; only ssa440aer",
-    "angstrm440_670": "needs od440aer and od670aer snapshots; the ratio of "
-                      "monthly means is not the mean of the exponent",
-    "wa": "derivable from aerocom_wap and air_density; not implemented",
-    "sftlf": "land fraction is not among the saved diagnostics",
-    "codmodis": "no total MODIS optical thickness in jcosp output",
-    "cbh": "no cloud-base height diagnostic",
-    "n_liq_layer": "no diagnostic",
+    "codmodis": "model field tautmodis (cloud branch)",
+    "cbh": "model field aerocom_cbh (cloud branch)",
+    "n_liq_layer": "model field aerocom_n_liq_layer (cloud branch)",
+    "ccn01": "CCN branch (aerocom_ccn*)", "ccn03": "CCN branch",
+    "ccn05": "CCN branch",
     "dryso2": "gases are not deposited species in jcm's flux diagnostics",
     "wetso2": "gases are not deposited species in jcm's flux diagnostics",
 }
@@ -876,6 +973,11 @@ class Output:
     is_hist: bool = False
     # sources of the same quantity that this one replaced (later rows win)
     superseded: tuple[str, ...] = ()
+    # what the report line and the file's comment say about where the data
+    # came from (model field used, or tool-side fallback derivation)
+    note: str = ""
+    # None: use CAVEATS[name]; "": no caveat (the note says it all)
+    caveat: str | None = None
 
 
 def _memo(fn):
@@ -944,8 +1046,43 @@ def _plan(ds: xr.Dataset, convention: str = "aerocom",
             if noa in cands:
                 cands[na] = cands[noa]
 
-    # derived: sums of species and ratios, from the default-named candidates
+    # cloud-base height is 0 where there is no liquid cloud layer: missing
+    if "cbh" in cands and "n_liq_layer" in cands:
+        base, nl = cands["cbh"], cands["n_liq_layer"]
+        cands["cbh"] = dataclasses.replace(
+            base, fn=lambda d, b=base.fn, n=nl.fn: b(d).where(n(d) > 0),
+            note="missing where n_liq_layer is 0 (in a time mean, where the "
+                 "mean n_liq_layer is 0)")
+
+    # the model's turbulent dry deposition proper, where it is split out
+    if conv["dry_split"]:
+        for sp in DEPOSITION_SPECIES:
+            src = f"{conv['dry_split']}{sp}"
+            if src in ds.data_vars:
+                prev = cands.get(f"dry{sp}")
+                cands[f"dry{sp}"] = Output(
+                    f"dry{sp}", lambda d, s_=src: d[s_], "kg m-2 s-1",
+                    "Surface", (src,),
+                    superseded=prev.srcs + prev.superseded if prev else (),
+                    note=f"{src} used (dry deposition proper); the combined "
+                         f"dry_{sp} (sedimentation + turbulent) was not",
+                    caveat="")
+
+    # derived: sums of species and ratios, from the default-named
+    # candidates.  A field the model provides under the final name is
+    # preferred and the derivation is not applied.
+    def _provided(final: str) -> bool:
+        if final not in cands:
+            return False
+        cands[final] = dataclasses.replace(
+            cands[final],
+            note=f"model field {cands[final].srcs[0]} used; the tool's "
+                 "derivation was not applied")
+        return True
+
     for final, (sources, require_all, units, vert) in conv["sums"].items():
+        if _provided(final):
+            continue
         have = [s for s in sources if s in cands]
         if not have or (require_all and len(have) < len(sources)):
             continue
@@ -953,19 +1090,31 @@ def _plan(ds: xr.Dataset, convention: str = "aerocom",
             final,
             lambda d, h=tuple(have): functools.reduce(
                 operator.add, [cands[s].fn(d) for s in h]),
-            units, vert, tuple(x for s in have for x in cands[s].srcs))
-    for final, (num, den, units, vert) in conv["ratios"].items():
+            units, vert, tuple(x for s in have for x in cands[s].srcs),
+            note="derived by the tool as the sum of " + ", ".join(have)
+                 + " (model field absent)")
+    for final, (num, den, units, vert, eps) in conv["ratios"].items():
+        if _provided(final):
+            continue
         if num in cands and den in cands:
+            def _ratio(d, n=num, m=den, e=eps):
+                top, bot = cands[n].fn(d), cands[m].fn(d)
+                return top / (bot if e is None else bot.where(abs(bot) > e))
             cands[final] = Output(
-                final, lambda d, n=num, m=den: cands[n].fn(d) / cands[m].fn(d),
-                units, vert, cands[num].srcs + cands[den].srcs)
-
+                final, _ratio, units, vert, cands[num].srcs + cands[den].srcs,
+                note=f"derived by the tool as {num} / {den} (model field "
+                     "absent)" + ("" if eps is None else
+                                  f"; missing where |{den}| <= {eps:g}"))
     for final, (src, units, vert) in conv["lowest"].items():
+        if _provided(final):
+            continue
         if src in cands:
             cands[final] = Output(
                 final,
                 lambda d, n=src: cands[n].fn(d).isel(level=0, drop=True),
-                units, vert, cands[src].srcs)
+                units, vert, cands[src].srcs,
+                note=f"derived by the tool as the lowest level of {src} "
+                     "(model field absent)")
 
     # rename (possibly to several names), then units
     outs: dict[str, Output] = {}
@@ -985,6 +1134,16 @@ def _plan(ds: xr.Dataset, convention: str = "aerocom",
             outs[t] = dataclasses.replace(
                 o, units=units,
                 fn=lambda d, f=o.fn, k=factor: f(d) * k)
+
+    for name, (pattern, heights, units) in HEIGHT_STACKS.items():
+        srcs = tuple(pattern.format(h=h) for h in heights)
+        if name not in outs and all(x in ds.data_vars for x in srcs):
+            outs[name] = Output(
+                name,
+                lambda d, sr=srcs, hh=heights: xr.concat(
+                    [d[x] for x in sr], dim=pd.Index(hh, name="height",
+                                                     dtype="float64")),
+                units, "CustomLevel", srcs)
 
     hist, hist_srcs = _collect_histograms(ds)
     histm = _memo(lambda d: _collect_histograms(d)[0])
@@ -1016,12 +1175,18 @@ def protocol_names(convention: str, freq: str | None = None) -> set[str]:
 
 
 def _attrs_for(name: str, units: str, vert: str, stream: str | None,
-               caveats: bool = True) -> dict:
+               caveats: bool = True, note: str = "",
+               caveat: str | None = None) -> dict:
     attrs = {"units": units, "long_name": name,
              "comment": ("Produced by tools/aerocom_cmor.py from JCM "
                          "output; see jax-gcm#581 for coverage.")}
-    if caveats and name in CAVEATS:
-        attrs["comment"] += f" Note: {CAVEATS[name]}."
+    parts = [note] if note else []
+    if caveats and caveat is None and name in CAVEATS:
+        parts.append(CAVEATS[name])
+    elif caveats and caveat:
+        parts.append(caveat)
+    if parts:
+        attrs["comment"] += " Note: " + "; ".join(parts) + "."
     if name in CF_STANDARD_NAMES:
         attrs["standard_name"] = CF_STANDARD_NAMES[name]
     if stream:
@@ -1103,7 +1268,8 @@ def convert(
         # a CF checker rejects the file. Omitted where we do not have a
         # verified mapping rather than guessed.
         da.attrs.update(_attrs_for(cmor, o.units, o.vert, None,
-                                   caveats=convention != "aerocom"))
+                                   caveats=convention != "aerocom",
+                                   note=o.note, caveat=o.caveat))
         fname = _filename(convention, model, experiment, cmor, o.vert, period,
                           freq, simulation, ensemble_id)
         if not dry_run:
@@ -1142,6 +1308,8 @@ def convert(
     _, hist_srcs = _collect_histograms(ds)
     skipped = sorted(set(map(str, ds.data_vars)) - mapped_srcs - optics_srcs
                      - hist_srcs - dep_srcs - companion_srcs
+                     - {x for o in outs.values() for x in o.srcs
+                        if o.name == "ec355aer" and o.vert == "CustomLevel"}
                      - {f"aerocom_burden_{sp}" for sp in BURDEN_SPECIES})
     return written, skipped
 
@@ -1198,6 +1366,7 @@ class RunReport:
     skipped: dict[str, str]
     not_produced: list[str]
     dropped_samples: int = 0
+    notes: list[str] = dataclasses.field(default_factory=list)
 
 
 def convert_run(
@@ -1309,7 +1478,8 @@ def convert_run(
                         data = data.isel(level=slice(None, None, -1))
                     vert = "Column" if (o.is_hist) else o.vert
                     if isinstance(data, xr.DataArray):
-                        data.attrs.update(_attrs_for(n, o.units, vert, stream))
+                        data.attrs.update(_attrs_for(n, o.units, vert, stream,
+                                                      note=o.note, caveat=o.caveat))
                         out = data.to_dataset()
                     else:
                         out = data
@@ -1342,8 +1512,9 @@ def convert_run(
         ds0.close()
     finally:
         _QUIET_COMPANION_WARNINGS = False
+    notes = sorted(f"{n}: {o.note}" for n, o in outs.items() if o.note)
     return RunReport(len(selected), nsamp, len(field_names), sorted(written),
-                     skipped, missing, dropped)
+                     skipped, missing, dropped, notes)
 
 
 def _finish_and_write(out, name, vert, stream, freq, model, experiment, year,
@@ -1354,6 +1525,9 @@ def _finish_and_write(out, name, vert, stream, freq, model, experiment, year,
         if dim in out.coords:
             out[dim].attrs.update(units=units, standard_name=std, axis="Y" if dim == "lat" else "X")
     out["time"].attrs.update(standard_name="time", axis="T")
+    if "height" in out.coords:
+        out["height"].attrs.update(units="m", positive="up", axis="Z",
+                                   long_name="height above ground level")
     out.attrs.update(
         Conventions="CF-1.8", model_id=model, experiment_id=experiment,
         simulation_id=simulation or "", frequency=freq,
@@ -1473,6 +1647,11 @@ def main(argv=None) -> int:
                   "(internal diagnostics unless listed in the protocol):")
             print("   " + ", ".join(unmapped[:40])
                   + (" ..." if len(unmapped) > 40 else ""))
+        if rep.notes:
+            print(f"\n{len(rep.notes)} output(s) with a data-source note "
+                  "(also in each file's comment attribute):")
+            for n in rep.notes:
+                print("   " + n)
         if rep.not_produced:
             print(f"\n{len(rep.not_produced)} protocol variable(s) not produced "
                   "from this stream:")

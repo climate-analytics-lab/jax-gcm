@@ -472,6 +472,189 @@ class ConventionNamesTest(unittest.TestCase):
         self.assertEqual(len(rows), len(set(rows)))
 
 
+class BranchFieldsTest(unittest.TestCase):
+    """Fields the CCN, aerosol and cloud branches add (names and fallbacks)."""
+
+    def _go(self, ds, convention="mmppe", freq="monthly"):
+        td = pathlib.Path(tempfile.mkdtemp())
+        written, skipped = convert(ds, "JCM-t", "MMPPE", "2010", freq, td,
+                                   convention=convention, simulation="PD")
+        return td, written, skipped
+
+    def _var(self, td, written, name):
+        f = [w for w in written if _mmppe_var(w) == name][0]
+        return xr.open_dataset(td / f)
+
+    def test_ccn_and_number_names_by_convention(self):
+        names = ["aerocom_ccn01", "aerocom_ccn03sf", "aerocom_ccn01bl",
+                 "aerocom_ccn03vi", "aerocom_conccn30_50sf",
+                 "aerocom_conccn150vi"]
+        ds = _stream_frame(names, 1)
+        _, written, _ = self._go(ds)
+        self.assertEqual(sorted(_mmppe_var(w) for w in written),
+                         ["ccn01", "ccn01bl", "ccn03sf", "ccn03vi",
+                          "conccn150vi", "conccn30_50sf"])
+        # aci-baseline (default) names
+        td = pathlib.Path(tempfile.mkdtemp())
+        written, _ = convert(ds, "JCM-t", "X", "2010", "monthly", td)
+        got = {w.split("_")[3] for w in written}
+        self.assertIn("ccn0.1bl", got)
+        self.assertIn("colccn.3", got)
+        self.assertTrue(any("_ccn0.1bl_CustomLevel_" in w for w in written))
+
+    def test_aerosol_names_units_and_gas_tracers(self):
+        ds = _stream_frame(
+            ["aerocom_od550aer_fine", "aerocom_ang440670aer", "aerocom_so4sf",
+             "aerocom_bcsf", "aerocom_pm2p5sf", "aerocom_loadoa",
+             "aerocom_loadaerh2o", "aerocom_mmrso4", "aerocom_mmraerh2o",
+             "g_dms", "g_so2", "sed_so4", "sed_du"], 1)
+        td, written, _ = self._go(ds)
+        names = sorted(_mmppe_var(w) for w in written)
+        self.assertEqual(names, sorted([
+            "od550aer_fine", "angstrm440_670", "so4sf", "bcsf", "pm2p5sf",
+            "loadoa", "loadaerh2o", "mmrso4", "mmraerh2o", "mmrdms", "mmrso2",
+            "sedso4", "seddust"]))
+        self.assertEqual(self._var(td, written, "mmrdms")["mmrdms"]
+                         .attrs["units"], "kg kg-1")
+
+    def test_model_field_preferred_over_tool_derivation(self):
+        ds = _stream_frame(["aerocom_loadoa", "burden_oc"], 1)
+        ds = ds.rename({"burden_oc": "aerocom_burden_oc"})
+        ds["aerocom_loadoa"] = ds["aerocom_loadoa"] * 7.0
+        td, written, _ = self._go(ds)
+        got = self._var(td, written, "loadoa")["loadoa"]
+        self.assertEqual(float(got.max()), 7.0)
+        self.assertIn("model field aerocom_loadoa used", got.attrs["comment"])
+        # without the model field the sum of the burdens is the fallback
+        ds2 = ds.drop_vars("aerocom_loadoa")
+        td, written, _ = self._go(ds2)
+        got = self._var(td, written, "loadoa")["loadoa"]
+        self.assertEqual(float(got.max()), 1.0)
+        self.assertIn("derived by the tool", got.attrs["comment"])
+        # PM at the surface: model field vs lowest level of PM1
+        pm = xr.DataArray(np.ones((1, 2, 4, 3)) * np.arange(2.0)[None, :, None, None] + 5,
+                          dims=("time", "level", "lon", "lat"))
+        ds3 = xr.Dataset({"aerocom_PM1": pm})
+        td, written, _ = self._go(ds3)
+        self.assertEqual(float(self._var(td, written, "pm1sf")["pm1sf"].max()), 5.0)
+        ds3["aerocom_pm1sf"] = pm.isel(level=0, drop=True) * 0 + 99.0
+        td, written, _ = self._go(ds3)
+        self.assertEqual(float(self._var(td, written, "pm1sf")["pm1sf"].max()), 99.0)
+
+    def test_report_line_lists_the_source_notes(self):
+        ds = _stream_frame(["aerocom_loadoa", "g_dms"], 1)
+        rep_notes = {n: o.note for n, o in cmor._plan(ds, "mmppe")[0].items()}
+        self.assertIn("model field", rep_notes["loadoa"])
+
+    def test_height_stack_is_one_customlevel_file(self):
+        heights = (20, 200, 500, 1000, 2000, 3500, 6000, 10000)
+        ds = _stream_frame([f"aerocom_ec355aer_{h}m" for h in heights], 2)
+        for i, h in enumerate(heights):
+            ds[f"aerocom_ec355aer_{h}m"] = ds[f"aerocom_ec355aer_{h}m"] + 100 * i
+        td, written, skipped = self._go(ds, freq="6hourly")
+        self.assertEqual([_mmppe_var(w) for w in written], ["ec355aer"])
+        self.assertIn("_ec355aer_CustomLevel_2010_6hourly.nc", written[0])
+        got = xr.open_dataset(td / written[0])["ec355aer"]
+        self.assertEqual(set(got.dims), {"time", "height", "lat", "lon"})
+        self.assertEqual(list(got.height.values), list(map(float, heights)))
+        self.assertEqual(float(got.isel(height=3, time=0, lat=0, lon=0)), 301.0)
+        self.assertEqual(skipped, [])
+        # the 3-D monthly field wins when a run has both
+        ds["ec355aer"] = _stream_frame(["x"], 2)["x"]
+        ds["ec355aer"] = ds["ec355aer"].expand_dims(level=[0, 1]).transpose(
+            "time", "level", "lon", "lat")
+        _, written, _ = self._go(ds)
+        self.assertIn("_ec355aer_ModelLevel_", written[0])
+
+    def test_dry_deposition_proper_preferred_and_labelled(self):
+        ds = _stream_frame(["dry_du", "turb_dry_du", "dry_so4", "sed_oc",
+                            "sed_poa"], 1)
+        ds["turb_dry_du"] = ds["turb_dry_du"] * 0.5
+        td, written, _ = self._go(ds)
+        du = self._var(td, written, "drydust")["drydust"]
+        self.assertEqual(float(du.max()), 0.5)
+        self.assertIn("turb_dry_du used", du.attrs["comment"])
+        self.assertNotIn("sedimentation + turbulent deposition",
+                         du.attrs["comment"])
+        so4 = self._var(td, written, "dryso4")["dryso4"]
+        self.assertIn("sedimentation + turbulent", so4.attrs["comment"])
+        self.assertEqual(float(self._var(td, written, "sedoa")["sedoa"].max()), 2.0)
+
+    def test_cloud_fields_and_preferences(self):
+        ds = _stream_frame(["aerocom_lts", "aerocom_lts1000", "aerocom_prcr",
+                            "aerocom_prc_rain", "aerocom_cbh",
+                            "aerocom_n_liq_layer", "aerocom_wbase"], 2)
+        ds["aerocom_lts"] += 10.0
+        ds["aerocom_prcr"] += 10.0
+        ds["aerocom_n_liq_layer"] = ds["aerocom_n_liq_layer"] * 0 + \
+            xr.DataArray([0.0, 2.0], dims="time")
+        td, written, _ = self._go(ds)
+        self.assertEqual(float(self._var(td, written, "lts")["lts"].max()), 2.0)
+        self.assertEqual(float(self._var(td, written, "prcr")["prcr"].max()), 2.0)
+        cbh = self._var(td, written, "cbh")["cbh"]
+        self.assertTrue(np.isnan(cbh.isel(time=0)).all())
+        self.assertEqual(float(cbh.isel(time=1, lat=0, lon=0)), 2.0)
+        wb = self._var(td, written, "wb")["wb"]
+        self.assertIn("NOT the activation updraft", wb.attrs["comment"])
+
+    def test_sftlf_percent_wa_and_number_mixing_ratios(self):
+        ds = _stream_frame(["surface_exchange.tile_fraction.2"], 1)
+        ds["surface_exchange.tile_fraction.2"] *= 0.25
+        ds2 = _stream_frame(["qnc", "qni", "cdnc3d_unused"], 1)
+        ds = ds.merge(ds2.drop_vars("cdnc3d_unused"))
+        td, written, _ = self._go(ds)
+        self.assertEqual(float(self._var(td, written, "sftlf")["sftlf"].max()), 25.0)
+        self.assertEqual(self._var(td, written, "nmrcdnc")["nmrcdnc"]
+                         .attrs["units"], "kg-1")
+        self.assertIn("model field qnc used",
+                      self._var(td, written, "nmrcdnc")["nmrcdnc"].attrs["comment"])
+        # snapshot-style underscored name
+        ds3 = _stream_frame(["surface_exchange_tile_fraction_2"], 1)
+        _, w3, _ = self._go(ds3)
+        self.assertEqual([_mmppe_var(w) for w in w3], ["sftlf"])
+
+    def test_aci_baseline_wind_and_aod_aliases(self):
+        ds = _stream_frame(["aerocom_uas", "aerocom_vas", "od550aer"], 1)
+        td = pathlib.Path(tempfile.mkdtemp())
+        written, _ = convert(ds, "JCM-t", "X", "2010", "monthly", td)
+        self.assertEqual({w.split("_")[3] for w in written},
+                         {"uas", "u10", "vas", "v10", "od550aer", "aod550aer"})
+
+    def test_albsrfc_from_mean_fluxes_not_the_model_albedo(self):
+        ds = _stream_frame(["radiation.surface_sw_up", "radiation.surface_sw_down",
+                            "aerocom_albedo"], 2)
+        ds["radiation.surface_sw_down"] = ds["radiation.surface_sw_down"] * 4.0
+        ds["radiation.surface_sw_down"][1] = 0.0       # night: no denominator
+        td, written, _ = self._go(ds)
+        alb = self._var(td, written, "albsrfc")["albsrfc"]
+        self.assertAlmostEqual(float(alb.isel(time=0, lat=0, lon=0)), 0.25)
+        self.assertTrue(np.isnan(alb.isel(time=1)).all())
+        self.assertNotIn("albedo", [_mmppe_var(w) for w in written])
+        _, w2, _ = self._go(ds, convention="aerocom")
+        self.assertFalse(any("_albedo_" in w for w in w2))
+
+    def test_tautmodis_is_deweighted_by_total_cover(self):
+        # two steps: cover 0.5 and 0.25, in-cloud tau 4 and 8; the field is
+        # stored pre-weighted (cover * tau) and its mean divided by the cover mean
+        cover, tau = [0.5, 0.25], [4.0, 8.0]
+        ds = _mean_frame({"cltmodis": cover, "cosp_sunlit": [1.0, 1.0],
+                          "tautmodis": [c * t for c, t in zip(cover, tau)]})
+        td, written, _ = self._go(ds)
+        got = float(self._var(td, written, "codmodis")["codmodis"].values.flat[0])
+        # mean(cover * tau) / mean(cover) = 2.0 / 0.375
+        self.assertAlmostEqual(got, 2.0 / 0.375, places=5)
+
+    def test_clmodisice_histogram_is_reassembled(self):
+        ds = _stream_frame([f"clmodisice.{i}" for i in range(49)], 1)
+        ds["cosp_sunlit"] = ds["clmodisice.0"] * 0 + 1.0
+        td = pathlib.Path(tempfile.mkdtemp())
+        written, _ = convert(ds, "JCM-t", "X", "2010", "monthly", td)
+        f = [w for w in written if "_clmodisice_" in w][0]
+        got = xr.open_dataset(td / f)["clmodisice"]
+        self.assertEqual(got.sizes["tau"], 7)
+        self.assertEqual(got.sizes["plev7"], 7)
+
+
 class RunModeTest(unittest.TestCase):
     """One file per variable per year from a run's whole stream."""
 
