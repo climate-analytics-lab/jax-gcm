@@ -54,6 +54,7 @@ from jcm.forcing import ForcingData
 from jcm.physics.diagnostics.aerocom_mmppe import (
     OUTPUT_ATTRS as _MMPPE_OUTPUT_ATTRS,
     PROVIDES as _MMPPE_PROVIDES,
+    height_above_ground,
     mmppe3d_group,
     mmppe_group,
 )
@@ -1246,8 +1247,9 @@ class AerocomDiagnostics(PhysicsTerm):
 
         Where the fields are sampled: ``sf`` is the lowest model level;
         ``bl`` is linear in height between the levels bracketing 1 km above
-        the surface (height of the level above the half-level surface of
-        ``height_half``; the nearest level when 1 km is outside the column);
+        the ground (height of the level above the ground elevation of
+        ``aerocom_mmppe.ground_height``; the nearest level when 1 km is
+        outside the column);
         ``vi`` integrates the number per kg of air with dp/g, so no height
         field is needed (same convention as ``cdnum``). Without ``_jam_state``
         the fields are zero-filled so the key set stays static.
@@ -1312,14 +1314,14 @@ class AerocomDiagnostics(PhysicsTerm):
                     out[f"aerocom_ccn{tag}sf"] = ccn3[tag][-1] * rho_air[-1]
                 else:
                     out[f"aerocom_ccn{tag}sf"] = ccn_per_kg(s, -1) * rho_air[-1]
-            z_full, z_half = diagnostics.get("height_full"), diagnostics.get("height_half")
+            z_agl = height_above_ground(state, diagnostics)
             for tag in ("01", "03"):
                 out[f"aerocom_ccn{tag}vi"] = jnp.sum(ccn3[tag] * dm, axis=0)
-                if z_full is None or z_half is None:
+                if z_agl is None:
                     out[f"aerocom_ccn{tag}bl"] = zero2
                 else:
                     out[f"aerocom_ccn{tag}bl"] = _sample_at_height_agl(
-                        ccn3[tag] * rho_air, z_full - z_half[-1], _CCN_BL_HEIGHT_M)
+                        ccn3[tag] * rho_air, z_agl, _CCN_BL_HEIGHT_M)
             for key, (d_lo, d_hi) in _SIZE_BINS_M.items():
                 total = 0.0
                 for m in range(n_modes):

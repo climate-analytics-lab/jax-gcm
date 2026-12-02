@@ -22,9 +22,9 @@ Fields (all keys carry the ``aerocom_`` prefix, then the protocol name):
 Conventions, stated once
 ------------------------
 * Vertical frame: TOA-first, as everywhere in the physics (see
-  ``aerocom.py``). Heights above ground are ``height_full`` minus the surface
-  half-level height (``height_half[-1]``), the same geometry the layer
-  thicknesses are built from. Interpolation is linear in height; targets
+  ``aerocom.py``). Heights above ground are ``height_full`` minus the
+  ground elevation recovered by :func:`ground_height` (not the extrapolated
+  ``height_half[-1]``, which sits about 25 m below the ground). Interpolation is linear in height; targets
   below the lowest full level or above the highest take the nearest layer
   value rather than extrapolating.
 * Mass concentrations are mixing ratio times air density, from the
@@ -115,6 +115,51 @@ PROVIDES: tuple[str, ...] = tuple(f"aerocom_{k}" for k in _UNITS)
 #: ``output_attrs`` for those keys.
 OUTPUT_ATTRS: dict[str, dict[str, str]] = {
     f"aerocom_{k}": {"units": u, "long_name": n} for k, (u, n) in _UNITS.items()}
+
+
+def ground_height(state, diagnostics):
+    """Elevation of the ground in the geopotential height frame [m], ``(*horiz)``.
+
+    ``height_full`` is the dycore geopotential over g, so it is measured from
+    sea level and carries the dycore's own (spectrally truncated) orography.
+    ``height_half[-1]`` is not the ground: ``MoistAirColumnState`` builds it
+    by extrapolating half the gap between the two lowest full levels, which
+    puts it about 25 m below the surface on both the L47 and L95 tables.
+    ``terrain.orog`` is not it either, because the dycore integrates from the
+    truncated modal orography, which differs from the grid field by hundreds
+    of metres over steep terrain. The ground is therefore recovered from the
+    hydrostatic step the dycore integrates, the Simmons-Burridge lowest-layer
+    relation ``Phi_N = Phi_s + R alpha_N Tv_N`` with
+    ``alpha_N = 1 - (p_{N-1/2} / dp_N) ln(p_s / p_{N-1/2})`` and the virtual
+    temperature loaded by condensate (``state_bridge`` forms it the same way),
+    so ``z_full[-1] - R alpha_N Tv_N / g`` is the surface the geopotential
+    was built on.
+
+    Returns ``None`` when the diagnostics carry no ``height_full`` or
+    ``pressure_half`` (a host without the moist-air term).
+    """
+    z_full = diagnostics.get("height_full")
+    p_half = diagnostics.get("pressure_half")
+    if z_full is None or p_half is None:
+        return None
+    from jcm.dycore.dinosaur.state_bridge import _condensate_loading
+    p_s, p_up = p_half[-1], p_half[-2]
+    alpha = 1.0 - (p_up / (p_s - p_up)) * jnp.log(p_s / p_up)
+    clouds = _condensate_loading(
+        {k: v[-1] for k, v in (getattr(state, "tracers", None) or {}).items()
+         if k in ("qc", "qi", "qr", "qs") and jnp.ndim(v) >= 1})
+    loading = 0.0 if clouds is None else clouds
+    tv = state.temperature[-1] * (
+        1.0 + c.vtmpc1 * state.specific_humidity[-1] - loading)
+    return z_full[-1] - c.rd * alpha * tv / c.grav
+
+
+def height_above_ground(state, diagnostics):
+    """``(nlev, *horiz)`` full-level height above the ground [m], or ``None``."""
+    z_ground = ground_height(state, diagnostics)
+    if z_ground is None:
+        return None
+    return diagnostics["height_full"] - z_ground
 
 
 def interp_height_agl(field, z_agl, target_m):
@@ -259,15 +304,19 @@ def mmppe_group(term, state, diagnostics, p_half) -> dict:
     od440 = diagnostics.get("od440aer", zero2)
     od670 = diagnostics.get("od670aer", zero2)
     from math import log
+    # Aerosol-free columns have od = 0. The logs are taken of inputs masked
+    # to 1 where the exponent is undefined (the double-where pattern), and
+    # the exponent is a difference of logs rather than the log of a ratio: a
+    # masked branch still receives a cotangent in reverse mode, and a floored
+    # ratio's square underflows in float32 (JAX_gotchas.md).
     both = (od440 > 1e-30) & (od670 > 1e-30)
-    ratio = jnp.maximum(od440, 1e-30) / jnp.maximum(od670, 1e-30)
+    log_od440 = jnp.log(jnp.where(both, od440, 1.0))
+    log_od670 = jnp.log(jnp.where(both, od670, 1.0))
     out["aerocom_ang440670aer"] = jnp.where(
-        both, -jnp.log(ratio) / log(440.0 / 670.0), 0.0)
+        both, -(log_od440 - log_od670) / log(440.0 / 670.0), 0.0)
 
     # ---- geometry ------------------------------------------------------
-    z_full = diagnostics.get("height_full")
-    z_half = diagnostics.get("height_half")
-    z_agl = None if z_full is None or z_half is None else z_full - z_half[-1]
+    z_agl = height_above_ground(state, diagnostics)
 
     ec = diagnostics.get("ec355aer")
     for h in EC355_HEIGHTS_M:

@@ -82,6 +82,7 @@ def liquid_cloud_layers(
     f3d: jnp.ndarray,
     phase3d: jnp.ndarray,
     z_half: jnp.ndarray | None = None,
+    z_ground: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Count the liquid cloud layers and find the liquid cloud base height.
 
@@ -101,9 +102,12 @@ def liquid_cloud_layers(
     ``cbh`` is the height above the ground of the base of the lowest liquid
     cloud level, taken at the half level (interface) under that level, so it
     is the geometric base of the cloud-bearing layer, not its mid-point. The
-    ground is the lowest interface ``z_half[-1]``. Columns with no liquid cloud level get
-    0 (a fog layer on the ground also has base 0: use ``n_liq_layer == 0`` to
-    mask cloud-free columns).
+    ground is ``z_ground`` (``aerocom_mmppe.ground_height``): the lowest
+    interface of ``z_half`` is an extrapolation that sits below the ground,
+    so the base of a cloud filling the lowest level is the ground itself and
+    the other bases are measured from it. Columns with no liquid cloud level
+    get 0 (a fog layer on the ground also has base 0: use
+    ``n_liq_layer == 0`` to mask cloud-free columns).
 
     Args:
         cod3d: layer cloud optical depth (liquid + ice), ``(nlev, *horiz)``,
@@ -112,6 +116,8 @@ def liquid_cloud_layers(
         phase3d: liquid share of the condensate, same shape.
         z_half: geopotential height of the ``nlev + 1`` interfaces [m],
             TOA-first. ``None`` gives ``cbh = 0``.
+        z_ground: ground elevation in the same height frame, ``(*horiz)``;
+            ``None`` takes ``z_half[-1]``.
 
     Returns:
         ``(n_liq_layer, cbh)``, each ``(*horiz)`` and of the dtype of
@@ -134,7 +140,11 @@ def liquid_cloud_layers(
     # Lowest liquid cloud level: flip, argmax finds the first True, unflip.
     k_low = nlev - 1 - jnp.argmax(liquid[::-1], axis=0)
     z_base = jnp.take_along_axis(z_half, (k_low + 1)[None, ...], axis=0)[0]
-    cbh = jnp.where(has_cloud, z_base - z_half[-1], 0.0).astype(dtype)
+    if z_ground is None:
+        z_ground = z_half[-1]
+    else:
+        z_base = jnp.where(k_low == nlev - 1, z_ground, z_base)
+    cbh = jnp.where(has_cloud, z_base - z_ground, 0.0).astype(dtype)
     return n_layers, cbh
 
 
@@ -216,6 +226,7 @@ def cloud_mmppe_group(state, diagnostics, clouds, temperature, p_half, p_full,
     """
     from jcm.physics.diagnostics.aerocom import (
         _cloud_optical_depth, _post_physics)
+    from jcm.physics.diagnostics.aerocom_mmppe import ground_height
     horiz = state.temperature.shape[1:]
     dtype = temperature.dtype
     out = {}
@@ -223,7 +234,7 @@ def cloud_mmppe_group(state, diagnostics, clouds, temperature, p_half, p_full,
     tau_liq, tau_ice = _cloud_optical_depth(qc, qi, r_liq_m, r_ice_m, p_half)
     n_layers, cbh = liquid_cloud_layers(
         tau_liq + tau_ice, clouds.cloud_fraction, liquid_fraction(qc, qi),
-        diagnostics.get("height_half"))
+        diagnostics.get("height_half"), ground_height(state, diagnostics))
     out["aerocom_n_liq_layer"] = n_layers
     out["aerocom_cbh"] = cbh
 

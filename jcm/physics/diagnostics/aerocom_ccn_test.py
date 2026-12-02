@@ -52,8 +52,10 @@ def _setup(spec, number=3.0e8, r_dry=60e-9, mass_per_particle_kg=None, t=288.0):
     st = _State()
     st.tracers = tracers
     st.temperature = jnp.full((NLEV, NCOL), t)
+    st.specific_humidity = jnp.zeros((NLEV, NCOL))
     p_half = jnp.linspace(1000.0, 101000.0, NLEV + 1)[:, None] * jnp.ones((1, NCOL))
-    diag = {"_jam_state": jam, "air_density": jnp.full((NLEV, NCOL), RHO)}
+    diag = {"_jam_state": jam, "air_density": jnp.full((NLEV, NCOL), RHO),
+            "pressure_half": p_half}
     return st, diag, p_half
 
 

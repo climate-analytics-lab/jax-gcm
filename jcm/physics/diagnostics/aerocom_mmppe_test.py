@@ -28,9 +28,18 @@ from jcm.physics.diagnostics.aerocom_mmppe import (
 NLEV, NCOL = 6, 2
 
 
+#: Elevation of the synthetic ground above sea level [m]. ``height_full`` is
+#: measured from sea level, so a test that reads heights above ground only
+#: passes when the ground is taken from the state and not from the
+#: ``height_half`` surface (which the scene places 25 m below it).
+GROUND_M = 500.0
+
+
 class _State:
-    def __init__(self, tracers):
+    def __init__(self, tracers, temperature=None, specific_humidity=None):
         self.tracers = tracers
+        self.temperature = temperature
+        self.specific_humidity = specific_humidity
 
 
 def _column(values):
@@ -40,9 +49,19 @@ def _column(values):
 def _scene():
     """Build a synthetic M7 column: simple geometry, seeded tracers."""
     p_half = jnp.linspace(2000.0, 101000.0, NLEV + 1)[:, None] * jnp.ones((1, NCOL))
-    # TOA-first heights: 8 km layers down to the ground, surface half-level 0 m.
+    # TOA-first heights above ground: even layers down to the ground. The
+    # published heights are above sea level (ground at GROUND_M) and the
+    # extrapolated surface interface of ``MoistAirColumnState`` sits 25 m
+    # below the ground, so neither is the ground by construction.
     z_half = _column(np.linspace(10000.0, 0.0, NLEV + 1))
     z_full = 0.5 * (z_half[1:] + z_half[:-1])
+    # Temperature of the lowest level such that the hydrostatic step from the
+    # ground to it (``ground_height``) spans exactly ``z_full[-1]``.
+    p_up, p_s = p_half[-2], p_half[-1]
+    alpha = 1.0 - (p_up / (p_s - p_up)) * jnp.log(p_s / p_up)
+    t_low = z_full[-1] * c.grav / (c.rd * alpha)
+    temperature = jnp.full((NLEV, NCOL), 250.0).at[-1].set(t_low)
+    humidity = jnp.zeros((NLEV, NCOL))
     rho = _column(np.linspace(0.05, 1.2, NLEV))
     rng = np.random.default_rng(0)
     tracers = {}
@@ -59,12 +78,13 @@ def _scene():
     od = {f"od550_mode_{m.short}": jnp.asarray(rng.uniform(0.0, 0.1, NCOL))
           for m in M7_SPEC.modes}
     diagnostics = {
-        "_jam_state": jam, "air_density": rho, "height_full": z_full,
-        "height_half": z_half, "ec355aer": 1e-6 * (1.0 + z_full / 1000.0),
+        "_jam_state": jam, "air_density": rho,
+        "height_full": z_full + GROUND_M, "pressure_half": p_half,
+        "height_half": z_half + GROUND_M - 25.0, "ec355aer": 1e-6 * (1.0 + z_full / 1000.0),
         "od440aer": jnp.asarray([0.30, 0.0]), "od670aer": jnp.asarray([0.15, 0.1]),
         **od,
     }
-    return p_half, _State(tracers), diagnostics, z_full
+    return p_half, _State(tracers, temperature, humidity), diagnostics, z_full
 
 
 def _term(groups=("mmppe",)):
@@ -335,3 +355,129 @@ class MmppeEndToEndTest(unittest.TestCase):
                            ("pm1sf", "pm2p5sf", "pm10sf"))
         self.assertTrue((pm10 >= pm25 - 1e-30).all() and (pm25 >= pm1 - 1e-30).all())
         self.assertGreater(float(pm10.max()), 0.0)
+
+
+class AngstromGradientTest(unittest.TestCase):
+    """The Angstrom exponent is differentiable in float32 at and near zero depth."""
+
+    def setUp(self):
+        self.p_half, self.state, self.diag, _ = _scene()
+
+    def _angstrom(self, od440, od670):
+        diag = {**self.diag, "od440aer": od440, "od670aer": od670}
+        return mmppe_group(_term(), self.state, diag, self.p_half)[
+            "aerocom_ang440670aer"].sum()
+
+    def test_gradients_are_finite_for_an_aerosol_free_column(self):
+        import jax
+        grad = jax.grad(self._angstrom, argnums=(0, 1))
+        for depth in (0.0, 1e-25, 1e-31):
+            od = jnp.full((NCOL,), depth, dtype=jnp.float32)
+            g440, g670 = grad(od, od)
+            self.assertTrue(bool(jnp.isfinite(g440).all()), depth)
+            self.assertTrue(bool(jnp.isfinite(g670).all()), depth)
+        # Masked columns carry no sensitivity.
+        np.testing.assert_array_equal(np.asarray(g440), 0.0)
+
+    def test_gradient_matches_the_analytic_derivative_and_finite_differences(self):
+        import jax
+        from math import log
+        od440 = jnp.asarray([0.30, 0.12], dtype=jnp.float32)
+        od670 = jnp.asarray([0.15, 0.09], dtype=jnp.float32)
+        g440, g670 = jax.grad(self._angstrom, argnums=(0, 1))(od440, od670)
+        k = log(440.0 / 670.0)
+        np.testing.assert_allclose(
+            np.asarray(g440), -1.0 / (np.asarray(od440) * k), rtol=1e-5)
+        np.testing.assert_allclose(
+            np.asarray(g670), 1.0 / (np.asarray(od670) * k), rtol=1e-5)
+        eps = 1e-3
+        fd = (self._angstrom(od440 * (1 + eps), od670)
+              - self._angstrom(od440 * (1 - eps), od670)) / (2 * eps)
+        np.testing.assert_allclose(
+            float(fd), float((g440 * od440).sum()), rtol=1e-3)
+
+
+class GroundHeightTest(unittest.TestCase):
+    """``ground_height`` recovers the surface the dycore geopotential was built on."""
+
+    @staticmethod
+    def _diagnostics(nlev, orog_m, ps):
+        from dinosaur.primitive_equations import get_geopotential_on_hybrid
+
+        from jcm.physics.diagnostics.moist_air_state import MoistAirColumnState
+        from jcm.physics.echam.echam_levels import get_echam_levels
+        from jcm.physics_interface import PhysicsState
+        from jcm.utils import get_coords
+        hc = get_echam_levels(nlev)
+        coords = get_coords(hc, spectral_truncation=21)
+        ncol = len(orog_m)
+        lev = np.linspace(0.0, 1.0, nlev)[:, None, None] * np.ones((1, ncol, 1))
+        t = jnp.asarray(215.0 + 75.0 * lev, dtype=jnp.float32)
+        q = jnp.asarray(0.015 * lev ** 3, dtype=jnp.float32)
+        ps = jnp.asarray(ps, dtype=jnp.float32)[:, None]
+        phi = get_geopotential_on_hybrid(
+            t, ps[None], q, None,
+            nodal_orography=jnp.asarray(orog_m, dtype=jnp.float32)[:, None],
+            coordinates=hc, gravity_acceleration=c.grav,
+            ideal_gas_constant=c.rd,
+            water_vapor_gas_constant=(1.0 + c.vtmpc1) * c.rd)
+        state = PhysicsState(
+            u_wind=jnp.zeros_like(t), v_wind=jnp.zeros_like(t), temperature=t,
+            specific_humidity=q, geopotential=phi,
+            normalized_surface_pressure=ps / c.p0)
+        term = MoistAirColumnState()
+        term.cache_coords(coords)
+        _, diagnostics = term(state, {}, None, None)
+        return state, diagnostics
+
+    def test_ground_is_recovered_on_l47_and_l95_at_sea_level_and_over_a_plateau(self):
+        from jcm.physics.diagnostics.aerocom_mmppe import (
+            ground_height,
+            height_above_ground,
+        )
+        orog = np.array([0.0, 3000.0])
+        for nlev in (47, 95):
+            state, diag = self._diagnostics(nlev, orog, [101325.0, 70000.0])
+            ground = np.asarray(ground_height(state, diag))[:, 0]
+            np.testing.assert_allclose(ground, orog, atol=1.0, err_msg=str(nlev))
+            # The extrapolated bottom interface is the wrong origin: it lies
+            # 20-30 m below the ground, the offset the protocol heights would
+            # otherwise carry.
+            offset = ground - np.asarray(diag["height_half"][-1])[:, 0]
+            self.assertTrue(((offset > 20.0) & (offset < 30.0)).all(), offset)
+            agl = np.asarray(height_above_ground(state, diag))
+            self.assertTrue((agl[-1] > 0.0).all() and (agl[-1] < 60.0).all())
+
+    def test_a_height_field_is_sampled_at_the_target_height_above_ground(self):
+        from jcm.physics.diagnostics.aerocom_mmppe import (
+            height_above_ground,
+            interp_height_agl,
+        )
+        state, diag = self._diagnostics(47, np.array([0.0, 3000.0]),
+                                        [101325.0, 70000.0])
+        agl = height_above_ground(state, diag)
+        for h in (200.0, 1000.0, 3500.0):
+            got = np.asarray(interp_height_agl(agl, agl, h))
+            np.testing.assert_allclose(got, h, rtol=1e-6)
+
+
+class AerosolFreeColumnGradientTest(unittest.TestCase):
+    def test_every_2d_field_has_a_finite_gradient_in_an_aerosol_free_column(self):
+        import jax
+        p_half, state, diag, _ = _scene()
+        jam = diag["_jam_state"]
+        diag["_jam_state"] = jam.copy(
+            r_dry=jnp.zeros_like(jam.r_dry), r_wet=jnp.zeros_like(jam.r_wet),
+            number=jnp.zeros_like(jam.number))
+        tracers = {k: jnp.zeros_like(v) for k, v in state.tracers.items()}
+        optics = {"od440aer": jnp.zeros((NCOL,)), "od670aer": jnp.zeros((NCOL,)),
+                  "ec355aer": jnp.zeros((NLEV, NCOL))}
+
+        def total(tr, od):
+            st = _State(tr, state.temperature, state.specific_humidity)
+            out = mmppe_group(_term(), st, {**diag, **od}, p_half)
+            return sum(jnp.sum(v) for v in out.values())
+
+        grads = jax.grad(total, argnums=(0, 1))(tracers, optics)
+        for leaf in jax.tree_util.tree_leaves(grads):
+            self.assertTrue(bool(jnp.isfinite(leaf).all()))

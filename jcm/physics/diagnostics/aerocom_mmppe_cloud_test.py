@@ -91,6 +91,23 @@ class LiquidCloudLayersTest(unittest.TestCase):
         _, cbh = mm.liquid_cloud_layers(cod, f, jnp.ones_like(cod), z_half)
         self.assertAlmostEqual(float(cbh[0]), 2000.0, places=3)
 
+    def test_cbh_uses_the_given_ground_not_the_extrapolated_interface(self):
+        """The bottom interface of ``z_half`` lies below the ground."""
+        z_half = self._z_half() + 1500.0
+        z_half = z_half.at[-1].add(-25.0)          # extrapolated, 25 m low
+        z_ground = jnp.full((1,), 1500.0)
+        cod = _columns({7: 1.0})
+        f = _columns({7: 0.5})
+        _, cbh = mm.liquid_cloud_layers(
+            cod, f, jnp.ones_like(cod), z_half, z_ground)
+        self.assertAlmostEqual(float(cbh[0]), 2000.0, places=3)
+        # Fog on the ground: the base is the ground, not 25 m below it.
+        cod = _columns({9: 1.0})
+        f = _columns({9: 0.5})
+        _, cbh = mm.liquid_cloud_layers(
+            cod, f, jnp.ones_like(cod), z_half, z_ground)
+        self.assertAlmostEqual(float(cbh[0]), 0.0, places=3)
+
     def test_columns_are_independent(self):
         cod = jnp.concatenate([_columns({3: 1.0, 7: 1.0}),
                                _columns({5: 1.0}), _columns({})], axis=1)

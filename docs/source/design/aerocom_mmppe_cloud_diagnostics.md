@@ -53,9 +53,27 @@ level* passes the cloud detection of the aci-baseline cloud-top code
 cloud-top sampler the count is not restricted to what is seen from above.
 `n_liq_layer` counts vertically contiguous runs of liquid cloud levels.
 `cbh` is the height of the interface under the lowest liquid cloud level above
-the lowest interface, 0 where there is no liquid cloud (fog on the ground also
-gives 0, so mask with `n_liq_layer`). The phase threshold of one half is
-this implementation's choice, not the protocols'.
+the ground, 0 where there is no liquid cloud (fog on the ground also gives 0,
+so mask with `n_liq_layer`). The phase threshold of one half is this
+implementation's choice, not the protocols'.
+
+### The ground in height-above-ground fields
+
+`height_full` is the dycore geopotential over g, so it is measured from sea
+level and contains the dycore's own truncated orography. The lowest interface
+of `height_half` is not the ground: the moist-air term extrapolates it by half
+the gap between the two lowest full levels, which puts it about 25 m below the
+surface on both the L47 and L95 tables, wherever the column is. Neither is
+`terrain.orog`, because the dycore integrates from the spectrally truncated
+orography, which differs from the grid field by hundreds of metres over steep
+terrain (T31 test: rms 155 m, maximum 1.35 km). Every height-above-ground
+field (`ec355aer_<h>m`, `so4bl`, `ccn01bl`/`ccn03bl`, `cbh`) therefore takes
+its ground from `aerocom_mmppe.ground_height`: the surface the geopotential
+was built on, recovered from the lowest layer's hydrostatic step
+`R alpha_N Tv_N` (Simmons-Burridge `alpha_N`, virtual temperature loaded by
+the condensate, as `state_bridge` forms it). It reproduces a dinosaur
+geopotential's orography to under 1 m on both tables. Where the lowest level
+is itself the cloud (fog), `cbh` is the ground.
 
 ## Status of every cloud, radiation and meteorology field
 
