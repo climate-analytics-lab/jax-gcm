@@ -372,6 +372,106 @@ def _post_physics_tracer(state, diagnostics, name, default=None):
     return jnp.maximum(q + dq * dt, 0.0)
 
 
+# --- CCN and size-binned aerosol number (AeroCom MMPPE / aci-baseline) ------
+# jcm names are the protocols' own names with ``aerocom_`` prefixed, like the
+# other fields here. Mapping from the protocols' spellings:
+#   MMPPE ccn01/ccn03/ccn05 (3-D)            -> aerocom_ccn01/03/05
+#   MMPPE ccn0Xsf, aci-baseline -             -> aerocom_ccn0Xsf (lowest level)
+#   MMPPE one-at-a-time ``ccns.3``            -> aerocom_ccn03sf
+#   MMPPE ccn01bl/ccn03bl = aci-baseline ccn0.1bl/ccn0.3bl (1 km above the
+#     surface, S = 0.1 / 0.3 %)               -> aerocom_ccn01bl/03bl
+#   MMPPE ccn01vi/ccn03vi = aci-baseline colccn.1/colccn.3 = MMPPE one-at-a-time
+#     ``ccncol.3`` (column integral, S = 0.1 / 0.3 %; the ICON-HAM_5d_OAT.csv
+#     header column ``ccncol.3`` is S = 0.3 %)  -> aerocom_ccn01vi/03vi
+# Supersaturations as fractions (0.1 % = 0.001).
+_CCN_SUPERSATURATIONS = {"01": 0.001, "03": 0.003, "05": 0.005}
+_CCN_3D_KEYS = tuple(f"aerocom_ccn{t}" for t in _CCN_SUPERSATURATIONS)
+_CCN_SF_KEYS = tuple(f"aerocom_ccn{t}sf" for t in _CCN_SUPERSATURATIONS)
+_CCN_BL_KEYS = ("aerocom_ccn01bl", "aerocom_ccn03bl")
+_CCN_VI_KEYS = ("aerocom_ccn01vi", "aerocom_ccn03vi")
+# Height above the surface for the ``bl`` samples [m].
+_CCN_BL_HEIGHT_M = 1000.0
+# Dry-diameter bins [m] of the lowest-level number concentration; the column
+# is the single open bin D > 150 nm.
+_SIZE_BINS_M = {
+    "aerocom_conccn30_50sf": (30e-9, 50e-9),
+    "aerocom_conccn50_100sf": (50e-9, 100e-9),
+    "aerocom_conccn100_500sf": (100e-9, 500e-9),
+    "aerocom_conccn250_500sf": (250e-9, 500e-9),
+    "aerocom_conccn500_800sf": (500e-9, 800e-9),
+}
+_SIZE_VI_KEY = "aerocom_conccn150vi"
+_SIZE_VI_DIAMETER_M = 150e-9
+_CCN_PROVIDES = (
+    *_CCN_3D_KEYS, *_CCN_SF_KEYS, *_CCN_BL_KEYS, *_CCN_VI_KEYS,
+    *_SIZE_BINS_M, _SIZE_VI_KEY,
+)
+
+
+def _ccn_critical_diameter(a_coef, b_coef, supersaturation):
+    """Dry diameter [m] above which a particle activates at ``supersaturation``.
+
+    Kohler theory with the model's own coefficients (``koehler_ab``: Kelvin
+    ``A`` [m] at the local temperature, hygroscopicity ``B`` [-], the
+    kappa-Kohler kappa of the mode): ``ln S = A/r - B r_d^3/r^3`` has its
+    maximum at ``S_c = 2/sqrt(B) (A / 3 r_d)^1.5`` (the expression
+    ``ham_arg`` uses for the mode's critical supersaturation), so a dry
+    radius activates at supersaturation ``s`` iff
+    ``r_d >= (4 A^3 / (27 B s^2))^(1/3)``.
+
+    Returns ``(d_crit, valid)``; ``valid`` is False where ``A`` or ``B`` is
+    not positive (a mode the activation treats as non-activating, or an
+    empty one), and ``d_crit`` there is a harmless 1.0 so the caller's
+    ``where`` keeps the reverse-mode gradient finite.
+    """
+    valid = (a_coef > 0.0) & (b_coef > 0.0)
+    a = jnp.where(valid, a_coef, 1.0)
+    b = jnp.where(valid, b_coef, 1.0)
+    d_crit = 2.0 * (4.0 * a ** 3 / (27.0 * b * supersaturation ** 2)) ** (1.0 / 3.0)
+    return jnp.where(valid, d_crit, 1.0), valid
+
+
+def _ccn_number_mode(number, r_dry, sigma_g, a_coef, b_coef, supersaturation):
+    """CCN number of one lognormal mode: particles above the critical size."""
+    d_crit, valid = _ccn_critical_diameter(a_coef, b_coef, supersaturation)
+    n = _lognormal_number_above(number, r_dry, sigma_g, d_crit)
+    return jnp.where(valid, n, 0.0)
+
+
+def _number_between(number, r_dry, sigma_g, d_lo, d_hi=None):
+    """Return the number of one lognormal mode with ``d_lo < D < d_hi``.
+
+    Dry diameters [m]; ``d_hi=None`` is the open bin ``D > d_lo``.
+    """
+    n = _lognormal_number_above(number, r_dry, sigma_g, d_lo)
+    if d_hi is not None:
+        n = n - _lognormal_number_above(number, r_dry, sigma_g, d_hi)
+    return n
+
+
+def _sample_at_height_agl(field, z_agl, height_m):
+    """Sample a model-level field at ``height_m`` above the surface.
+
+    ``field`` and ``z_agl`` (full-level height above the surface [m]) are
+    ``(nlev, *horiz)``, TOA-first, so ``z_agl`` decreases with the level
+    index. Linear interpolation in height between the two bracketing
+    levels; a target below the lowest level (or above the highest) takes
+    that level's value rather than extrapolating.
+    """
+    nlev = z_agl.shape[0]
+    above = jnp.sum((z_agl > height_m).astype(jnp.int32), axis=0)
+    lo = jnp.clip(above, 0, nlev - 1)        # first level at or below the target
+    up = jnp.clip(above - 1, 0, nlev - 1)    # the level above it
+    take = lambda x, i: jnp.take_along_axis(x, i[None, ...], axis=0)[0]  # noqa: E731
+    z_lo, z_up = take(z_agl, lo), take(z_agl, up)
+    f_lo, f_up = take(field, lo), take(field, up)
+    dz = z_up - z_lo
+    ok = dz > 0.0
+    w = jnp.where(ok, (height_m - z_lo) / jnp.where(ok, dz, 1.0), 0.0)
+    w = jnp.clip(w, 0.0, 1.0)
+    return f_lo + w * (f_up - f_lo)
+
+
 class AerocomDiagnostics(PhysicsTerm):
     """AeroCom phase-4 derived diagnostics (diagnostic-only, no tendency).
 
@@ -400,6 +500,18 @@ class AerocomDiagnostics(PhysicsTerm):
         pressure, the convective/stratiform x rain/snow precipitation
         split (``prcr``/``prcs``/``prsn``) and the activation cloud-base
         updraft ``wbase``.
+
+    ``ccn``
+        2-D CCN at S = 0.1/0.3/0.5 % at the lowest level (``ccn01sf``,
+        ``ccn03sf``, ``ccn05sf``), 1 km above the surface (``ccn01bl``,
+        ``ccn03bl``) and column-integrated (``ccn01vi``, ``ccn03vi``), plus
+        the dry-diameter-binned number at the lowest level
+        (``conccn30_50sf`` ... ``conccn500_800sf``) and the column
+        ``conccn150vi``. See :meth:`_ccn_group`. Needs the JAM module.
+    ``ccn3d``
+        The 3-D CCN fields ``ccn01``/``ccn03``/``ccn05`` [m-3] (the
+        expensive part of the output; off unless asked for). Nothing is
+        computed when neither ``ccn`` nor ``ccn3d`` is selected.
 
     Everything is emitted as grid-box means, per the protocol Q/A —
     in-cloud values are formed in the analysis, after time-averaging.
@@ -448,10 +560,13 @@ class AerocomDiagnostics(PhysicsTerm):
         # aerosol (per-tracer burdens are named from the active tracer set)
         "aerocom_N70", "aerocom_N100", "aerocom_PM1", "aerocom_PM10",
         *(f"aerocom_burden_{sp}" for sp in _BURDEN_SPECIES),
+        # ccn / ccn3d
+        *_CCN_PROVIDES,
     )
 
     ALL_GROUPS: ClassVar[tuple[str, ...]] = (
-        "cloud", "column", "plev", "aerosol", "nearsurface")
+        "cloud", "column", "plev", "aerosol", "nearsurface",
+        "ccn", "ccn3d")
     # ``"thermo_run"`` is always same-step fresh (``MoistAirColumnState``
     # seeds it every step, first in the composition, and every temperature-
     # or-humidity-changing term upstream of this terminal diagnostic
@@ -577,6 +692,10 @@ class AerocomDiagnostics(PhysicsTerm):
         if "nearsurface" in self.groups:
             out.update(self._nearsurface_group(
                 state, diagnostics, terrain, temperature, p_full))
+        if "ccn" in self.groups or "ccn3d" in self.groups:
+            out.update(self._ccn_group(
+                state, diagnostics, p_half,
+                want_2d="ccn" in self.groups, want_3d="ccn3d" in self.groups))
 
         tendency = PhysicsTendency(
             u_wind=jnp.zeros_like(state.u_wind),
@@ -1019,6 +1138,121 @@ class AerocomDiagnostics(PhysicsTerm):
         out["aerocom_prcr"] = prc - prcs
         out["aerocom_prcs"] = prcs
         out["aerocom_prsn"] = clouds.precip_snow.reshape(ncols_shape) + prcs
+        return out
+
+    def _ccn_group(self, state, diagnostics, p_half, want_2d, want_3d) -> dict:
+        """CCN at fixed supersaturation and dry-size-binned aerosol number.
+
+        CCN(S) is the interstitial number of particles, summed over modes,
+        whose dry diameter exceeds the Kohler critical dry diameter for S
+        (:func:`_ccn_critical_diameter`). The Kelvin term ``A`` (local
+        post-physics temperature) and hygroscopicity ``B`` (the modes'
+        electrolyte volume fractions, i.e. the kappa-Kohler kappa) come from
+        ``koehler_ab``, the same function the HAM activation uses, so the
+        diagnostic and the model's activation agree on what is soluble: only
+        modes the population marks ``can_activate`` contribute (M7 KS, AS,
+        CS; the nucleation mode and the insoluble modes give none).
+        Each lognormal's tail above the critical diameter is
+        :func:`_lognormal_number_above`, the integral N70/N100 use, with the
+        mode's median dry radius from the core's ``_jam_state`` and the
+        post-physics number and mass tracers (as in the aerosol group).
+        Cloud-borne particles are not counted. MAM4 runs through the same
+        code, but ``koehler_ab`` only knows the M7 species tokens, so its
+        ``B`` is sulfate/sea-salt only; not validated for MAM4.
+
+        Size bins (``conccn*``) use the DRY diameter: the protocols do not
+        say, ICON-HAM's modal number thresholds are dry sizes, and N70/N100
+        here are dry too. Whole population (all modes, soluble or not).
+
+        Where the fields are sampled: ``sf`` is the lowest model level;
+        ``bl`` is linear in height between the levels bracketing 1 km above
+        the surface (height of the level above the half-level surface of
+        ``height_half``; the nearest level when 1 km is outside the column);
+        ``vi`` integrates the number per kg of air with dp/g, so no height
+        field is needed (same convention as ``cdnum``). Without ``_jam_state``
+        the fields are zero-filled so the key set stays static.
+        """
+        horiz = p_half.shape[1:]
+        nlev = p_half.shape[0] - 1
+        out: dict[str, jnp.ndarray] = {}
+        zero3 = jnp.zeros((nlev,) + horiz, dtype=p_half.dtype)
+        zero2 = jnp.zeros(horiz, dtype=p_half.dtype)
+        keys3 = _CCN_3D_KEYS if want_3d else ()
+        keys2 = ((*_CCN_SF_KEYS, *_CCN_BL_KEYS, *_CCN_VI_KEYS,
+                  *_SIZE_BINS_M, _SIZE_VI_KEY) if want_2d else ())
+        jam = diagnostics.get("_jam_state")
+        if jam is None:
+            out.update({k: zero3 for k in keys3})
+            out.update({k: zero2 for k in keys2})
+            return out
+
+        from jcm.physics.aerosol.jam import mass_name, number_name
+        from jcm.physics.aerosol.jam.activation.ham_activation import koehler_ab
+        spec = self._jam_spec or _default_jam_spec()
+        n_modes = jam.number.shape[0]
+        sigmas = (self.mode_sigma_g if self.mode_sigma_g is not None
+                  else tuple(float(mode.geom_std_dev) for mode in spec.modes))
+        if len(sigmas) != n_modes:
+            raise ValueError(
+                f"{len(sigmas)} mode widths but the modal state carries "
+                f"{n_modes} modes; pass one width per mode")
+        temperature = _post_physics(state, diagnostics, "temperature")
+        rho_air = diagnostics["air_density"]
+        dm = _layer_mass(p_half)
+
+        # Post-physics number [kg^-1] and per-species mass [kg/kg] by mode.
+        number, mass = [], {}
+        for m, mode in enumerate(spec.modes):
+            n = _post_physics_tracer(state, diagnostics, number_name(mode.short))
+            number.append(jam.number[m] if n is None else n)
+            for sp in mode.species:
+                x = _post_physics_tracer(state, diagnostics, mass_name(sp, mode.short))
+                if x is not None:
+                    mass[(sp, mode.short)] = x
+        a_coef, b_coef = koehler_ab(spec, mass, temperature)
+
+        def ccn_per_kg(s, level=slice(None)):
+            total = 0.0
+            for m in range(n_modes):
+                total = total + _ccn_number_mode(
+                    number[m][level], jam.r_dry[m][level],
+                    jnp.asarray(sigmas[m]), a_coef[m][level], b_coef[m][level], s)
+            return total
+
+        ccn3 = {}
+        for tag, s in _CCN_SUPERSATURATIONS.items():
+            if want_3d or (want_2d and tag != "05"):
+                ccn3[tag] = ccn_per_kg(s)          # per kg of air
+        for tag, v in ccn3.items():
+            if want_3d:
+                out[f"aerocom_ccn{tag}"] = v * rho_air
+        if want_2d:
+            for tag, s in _CCN_SUPERSATURATIONS.items():
+                if tag in ccn3:
+                    out[f"aerocom_ccn{tag}sf"] = ccn3[tag][-1] * rho_air[-1]
+                else:
+                    out[f"aerocom_ccn{tag}sf"] = ccn_per_kg(s, -1) * rho_air[-1]
+            z_full, z_half = diagnostics.get("height_full"), diagnostics.get("height_half")
+            for tag in ("01", "03"):
+                out[f"aerocom_ccn{tag}vi"] = jnp.sum(ccn3[tag] * dm, axis=0)
+                if z_full is None or z_half is None:
+                    out[f"aerocom_ccn{tag}bl"] = zero2
+                else:
+                    out[f"aerocom_ccn{tag}bl"] = _sample_at_height_agl(
+                        ccn3[tag] * rho_air, z_full - z_half[-1], _CCN_BL_HEIGHT_M)
+            for key, (d_lo, d_hi) in _SIZE_BINS_M.items():
+                total = 0.0
+                for m in range(n_modes):
+                    total = total + _number_between(
+                        number[m][-1], jam.r_dry[m][-1], jnp.asarray(sigmas[m]),
+                        d_lo, d_hi)
+                out[key] = total * rho_air[-1]
+            total = 0.0
+            for m in range(n_modes):
+                total = total + _number_between(
+                    number[m], jam.r_dry[m], jnp.asarray(sigmas[m]),
+                    _SIZE_VI_DIAMETER_M)
+            out[_SIZE_VI_KEY] = jnp.sum(total * dm, axis=0)
         return out
 
     def _aerosol_group(self, state, diagnostics, p_half) -> dict:

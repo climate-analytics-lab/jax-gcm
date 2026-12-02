@@ -24,6 +24,26 @@ New capabilities
   Needs a ``jax-cosp`` with ``jcosp.surrogate``. See
   :doc:`design/surrogate_gradients`.
   
+- **AeroCom CCN and size-binned aerosol number diagnostics.** Two new
+  ``physics.aerocom_groups`` entries, both off unless listed and computing
+  nothing when absent, produce the fields the MMPPE and aci-baseline
+  protocols ask for. ``ccn3d`` gives the 3-D CCN number at supersaturation
+  0.1, 0.3 and 0.5 % (``aerocom_ccn01``, ``aerocom_ccn03``, ``aerocom_ccn05``,
+  m-3). ``ccn`` gives the same at the lowest level (``ccn01sf``,
+  ``ccn03sf``, ``ccn05sf``), 1 km above the surface (``ccn01bl``,
+  ``ccn03bl``, the aci-baseline ``ccn0.1bl``/``ccn0.3bl``), column-integrated
+  (``ccn01vi``, ``ccn03vi``, m-2; the aci-baseline ``colccn.1``/``colccn.3``
+  and the MMPPE one-at-a-time ``ccncol.3``), and the dry-diameter-binned
+  number at the lowest level (``conccn30_50sf``, ``conccn50_100sf``,
+  ``conccn100_500sf``, ``conccn250_500sf``, ``conccn500_800sf``) and
+  ``conccn150vi`` (D > 150 nm). CCN counts the interstitial particles of the
+  activating modes above the Kohler critical dry size, using the HAM
+  activation's own Kelvin and hygroscopicity coefficients at the local
+  temperature. All keys carry the ``aerocom_`` prefix, work in monthly means
+  and ``run.snapshot_variables`` (2-D ones), and are mapped by
+  ``tools/aerocom_cmor.py``. Written for the M7 population; the MAM4 species
+  have no HAM electrolyte entry beyond sulfate and sea salt.
+
 Bug fixes
 ^^^^^^^^^
 

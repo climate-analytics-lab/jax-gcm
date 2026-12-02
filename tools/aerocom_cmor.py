@@ -225,6 +225,24 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     "aerocom_N100": ("N100", "m-3", "ModelLevel", 1.0, 0.0),
     "aerocom_PM1": ("PM1", "kg m-3", "ModelLevel", 1.0, 0.0),
     "aerocom_PM10": ("PM10", "kg m-3", "ModelLevel", 1.0, 0.0),
+    # CCN at fixed supersaturation and dry-diameter-binned number (groups
+    # ``ccn3d`` / ``ccn``); see jcm/physics/diagnostics/aerocom.py.
+    "aerocom_ccn01": ("ccn01", "m-3", "ModelLevel", 1.0, 0.0),
+    "aerocom_ccn03": ("ccn03", "m-3", "ModelLevel", 1.0, 0.0),
+    "aerocom_ccn05": ("ccn05", "m-3", "ModelLevel", 1.0, 0.0),
+    "aerocom_ccn01sf": ("ccn01sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_ccn03sf": ("ccn03sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_ccn05sf": ("ccn05sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_ccn01bl": ("ccn01bl", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_ccn03bl": ("ccn03bl", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_ccn01vi": ("ccn01vi", "m-2", "Column", 1.0, 0.0),
+    "aerocom_ccn03vi": ("ccn03vi", "m-2", "Column", 1.0, 0.0),
+    "aerocom_conccn30_50sf": ("conccn30_50sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_conccn50_100sf": ("conccn50_100sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_conccn100_500sf": ("conccn100_500sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_conccn250_500sf": ("conccn250_500sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_conccn500_800sf": ("conccn500_800sf", "m-3", "Surface", 1.0, 0.0),
+    "aerocom_conccn150vi": ("conccn150vi", "m-2", "Column", 1.0, 0.0),
 }
 
 # Deposition fluxes (dry_* from sedimentation, wet_* from scavenging),

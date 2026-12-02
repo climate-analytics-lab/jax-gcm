@@ -728,8 +728,9 @@ def echam_physics(
             metrics). Diagnostic-only; adds no tendency. See
             ``jcm.physics.diagnostics.aerocom``.
         aerocom_groups: Which diagnostic groups to compute
-            (``cloud``/``column``/``plev``/``aerosol``); a run
-            pays only for the groups it selects.
+            (``cloud``/``column``/``plev``/``aerosol``/``nearsurface``,
+            and ``ccn``/``ccn3d`` for the CCN and size-binned number
+            fields); a run pays only for the groups it selects.
         aerocom_optics: Add the AeroCom per-species / per-mode /
             spectral aerosol optics diagnostics (jax-gcm#584). Requires
             ``aerosol_module="jam"``; a second Mie sweep at the
