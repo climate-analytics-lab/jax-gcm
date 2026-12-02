@@ -620,6 +620,49 @@ class BranchFieldsTest(unittest.TestCase):
         self.assertEqual({w.split("_")[3] for w in written},
                          {"uas", "u10", "vas", "v10", "od550aer", "aod550aer"})
 
+    def test_aci_net_fluxes_stratiform_precip_and_clear_sky_surface(self):
+        ds = _stream_frame(["radiation.surface_sw_down", "radiation.surface_sw_up",
+                            "radiation.surface_lw_down", "radiation.surface_lw_up",
+                            "clouds.precip_rain", "clouds.precip_snow"], 1)
+        ds["radiation.surface_sw_down"] *= 10.0
+        ds["radiation.surface_lw_up"] *= 3.0
+        # interface fields, index 0 = surface; give the levels distinct values
+        lev = xr.DataArray(np.arange(3.0)[None, :, None, None] + 1.0
+                           + np.zeros((1, 3, 4, 3)),
+                           dims=("time", "level_i", "lon", "lat"))
+        ds["radiation.sw_flux_up_clear"] = lev * 5.0
+        ds["radiation.sw_flux_down_clear"] = lev * 7.0
+        td = pathlib.Path(tempfile.mkdtemp())
+        written, _ = convert(ds, "JCM-t", "X", "2010", "monthly", td)
+
+        def val(n):
+            f = [w for w in written if w.split("_")[3] == n][0]
+            return float(xr.open_dataset(td / f)[n].max())
+        self.assertEqual(val("rss"), 10.0 - 1.0)
+        self.assertEqual(val("rls"), 1.0 - 3.0)
+        self.assertEqual(val("sprecip"), 2.0)
+        self.assertEqual(val("rsuscs"), 5.0)
+        self.assertEqual(val("rsdscs"), 7.0)
+        f = [w for w in written if "_rss_" in w][0]
+        self.assertIn("positive downward", xr.open_dataset(td / f)["rss"].attrs["comment"])
+        # not written under the other conventions' name sets
+        _, w2, _ = self._go(ds, convention="mmppe")
+        self.assertNotIn("rss", [_mmppe_var(w) for w in w2])
+
+    def test_aci_reff_histogram_aliases(self):
+        names = [f"lwpreffmodis.{i}" for i in range(56)]
+        ds = _stream_frame(names, 1)
+        ds["cosp_sunlit"] = ds["lwpreffmodis.0"] * 0 + 1.0
+        td = pathlib.Path(tempfile.mkdtemp())
+        written, _ = convert(ds, "JCM-t", "X", "2010", "monthly", td)
+        f = [w for w in written if "_clmodisliquidReff_" in w][0]
+        got = xr.open_dataset(td / f)
+        self.assertEqual(got["clmodisliquidReff"].attrs["units"], "%")
+        self.assertEqual(got.sizes["lwp"], 7)
+        self.assertEqual(got.sizes["effectiveRadiusLiq"], 8)
+        self.assertIn("lwp_bnds", got)
+        self.assertTrue(any("_lwpreffmodis_" in w for w in written))
+
     def test_albsrfc_from_mean_fluxes_not_the_model_albedo(self):
         ds = _stream_frame(["radiation.surface_sw_up", "radiation.surface_sw_down",
                             "aerocom_albedo"], 2)

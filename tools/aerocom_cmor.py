@@ -806,7 +806,19 @@ CONVENTIONS: dict[str, dict] = {
     # aci-baseline names the 10 m wind u10/v10 and the 550 nm AOD aod550aer
     "aerocom": {"renames": {"uas": ("uas", "u10"), "vas": ("vas", "v10"),
                             "od550aer": ("od550aer", "aod550aer")},
-                "sums": {}, "ratios": {}, "units": {},
+                # stratiform precipitation = rain + snow (clouds.precip_*)
+                "sums": {"sprecip": (("prlr", "prls"), True, "kg m-2 s-1",
+                                     "Surface")},
+                "ratios": {}, "units": {},
+                # net downward surface flux = down - up (aci rls, rss)
+                "diffs": {"rls": ("rlds", "rlus", "W m-2", "Surface"),
+                          "rss": ("rsds", "rsus", "W m-2", "Surface")},
+                # surface end (index 0, surface-first) of 3-D interface fields
+                "iface0": {"rsuscs": ("radiation.sw_flux_up_clear", "W m-2"),
+                           "rsdscs": ("radiation.sw_flux_down_clear", "W m-2")},
+                # the re-LWP / re-IWP MODIS histograms under aci's names
+                "hist_aliases": {"lwpreffmodis": "clmodisliquidReff",
+                                 "iwpreffmodis": "clmodisiceReff"},
                 "lowest": {}, "dry_split": None, "protocol": None},
     "aerocom4": {
         # AP4-CTRL Google sheet names (tab AeroCom-Phase4-outputrequest)
@@ -1105,6 +1117,18 @@ def _plan(ds: xr.Dataset, convention: str = "aerocom",
                 note=f"derived by the tool as {num} / {den} (model field "
                      "absent)" + ("" if eps is None else
                                   f"; missing where |{den}| <= {eps:g}"))
+    for final, (a, b, units, vert) in conv.get("diffs", {}).items():
+        if final not in cands and a in cands and b in cands:
+            cands[final] = Output(
+                final, lambda d, x=a, y=b: cands[x].fn(d) - cands[y].fn(d),
+                units, vert, cands[a].srcs + cands[b].srcs,
+                note=f"derived by the tool as {a} - {b} (positive downward)")
+    for final, (src, units) in conv.get("iface0", {}).items():
+        if final not in cands and src in ds.data_vars:
+            cands[final] = Output(
+                final, lambda d, s_=src: d[s_].isel(level_i=0, drop=True),
+                units, "Surface", (src,),
+                note=f"surface interface (level_i 0) of {src}")
     for final, (src, units, vert) in conv["lowest"].items():
         if _provided(final):
             continue
@@ -1150,6 +1174,17 @@ def _plan(ds: xr.Dataset, convention: str = "aerocom",
     for name in hist:
         outs[name] = Output(name, lambda d, n=name: histm(d)[n], "", "Column",
                             (name,), is_hist=True)
+
+    def _alias(d, a_, b_):
+        h = histm(d)[a_].rename({a_: b_})
+        h[b_] = h[b_].assign_attrs(long_name=b_)
+        return h
+
+    for src, alias in conv.get("hist_aliases", {}).items():
+        if src in hist:
+            outs[alias] = Output(
+                alias, lambda d, a_=src, b_=alias: _alias(d, a_, b_),
+                "", "Column", (src,), is_hist=True)
 
     if protocol_only is None:
         protocol_only = conv["protocol"] == "mmppe"
