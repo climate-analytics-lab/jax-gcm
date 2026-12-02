@@ -252,6 +252,7 @@ def echam_physics(
     jam_optics: bool = True,
     jam_optics_backend: str = "jcm",
     jam_optics_tables_dir: str | os.PathLike | None = None,
+    jam_optics_ni_550: Mapping[str, float] | None = None,
     jam_seasalt_scheme: str = "gong",
     jam_wetdep_scheme: str = "jcm",
     jam_nucleation_activation: str | None = None,
@@ -333,6 +334,11 @@ def echam_physics(
             ``MicrophysicsParameters`` (used when ``cloud_scheme="1m"``).
         microphysics_2m: Override for 2-moment microphysics
             ``CloudParams2M`` (used when ``cloud_scheme="2m"``).
+            ``ccraut_cdnc_expo`` is the droplet-number exponent of the
+            autoconversion rate; ``ccraut_lwp_expo`` is a config-only spelling
+            of the liquid-water exponent that sets ``exm1_1`` and ``exp_1``
+            together (AeroCom MMPPE ``micro_ccraut_cdnc_expo`` and
+            ``micro_ccraut_lwp_expo``).
         radiation: Override for ``RadiationParameters`` of the named
             radiation scheme. When omitted, :func:`default_radiation_parameters`
             supplies them (``aerosol_module="jam"`` takes ECHAM-HAM's 2M + ARG
@@ -397,15 +403,21 @@ def echam_physics(
             warns.
         sulfur_gas: Override for the gas-phase sulfur
             :class:`~jcm.physics.aerosol.jam.chemistry.sulfur_gas.SulfurGasParameters`
-            (``soag_production``). JAM only.
+            (``soag_production``; ``so2_oh_scale``, the scale on the SO2 + OH
+            rate, the gas-phase half of the AeroCom MMPPE ``chem_so2``).
+            JAM only.
         aqueous: Override for the in-cloud aqueous sulfur
             :class:`~jcm.physics.aerosol.jam.chemistry.aqueous.AqueousSulfurParameters`
             (``rate_scale``). JAM only.
         activation: Override for the ARG activation
             :class:`~jcm.physics.aerosol.jam.activation.arg_term.ArgParameters`
             (the TKE updraft closure, ``tke_factor`` and ``w_min``; the
-            ``updraft_default`` fallback is never read here and warns). JAM
-            only.
+            ``updraft_default`` fallback is never read here and warns), or,
+            with ``jam_activation_scheme="ham_*"``, for HAM's
+            ``HamActivationParameters``. Both carry ``w_scale`` (the scale on
+            the activation vertical velocity) and ``aero_scale`` (the scale on
+            the activated number), the AeroCom MMPPE ``activ_cwturb`` and
+            ``activ_aero``. JAM only.
         cloud_borne_exchange: Override for the interstitial/cloud-borne
             exchange
             :class:`~jcm.physics.aerosol.jam.cloud_borne.CloudBorneExchangeParameters`
@@ -418,7 +430,9 @@ def echam_physics(
         drydep: Override for the Slinn surface dry deposition
             :class:`~jcm.physics.aerosol.jam.drydep.drydep_term.DryDepParameters`
             (``z_ref`` and ``z0``; the ``u_star_default`` fallback is never
-            read here and warns). JAM only.
+            read here and warns; ``acc_scale``, the scale on the
+            accumulation-mode deposition velocity, the AeroCom MMPPE
+            ``drydep_acc``). JAM only.
         wetdep: Override for the JAM wet-scavenging
             :class:`~jcm.physics.aerosol.jam.wetdep.wetdep_term.WetDepParameters`
             (``incloud_scale``, the multiplier on the stratiform in-cloud
@@ -570,6 +584,12 @@ def echam_physics(
             M7.nc`` for ``jam_optics_backend="ham_lut"``. ``None`` (default)
             reads the ``HAM_INPUT_DIR`` environment variable instead;
             ignored for ``jam_optics_backend="jcm"``.
+        jam_optics_ni_550: imaginary refractive index at 550 nm per species,
+            e.g. ``{"bc": 0.4, "oc": 0.003}`` -- the AeroCom MMPPE's
+            ``rad_bc_ni`` / ``rad_oc_ni``. The species' whole shortwave
+            index is scaled by ``value / k(550 nm)`` (spectral shape kept),
+            for both optics backends (``JamOpticsTerm``'s
+            ``species_ni_550``). ``None`` (default): the tabulated indices.
         jam_seasalt_scheme: ``"gong"`` (default, unchanged) or ``"long"``
             (Long et al. 2011 + the Sofiev et al. 2011 SST correction, HAM
             ``nseasalt=7``; #1017) — passed through to
@@ -1282,6 +1302,11 @@ def echam_physics(
             "and per-mode optics come from the JAM modal population, which "
             f"aerosol_module={aerosol_module!r} does not carry."
         )
+    if jam_optics_ni_550 and not (aerosol_module == "jam" and jam_optics):
+        raise ValueError(
+            "jam_optics_ni_550 sets a species' refractive index in the JAM "
+            "online optics, which needs aerosol_module='jam' and "
+            "jam_optics=True.")
     if aerosol_module == "macv2sp":
         aerosol_terms = [Macv2SpAerosol(params=aerosol_p)]
         if natural_aerosol:
@@ -1308,6 +1333,7 @@ def echam_physics(
             cloud_borne=jam_cloud_borne,
             optics=jam_optics, optics_backend=jam_optics_backend,
             ham_optics_tables_dir=jam_optics_tables_dir,
+            optics_ni_550=jam_optics_ni_550,
             seasalt_scheme=jam_seasalt_scheme,
             wetdep_scheme=jam_wetdep_scheme,
             nucleation_activation=jam_nucleation_activation,

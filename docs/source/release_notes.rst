@@ -23,6 +23,17 @@ New capabilities
   carries sampling noise that averages down over gridpoints and time steps.
   Needs a ``jax-cosp`` with ``jcosp.surrogate``. See
   :doc:`design/surrogate_gradients`.
+
+- **The AeroCom MMPPE physics parameters are Hydra-settable.** Black-carbon
+  and organic-carbon imaginary refractive index at 550 nm
+  (``physics.jam_optics_ni_550``, both optics backends), a scale on the
+  activated number (``activation.aero_scale``) and on the activation vertical
+  velocity (``activation.w_scale``, ARG and HAM's updraft PDF), the
+  autoconversion exponents (``microphysics_2m.ccraut_cdnc_expo``, and
+  ``ccraut_lwp_expo`` which sets ``exm1_1`` and ``exp_1`` together), a scale
+  on accumulation-mode dry deposition (``drydep.acc_scale``) and one on the
+  gas-phase SO2 + OH rate (``sulfur_gas.so2_oh_scale``). Every default is the
+  previous behaviour bit for bit. See :doc:`design/aerocom_mmppe_parameters`.
   
 Bug fixes
 ^^^^^^^^^

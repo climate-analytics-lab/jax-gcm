@@ -17,6 +17,7 @@ Mirrors ``mo_hammoz_drydep``.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import ClassVar
 
 import jax.numpy as jnp
@@ -46,6 +47,14 @@ class DryDepParameters:
     z_ref: jnp.ndarray            # reference height [m]
     z0: jnp.ndarray               # roughness length [m]
     u_star_default: jnp.ndarray   # fallback friction velocity [m/s]
+    # Multiplies the surface-collection (non-gravitational) deposition
+    # velocity of the accumulation modes -- the ones whose ``AerosolMode.name``
+    # starts with ``"accum"`` (MAM4 ``accum``; M7 ``accumulation_soluble`` and
+    # ``accumulation_insoluble``) -- for both moments and both phases. It does
+    # NOT touch gravitational settling, which is ``StokesSedimentation``'s,
+    # nor the other modes. The AeroCom MMPPE parameter ``drydep_acc``.
+    acc_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
 
     @classmethod
     def default(cls) -> "DryDepParameters":
@@ -53,6 +62,7 @@ class DryDepParameters:
             z_ref=jnp.asarray(10.0),
             z0=jnp.asarray(1.0e-4),
             u_star_default=jnp.asarray(0.3),
+            acc_scale=jnp.asarray(1.0),
         )
 
 
@@ -142,6 +152,8 @@ class SlinnDryDeposition(PhysicsTerm):
                     r_sfc, v_grav, u_star, t_sfc, p_sfc, rho_sfc,
                     mode=mode, moment=moment, params=params, terrain=terrain,
                 )
+                if mode.name.startswith("accum"):
+                    v_dep = v_dep * params.acc_scale.astype(v_dep.dtype)
                 loss_rate = v_dep / dz_sfc  # [1/s] applied to bottom layer
                 # Implicit (exponential) removal over the step, bounded to
                 # ≤100% of the layer's mass: q(t+dt) = q·exp(-loss_rate·dt).
