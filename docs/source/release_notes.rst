@@ -7,62 +7,78 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
-These are the hooks a downstream overlay had to patch ``jcm`` internals for
-(#1237); each is now a config key or a public argument, and every default
-leaves existing behaviour unchanged.
+- Added new hooks that downstream models had to patch ``jcm`` internals for
+  (#1237); each is now a config key or a public argument, and every default
+  leaves existing behaviour unchanged.
+  - **A tracer can opt out of the semi-Lagrangian mass fixers.**
+    ``TracerSpec(conserved=False)`` declares a tracer whose physics imposes a
+    value (an age-of-air clock, a tracer relaxed to a profile). It is
+    transported and limited like any other, but neither the local
+    Bermejo-Conde fixer nor the global proportional one restores its
+    pre-transport mass. Two terms declaring the same tracer must agree on the
+    flag (:doc:`design/tracer_mass_conservation`).
+  - **Choose which variables a run writes.** ``run.output_keep`` and
+    ``run.output_drop`` (``output_keep=`` / ``output_drop=`` on ``Model.run``
+    and ``Model.resume``) select the written variables. Unselected diagnostics
+    and prognostics are pruned before the output accumulation, so they cost no
+    device time or memory; the chunked health gate still computes the fields it
+    reads. An unknown name raises before the integration starts. A selected run
+    agrees with an unselected one to round-off, not bit for bit
+    (:doc:`design/output_selection`).
+  - **User-supplied hybrid level tables.** A hybrid grid can name its own
+    half-level table with ``grid.level_table``: inline ``a``/``b`` coefficients
+    or a netCDF file carrying ``vct_a``/``vct_b``. ECHAM's level-dependent
+    hyperdiffusion orders are mapped onto it by reference pressure. A user
+    table with 47 or 95 levels does not pull the built-in table's ozone or
+    oxidant bundle: ``auto`` raises and says what to supply.
+  - **A nudging top that follows latitude.** ``nudging.lat_top`` sets a
+    tropical and a polar top pressure with a smooth blend between and a
+    vertical taper, so one run can keep nudging the tropical upper troposphere
+    while leaving the extratropical lowermost stratosphere free. ``null`` keeps
+    the single ``min_pressure_hpa`` step (:doc:`design/era5_nudging`).
+  - **Hines launch level as a pressure.** ``launch_pressure_hpa`` on
+    ``HinesGwd`` (``hines_launch_pressure_hpa`` on ``echam_physics``) is
+    resolved once to the nearest full level, for vertical tables where ECHAM's
+    count of ten levels above the surface lands somewhere else. The count is
+    now settable too (``launch_level``); the default is unchanged.
+  - **Held-Suarez on the column-vectorized path.** ``HeldSuarez`` is
+    broadcasting-native, so ``held_suarez_physics(vectorize_columns=True)``
+    composes it with column-only terms. Whole-grid results are bit-identical.
+  - **Small keys.** ``dycore.sl_departure_iterations`` sets the
+    semi-Lagrangian departure-point iteration count (default 1), and
+    ``run.health.max_q_gkg`` makes the health gate's humidity ceiling
+    configurable (default 100 g/kg, ``null`` disables it).
+  - **Drive JCM from a host process.** ``jcm.configurations.from_config``
+    builds the model, forcing and ``run_kwargs`` from any composed config, a
+    downstream overlay's included; ``load`` is now compose-then-``from_config``
+    and takes an ``extra_config_dir``. ``jcm.nudging.window_forcing`` puts one
+    segment's window of a host-resident nudging target on the device, the same
+    call the chunked runner makes, so a caller alternating ``Model.run`` and
+    ``Model.resume`` no longer carries the whole target there.
+    ``runners.apply_log_level`` is public. A co-simulation host needs no
+    ``runners._*`` call (:doc:`design/packaged_config_tree`).
+  - **The ERA5 prefetch regrids in time chunks.** ``python -m jcm.data.era5``
+    streams each chunk into the cache file, so its peak host memory follows the
+    chunk (a 4 GiB working set by default, ``--time-chunk`` to change it) and
+    not the window. Cache files and keys are unchanged.
 
-- **A tracer can opt out of the semi-Lagrangian mass fixers.**
-  ``TracerSpec(conserved=False)`` declares a tracer whose physics imposes a
-  value (an age-of-air clock, a tracer relaxed to a profile). It is
-  transported and limited like any other, but neither the local
-  Bermejo-Conde fixer nor the global proportional one restores its
-  pre-transport mass. Two terms declaring the same tracer must agree on the
-  flag (:doc:`design/tracer_mass_conservation`).
-- **Choose which variables a run writes.** ``run.output_keep`` and
-  ``run.output_drop`` (``output_keep=`` / ``output_drop=`` on ``Model.run``
-  and ``Model.resume``) select the written variables. Unselected diagnostics
-  and prognostics are pruned before the output accumulation, so they cost no
-  device time or memory; the chunked health gate still computes the fields it
-  reads. An unknown name raises before the integration starts. A selected run
-  agrees with an unselected one to round-off, not bit for bit
-  (:doc:`design/output_selection`).
-- **User-supplied hybrid level tables.** A hybrid grid can name its own
-  half-level table with ``grid.level_table``: inline ``a``/``b`` coefficients
-  or a netCDF file carrying ``vct_a``/``vct_b``. ECHAM's level-dependent
-  hyperdiffusion orders are mapped onto it by reference pressure. A user
-  table with 47 or 95 levels does not pull the built-in table's ozone or
-  oxidant bundle: ``auto`` raises and says what to supply.
-- **A nudging top that follows latitude.** ``nudging.lat_top`` sets a
-  tropical and a polar top pressure with a smooth blend between and a
-  vertical taper, so one run can keep nudging the tropical upper troposphere
-  while leaving the extratropical lowermost stratosphere free. ``null`` keeps
-  the single ``min_pressure_hpa`` step (:doc:`design/era5_nudging`).
-- **Hines launch level as a pressure.** ``launch_pressure_hpa`` on
-  ``HinesGwd`` (``hines_launch_pressure_hpa`` on ``echam_physics``) is
-  resolved once to the nearest full level, for vertical tables where ECHAM's
-  count of ten levels above the surface lands somewhere else. The count is
-  now settable too (``launch_level``); the default is unchanged.
-- **Held-Suarez on the column-vectorized path.** ``HeldSuarez`` is
-  broadcasting-native, so ``held_suarez_physics(vectorize_columns=True)``
-  composes it with column-only terms. Whole-grid results are bit-identical.
-- **Small keys.** ``dycore.sl_departure_iterations`` sets the
-  semi-Lagrangian departure-point iteration count (default 1), and
-  ``run.health.max_q_gkg`` makes the health gate's humidity ceiling
-  configurable (default 100 g/kg, ``null`` disables it).
-- **Drive JCM from a host process.** ``jcm.configurations.from_config``
-  builds the model, forcing and ``run_kwargs`` from any composed config, a
-  downstream overlay's included; ``load`` is now compose-then-``from_config``
-  and takes an ``extra_config_dir``. ``jcm.nudging.window_forcing`` puts one
-  segment's window of a host-resident nudging target on the device, the same
-  call the chunked runner makes, so a caller alternating ``Model.run`` and
-  ``Model.resume`` no longer carries the whole target there.
-  ``runners.apply_log_level`` is public. A co-simulation host needs no
-  ``runners._*`` call (:doc:`design/packaged_config_tree`).
-- **The ERA5 prefetch regrids in time chunks.** ``python -m jcm.data.era5``
-  streams each chunk into the cache file, so its peak host memory follows the
-  chunk (a 4 GiB working set by default, ``--time-chunk`` to change it) and
-  not the window. Cache files and keys are unchanged.
-
+- **The COSP satellite diagnostics have gradients.** Every simulated cloud
+  cover, histogram and occurrence frequency the COSP term publishes
+  (``cltmodis``, ``clmodis``, ``cltisccp``, ``cltcalipso``, the CloudSat
+  warm-rain frequencies, ...) is a count of subcolumns passing hard tests, so
+  its derivative in the model state was exactly zero and a gradient-based
+  calibration against a satellite cloud product had nothing to follow.
+  ``jax-cosp`` now gives each of them the reference value with a surrogate
+  derivative, including one in the model cloud fraction through the SCOPS
+  subcolumn sampler, and the CALIPSO path of the term passes the sampler's
+  weight on so the layered lidar covers and the scattering-ratio CFAD respond
+  as the MODIS, ISCCP and radar diagnostics do. No output value changes. The
+  gradient estimates the derivative of the expected diagnostic over SCOPS
+  draws, so it differs from a finite difference of one run by design and
+  carries sampling noise that averages down over gridpoints and time steps.
+  Needs a ``jax-cosp`` with ``jcosp.surrogate``. See
+  :doc:`design/surrogate_gradients`.
+  
 Bug fixes
 ^^^^^^^^^
 
@@ -122,6 +138,20 @@ Bug fixes
 Performance
 ^^^^^^^^^^^
 
+- **The JAM microphysics cores share one execution layer, with optional cell
+  chunking.** ``M7JaxMicrophysics`` and ``Mam4JaxMicrophysics`` now run
+  through ``ModalMicrophysicsTerm``'s shared precision scope, tracer fetch
+  and ``_jam_state`` assembly. A new ``chunk_size`` option
+  (``physics.jam_microphysics_options.chunk_size``, or the
+  ``M7_JAX_CHUNK_SIZE``/``MAM4_JAX_CHUNK_SIZE``/``JAM_MICROPHYSICS_CHUNK_SIZE``
+  environment variable) integrates the cells in fixed blocks under
+  ``jax.lax.scan`` with ``jax.checkpoint``. That cuts a gradient's temporary
+  device memory by roughly an order of magnitude, for a slower forward step,
+  so it is off by default. The M7 core calls m7-jax's structure-of-arrays
+  ``step_all_soa`` on separate per-component fields, and the MAM4 core builds
+  its state in one stack instead of 45 full-grid scatters. Results change only
+  by floating-point reassociation (:doc:`design/jam`, "Core execution").
+  
 - **The RRTMGP term solves all columns at once, column-minor.** With the
   default placement it hands jax-rrtmgp every column in the model's own
   ``(nlev, ncols)`` layout through ``RRTMGP.compute_heating_rate_zc``, with
@@ -157,6 +187,11 @@ Performance
 Dependencies
 ^^^^^^^^^^^^
 
+- **The m7 extra installs from PyPI.** ``jcm[m7]`` pins ``m7-jax==0.2.0``, so
+  ``pip install jcm[m7]`` is the whole install for the default JAM
+  configuration (``t63-echam-jam``), and ``tools/ci/extras_preinstall.txt``
+  no longer carries a GitHub commit for it.
+  
 - **The radiation term calls jax-rrtmgp's column-minor entry point,**
   ``RRTMGP.compute_heating_rate_zc``, which 0.8.0 (already the floor since
   3.1.0) provides, and refuses to start on an older checkout with a message
