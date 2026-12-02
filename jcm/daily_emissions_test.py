@@ -155,6 +155,35 @@ class SubWeeklyEmissionWindowTest(unittest.TestCase):
                         err_msg=f"{key} start={start} +{dt_h}h")
 
 
+    def test_window_forcing_windows_emissions_with_the_target_call(self):
+        """One ``window_forcing`` call cuts a daily stream like ``window_target``
+        and leaves a monthly-only mapping whole.
+        """
+        from jcm.nudging import window_forcing
+
+        class _Forcing:
+            # window_forcing only reads these attributes and calls ``copy``.
+            nudging_target = None
+
+            def __init__(self, emis):
+                self.anthropogenic_emissions = emis
+
+            def copy(self, **kw):
+                return _Forcing(kw.get("anthropogenic_emissions",
+                                       self.anthropogenic_emissions))
+
+        m = self._mapping()
+        t0 = int(np.datetime64("2025-08-03T07").astype("datetime64[s]").astype(np.int64))
+        out = window_forcing(_Forcing(m), t0, 5 * 86400)
+        win = window_target(m, t0, samples_per_span(m, 5 * 86400))
+        np.testing.assert_array_equal(
+            np.asarray(out.anthropogenic_emissions["emis_biomass_burning_bc"].values),
+            np.asarray(win["emis_biomass_burning_bc"].values))
+        monthly = {"emis_surface_combustion_bc": m["emis_surface_combustion_bc"]}
+        f = _Forcing(monthly)
+        self.assertIs(window_forcing(f, t0, 5 * 86400), f)
+
+
 class ChunkedDailyEmissionWindowTest(unittest.TestCase):
     """The chunked runner hands each chunk its window of a daily stream, and a
     monthly stream goes whole; the result is unchanged either way.

@@ -272,10 +272,12 @@ second file:
   `{year}` pattern with `forcing.years`. Out-of-range dates follow
   `forcing.emissions_persist` (`strict` by default: the file must cover the run).
 
-In a chunked run a stream sampled more often than weekly is cut to the samples
-that bracket each chunk before it goes to the model, as the nudging target is,
-so a year of daily fields is not carried by every chunk; monthly streams are
-passed whole, as before. A year of daily T63 fields is about 27 MB per species.
+A stream sampled more often than weekly is cut to the samples that bracket each
+segment before it goes to the model, by the same `jcm.nudging.window_forcing`
+call that cuts the nudging target (`run_chunked` makes it for every chunk; a
+host stepping `Model.run`/`Model.resume` itself makes it per call), so a year of
+daily fields is not carried by every segment; monthly streams are passed
+whole. A year of daily T63 fields is about 27 MB per species.
 
 ### Preparing a file from a source product
 
