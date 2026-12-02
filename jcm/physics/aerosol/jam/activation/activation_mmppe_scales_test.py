@@ -184,5 +184,66 @@ class HamScalesTest(unittest.TestCase):
         self.assertTrue(all(np.isfinite(float(x)) for x in g))
 
 
+def _freezing_after_activation(activation, aero_scale):
+    """Return ``(diagnostics, freezing inputs)`` for a MAM4 cell activated by
+    ``activation`` ("arg", "ham_arg" or "lin_leaitch") at ``aero_scale``.
+    """
+    from jcm.physics.aerosol.jam.ice_nucleation.ice_nucleation_test import (
+        _term_inputs,
+    )
+    from jcm.physics.aerosol.jam.ice_nucleation.ice_term import IceNucleation
+    state, diag = _term_inputs()
+    shape = state.temperature.shape
+    n_modes = MAM4_SPEC.n_modes()
+    mshape = (n_modes,) + shape
+    aer = diag["_jam_state"].copy(
+        r_dry=jnp.full(mshape, 0.05e-6), r_wet=jnp.full(mshape, 0.1e-6),
+        rho=jnp.full(mshape, 1700.0), kappa=jnp.full(mshape, 0.5),
+        number=jnp.full(mshape, 1.0e8))
+    state = state.copy(specific_humidity=jnp.full(shape, 0.004),
+                       temperature=jnp.full(shape, 283.0))
+    diag = {**diag, "_jam_state": aer,
+            "pressure_full": jnp.full(shape, 9.0e4),
+            "_dycore_fields": {"omega": jnp.full(shape, -1.0)},
+            "vertical_diffusion": types.SimpleNamespace(tke=jnp.full(shape, 0.3))}
+    if activation == "arg":
+        params = dataclasses.replace(ArgParameters.default(),
+                                     aero_scale=jnp.asarray(aero_scale))
+        term = ArgActivation(params)
+    else:
+        params = dataclasses.replace(HamActivationParameters.default(),
+                                     aero_scale=jnp.asarray(aero_scale))
+        term = HamActivation(MAM4_SPEC, params, scheme=(
+            "lin_leaitch" if activation == "lin_leaitch" else "arg"), nactivpdf=0)
+    _, diag = term(state, diag, None, None)
+    _, out = IceNucleation()(state, diag, None, None)
+    return diag, out["freezing_aerosol"]
+
+
+class FreezingFractionsIndependentOfActivationScaleTest(unittest.TestCase):
+    """The freezing fractions are class activated number over ``activated_cdnc``;
+    ``aero_scale`` scales both, so it must not move them.
+    """
+
+    def test_fractions_do_not_depend_on_aero_scale(self):
+        for activation in ("arg", "ham_arg", "lin_leaitch"):
+            d1, f1 = _freezing_after_activation(activation, 1.0)
+            d2, f2 = _freezing_after_activation(activation, 0.75)
+            np.testing.assert_allclose(d2["activated_cdnc"],
+                                       0.75 * d1["activated_cdnc"], rtol=1e-6)
+            self.assertGreater(float(jnp.max(f1.dust_soluble)), 0.0, activation)
+            for name in ("dust_soluble", "bc_soluble", "bc_insoluble",
+                         "dust_insoluble_accumulation",
+                         "dust_insoluble_coarse"):
+                np.testing.assert_allclose(
+                    getattr(f2, name), getattr(f1, name), rtol=1e-5,
+                    err_msg=f"{activation}:{name}")
+
+    def test_unit_scale_leaves_number_scale_at_one(self):
+        for activation in ("arg", "ham_arg"):
+            d, _ = _freezing_after_activation(activation, 1.0)
+            self.assertEqual(float(d["_jam_activation"].number_scale), 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

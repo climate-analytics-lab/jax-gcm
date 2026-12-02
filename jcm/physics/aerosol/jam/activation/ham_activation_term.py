@@ -75,7 +75,8 @@ class HamActivationParameters:
     # this term publishes (``activated_cdnc``, ``activation_potential`` and the
     # ``activated_fraction`` derived from them), once, where it is formed.
     # The per-mode activated fractions in ``_jam_activation`` are not scaled:
-    # they are fractions of a mode's own number and stay in [0, 1]. Not a HAM
+    # they are fractions of a mode's own number and stay in [0, 1]; the factor
+    # itself rides along as ``_jam_activation.number_scale``. Not a HAM
     # parameter; 1 is HAM.
     aero_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
@@ -304,7 +305,8 @@ class HamActivation(PhysicsTerm):
 
         # ``activ_aero``: the one place the activated number is scaled; the
         # published keys below and the fraction derived from it all read it.
-        cdncact = cdncact * params.aero_scale.astype(cdncact.dtype)
+        scale = params.aero_scale.astype(cdncact.dtype)
+        cdncact = cdncact * scale
         activated_fraction = jnp.where(
             n_total > 0.0, cdncact / jnp.where(n_total > 0.0, n_total, 1.0), 0.0)
 
@@ -319,5 +321,6 @@ class HamActivation(PhysicsTerm):
             "activated_fraction": activated_fraction,
             "_jam_activation": JamActivationData(
                 number_frac=number_frac, mass_frac=mass_frac,
+                number_scale=scale,
             ),
         }

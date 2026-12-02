@@ -53,7 +53,14 @@ derived from them carry the same factor. Their consumers (the 2M droplet
 nucleation, the HAM freezing classes, the nucleation scavenging in wet
 deposition) read the scaled number. The per-mode activated fractions in
 `_jam_activation` are not scaled: they are fractions of each mode's own number,
-are read by the scavenging and stay within 0 and 1.
+are read by the scavenging and stay within 0 and 1. The factor is carried
+beside them as `_jam_activation.number_scale`, and the freezing classes
+multiply their per-class activated numbers by it: the dust and black-carbon
+freezing fractions are ratios of a class's activated number to
+`activated_cdnc`, so numerator and denominator carry the same factor and the
+fractions do not depend on `aero_scale`. The scavenging forms its own ratio
+of the (scaled) in-cloud droplet number to the (scaled) `activated_cdnc`, which
+is already consistent.
 
 `w_scale` multiplies the vertical velocity the activation uses. For ARG it is
 applied to the characteristic updraft before the `w_min` floor, which for the

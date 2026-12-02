@@ -52,6 +52,12 @@ class JamActivationData:
 
     number_frac: jnp.ndarray   # activated number fraction [-]
     mass_frac: jnp.ndarray     # activated mass fraction [-]
+    # The ``activ_aero`` factor the term applied to ``activated_cdnc``. The
+    # fractions above are ratios of a mode's own number and stay unscaled, so
+    # a consumer that rebuilds an activated NUMBER from them (the freezing
+    # classes, which divide it by ``activated_cdnc``) multiplies by this to
+    # stay on the same footing as that CDNC. 1 when no scale is applied.
+    number_scale: jnp.ndarray | float = 1.0
 
 
 @tree_math.struct
@@ -70,7 +76,9 @@ class ArgParameters:
     # AeroCom MMPPE ``activ_aero``: multiplies the activated droplet number
     # this term publishes (``activated_cdnc``, ``activation_potential`` and
     # ``activated_fraction``), once, where it is formed. The per-mode
-    # activated fractions in ``_jam_activation`` are not scaled.
+    # activated fractions in ``_jam_activation`` are not scaled; the factor is
+    # carried there as ``number_scale`` for consumers that form per-class
+    # activated numbers.
     aero_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
 
@@ -195,5 +203,6 @@ class ArgActivation(PhysicsTerm):
             "activated_fraction": activated_fraction,
             "_jam_activation": JamActivationData(
                 number_frac=number_frac, mass_frac=mass_frac,
+                number_scale=scale,
             ),
         }
