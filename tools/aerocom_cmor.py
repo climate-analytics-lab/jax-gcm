@@ -1,4 +1,4 @@
-"""Post-process JCM output into AeroCom phase-4 submission files.
+r"""Post-process JCM output into AeroCom phase-4 submission files.
 
 Reads the netCDF a JCM run writes and emits **one variable per file** under
 the AeroCom naming convention, with CMOR variable names and units.
@@ -12,6 +12,35 @@ Filename convention (aci-baseline / imo2020 form)::
 
 AP4-CTRL uses a phase-4 variant with ``aerocom4_`` and the simulation name
 folded into the experiment field; pass ``--convention aerocom4`` for that.
+
+Whole runs
+----------
+The protocols want one variable per file per YEAR, not one file per input.
+Give the run's output prefix (or its directory) and the stream::
+
+    python tools/aerocom_cmor.py --run-prefix $RUN/name --stream monthly \
+        --year 2010 --model JCM-v3 --experiment AP4-CTRL \
+        --simulation PD-NudClim --convention aerocom4 --out submission/
+    python tools/aerocom_cmor.py --run-prefix $RUN/name --stream snapshots \
+        --year 2025 --model JCM-v3 --experiment MMPPE --simulation PD \
+        --ensemble-id ens000 --convention mmppe --six-hourly --out sub/
+
+``monthly`` reads the ``*_monthly_YYYY-MM.nc`` means (``time_bounds`` kept);
+``snapshots`` reads the ``*_dayN_snapshots.nc`` instantaneous samples, in
+passes of ``--batch-gb`` so a year of them is never in memory at once.  Samples
+are assigned to years by their time stamp (post-step stamps: the last sample of
+31 December is 00:00 of 1 January and belongs to the next year).  Output is
+float32, zlib-compressed.  The run's report lists every field that was not
+written as such, with the reason, and the protocol variables the stream does
+not provide.
+
+Conventions: ``aerocom`` (aci-baseline / imo2020), ``aerocom4`` (AP4-CTRL file
+names and the AP4-CTRL sheet's variable names), ``mmppe`` (MMPPE file names and
+variable names; only the variables MMPPE.md lists unless ``--all-mapped``;
+``--six-hourly`` because MMPPE has no 3-hourly output).  A model variable that
+the default table already maps needs at most one line in ``CONVENTIONS`` to be
+named for a protocol; a new model variable is one row in ``NAME_MAP``.  The
+protocol lists themselves are in ``tools/aerocom_protocols.py``.
 
 ``<ModelName>`` may not contain underscores (use ``-``) and is capped at 20
 characters — enforced here rather than discovered at submission.
@@ -29,10 +58,22 @@ contact asks for it, and record the choice in the submission notes.
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import functools
+import operator
 import pathlib
+import re
 import sys
+from collections.abc import Callable
 
+import numpy as np
+import pandas as pd
 import xarray as xr
+
+try:
+    from tools import aerocom_protocols as _proto
+except ImportError:  # run as ``python tools/aerocom_cmor.py``
+    import aerocom_protocols as _proto
 
 # jcm name -> (CMOR name, units, vertical coordinate type, scale, offset)
 #
@@ -75,6 +116,10 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     "height_full": ("zg", "m", "ModelLevel", 1.0, 0.0),
     "air_density": ("rho", "kg m-3", "ModelLevel", 1.0, 0.0),
     "layer_thickness": ("dzhalf", "m", "ModelLevel", 1.0, 0.0),
+    # Interface (half-level) height and pressure; the vertical dimension is
+    # ``level_i`` (one longer than ``level``).
+    "height_half": ("zhalf", "m", "ModelLevel", 1.0, 0.0),
+    "pressure_half": ("phalf", "Pa", "ModelLevel", 1.0, 0.0),
     # --- clouds ---
     "radiation.total_cloud_cover": ("clt", "1", "Column", 1.0, 0.0),
     "clouds.cloud_fraction": ("cl", "1", "ModelLevel", 1.0, 0.0),
@@ -153,6 +198,7 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     # present, is the higher-fidelity field.
     "macsp.angstrom": ("angstrm", "1", "Column", 1.0, 0.0),
     "jam_optics.angstrom": ("angstrm", "1", "Column", 1.0, 0.0),
+    "ang550865aer": ("angstrm", "1", "Column", 1.0, 0.0),
     # --- microphysical process rates (jax-gcm#585), column-integrated ---
     "autoconv": ("autoconv", "kg m-2 s-1", "Column", 1.0, 0.0),
     "accretn": ("accretn", "kg m-2 s-1", "Column", 1.0, 0.0),
@@ -168,6 +214,8 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     "emi_du": ("emi_du", "kg m-2 s-1", "Surface", 1.0, 0.0),
     "emi_moa": ("emi_moa", "kg m-2 s-1", "Surface", 1.0, 0.0),
     "emi_dms": ("emi_dms", "kg m-2 s-1", "Surface", 1.0, 0.0),
+    # sedimentation alone (dust is the only species jcm splits out)
+    "sed_du": ("seddust", "kg m-2 s-1", "Surface", 1.0, 0.0),
     # --- aerosol-free (noa) radiation, jax-gcm#583 ---
     "radiation.toa_sw_up_noa": ("rsutnoa", "W m-2", "TOA", 1.0, 0.0),
     "radiation.toa_lw_up_noa": ("rlutnoa", "W m-2", "TOA", 1.0, 0.0),
@@ -333,9 +381,19 @@ def _check_model_name(name: str) -> str:
     return name
 
 
-def _filename(convention, model, experiment, var, vert, period, freq):
+def _filename(convention, model, experiment, var, vert, period, freq,
+              simulation=None, ensemble_id=None):
+    if convention == "mmppe":
+        # aerocom4_<Model>_<EXPERIMENT>_<Ensemble_ID>_<Simulation>_<Var>_
+        #          <VertCoord>_<Period>_<Freq>.nc  (MMPPE.md); the protocol's
+        # vertical coordinate words have no "TOA", so TOA fluxes are Column.
+        vert = "Column" if vert == "TOA" else vert
+        return (f"aerocom4_{model}_{experiment}_{ensemble_id or 'ens000'}_"
+                f"{simulation}_{var}_{vert}_{period}_{freq}.nc")
     if convention == "aerocom4":
         # phase-4 form: aerocom4_<Model>_<Exp>-<Sim>_<Var>_<Vert>_<Year>_<Freq>.nc
+        if simulation:
+            experiment = f"{experiment}-{simulation}"
         return f"aerocom4_{model}_{experiment}_{var}_{vert}_{period}_{freq}.nc"
     return f"aerocom_{model}_{experiment}_{var}_{vert}_{period}_{freq}.nc"
 
@@ -550,7 +608,12 @@ def _safe_ratio(num: xr.DataArray, den: xr.DataArray) -> xr.DataArray:
     return num / den.where(den > _COMPANION_EPS)
 
 
+_QUIET_COMPANION_WARNINGS = False
+
+
 def _warn_missing_companion(name: str, companion: str) -> None:
+    if _QUIET_COMPANION_WARNINGS:
+        return
     print(
         f"WARNING tools/aerocom_cmor.py: {name!r} has no {companion!r} "
         f"time-mean-safety companion (jax-gcm#1079) -- this looks like "
@@ -628,6 +691,380 @@ def _apply_time_mean_safety(ds: xr.Dataset) -> xr.Dataset:
     return out
 
 
+
+
+# --- naming conventions beyond the aci/imo2020 default ---------------------
+#
+# Each table is keyed by the name the default (aci-baseline) convention gives
+# a quantity, so adding the row for a new model variable is ONE LINE in
+# ``NAME_MAP`` (default name) plus, where a protocol names it differently, one
+# line in the convention's ``renames``.  A value may be a tuple of names, in
+# which case the same data is written under each of them.
+
+# Names the AP4-CTRL sheet and MMPPE share (CMIP-style load*/emi*/dry*/wet*).
+_SHARED_RENAMES: dict[str, str | tuple[str, ...]] = {
+    "burden_so4": "loadso4", "burden_bc": "loadbc", "burden_du": "loaddu",
+    "burden_ss": "loadss", "burden_dms": "loaddms", "burden_so2": "loadso2",
+    "emi_so2": "emiso2", "emi_so4": "emiso4", "emi_bc": "emibc",
+    "emi_ss": "emiss", "emi_du": "emidust", "emi_dms": "emidms",
+    "drydu": "drydust", "wetdu": "wetdust",
+}
+
+# final name -> (source names (default convention), require_all, units, vert)
+# Sums of species jcm carries separately.  ``require_all`` False sums
+# whichever of the sources the run has (M7 has ``oc`` only, MAM4 poa/soa/moa).
+_OA = ("oc", "poa", "soa", "moa")
+_SHARED_SUMS: dict[str, tuple[tuple[str, ...], bool, str, str]] = {
+    "emioa": (tuple(f"emi_{x}" for x in _OA), False, "kg m-2 s-1", "Surface"),
+    "dryoa": (tuple(f"dry{x}" for x in _OA), False, "kg m-2 s-1", "Surface"),
+    "wetoa": (tuple(f"wet{x}" for x in _OA), False, "kg m-2 s-1", "Surface"),
+    "loadoa": (tuple(f"burden_{x}" for x in _OA), False, "kg m-2", "Column"),
+    # total precipitation flux = stratiform rain + stratiform snow +
+    # convective precipitation (the convective flux already includes its snow)
+    "pr": (("prlr", "prls", "prc"), True, "kg m-2 s-1", "Surface"),
+}
+
+_MMPPE_MODES = ("ns", "ks", "as", "cs", "ki", "ai", "ci")
+
+CONVENTIONS: dict[str, dict] = {
+    "aerocom": {"renames": {}, "sums": {}, "ratios": {}, "units": {},
+                "lowest": {}, "protocol": None},
+    "aerocom4": {
+        # AP4-CTRL Google sheet names (tab AeroCom-Phase4-outputrequest)
+        "renames": {
+            **_SHARED_RENAMES,
+            "rsutnoa": "rsutca", "rlutnoa": "rlutca",
+            "rsutcsnoa": "rsutcsca", "rlutcsnoa": "rlutcsca",
+            "u200": "ua200", "v200": "va200", "w500": "omega500hPa",
+            "wap": "omega", "uas": ("uas", "ua10m"), "vas": ("vas", "va10m"),
+            "hdtcbl": "bldep", "cdnc3d": "cdnc", "cdnc": "cldncl",
+            "cdr": "reffclwtop", "icr": "reffclitop",
+            # lwp is already the sheet's name; iwp is the same field as clivi
+            "iwp": ("iwp", "clivi"),
+        },
+        "sums": dict(_SHARED_SUMS),
+        "ratios": {},
+        "lowest": {},
+        # the sheet asks for percent where jcm's default table has fractions
+        "units": {"clt": ("%", 100.0), "lcc": ("%", 100.0),
+                  "icc": ("%", 100.0), "cl": ("%", 100.0),
+                  "reffclitop": ("um", 1.0e6)},
+        "protocol": "ap4",
+    },
+    "mmppe": {
+        "renames": {
+            **_SHARED_RENAMES,
+            "rsutnoa": "rsutaf", "rlutnoa": "rlutaf",
+            "rsutcsnoa": "rsutcsaf", "rlutcsnoa": "rlutcsaf",
+            "zg": "zfull", "cdnc": "cdnctop", "cdr": "reffclwtop",
+            "icr": "reffclitop", "codliq": "codclw", "codice": "codcli",
+            "iwp": "clivi", "cdnum": "cdncvi", "icnum": "icncvi",
+            "albedo": "albsrfc", "wbase": "wb", "hdtcbl": "bldep",
+            "uas": "ua10m", "vas": "va10m", "angstrm": "angstrm550_865",
+            "clwmodis": "lccmodis", "climodis": "iccmodis",
+            "tauwmodis": "codclwmodis", "tauimodis": "codclimodis",
+            "iwpmodis": "clivimodis",
+            **{f"od550_mode_{m}": f"od550aer_{m}" for m in _MMPPE_MODES},
+        },
+        "sums": {
+            **_SHARED_SUMS,
+            # nucleation + Aitken + accumulation, soluble and insoluble
+            "od550aer_fine": (tuple(f"od550_mode_{m}" for m in
+                                    ("ns", "ks", "as", "ki", "ai")),
+                              True, "1", "Column"),
+        },
+        # final name -> (numerator, denominator, units, vert)
+        "ratios": {"nmrcdnc": ("cdnc3d", "rho", "kg-1", "ModelLevel")},
+        # final name -> (3-D source, units, vert): the lowest model level
+        # (level 0, jcm output is surface-first)
+        "lowest": {"pm1sf": ("PM1", "kg m-3", "Surface"),
+                   "pm10sf": ("PM10", "kg m-3", "Surface")},
+        # MMPPE asks for fractions (units 1) where the default table has %
+        "units": {"cltmodis": ("1", 0.01), "lccmodis": ("1", 0.01),
+                  "iccmodis": ("1", 0.01)},
+        "protocol": "mmppe",
+    },
+}
+
+# What a name means where the protocol's definition and jcm's differ or were
+# assumed.  Appended to the ``comment`` attribute of the file.
+CAVEATS: dict[str, str] = {
+    "dryso4": "jcm dry deposition = sedimentation + turbulent dry deposition "
+              "(the protocol separates sed*)",
+    "drybc": "jcm dry deposition = sedimentation + turbulent dry deposition",
+    "dryoa": "jcm dry deposition = sedimentation + turbulent dry deposition",
+    "drydust": "jcm dry deposition = sedimentation + turbulent dry deposition",
+    "dryss": "jcm dry deposition = sedimentation + turbulent dry deposition",
+    "lts": "theta(700 hPa) - theta(lowest model level), not theta(1000 hPa)",
+    "pr": "stratiform rain + stratiform snow + convective precipitation",
+    "od550aer_fine": "sum of the ns+ks+as+ki+ai mode optical depths",
+    "lccmodis": "MODIS liquid cloud fraction (clwmodis) taken as "
+                "liquid-topped cloud fraction",
+    "iccmodis": "MODIS ice cloud fraction (climodis) taken as ice-topped "
+                "cloud fraction",
+    "nmrcdnc": "grid-mean droplet number concentration / air density",
+    "w500": "Pa s-1 (the AeroCom aci text says hPa s-1)",
+    "w700": "Pa s-1 (the AeroCom aci text says hPa s-1)",
+}
+
+# Fields that are in the model output on purpose and have no AeroCom name.
+# The first block is consumed (as a divisor) rather than written.
+NO_AEROCOM_NAME: dict[str, str] = {
+    **{f"{n}_n": "valid-subcolumn companion, consumed by the COSP time-mean "
+                 "correction (jax-gcm#1079)"
+       for n in ("cltcalipso", "cllcalipso", "clmcalipso", "clhcalipso")},
+    "cosp_sunlit": "daytime companion, consumed by the COSP time-mean "
+                   "correction (jax-gcm#1079)",
+}
+
+# Protocol names with a known reason they are not produced, for the report.
+PROTOCOL_NOTES: dict[str, str] = {
+    "so4sf": "needs the sulfate tracers summed over modes and air density",
+    "ssa550": "not output; only ssa440aer",
+    "angstrm440_670": "needs od440aer and od670aer snapshots; the ratio of "
+                      "monthly means is not the mean of the exponent",
+    "wa": "derivable from aerocom_wap and air_density; not implemented",
+    "sftlf": "land fraction is not among the saved diagnostics",
+    "codmodis": "no total MODIS optical thickness in jcosp output",
+    "cbh": "no cloud-base height diagnostic",
+    "n_liq_layer": "no diagnostic",
+    "dryso2": "gases are not deposited species in jcm's flux diagnostics",
+    "wetso2": "gases are not deposited species in jcm's flux diagnostics",
+}
+
+
+def _convention(name: str) -> dict:
+    return CONVENTIONS[name]
+
+
+# --- the plan: which files a dataset yields, as functions of the dataset ---
+
+_RESTORE_HISTS = re.compile(r"(.+)_(\d+)$")
+
+
+def _dotted_names() -> dict[str, str]:
+    return {k.replace(".", "_"): k for k in NAME_MAP if "." in k}
+
+
+def _restore_dotted(ds: xr.Dataset) -> xr.Dataset:
+    """Undo netCDF-name sanitising in the snapshot files.
+
+    The snapshot writer names fields with underscores where the monthly files
+    (and ``NAME_MAP``) carry dots, e.g. ``radiation_toa_sw_up``.  Rename those
+    back to the dotted key so one table serves both streams.
+    """
+    table = _dotted_names()
+    rename: dict[str, str] = {}
+    for v in ds.data_vars:
+        v = str(v)
+        if v in table and table[v] not in ds.data_vars:
+            rename[v] = table[v]
+            continue
+        m = _RESTORE_HISTS.fullmatch(v)
+        if m and m.group(1) in _HISTOGRAMS and f"{m.group(1)}.{m.group(2)}" not in ds.data_vars:
+            rename[v] = f"{m.group(1)}.{m.group(2)}"
+    return ds.rename(rename) if rename else ds
+
+
+@dataclasses.dataclass
+class Output:
+    name: str
+    fn: Callable[[xr.Dataset], xr.DataArray | xr.Dataset]
+    units: str
+    vert: str
+    srcs: tuple[str, ...] = ()
+    is_hist: bool = False
+    # sources of the same quantity that this one replaced (later rows win)
+    superseded: tuple[str, ...] = ()
+
+
+def _memo(fn):
+    """One-entry cache keyed on the dataset object (group collectors)."""
+    cache: dict = {}
+
+    def inner(ds):
+        if cache.get("id") is not ds:
+            cache["id"], cache["val"] = ds, fn(ds)
+        return cache["val"]
+    return inner
+
+
+def _optics_sources(consumed: set[str]) -> dict[str, tuple[str, ...]]:
+    out: dict[str, list[str]] = {}
+    for v in sorted(consumed):
+        for prefix in ("od550_", "abs550_"):
+            if v.startswith(prefix):
+                rest = v[len(prefix):]
+                name = v if rest.startswith("mode_") else \
+                    f"{prefix[:-1]}{_OPTICS_COMPONENT[rest]}"
+                out.setdefault(name, []).append(v)
+    return {k: tuple(v) for k, v in out.items()}
+
+
+def _plan(ds: xr.Dataset, convention: str = "aerocom",
+          na_aliases: bool = False,
+          protocol_only: bool | None = None) -> tuple[dict[str, Output], set[str]]:
+    """Decide which output files ``ds`` yields, without writing any.
+
+    Only the *presence* of variables in ``ds`` matters; each ``Output.fn`` is
+    evaluated later against a dataset with the same variables (the next month
+    or day).  Returns the outputs by final name and the set of source
+    variables consumed.
+    """
+    conv = _convention(convention)
+    cands: dict[str, Output] = {}
+    for src, (cmor, units, vert, scale, offset) in NAME_MAP.items():
+        if src not in ds.data_vars:
+            continue
+        # Later entries win (see the NAME_MAP note on height_full / zg).
+        prev = cands.get(cmor)
+        cands[cmor] = Output(
+            cmor, lambda d, s=src, sc=scale, o=offset: d[s] * sc + o,
+            units, vert, (src,),
+            superseded=prev.srcs + prev.superseded if prev else ())
+    burden = _memo(_collect_burdens)
+    for name in _collect_burdens(ds):
+        cands[name] = Output(name, lambda d, n=name: burden(d)[n], "kg m-2",
+                             "Column", (f"aerocom_{name}",))
+    optics = _memo(lambda d: _collect_optics(d)[0])
+    optics_vars, optics_srcs = _collect_optics(ds)
+    osrc = _optics_sources(optics_srcs)
+    for name in optics_vars:
+        cands[name] = Output(name, lambda d, n=name: optics(d)[n], "1",
+                             "Column", osrc.get(name, ()))
+    dep = _memo(_collect_deposition)
+    for name in _collect_deposition(ds):
+        kind, spec = name[:3], name[3:]
+        cands[name] = Output(name, lambda d, n=name: dep(d)[n],
+                             "kg m-2 s-1", "Surface",
+                             (f"{'dry' if kind == 'dry' else 'wet'}_{spec}",))
+    if na_aliases:
+        for noa, na in (("rsutnoa", "rsut_na"), ("rlutnoa", "rlut_na"),
+                        ("rsutcsnoa", "rsutcs_na"), ("rlutcsnoa", "rlutcs_na")):
+            if noa in cands:
+                cands[na] = cands[noa]
+
+    # derived: sums of species and ratios, from the default-named candidates
+    for final, (sources, require_all, units, vert) in conv["sums"].items():
+        have = [s for s in sources if s in cands]
+        if not have or (require_all and len(have) < len(sources)):
+            continue
+        cands[final] = Output(
+            final,
+            lambda d, h=tuple(have): functools.reduce(
+                operator.add, [cands[s].fn(d) for s in h]),
+            units, vert, tuple(x for s in have for x in cands[s].srcs))
+    for final, (num, den, units, vert) in conv["ratios"].items():
+        if num in cands and den in cands:
+            cands[final] = Output(
+                final, lambda d, n=num, m=den: cands[n].fn(d) / cands[m].fn(d),
+                units, vert, cands[num].srcs + cands[den].srcs)
+
+    for final, (src, units, vert) in conv["lowest"].items():
+        if src in cands:
+            cands[final] = Output(
+                final,
+                lambda d, n=src: cands[n].fn(d).isel(level=0, drop=True),
+                units, vert, cands[src].srcs)
+
+    # rename (possibly to several names), then units
+    outs: dict[str, Output] = {}
+    for name, o in cands.items():
+        targets = conv["renames"].get(name, name)
+        if isinstance(targets, str):
+            targets = (targets,)
+        for t in targets:
+            prev = outs.get(t)
+            outs[t] = dataclasses.replace(
+                o, name=t,
+                superseded=(o.superseded + prev.srcs + prev.superseded
+                            if prev else o.superseded))
+    for t, (units, factor) in conv["units"].items():
+        if t in outs:
+            o = outs[t]
+            outs[t] = dataclasses.replace(
+                o, units=units,
+                fn=lambda d, f=o.fn, k=factor: f(d) * k)
+
+    hist, hist_srcs = _collect_histograms(ds)
+    histm = _memo(lambda d: _collect_histograms(d)[0])
+    for name in hist:
+        outs[name] = Output(name, lambda d, n=name: histm(d)[n], "", "Column",
+                            (name,), is_hist=True)
+
+    if protocol_only is None:
+        protocol_only = conv["protocol"] == "mmppe"
+    if protocol_only and conv["protocol"]:
+        keep = protocol_names(convention)
+        outs = {k: v for k, v in outs.items() if k in keep}
+
+    consumed = (set(optics_srcs) | hist_srcs
+                | {f"{k}_{sp}" for sp in DEPOSITION_SPECIES for k in ("dry", "wet")}
+                | {f"aerocom_burden_{sp}" for sp in BURDEN_SPECIES})
+    return outs, consumed
+
+
+def protocol_names(convention: str, freq: str | None = None) -> set[str]:
+    """Names the convention's protocol asks for (``freq``: ``"6H"``/``"M"``)."""
+    kind = _convention(convention)["protocol"]
+    if kind == "mmppe":
+        return {n for n, _d, fs, _o, _u in _proto.MMPPE_VARIABLES
+                if freq is None or freq in fs}
+    if kind == "ap4":
+        return {n for n, _d, _u in _proto.AP4_SHEET_VARIABLES}
+    return set()
+
+
+def _attrs_for(name: str, units: str, vert: str, stream: str | None,
+               caveats: bool = True) -> dict:
+    attrs = {"units": units, "long_name": name,
+             "comment": ("Produced by tools/aerocom_cmor.py from JCM "
+                         "output; see jax-gcm#581 for coverage.")}
+    if caveats and name in CAVEATS:
+        attrs["comment"] += f" Note: {CAVEATS[name]}."
+    if name in CF_STANDARD_NAMES:
+        attrs["standard_name"] = CF_STANDARD_NAMES[name]
+    if stream:
+        attrs["cell_methods"] = ("time: point" if stream == "snapshots"
+                                 else "time: mean")
+    return attrs
+
+
+def field_report(names, convention: str = "aerocom") -> dict[str, str]:
+    """Say what happens to every variable name in a stream.
+
+    Values: ``"-> <final names>"`` for converted fields, ``"consumed: ..."`` /
+    ``"no AeroCom name: ..."`` with the reason, or ``"UNMAPPED"``.
+    """
+    names = [str(n) for n in names]
+    dummy = _restore_dotted(xr.Dataset({n: ((), 0.0) for n in names}))
+    original = dict(zip(map(str, dummy.data_vars), names))
+    outs, consumed = _plan(dummy, convention, protocol_only=False)
+    used: dict[str, list[str]] = {}
+    shadowed: dict[str, list[str]] = {}
+    for o in outs.values():
+        for s in o.srcs:
+            used.setdefault(s, []).append(o.name)
+        for s in o.superseded:
+            shadowed.setdefault(s, []).append(o.name)
+    rep: dict[str, str] = {}
+    for n in map(str, dummy.data_vars):
+        if n in used:
+            rep[original[n]] = "-> " + ", ".join(sorted(set(used[n])))
+        elif n in shadowed:
+            rep[original[n]] = ("superseded: same quantity as "
+                                + ", ".join(sorted(set(shadowed[n]))))
+        elif n in NO_AEROCOM_NAME:
+            rep[original[n]] = (
+                "consumed: " if n.endswith("_n") or n == "cosp_sunlit"
+                else "no AeroCom name: ") + NO_AEROCOM_NAME[n]
+        elif n in consumed:
+            rep[original[n]] = "consumed"
+        else:
+            rep[original[n]] = "UNMAPPED"
+    return rep
+
+
 def convert(
     ds: xr.Dataset,
     model: str,
@@ -639,43 +1076,25 @@ def convert(
     flip_levels: bool = False,
     dry_run: bool = False,
     na_aliases: bool = False,
+    simulation: str | None = None,
+    ensemble_id: str | None = None,
+    protocol_only: bool | None = None,
 ) -> tuple[list[str], list[str]]:
     """Write one file per mapped variable; return (written, skipped)."""
     outdir.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
 
+    ds = _restore_dotted(ds)
     # Recover the CFMIP/CMIP-defined COSP means from jcm's #1079 companions
     # BEFORE anything below looks at the affected source variables, so the
     # rest of this function (the NAME_MAP loop, histogram reassembly) only
     # ever sees already-correct fields.
     ds = _apply_time_mean_safety(ds)
 
-    candidates: dict[str, tuple[xr.DataArray, str, str]] = {}
-    for src, (cmor, units, vert, scale, offset) in NAME_MAP.items():
-        if src not in ds.data_vars:
-            continue
-        # Later entries win, so a directly-available field (e.g.
-        # height_full for zg) overrides a converted one (geopotential/g).
-        da = ds[src] * scale + offset
-        candidates[cmor] = (da, units, vert)
-    for name, da in _collect_burdens(ds).items():
-        candidates[name] = (da, "kg m-2", "Column")
-    optics_vars, optics_srcs = _collect_optics(ds)
-    for name, da in optics_vars.items():
-        candidates[name] = (da, "1", "Column")
-    hist_dsets, hist_srcs = _collect_histograms(ds)
-    for name, da in _collect_deposition(ds).items():
-        candidates[name] = (da, "kg m-2 s-1", "Surface")
-    if na_aliases:
-        # MMPPE names the aerosol-free fluxes *_na where aci/imo2020 use
-        # *noa; same fields, second set of files.
-        for noa, na in (("rsutnoa", "rsut_na"), ("rlutnoa", "rlut_na"),
-                        ("rsutcsnoa", "rsutcs_na"), ("rlutcsnoa", "rlutcs_na")):
-            if noa in candidates:
-                candidates[na] = candidates[noa]
-
-    for cmor, (da, units, vert) in sorted(candidates.items()):
-        assert vert in VALID_VERT, vert
+    outs, consumed = _plan(ds, convention, na_aliases, protocol_only)
+    for cmor, o in sorted((k, v) for k, v in outs.items() if not v.is_hist):
+        assert o.vert in VALID_VERT, o.vert
+        da = o.fn(ds)
         if flip_levels and "level" in da.dims:
             da = da.isel(level=slice(None, None, -1))
         da = da.rename(cmor)
@@ -683,18 +1102,15 @@ def convert(
         # CMOR id (``ta`` is not a standard name; ``air_temperature`` is), or
         # a CF checker rejects the file. Omitted where we do not have a
         # verified mapping rather than guessed.
-        attrs = {"units": units, "long_name": cmor,
-                 "comment": ("Produced by tools/aerocom_cmor.py from JCM "
-                             "output; see jax-gcm#581 for coverage.")}
-        if cmor in CF_STANDARD_NAMES:
-            attrs["standard_name"] = CF_STANDARD_NAMES[cmor]
-        da.attrs.update(attrs)
-        fname = _filename(convention, model, experiment, cmor, vert, period, freq)
+        da.attrs.update(_attrs_for(cmor, o.units, o.vert, None,
+                                   caveats=convention != "aerocom"))
+        fname = _filename(convention, model, experiment, cmor, o.vert, period,
+                          freq, simulation, ensemble_id)
         if not dry_run:
             out = xr.Dataset({cmor: da})
             out.attrs.update(
                 model_id=model, experiment_id=experiment, frequency=freq,
-                vertical_coordinate_type=vert,
+                vertical_coordinate_type=o.vert,
                 level_order=("TOA-first" if flip_levels else "surface-first"),
             )
             out.to_netcdf(outdir / fname)
@@ -702,9 +1118,10 @@ def convert(
 
     # Joint histograms are whole Datasets (variable + bin bounds), written
     # outside the DataArray loop above.
-    for name, hds in sorted(hist_dsets.items()):
+    for name, o in sorted((k, v) for k, v in outs.items() if v.is_hist):
+        hds = o.fn(ds)
         fname = _filename(convention, model, experiment, name, "Column",
-                          period, freq)
+                          period, freq, simulation, ensemble_id)
         if not dry_run:
             hds.attrs.update(
                 model_id=model, experiment_id=experiment, frequency=freq,
@@ -721,25 +1138,300 @@ def convert(
     # the skipped-report stays a genuine "no AeroCom mapping" list.
     companion_srcs = (set(_CALIPSO_VALID_COMPANION.values())
                      | {"cosp_sunlit"}) & set(ds.data_vars)
-    skipped = sorted(set(ds.data_vars) - mapped_srcs - optics_srcs - hist_srcs
-                     - dep_srcs - companion_srcs
+    _, optics_srcs = _collect_optics(ds)
+    _, hist_srcs = _collect_histograms(ds)
+    skipped = sorted(set(map(str, ds.data_vars)) - mapped_srcs - optics_srcs
+                     - hist_srcs - dep_srcs - companion_srcs
                      - {f"aerocom_burden_{sp}" for sp in BURDEN_SPECIES})
     return written, skipped
+
+
+# --- whole-run mode: one file per variable per year ------------------------
+
+_MONTHLY_RE = re.compile(r"_monthly_(\d{4})-(\d{2})\.nc$")
+_SNAP_RE = re.compile(r"_day(\d+)_snapshots\.nc$")
+_ENS_RE = re.compile(r"ens\d{3}")
+
+
+def list_stream_files(prefix: str | pathlib.Path, stream: str) -> list[pathlib.Path]:
+    """Files of one stream for a run given by output prefix (or directory)."""
+    p = pathlib.Path(prefix)
+    if p.is_dir():
+        base, stem = p, ""
+    else:
+        base, stem = p.parent, p.name
+    if stream == "monthly":
+        files = [f for f in base.glob(f"{stem}*_monthly_*.nc")
+                 if _MONTHLY_RE.search(f.name)]
+        return sorted(files, key=lambda f: _MONTHLY_RE.search(f.name).groups())
+    files = [f for f in base.glob(f"{stem}*_snapshots.nc")
+             if _SNAP_RE.search(f.name)]
+    return sorted(files, key=lambda f: int(_SNAP_RE.search(f.name).group(1)))
+
+
+def _time_name(ds: xr.Dataset) -> str:
+    return "snap_time" if "snap_time" in ds.dims else "time"
+
+
+def _open_stream_file(path, tsel=None):
+    ds = xr.open_dataset(path)
+    ds = ds.rename({_time_name(ds): "time"}) if _time_name(ds) != "time" else ds
+    if tsel is not None:
+        ds = ds.isel(time=tsel)
+    return _restore_dotted(ds)
+
+
+def _floatify(da):
+    return da.astype("float32") if da.dtype.kind == "f" else da
+
+
+def _standardise(da: xr.DataArray) -> xr.DataArray:
+    return _floatify(da).transpose("time", ..., "lat", "lon", missing_dims="ignore")
+
+
+@dataclasses.dataclass
+class RunReport:
+    files_in: int
+    samples: int
+    fields_in: int
+    written: list[str]
+    skipped: dict[str, str]
+    not_produced: list[str]
+    dropped_samples: int = 0
+
+
+def convert_run(
+    prefix, stream: str, model: str, experiment: str, year: int,
+    outdir: pathlib.Path, convention: str = "aerocom4",
+    simulation: str | None = None, ensemble_id: str = "ens000",
+    six_hourly: bool = False, flip_levels: bool = False,
+    protocol_only: bool | None = None, only: set[str] | None = None,
+    complevel: int = 4, batch_gb: float = 6.0, dry_run: bool = False,
+    na_aliases: bool = False, max_files: int | None = None,
+) -> RunReport:
+    """One file per variable for ``year`` from a run's whole stream.
+
+    ``stream`` is ``"monthly"`` (12 files of monthly means) or ``"snapshots"``
+    (one file per model day of instantaneous samples).  Variables are written
+    in batches sized by ``batch_gb`` so a year of 3-hourly snapshots is never
+    in memory at once; each batch reads the stream once.
+    """
+    global _QUIET_COMPANION_WARNINGS
+    outdir.mkdir(parents=True, exist_ok=True)
+    files = list_stream_files(prefix, stream)
+    if max_files:
+        files = files[:max_files]
+    if not files:
+        raise SystemExit(f"no {stream} files found for {prefix}")
+    if convention == "mmppe" and not simulation:
+        raise SystemExit("--convention mmppe needs --simulation (PD or PI)")
+    if not _ENS_RE.fullmatch(ensemble_id):
+        raise SystemExit(f"--ensemble-id {ensemble_id!r}: expected ens000, ens001, ...")
+
+    # which samples of which file belong to the year (and the 6-hourly set)
+    selected: list[tuple[pathlib.Path, np.ndarray]] = []
+    dropped = 0
+    for f in files:
+        with xr.open_dataset(f) as d:
+            t = d[_time_name(d)].values
+        tt = pd.DatetimeIndex(t)
+        mask = tt.year == year
+        dropped += int((~mask).sum())
+        if six_hourly:
+            mask &= (tt.hour % 6 == 0) & (tt.minute == 0)
+        if mask.any():
+            selected.append((f, np.flatnonzero(mask)))
+    if not selected:
+        raise SystemExit(f"no samples dated {year} in {len(files)} {stream} file(s)")
+    nsamp = sum(len(ix) for _, ix in selected)
+    freq = ("monthly" if stream == "monthly"
+            else "6hourly" if six_hourly else "3hourly")
+    if convention == "mmppe" and freq == "3hourly":
+        raise SystemExit("MMPPE has no 3-hourly output; use --six-hourly")
+
+    _QUIET_COMPANION_WARNINGS = False
+    try:
+        ds0 = _apply_time_mean_safety(_open_stream_file(selected[0][0], selected[0][1][:1]))
+        _QUIET_COMPANION_WARNINGS = True
+        outs, _consumed = _plan(ds0, convention, na_aliases, protocol_only)
+        field_names = [str(v) for v in ds0.data_vars]
+        # frequency filter for MMPPE: monthly files carry the "M" rows, the
+        # 6-hourly stream the "6H" rows
+        conv = _convention(convention)
+        if conv["protocol"] == "mmppe":
+            want = protocol_names("mmppe", "M" if stream == "monthly" else "6H")
+            outs = {k: v for k, v in outs.items() if k in want}
+        if only:
+            outs = {k: v for k, v in outs.items() if k in only}
+        # size of one sample of each output, for batching
+        per_sample = {}
+        for name, o in outs.items():
+            res = o.fn(ds0)
+            if isinstance(res, xr.Dataset):
+                per_sample[name] = sum(v.size for v in res.data_vars.values()) * 4
+            else:
+                per_sample[name] = res.size * 4
+        batches: list[list[str]] = [[]]
+        used = 0.0
+        for name in sorted(outs):
+            need = per_sample[name] * nsamp
+            if batches[-1] and used + need > batch_gb * 1e9:
+                batches.append([])
+                used = 0.0
+            batches[-1].append(name)
+            used += need
+
+        written: list[str] = []
+        if not dry_run:
+            for batch in batches:
+                chunks: dict[str, list] = {n: [] for n in batch}
+                bounds: list = []
+                for path, idx in selected:
+                    ds = _apply_time_mean_safety(_open_stream_file(path, idx))
+                    if stream == "monthly" and "time_bounds" in ds:
+                        bounds.append(ds["time_bounds"].load())
+                    for n in batch:
+                        res = outs[n].fn(ds)
+                        res = (res.map(_standardise) if isinstance(res, xr.Dataset)
+                               else _standardise(res)).load()
+                        chunks[n].append(res)
+                    ds.close()
+                for n in batch:
+                    o = outs[n]
+                    pieces = chunks.pop(n)
+                    if isinstance(pieces[0], xr.Dataset):
+                        data = xr.concat(pieces, "time", data_vars="minimal",
+                                         coords="minimal", compat="override")
+                    else:
+                        data = xr.concat(pieces, "time", coords="minimal",
+                                         compat="override").rename(n)
+                    if flip_levels and "level" in data.dims:
+                        data = data.isel(level=slice(None, None, -1))
+                    vert = "Column" if (o.is_hist) else o.vert
+                    if isinstance(data, xr.DataArray):
+                        data.attrs.update(_attrs_for(n, o.units, vert, stream))
+                        out = data.to_dataset()
+                    else:
+                        out = data
+                    if bounds:
+                        out["time_bounds"] = xr.concat(bounds, "time")
+                        out["time"].attrs["bounds"] = "time_bounds"
+                    _finish_and_write(
+                        out, n, vert, stream, freq, model, experiment, year,
+                        outdir, convention, simulation, ensemble_id, complevel,
+                        flip_levels, ds0.attrs, len(selected))
+                    written.append(_filename(convention, model, experiment, n,
+                                             vert, str(year), freq, simulation,
+                                             ensemble_id))
+        else:
+            written = [_filename(convention, model, experiment, n,
+                                 "Column" if outs[n].is_hist else outs[n].vert,
+                                 str(year), freq, simulation, ensemble_id)
+                       for n in sorted(outs)]
+        report = field_report(field_names, convention)
+        produced = set(outs)
+        missing = []
+        if conv["protocol"] == "mmppe":
+            missing = sorted(protocol_names(
+                convention, "M" if stream == "monthly" else "6H") - produced)
+        elif conv["protocol"] == "ap4" and stream == "monthly":
+            # the sheet gives frequencies per experiment, which are not kept:
+            # only the monthly stream is compared with the whole list
+            missing = sorted(protocol_names(convention) - produced)
+        skipped = {k: v for k, v in report.items() if not v.startswith("->")}
+        ds0.close()
+    finally:
+        _QUIET_COMPANION_WARNINGS = False
+    return RunReport(len(selected), nsamp, len(field_names), sorted(written),
+                     skipped, missing, dropped)
+
+
+def _finish_and_write(out, name, vert, stream, freq, model, experiment, year,
+                      outdir, convention, simulation, ensemble_id, complevel,
+                      flip_levels, src_attrs, nfiles):
+    for dim, units, std in (("lat", "degrees_north", "latitude"),
+                            ("lon", "degrees_east", "longitude")):
+        if dim in out.coords:
+            out[dim].attrs.update(units=units, standard_name=std, axis="Y" if dim == "lat" else "X")
+    out["time"].attrs.update(standard_name="time", axis="T")
+    out.attrs.update(
+        Conventions="CF-1.8", model_id=model, experiment_id=experiment,
+        simulation_id=simulation or "", frequency=freq,
+        vertical_coordinate_type=vert,
+        level_order=("TOA-first" if flip_levels else "surface-first"),
+        source_stream=stream, source_files=int(nfiles),
+        sampling=("instantaneous" if stream == "snapshots" else "monthly mean"),
+        **{k: v for k, v in src_attrs.items()
+           if k in ("jcm_prov_run_hash", "jcm_prov_config_sha",
+                    "jcm_prov_params_sha", "jcm_prov_created")})
+    if convention == "mmppe":
+        out.attrs["ensemble_id"] = ensemble_id
+    enc = {}
+    for v in out.data_vars:
+        e = {"zlib": True, "complevel": complevel, "shuffle": True}
+        if out[v].dtype.kind == "f":
+            e["dtype"] = "float32"
+        if "time" in out[v].dims and v != "time_bounds":
+            e["chunksizes"] = tuple(1 if d == "time" else out.sizes[d]
+                                    for d in out[v].dims)
+        enc[v] = e
+    # time and its bounds share one explicit encoding (CF), not xarray's guess
+    tenc = ({"units": f"days since {year}-01-01 00:00:00", "dtype": "float64"}
+            if stream == "monthly" else
+            {"units": f"hours since {year}-01-01 00:00:00", "dtype": "int64"})
+    enc["time"] = dict(tenc)
+    if "time_bounds" in out:
+        enc["time_bounds"] = {**tenc, "zlib": False}
+    fname = _filename(convention, model, experiment, name, vert, str(year),
+                      freq, simulation, ensemble_id)
+    out.to_netcdf(outdir / fname, encoding=enc, unlimited_dims=["time"])
+
+
+def _check_name(label: str, value: str) -> str:
+    if "_" in value:
+        raise SystemExit(f"{label} {value!r}: underscores are not allowed "
+                         "(they separate the filename fields); use '-'.")
+    return value
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("input", type=pathlib.Path, help="JCM output netCDF")
+    ap.add_argument("input", type=pathlib.Path, nargs="?",
+                    help="JCM output netCDF (single-file mode)")
+    ap.add_argument("--run-prefix", type=pathlib.Path,
+                    help="whole-run mode: output prefix (or directory) of a "
+                         "run; writes one file per variable per --year")
+    ap.add_argument("--stream", choices=["monthly", "snapshots"],
+                    help="whole-run mode: which files of the run to read")
+    ap.add_argument("--year", type=int, help="whole-run mode: calendar year")
+    ap.add_argument("--simulation", help="<SimulationName>, e.g. PD-NudClim "
+                    "(AP4-CTRL, joined to the experiment with '-') or PD/PI "
+                    "(MMPPE)")
+    ap.add_argument("--ensemble-id", default="ens000", help="MMPPE: ens000...")
+    ap.add_argument("--six-hourly", action="store_true",
+                    help="keep every second 3-hourly snapshot (00/06/12/18 UTC)")
+    ap.add_argument("--all-mapped", action="store_true",
+                    help="mmppe: also write mapped variables the protocol "
+                         "does not list")
+    ap.add_argument("--only", help="comma-separated output names to write")
+    ap.add_argument("--max-files", type=int,
+                    help="whole-run mode: use only the first N files of the "
+                         "stream (smoke tests)")
+    ap.add_argument("--complevel", type=int, default=4)
+    ap.add_argument("--batch-gb", type=float, default=6.0,
+                    help="memory budget per pass over the stream")
     ap.add_argument("--model", required=True,
                     help="<ModelName>: no underscores, <=20 chars")
     ap.add_argument("--experiment", required=True,
                     help="e.g. all_2000, CTRL, 20shp, AP4-CTRL-PD-NudClim")
-    ap.add_argument("--period", required=True, help="e.g. 2010")
+    ap.add_argument("--period", help="e.g. 2010 (single-file mode)")
     ap.add_argument("--freq", default="monthly",
-                    choices=["timeinvariant", "hourly", "3hourly", "daily", "monthly"])
+                    choices=["timeinvariant", "hourly", "3hourly", "6hourly",
+                             "daily", "monthly"])
     ap.add_argument("--out", type=pathlib.Path, default=pathlib.Path("aerocom_submit"))
-    ap.add_argument("--convention", default="aerocom", choices=["aerocom", "aerocom4"])
+    ap.add_argument("--convention", default="aerocom",
+                    choices=sorted(CONVENTIONS))
     ap.add_argument("--flip-levels", action="store_true",
                     help="write TOA-first instead of JCM's native surface-first")
     ap.add_argument("--na-aliases", action="store_true",
@@ -750,11 +1442,55 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     _check_model_name(args.model)
+    protocol_only = False if args.all_mapped else None
+    if args.run_prefix:
+        if not (args.stream and args.year):
+            ap.error("--run-prefix needs --stream and --year")
+        _check_name("--experiment", args.experiment)
+        if args.simulation:
+            _check_name("--simulation", args.simulation)
+        rep = convert_run(
+            args.run_prefix, args.stream, args.model, args.experiment,
+            args.year, args.out, args.convention, args.simulation,
+            args.ensemble_id, args.six_hourly, args.flip_levels, protocol_only,
+            set(args.only.split(",")) if args.only else None, args.complevel,
+            args.batch_gb, args.dry_run, args.na_aliases, args.max_files)
+        print(f"{'would write' if args.dry_run else 'wrote'} {len(rep.written)} "
+              f"file(s) to {args.out}: {rep.fields_in} fields in, "
+              f"{rep.files_in} input file(s), {rep.samples} samples "
+              f"({rep.dropped_samples} outside {args.year} dropped)")
+        for f in rep.written:
+            print("  ", f)
+        explicit = {k: v for k, v in rep.skipped.items() if v != "UNMAPPED"
+                    and v != "consumed"}
+        unmapped = sorted(k for k, v in rep.skipped.items() if v == "UNMAPPED")
+        if explicit:
+            print(f"\n{len(explicit)} field(s) not written as such:")
+            for k, v in sorted(explicit.items()):
+                print(f"   {k}: {v}")
+        if unmapped:
+            print(f"\n{len(unmapped)} field(s) with no AeroCom mapping "
+                  "(internal diagnostics unless listed in the protocol):")
+            print("   " + ", ".join(unmapped[:40])
+                  + (" ..." if len(unmapped) > 40 else ""))
+        if rep.not_produced:
+            print(f"\n{len(rep.not_produced)} protocol variable(s) not produced "
+                  "from this stream:")
+            print("   " + ", ".join(
+                n + (f" ({PROTOCOL_NOTES[n]})" if n in PROTOCOL_NOTES else "")
+                for n in rep.not_produced))
+        return 0
+
+    if not args.input or not args.period:
+        ap.error("single-file mode needs INPUT and --period "
+                 "(or use --run-prefix --stream --year)")
     ds = xr.open_dataset(args.input, decode_times=False)
     written, skipped = convert(
         ds, args.model, args.experiment, args.period, args.freq, args.out,
         convention=args.convention, flip_levels=args.flip_levels,
-        dry_run=args.dry_run, na_aliases=args.na_aliases)
+        dry_run=args.dry_run, na_aliases=args.na_aliases,
+        simulation=args.simulation, ensemble_id=args.ensemble_id,
+        protocol_only=protocol_only)
 
     print(f"{'would write' if args.dry_run else 'wrote'} {len(written)} "
           f"variable file(s) to {args.out}")

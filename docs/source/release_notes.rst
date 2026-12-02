@@ -23,6 +23,21 @@ New capabilities
   carries sampling noise that averages down over gridpoints and time steps.
   Needs a ``jax-cosp`` with ``jcosp.surrogate``. See
   :doc:`design/surrogate_gradients`.
+
+- **The AeroCom CMOR tool converts a whole run into Phase 4 submission
+  files.** ``tools/aerocom_cmor.py --run-prefix <run output prefix> --stream
+  monthly|snapshots --year Y`` writes one compressed file per variable per
+  year (time concatenated, ``time_bounds`` on the monthly stream), reading the
+  3-hourly snapshot stream in memory-bounded passes. ``--convention aerocom4``
+  (AP4-CTRL and aci-baseline file names, AP4-CTRL sheet variable names) and
+  ``--convention mmppe`` (MMPPE file names with ``--simulation`` and
+  ``--ensemble-id``, MMPPE variable names such as ``rsutaf``, ``loadso4``,
+  ``cdnctop``, and only the variables MMPPE lists) are new; ``--six-hourly``
+  keeps every second 3-hourly snapshot. The snapshot files' underscored
+  names (``radiation_toa_sw_up``) now convert, ``ang550865aer`` is mapped, and
+  every field of a stream is either converted or reported with a reason.
+  The default single-file behaviour is unchanged apart from three new files
+  where the run has the fields (``zhalf``, ``phalf``, ``seddust``).
   
 Bug fixes
 ^^^^^^^^^
