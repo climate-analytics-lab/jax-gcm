@@ -6468,6 +6468,39 @@ class TestRunDateEndpoints(unittest.TestCase):
 #: 2000-02-20 + 15 days: a partial leap February (10 days, through Feb 29),
 #: the Mar 1 boundary, and a partial March (5 days).
 _MONTHLY_START = "2000-02-20"
+class _Preempted(Exception):
+    """Stands in for the kill of a run between two chunks."""
+
+
+def _run_killed_at_chunk(cfg, chunk):
+    """Run ``cfg`` and kill it as it starts to integrate chunk ``chunk``.
+
+    Chunks count from 1. Every chunk goes through ``Model.resume`` (the
+    first one's ``Model.run`` bootstraps and then calls it), so the kill is
+    in the ``chunk``-th call. The host work of the chunk before it is
+    allowed to finish, as it is when the integration raises: every output
+    of chunks ``1 .. chunk - 1`` is on disk, with the checkpoints the
+    cadence gave them.
+    """
+    import jcm.model
+
+    resume = jcm.model.Model.resume
+    calls = [0]
+
+    def killing_resume(self, *args, **kwargs):
+        calls[0] += 1
+        if calls[0] == chunk:
+            raise _Preempted
+        return resume(self, *args, **kwargs)
+
+    with mock.patch.object(jcm.model.Model, "resume", killing_resume):
+        try:
+            run(cfg)
+        except _Preempted:
+            return
+    raise AssertionError(f"the run ended before chunk {chunk}")
+
+
 _MONTHLY_DAYS = 15
 
 
@@ -6581,6 +6614,37 @@ class TestMonthlyMeansStream(unittest.TestCase):
                 self.assertTrue(Path(f"{ckpt}.monthly").exists())
                 run(_monthly_cfg(prefix, 1, extra=extra))
                 _assert_same_months(self, _monthly_files(prefix), self.ref)
+
+    def test_spaced_checkpoints_do_not_change_the_monthly_files(self):
+        """``run.checkpoint_every=4`` with 1-day chunks, killed and relaunched.
+
+        Killed as day 12 starts: day 11 is past the Mar 1 boundary, so
+        February's file is written, and the newest checkpoint is day 8. The
+        relaunch restores the pending month as it stood at day 8,
+        re-integrates days 9 to 11, closes February again and must leave
+        every month as the reference has it. February's file is removed
+        first, so the comparison holds only if the relaunch wrote it.
+        """
+        prefix = str(self.tmp / "spaced")
+        ckpt = f"{prefix}.ckpt"
+        extra = [f"run.checkpoint_path={ckpt}", "run.checkpoint_every=4"]
+        _run_killed_at_chunk(_monthly_cfg(prefix, 1, extra=extra), 12)
+        february = Path(f"{prefix}_monthly_2000-02.nc")
+        self.assertTrue(february.exists())
+        february.unlink()
+        # The state a real kill leaves: the pending month at the day-8
+        # checkpoint, the one before it at day 4.
+        from jcm.temporal_aggregation import MonthlyMeanAccumulator
+
+        def clock(path):
+            return MonthlyMeanAccumulator.load(path)[1]["clock"]
+
+        self.assertEqual(clock(f"{ckpt}.monthly"), "2000-02-28T00:00:00")
+        self.assertEqual(clock(f"{ckpt}.monthly.prev"), "2000-02-24T00:00:00")
+
+        reports = run(_monthly_cfg(prefix, 1, extra=extra))
+        self.assertEqual(reports[0]["elapsed_days"], 9.0)
+        _assert_same_months(self, _monthly_files(prefix), self.ref)
 
     def test_kill_between_state_and_checkpoint_resumes_from_prev(self):
         """A kill after ``.monthly`` but before the checkpoint is written.
@@ -7378,19 +7442,201 @@ class ResumeMirrorRevisionTest(unittest.TestCase):
 
 
 
+class TestCheckpointCadence(unittest.TestCase):
+    """``run.checkpoint_every`` decides which chunk boundaries checkpoint."""
+
+    def _run(self, total, extra=(), unhealthy_days=(), bail=False):
+        """Drive ``run_chunked`` in 1-day chunks over a stand-in model.
+
+        Returns the sim-days at which a checkpoint was saved, the days it
+        was archived at, and the stand-in model.
+        """
+        import tempfile
+        import types
+
+        import jax_datetime as jdt
+
+        from jcm.date import parse_duration_seconds
+        from jcm.runners import run_chunked
+
+        class _Dataset:
+            attrs = {}
+
+            def to_netcdf(self, _path):
+                pass
+
+        predictions = types.SimpleNamespace(
+            _predictions={}, params=None, to_xarray=lambda: _Dataset())
+        predictions.on_host = lambda: predictions
+        start = jdt.to_datetime("2001-01-01")
+        elapsed = [0]
+
+        def advance(**kwargs):
+            elapsed[0] += parse_duration_seconds(kwargs["total_time"])
+            # A new state object per chunk, as the model's own is: the job
+            # of an earlier chunk must keep the clock it was captured at.
+            model.run_state = types.SimpleNamespace(
+                time=start + jdt.Timedelta(days=elapsed[0] // 86400,
+                                           seconds=elapsed[0] % 86400))
+            return predictions
+
+        model = types.SimpleNamespace(
+            dt_si=types.SimpleNamespace(m=1800.0), start_time=start,
+            run_state=types.SimpleNamespace(time=start),
+            run=mock.Mock(side_effect=advance),
+            resume=mock.Mock(side_effect=advance))
+
+        def days(run_state):
+            delta = run_state.time - start
+            return (int(delta.days) * 86400 + int(delta.seconds)) / 86400.0
+
+        saved, archived = [], []
+
+        def health(_ds, _idx, elapsed_days, **_kwargs):
+            return elapsed_days not in unhealthy_days, {}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = _compose([
+                f"run.total_time={total}", "run.save_interval=1",
+                f"run.bail_on_unhealthy={str(bail).lower()}",
+                f"run.checkpoint_path={tmpdir}/run.ckpt", *extra])
+            with mock.patch("jcm.diagnostics.check_health",
+                            side_effect=health), \
+                    mock.patch("jcm.diagnostics.print_report"), \
+                    mock.patch("jcm.diagnostics.aerosol_budget_report",
+                               return_value=[]), \
+                    mock.patch("jcm.runners.provenance.attrs",
+                               return_value={}), \
+                    mock.patch("jcm.runners.provenance.write_sidecar"), \
+                    mock.patch(
+                        "jcm.checkpoint.save_checkpoint",
+                        side_effect=lambda *_a, **kw: saved.append(
+                            days(kw["run_state"]))), \
+                    mock.patch(
+                        "jcm.runners._copy_atomically",
+                        side_effect=lambda _src, dst: archived.append(
+                            Path(dst).name)):
+                run_chunked(cfg, chunk_days=1,
+                            output_prefix=f"{tmpdir}/chunk",
+                            model=model, forcing=object())
+        return saved, archived, model
+
+    def test_default_checkpoints_every_chunk(self):
+        for extra in ((), ("run.checkpoint_every=0",),
+                      ("run.checkpoint_every=null",)):
+            with self.subTest(extra=extra):
+                saved, _, _ = self._run(4, extra)
+                self.assertEqual(saved, [1.0, 2.0, 3.0, 4.0])
+
+    def test_checkpoints_first_chunk_then_multiples_then_the_end(self):
+        """Day 1 because the run has no checkpoint yet; 2 and 4; then the end."""
+        saved, _, _ = self._run(5, ["run.checkpoint_every=2"])
+        self.assertEqual(saved, [1.0, 2.0, 4.0, 5.0])
+
+    def test_a_cadence_longer_than_the_run_checkpoints_its_start_and_end(self):
+        saved, _, _ = self._run(3, ["run.checkpoint_every=10"])
+        self.assertEqual(saved, [1.0, 3.0])
+
+    def test_cadence_need_not_divide_the_chunk(self):
+        # Multiples at 1.5, 3 and 4.5 days: the first boundary past each.
+        saved, _, _ = self._run(5, ["run.checkpoint_every=1.5"])
+        self.assertEqual(saved, [1.0, 2.0, 3.0, 5.0])
+
+    def test_an_unhealthy_first_chunk_leaves_the_first_checkpoint_due(self):
+        saved, _, _ = self._run(4, ["run.checkpoint_every=10"],
+                                unhealthy_days=(1.0,))
+        self.assertEqual(saved, [2.0, 4.0])
+
+    def test_a_multiple_missed_by_an_unhealthy_chunk_is_made_up(self):
+        """Day 2 is due but unhealthy, so day 3 checkpoints in its place.
+
+        Day 4 is the next multiple and checkpoints on schedule: the
+        multiples stay on the model clock, whatever was skipped.
+        """
+        saved, _, _ = self._run(5, ["run.checkpoint_every=2"],
+                                unhealthy_days=(2.0,))
+        self.assertEqual(saved, [1.0, 3.0, 4.0, 5.0])
+
+    def test_an_unhealthy_last_chunk_is_not_checkpointed(self):
+        saved, _, _ = self._run(5, ["run.checkpoint_every=2"],
+                                unhealthy_days=(5.0,))
+        self.assertEqual(saved, [1.0, 2.0, 4.0])
+
+    def test_a_bail_leaves_the_last_cadence_checkpoint(self):
+        """The cost the option states: day 3 was healthy and is not saved."""
+        saved, _, model = self._run(6, ["run.checkpoint_every=2"],
+                                    unhealthy_days=(4.0,), bail=True)
+        self.assertEqual(saved, [1.0, 2.0])
+        # Stopped: the verdict on day 4 arrives while day 5 integrates.
+        self.assertEqual(model.run.call_count + model.resume.call_count, 5)
+
+    def test_archives_follow_the_checkpoints(self):
+        """The archive is a copy of a checkpoint, so it waits for one.
+
+        The day-3 multiple falls between the day-2 and day-4 checkpoints;
+        the copy is made at day 4, the first checkpoint past it.
+        """
+        saved, archived, _ = self._run(
+            5, ["run.checkpoint_every=2", "run.archive_ckpt_every=3"])
+        self.assertEqual(saved, [1.0, 2.0, 4.0, 5.0])
+        self.assertEqual(archived, ["chunk_day4.ckpt"])
+
+    def test_an_archive_missed_by_an_unhealthy_chunk_is_made_up(self):
+        """Without a cadence too: the one change to the default behaviour.
+
+        Day 2 crosses the archive multiple but is unhealthy and writes no
+        checkpoint. The copy used to be skipped; it is now made at day 3,
+        the first checkpoint past the multiple.
+        """
+        saved, archived, _ = self._run(
+            5, ["run.archive_ckpt_every=2"], unhealthy_days=(2.0,))
+        self.assertEqual(saved, [1.0, 3.0, 4.0, 5.0])
+        self.assertEqual(archived, ["chunk_day3.ckpt", "chunk_day4.ckpt"])
+
+    def test_a_malformed_cadence_is_refused_before_integrating(self):
+        for value in ("-1", "true", ".nan", ".inf", "'2 days'", "1e-7"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self._run(3, [f"run.checkpoint_every={value}"])
+
+    def test_cadence_is_read_in_exact_seconds(self):
+        from jcm.runners import _checkpoint_every_seconds
+
+        for value, seconds in (("0", 0), ("null", 0), ("2", 172800),
+                               ("0.5", 43200)):
+            with self.subTest(value=value):
+                cfg = _compose([f"run.checkpoint_every={value}"])
+                self.assertEqual(_checkpoint_every_seconds(cfg), seconds)
+
+    def test_a_malformed_cadence_is_refused_in_an_unchunked_run(self):
+        cfg = _compose(["run.checkpoint_every=-5"])
+        with mock.patch("jcm.runners.build_model") as build, \
+                self.assertRaisesRegex(ValueError, "run.checkpoint_every"):
+            run(cfg)
+        build.assert_not_called()
+
+    def test_cadence_is_refused_in_a_diagnostic_mode(self):
+        from jcm.runners import _reject_full_mode_only_knobs
+
+        cfg = _compose(["run.mode=prescribed", "run.checkpoint_every=10"])
+        with self.assertRaisesRegex(ValueError, "run.checkpoint_every"):
+            _reject_full_mode_only_knobs(cfg)
+        _reject_full_mode_only_knobs(_compose(["run.mode=prescribed"]))
+
+
 class TestCheckpointRotationAndResume(unittest.TestCase):
     """A failed save leaves a resumable run, and a lost checkpoint is not
     silently re-initialised over the run's own files (#1006).
     """
 
     @staticmethod
-    def _cfg(directory, total):
+    def _cfg(directory, total, extra=()):
         return _compose([
             "physics=held_suarez", "grid=held_suarez_t31_l8",
             "run.time_step=180", f"run.total_time={total}",
             "run.save_interval=1", "run.chunk_days=1",
             f"run.output_prefix={directory}/chunk",
-            f"run.checkpoint_path={directory}/run.ckpt"])
+            f"run.checkpoint_path={directory}/run.ckpt", *extra])
 
     @staticmethod
     def _elapsed(path) -> float:
@@ -7471,6 +7717,56 @@ class TestCheckpointRotationAndResume(unittest.TestCase):
                 for line in logs.output), logs.output)
         self.assertEqual([r["elapsed_days"] for r in reports], [2.0])
         self.assertAlmostEqual(self._elapsed(directory / "run.ckpt"), 2.0)
+
+    def test_a_kill_between_spaced_checkpoints_resumes_from_the_last(self):
+        """``run.checkpoint_every=2``, killed as day 4 starts to integrate.
+
+        Day 3's chunk file is on disk with no checkpoint behind it; the
+        relaunch resumes from day 2, integrates day 3 again and writes the
+        same fields, then keeps the cadence: day 4, and the run's end.
+        """
+        extra = ["run.checkpoint_every=2"]
+        directory = self._rundir(populated=False)
+        _run_killed_at_chunk(self._cfg(directory, total=5, extra=extra), 4)
+        # Day 1 (the run's first), then the day-2 multiple.
+        self.assertAlmostEqual(self._elapsed(directory / "run.ckpt"), 2.0)
+        self.assertAlmostEqual(self._elapsed(directory / "run.ckpt.prev"), 1.0)
+        day3 = directory / "chunk_day3.nc"
+        with xr.open_dataset(day3) as ds:
+            first = ds.load()
+        day3.unlink()   # so that only a rewrite can satisfy the comparison
+
+        reports = run(self._cfg(directory, total=5, extra=extra))
+        self.assertEqual([r["elapsed_days"] for r in reports], [3.0, 4.0, 5.0])
+        self.assertAlmostEqual(self._elapsed(directory / "run.ckpt"), 5.0)
+        self.assertAlmostEqual(self._elapsed(directory / "run.ckpt.prev"), 4.0)
+        with xr.open_dataset(day3) as ds:
+            again = ds.load()
+        self.assertEqual(set(again.data_vars), set(first.data_vars))
+        for name in first.data_vars:
+            np.testing.assert_array_equal(
+                again[name].values, first[name].values, err_msg=name)
+
+    def test_a_kill_before_the_first_multiple_is_resumable(self):
+        """A fresh start checkpoints its first chunk whatever the cadence.
+
+        Without it a run killed before day 3 here would hold chunk files and
+        no checkpoint, and every relaunch would be refused. The resume is
+        from day 1, off the cadence's multiples, and still checkpoints at
+        the day-3 multiple.
+        """
+        extra = ["run.checkpoint_every=3"]
+        directory = self._rundir(populated=False)
+        _run_killed_at_chunk(self._cfg(directory, total=5, extra=extra), 3)
+        self.assertAlmostEqual(self._elapsed(directory / "run.ckpt"), 1.0)
+        self.assertFalse((directory / "run.ckpt.prev").exists())
+        self.assertTrue((directory / "chunk_day2.nc").exists())
+
+        reports = run(self._cfg(directory, total=5, extra=extra))
+        self.assertEqual([r["elapsed_days"] for r in reports],
+                         [2.0, 3.0, 4.0, 5.0])
+        self.assertAlmostEqual(self._elapsed(directory / "run.ckpt"), 5.0)
+        self.assertAlmostEqual(self._elapsed(directory / "run.ckpt.prev"), 3.0)
 
     def test_resume_falls_back_to_prev_when_the_live_file_is_corrupt(self):
         """An undecodable live file is kept as ``.bad``, not rotated over ``.prev``."""
