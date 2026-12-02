@@ -187,7 +187,8 @@ def add_to_aerosol(aerosol, optics):
     the scattered part, and with it the asymmetry, as they were.
 
     The slot's ``aod_total`` takes the two modes' 550 nm columns as well: it
-    is the column the radiation sees, published under the CF name for the
+    is the column the slot's per-band optics describe, the one an
+    aerosol-reading radiation scheme sees, published under the CF name for the
     ambient aerosol optical thickness, and the health gate, the AeroCom
     writer and the release bands all read it as the model's AOD. The
     anthropogenic column, the layer profile and the Twomey fields keep

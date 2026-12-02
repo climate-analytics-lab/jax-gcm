@@ -306,7 +306,7 @@ class TestAddToAerosol(unittest.TestCase):
                                  optics)
             return (out.aod_sw_per_band, out.ssa_sw_per_band,
                     out.asy_sw_per_band, out.aod_lw_per_band,
-                    out.ssa_lw_per_band)
+                    out.ssa_lw_per_band, out.aod_total)
 
         check_gradients(f, (slot, self.optics), rtol=2e-2)
 
