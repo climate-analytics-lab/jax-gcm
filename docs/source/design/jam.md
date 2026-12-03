@@ -204,6 +204,25 @@ height/thickness and primary-SO₄ fraction are per-super-sector differentiable
 `EmissionParameters`, defaulting to the HAMMOZ values, so they can be calibrated
 by gradient through the model.
 
+### Emission perturbation scales (AeroCom MMPPE)
+
+`EmissionParameters`, `SeaSaltParameters` and `DustParameters` carry the
+emission perturbations of the AeroCom multi-model perturbed parameter ensemble
+under the protocol's own names; every one defaults to today's behaviour (scales
+1, sizes at HAM's 30 and 75 nm) and is set with `++physics.<block>.<field>=`:
+
+| field (block) | acts on |
+| --- | --- |
+| `emi_ant_so2`, `emi_ant_bc`, `emi_ant_oc` (`anthropogenic_params`) | the surface, elevated-industrial and shipping super-sectors and their residential/energy subset channels; the primary-sulfate share is a fraction of the scaled SO2, so it follows `emi_ant_so2` |
+| `emi_bb_so2`, `emi_bb_bc`, `emi_bb_oc` (`anthropogenic_params`) | the `biomass_burning` super-sector, as above |
+| `emi_cmr_ff`, `emi_cmr_bb` (`anthropogenic_params`, M7 only) | emitted count median **radius** [nm] of BC and OC for the fossil-like classes (default 30) and the biomass-like classes, which include the residential subset (default 75); mass is unchanged, the emitted number scales as (default / value)³. Primary sulfate and biogenic OC keep their own sizes |
+| `emi_ss_acc`, `emi_ss_coa` (`seasalt`, Long scheme only) | HAM's accumulation and coarse class, mass and number together |
+| `emi_du` (`dust`) | the whole dust mass and number flux, linearly, after every threshold and gate |
+
+Biogenic OC (`emis_biogenic_oc`) is in neither the anthropogenic nor the
+biomass-burning group and is not scaled by any of them. The existing overall
+`scale` still multiplies everything it multiplied before, on top of these.
+
 ### Emissions-file contract
 
 The model is driven by a user-supplied file on (or already interpolated to) the
@@ -228,6 +247,37 @@ from jcm.forcing import read_anthropogenic_emissions
 emis = read_anthropogenic_emissions(xr.open_dataset(emissions_file))
 forcing = forcing.copy(anthropogenic_emissions=emis)
 ```
+
+### A daily biomass-burning product beside a monthly anthropogenic one
+
+`forcing.emissions_file` may be a list, and each entry is read as its own
+product with its own time axis and alignment (the per-variable `TimeSeries`
+leaves merge; one variable may come from only one product). A daily fire
+inventory (GFED4s or GFED5.1 daily) therefore needs no new schema, only a
+second file:
+
+- **Anthropogenic product**: `emis_surface_combustion_*`, `emis_elevated_industrial_*`,
+  `emis_shipping_*` (and `emis_residential_*`, `emis_energy_*`, `emis_biogenic_oc`)
+  on a monthly `time` axis, as before. It must not carry `emis_biomass_burning_*`,
+  or the merge refuses the duplicate.
+- **Fire product**: `emis_biomass_burning_so2`, `emis_biomass_burning_bc`,
+  `emis_biomass_burning_oc`, dims `(time, lon, lat)` on the model grid, one record
+  per day, `time` stamped at **00:00 UTC** of the day it covers, values the daily
+  **mean flux rate** [kg m⁻² s⁻¹] with the units of the monthly contract (SO₂ as
+  SO₂, OC not OM). A record is held from its stamp to the next one (`by_date`);
+  daily fire emissions are not interpolated.
+- **Config**: `forcing.emissions_file=[<anthropogenic.nc>,<fire.nc>]` with one
+  alignment per product, e.g. `forcing.emissions_align=[by_date,by_date]`
+  (`wrap_year` for a 12-record climatology). A fire file per year may use the
+  `{year}` pattern with `forcing.years`. Out-of-range dates follow
+  `forcing.emissions_persist` (`strict` by default: the file must cover the run).
+
+A stream sampled more often than weekly is cut to the samples that bracket each
+segment before it goes to the model, by the same `jcm.nudging.window_forcing`
+call that cuts the nudging target (`run_chunked` makes it for every chunk; a
+host stepping `Model.run`/`Model.resume` itself makes it per call), so a year of
+daily fields is not carried by every segment; monthly streams are passed
+whole. A year of daily T63 fields is about 27 MB per species.
 
 ### Preparing a file from a source product
 
