@@ -121,9 +121,9 @@ Bug fixes
   gave modes an in-ice share, so whether a cell's whole cloud-borne store
   rained out or was released turned on whether a remainder was exactly
   zero. The fractions now divide by the pool floored at ``zmin = 1e-10``,
-  so a formation of at least ``zmin`` still removes everything and a
-  remainder removes nothing, and the crystal number has 1e-3 per kg
-  subtracted. Both are continuous. In a float64 T63L47 run from a January
+  so in an emptied pool a formation of at least ``zmin`` still removes
+  everything and a remainder removes nothing. The crystal number has 1e-3
+  per kg subtracted. Both are continuous. In a float64 T63L47 run from a January
   state, the 1-hour change in global sulfate burden from a 1e-12 start
   perturbation falls from 7.6e-11 to 5e-15 kg m⁻². The forward changes
   slightly: global sulfate +2e-4 and AOD +4e-4 relative after one hour,

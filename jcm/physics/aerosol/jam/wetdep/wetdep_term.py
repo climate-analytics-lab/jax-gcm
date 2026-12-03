@@ -267,7 +267,11 @@ def incloud_scavenged_fractions(
 
     ``pice`` keeps HAMMOZ's ``zmin`` switches: it falls back to the
     formation-ledger split where the pool is below ``zmin`` and the
-    formation above it.
+    formation above it (and ``phase_split`` to the grid-mean condensate
+    split where neither is). So the removal a phase-agnostic tracer sees,
+    which ``pice`` weights between ``f_wat`` and ``f_ice``, can still
+    switch where an emptied pool's formation crosses ``zmin``. That
+    threshold sits at 1e-10, which a rounding remainder does not reach.
     """
     il = jnp.maximum(clouds.incloud_liquid, 0.0)
     ii = jnp.maximum(clouds.incloud_ice, 0.0)
