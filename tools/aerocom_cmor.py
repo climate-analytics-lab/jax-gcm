@@ -1201,6 +1201,7 @@ CAVEATS: dict[str, str] = {
     "drybc": "jcm dry deposition = sedimentation + turbulent dry deposition",
     "dryss": "jcm dry deposition = sedimentation + turbulent dry deposition",
     "lts": "theta(700 hPa) - theta(lowest model level), not theta(1000 hPa)",
+    "od550aer_fine": "sum of the ns+ks+as+ki+ai mode optical depths",
     "nmrcdnc": "grid-mean droplet number concentration / air density",
     "wbase": "NOT the activation updraft: 0.7*sqrt(2*TKE) at the lowest "
              "cloudy level",
