@@ -1,4 +1,4 @@
-"""Unit tests for ``tools/atmospherebench_cmor.py``."""
+"""Unit tests for ``tools/cmor_writer.py``."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import numpy as np
 import xarray as xr
 
 import jcm.constants as c
-from tools import atmospherebench_cmor as ab_cmor
+from tools import cmor_writer
 
 
 def _make_synthetic_jcm_dataset(
@@ -124,7 +124,7 @@ class _CmorTestCase(unittest.TestCase):
     def convert(self, ds: xr.Dataset, **kwargs) -> dict[str, str]:
         """Run ``convert_dataset`` into ``self.outdir``; return ``{cmor: filename}``."""
         kwargs = {"model": "JCM", "experiment": "amip", "outdir": self.outdir, **kwargs}
-        self.written, self.missing = ab_cmor.convert_dataset(ds, **kwargs)
+        self.written, self.missing = cmor_writer.convert_dataset(ds, **kwargs)
         return self.written
 
     def read(self, cmor: str) -> xr.Dataset:
@@ -459,7 +459,7 @@ class ConvertOptionsTest(_CmorTestCase):
             {"tas", "areacella"},
         )
         self.assertFalse(
-            ab_cmor.FX_VARS & set(self.convert(ds, fx_vars=(), dry_run=True))
+            cmor_writer.FX_VARS & set(self.convert(ds, fx_vars=(), dry_run=True))
         )
 
     def test_bad_tokens_and_unknown_variables_are_rejected(self):
@@ -485,7 +485,7 @@ class ConvertOptionsTest(_CmorTestCase):
 
     def test_both_exporters_take_the_diagnosed_cloud_cover_from_the_same_source(self):
         ds = self._with_field(_monthly_dataset(), "radiation.total_cloud_cover", 0.72)
-        # without a simulator the CMIP6 exporter says the cover is the diagnosed one
+        # without a simulator the CMOR writer says the cover is the diagnosed one
         with self.assertWarnsRegex(UserWarning, "No MODIS-simulator cloud cover"):
             self.convert(ds, table="Amon", variables=["clt"])
         np.testing.assert_allclose(self.read("clt")["clt"].values, 62.0, rtol=1e-5)
@@ -534,7 +534,7 @@ class ConvertOptionsTest(_CmorTestCase):
 
 
 class CliTest(_CmorTestCase):
-    """Input discovery and the submission directory layout."""
+    """Input discovery and the command line."""
 
     def setUp(self):
         super().setUp()
@@ -549,49 +549,69 @@ class CliTest(_CmorTestCase):
 
     def run_cli(self, *argv) -> None:
         self.assertEqual(
-            ab_cmor.main([*map(str, argv), "--model", "JCM-ECHAM-1M", "--out", str(self.outdir)]),
+            cmor_writer.main([
+                *map(str, argv), "--model", "JCM-ECHAM-1M", "--experiment", "amip",
+                "--out", str(self.outdir),
+            ]),
             0,
         )
 
-    def test_run_directory_writes_monthly_daily_and_fx_under_member_dir(self):
-        self.run_cli(self.run_dir, "--experiment", "amip", "--member", "r2i1p1f1",
+    def test_run_directory_writes_monthly_daily_and_fx_into_out(self):
+        self.run_cli(self.run_dir, "--member", "r2i1p1f1",
                      "--plevs", "850,500", "--daily-plevs", "850,200")
-        member_dir = self.outdir / "amip" / "r2i1p1f1"
         for fname in (
             "pr_Amon_JCM-ECHAM-1M_amip_r2i1p1f1_gn_197901-197902.nc",
             "pr_day_JCM-ECHAM-1M_amip_r2i1p1f1_gn_19790101-19790102.nc",
             "ua_day_JCM-ECHAM-1M_amip_r2i1p1f1_gn_19790101-19790102.nc",
             "sftlf_fx_JCM-ECHAM-1M_amip_r2i1p1f1_gn.nc",
         ):
-            self.assertTrue((member_dir / fname).is_file(), fname)
+            self.assertTrue((self.outdir / fname).is_file(), fname)
+        # nothing is nested under the experiment or the member
+        self.assertEqual([p for p in self.outdir.iterdir() if p.is_dir()], [])
 
-    def test_single_member_experiment_layout_and_variables_emit_no_fx(self):
-        self.run_cli(self.monthly, "--experiment", "amip-p4K", "--variables", "ts,rsdt,rsut,rlut")
-        exp_dir = self.outdir / "amip-p4K"
-        self.assertTrue((exp_dir / "ts_Amon_JCM-ECHAM-1M_amip-p4K_r1i1p1f1_gn_197901-197901.nc").is_file())
-        self.assertFalse((exp_dir / "sftlf_fx_JCM-ECHAM-1M_amip-p4K_r1i1p1f1_gn.nc").exists())
-
-    def test_flat_writes_directly_into_out(self):
-        self.run_cli(self.monthly, "--experiment", "amip", "--flat", "--no-fx", "--variables", "tas")
+    def test_variables_selects_the_files_and_emits_no_fx(self):
+        self.run_cli(self.monthly, "--variables", "ts,rsdt,rsut,rlut")
         self.assertEqual(
-            [p.name for p in self.outdir.iterdir()],
-            ["tas_Amon_JCM-ECHAM-1M_amip_r1i1p1f1_gn_197901-197901.nc"],
+            sorted(p.name for p in self.outdir.iterdir()),
+            [f"{v}_Amon_JCM-ECHAM-1M_amip_r1i1p1f1_gn_197901-197901.nc"
+             for v in ("rlut", "rsdt", "rsut", "ts")],
         )
 
+    def test_the_experiment_has_no_default(self):
+        with self.assertRaises(SystemExit):
+            cmor_writer.main([str(self.monthly), "--model", "JCM", "--out", str(self.outdir)])
+
+    def test_default_tables_are_the_cmor_coordinates_and_every_variable(self):
+        # the daily table carries the extremes, the monthly one cannot
+        self.assertEqual(
+            set(cmor_writer.DEFAULT_DAILY_VARS) - set(cmor_writer.DEFAULT_MONTHLY_VARS),
+            {"tasmax", "tasmin"},
+        )
+        self.assertEqual(len(cmor_writer.PLEV19_HPA), 19)
+        self.assertEqual(len(cmor_writer.PLEV8_HPA), 8)
+        self.assertLessEqual(set(cmor_writer.PLEV8_HPA), set(cmor_writer.PLEV19_HPA))
+        self.run_cli(self.daily, "--freq", "day", "--no-fx")
+        with xr.open_dataset(
+            self.outdir / "ua_day_JCM-ECHAM-1M_amip_r1i1p1f1_gn_19790101-19790102.nc"
+        ) as out:
+            np.testing.assert_allclose(
+                np.sort(out["plev"].values)[::-1], np.array(cmor_writer.PLEV8_HPA) * 100.0
+            )
+
     def test_explicit_monthly_and_daily_files_partition_by_name(self):
-        grouped = ab_cmor.discover_inputs([self.monthly, self.daily], freq="both")
+        grouped = cmor_writer.discover_inputs([self.monthly, self.daily], freq="both")
         self.assertEqual(grouped, {"Amon": [self.monthly], "day": [self.daily]})
 
     def test_freq_both_fails_when_one_frequency_is_missing(self):
         with self.assertRaises(FileNotFoundError):
-            ab_cmor.discover_inputs([self.monthly], freq="both")
+            cmor_writer.discover_inputs([self.monthly], freq="both")
 
     def test_multiple_run_prefixes_require_prefix(self):
         other = self.run_dir / "other_monthly_1979-01.nc"
         _monthly_dataset("1979-01").to_netcdf(other)
         with self.assertRaisesRegex(ValueError, "Multiple JCM run prefixes"):
-            ab_cmor.discover_inputs([self.run_dir])
-        self.assertEqual(ab_cmor.discover_inputs([self.run_dir], prefix="other"), {"Amon": [other]})
+            cmor_writer.discover_inputs([self.run_dir])
+        self.assertEqual(cmor_writer.discover_inputs([self.run_dir], prefix="other"), {"Amon": [other]})
 
 
 if __name__ == "__main__":

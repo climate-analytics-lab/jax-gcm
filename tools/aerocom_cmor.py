@@ -95,7 +95,7 @@ from jcm.cmor_converter import (
 )
 
 # The CMOR variables whose JCM sources, fallback order and units are tabled
-# once in ``jcm.cmor_converter.SOURCES`` (shared with the CMIP6 exporter),
+# once in ``jcm.cmor_converter.SOURCES`` (shared with ``tools/cmor_writer.py``),
 # with the vertical-coordinate word each takes here.
 _SHARED_VERT: dict[str, str] = {
     "rlut": "TOA", "rlutcs": "TOA", "rsut": "TOA", "rsutcs": "TOA", "rsdt": "TOA",

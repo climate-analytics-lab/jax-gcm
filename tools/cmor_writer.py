@@ -1,38 +1,42 @@
-r"""Post-process JCM output into AtmosphereBench / CMIP6 CMOR NetCDF files.
+r"""Write JCM output as CMOR NetCDF files, one variable per file.
 
-Reads one or more JCM netCDF files — or a JCM run directory containing
-``*_monthly_YYYY-MM.nc`` and/or ``*_day*.nc`` chunk files — and emits **one
-variable per file** following the AtmosphereBench submission layout and CMIP6
-CMOR naming convention::
+Reads one or more JCM netCDF files, or a JCM run directory containing
+``*_monthly_YYYY-MM.nc`` and/or ``*_day*.nc`` chunk files, and writes into
+``--out``::
 
-    <out>/<experiment>/<member>/          # member experiments: amip, lgm, amip-hist
-        <var>_Amon_<model>_<experiment>_<member>_<grid>_<YYYYMM>-<YYYYMM>.nc
-        <var>_day_<model>_<experiment>_<member>_<grid>_<YYYYMMDD>-<YYYYMMDD>.nc
-        sftlf_fx_<model>_<experiment>_<member>_<grid>.nc
-        areacella_fx_<model>_<experiment>_<member>_<grid>.nc
+    <var>_Amon_<model>_<experiment>_<member>_<grid>_<YYYYMM>-<YYYYMM>.nc
+    <var>_day_<model>_<experiment>_<member>_<grid>_<YYYYMMDD>-<YYYYMMDD>.nc
+    sftlf_fx_<model>_<experiment>_<member>_<grid>.nc
+    areacella_fx_<model>_<experiment>_<member>_<grid>.nc
 
-    <out>/<experiment>/                   # single-member experiments (amip-4xCO2, amip-p4K, ...)
-        <var>_Amon_<model>_<experiment>_<member>_<grid>_<YYYYMM>-<YYYYMM>.nc
-        ...
+Three CMOR tables are written: ``Amon`` (monthly means), ``day`` (daily means,
+plus ``tasmax``/``tasmin``) and ``fx`` (fixed fields). 3-D fields are
+interpolated to pressure levels, by default the CMOR ``plev19`` coordinate for
+``Amon`` and ``plev8`` for ``day``.
 
-Pass ``--flat`` to write directly into ``<out>`` (useful for ``atmospherebench dev``).
+The tool knows no experiment or intercomparison. Which variables and levels a
+project asks for, and how it arranges its directories, are passed in with
+``--variables``, ``--plevs``/``--daily-plevs`` and ``--out``.
 
-Shared variable mappings, CF metadata, constants, and the atomic single-variable
-NetCDF writer live in :mod:`jcm.cmor_converter` (shared with
-``tools/aerocom_cmor.py``).
+The variable mappings, CF metadata, constants and the atomic single-variable
+NetCDF writer are in :mod:`jcm.cmor_converter`, which ``tools/aerocom_cmor.py``
+shares.
 
 Examples
 --------
-Convert a completed JCM run directory (auto-detecting monthly and daily files)::
+A completed run directory, every variable the run can supply, monthly and
+daily::
 
-    python tools/atmospherebench_cmor.py /path/to/jcm-run \
+    python tools/cmor_writer.py /path/to/jcm-run \
         --model JCM-ECHAM-1M --experiment amip --member r1i1p1f1 \
-        --out submission/
+        --out cmor/amip/r1i1p1f1
 
-Convert explicit monthly files only::
+A chosen set of daily variables on two levels::
 
-    python tools/atmospherebench_cmor.py run_monthly_1979-*.nc \
-        --model JCM-ECHAM-1M --experiment amip --freq mon --out submission/
+    python tools/cmor_writer.py /path/to/jcm-run --freq day \
+        --model JCM-ECHAM-1M --experiment amip \
+        --variables pr,tas,tasmax,tasmin,rlut,ua,zg --daily-plevs 850,200 \
+        --out cmor/amip/r1i1p1f1
 
 """
 
@@ -69,29 +73,28 @@ from jcm.cmor_converter import (
     write_cmor_variable,
 )
 
-#: Experiments whose AtmosphereBench layout places files under ``<exp>/<member>/``.
-MEMBER_EXPERIMENTS = frozenset({"amip", "lgm", "amip-hist"})
-
-#: Standard CMIP6 19-level pressure grid [hPa] for monthly 3D fields (covers
-#: 850/700/200 hPa and the full tropospheric/stratospheric column for MSU).
-DEFAULT_MONTHLY_PLEV_HPA: tuple[float, ...] = (
+#: The CMOR ``plev19`` coordinate [hPa], which the ``Amon`` table puts its
+#: 3-D fields on: troposphere and stratosphere up to 1 hPa.
+PLEV19_HPA: tuple[float, ...] = (
     1000.0, 925.0, 850.0, 700.0, 600.0, 500.0, 400.0, 300.0, 250.0,
     200.0, 150.0, 100.0, 70.0, 50.0, 30.0, 20.0, 10.0, 5.0, 1.0,
 )
 
-#: Compact pressure levels [hPa] for daily 3D fields (geostrophic balance at
-#: 850 hPa and MJO diagnostics at 850/200 hPa).
-DEFAULT_DAILY_PLEV_HPA: tuple[float, ...] = (850.0, 200.0)
-
-#: Default monthly variable set: every time-varying CMOR variable except the
-#: daily extremes.
-DEFAULT_MONTHLY_VARS: tuple[str, ...] = tuple(
-    v for v in CMOR_META if v not in FX_VARS and v not in ("tasmax", "tasmin")
+#: The CMOR ``plev8`` coordinate [hPa], which the ``day`` table puts its 3-D
+#: fields on.
+PLEV8_HPA: tuple[float, ...] = (
+    1000.0, 850.0, 700.0, 500.0, 250.0, 100.0, 50.0, 10.0,
 )
 
-#: Default daily variable set requested by AtmosphereBench.
-DEFAULT_DAILY_VARS: tuple[str, ...] = (
-    "pr", "tas", "tasmax", "tasmin", "rlut", "ua", "zg",
+#: Default daily variable set: every time-varying CMOR variable.
+DEFAULT_DAILY_VARS: tuple[str, ...] = tuple(
+    v for v in CMOR_META if v not in FX_VARS
+)
+
+#: Default monthly variable set: the same without the daily extremes, which
+#: cannot be formed from monthly means.
+DEFAULT_MONTHLY_VARS: tuple[str, ...] = tuple(
+    v for v in DEFAULT_DAILY_VARS if v not in ("tasmax", "tasmin")
 )
 
 
@@ -107,8 +110,8 @@ class _Table:
 
 
 _TABLES: dict[str, _Table] = {
-    "Amon": _Table("mon", DEFAULT_MONTHLY_PLEV_HPA, DEFAULT_MONTHLY_VARS, 6),
-    "day": _Table("day", DEFAULT_DAILY_PLEV_HPA, DEFAULT_DAILY_VARS, 8),
+    "Amon": _Table("mon", PLEV19_HPA, DEFAULT_MONTHLY_VARS, 6),
+    "day": _Table("day", PLEV8_HPA, DEFAULT_DAILY_VARS, 8),
 }
 
 _MONTHLY_FILE_RE = re.compile(r"^(?P<prefix>.+)_monthly_\d{4}-\d{2}\.nc$")
@@ -190,7 +193,7 @@ def _resample_subdaily_to_daily(ds: xr.Dataset) -> xr.Dataset:
             )
         if not complete.all():
             print(
-                f"INFO tools/atmospherebench_cmor.py: {int((~complete).sum())} "
+                f"INFO tools/cmor_writer.py: {int((~complete).sum())} "
                 "calendar day(s) only partly covered by the input were left out.",
                 file=sys.stderr,
             )
@@ -273,7 +276,7 @@ def _match_table_cadence(ds: xr.Dataset, table: str, resample_daily: bool) -> xr
             "and tasmax/tasmin."
         )
     print(
-        f"INFO tools/atmospherebench_cmor.py: resampling sub-daily input "
+        f"INFO tools/cmor_writer.py: resampling sub-daily input "
         f"({step_days * 24:.2f} h cadence) to daily means (plus tasmax/tasmin).",
         file=sys.stderr,
     )
@@ -304,7 +307,11 @@ def cmor_filename(
     grid_label: str,
     date_stamp: str | None = None,
 ) -> str:
-    """Return the CMIP6 / AtmosphereBench CMOR filename."""
+    """Return the file name ``<var>_<table>_<model>_<experiment>_<member>_<grid>[_<dates>].nc``.
+
+    This is the order of the CMIP6 data reference syntax; the fixed fields
+    carry no date stamp.
+    """
     if table == "fx" or not date_stamp:
         return f"{var}_{table}_{model}_{experiment}_{member}_{grid_label}.nc"
     return f"{var}_{table}_{model}_{experiment}_{member}_{grid_label}_{date_stamp}.nc"
@@ -350,7 +357,7 @@ def convert_dataset(
     end_year: int | None = None,
     dry_run: bool = False,
 ) -> tuple[dict[str, str], list[str]]:
-    """Convert one JCM Dataset into AtmosphereBench CMOR files.
+    """Write one JCM Dataset as CMOR files in ``outdir``.
 
     ``variables`` selects the CMOR variables to export (default: the table's
     standard set). ``fx_vars`` selects the fixed grid fields to write alongside
@@ -426,7 +433,7 @@ def convert_dataset(
                 "realm": "atmos",
                 "frequency": frequency,
                 "grid_label": grid_label,
-                "comment": "Produced by tools/atmospherebench_cmor.py from JCM output.",
+                "comment": "Produced by tools/cmor_writer.py from JCM output.",
             },
             time_bounds=bounds,
             dry_run=dry_run,
@@ -518,21 +525,6 @@ def discover_inputs(
     return {"Amon": files}
 
 
-def resolve_output_dir(
-    out_root: pathlib.Path,
-    experiment: str,
-    member: str,
-    *,
-    flat: bool = False,
-) -> pathlib.Path:
-    """Return the AtmosphereBench submission directory for ``(experiment, member)``."""
-    if flat:
-        return out_root
-    if experiment in MEMBER_EXPERIMENTS:
-        return out_root / experiment / member
-    return out_root / experiment
-
-
 def _open_inputs(files: Sequence[pathlib.Path]) -> xr.Dataset:
     if len(files) == 1:
         return xr.open_dataset(files[0])
@@ -576,8 +568,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--model", required=True, help="Model name for CMOR filenames (no underscores)")
     ap.add_argument(
         "--experiment",
-        default="amip",
-        help="AtmosphereBench experiment name (e.g. amip, amip-4xCO2, amip-p4K; default: %(default)s)",
+        required=True,
+        help="Experiment name for CMOR filenames and the experiment_id attribute (no underscores)",
     )
     ap.add_argument(
         "--member",
@@ -602,13 +594,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--out",
         type=pathlib.Path,
-        default=pathlib.Path("atmospherebench_submit"),
-        help="Submission root directory (default: %(default)s)",
-    )
-    ap.add_argument(
-        "--flat",
-        action="store_true",
-        help="Write NetCDF files directly into --out instead of <out>/<experiment>[/<member>]/",
+        default=pathlib.Path("cmor"),
+        help="Directory the files are written into (default: %(default)s)",
     )
     ap.add_argument(
         "--variables",
@@ -616,11 +603,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--plevs",
-        help="Comma-separated pressure levels in hPa for monthly 3D fields (default: 19 CMIP6 levels)",
+        help="Comma-separated pressure levels in hPa for monthly 3D fields (default: the 19 levels of plev19)",
     )
     ap.add_argument(
         "--daily-plevs",
-        help="Comma-separated pressure levels in hPa for daily 3D fields (default: 850,200)",
+        help="Comma-separated pressure levels in hPa for daily 3D fields (default: the 8 levels of plev8)",
     )
     ap.add_argument(
         "--start-year",
@@ -680,7 +667,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
 
     grouped = discover_inputs(args.inputs, freq=args.freq, prefix=args.prefix)
-    outdir = resolve_output_dir(args.out, args.experiment, args.member, flat=args.flat)
+    outdir = args.out
 
     # Fixed fields are written once, from the first table that can supply them.
     remaining_fx: set[str] = set()

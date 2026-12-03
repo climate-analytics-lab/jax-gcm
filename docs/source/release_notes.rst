@@ -217,13 +217,15 @@ New capabilities
   deposition (``drydep.acc_scale``) and one on the gas-phase SO2 + OH rate
   (``sulfur_gas.so2_oh_scale``). Every default leaves the model unchanged.
 
-- **A CMIP6 / AtmosphereBench CMOR exporter, and one source table for both
-  CMOR tools.** ``tools/atmospherebench_cmor.py`` converts JCM output files
-  or a run directory into one CMOR variable per file (``Amon``, ``day`` and
-  the ``fx`` fields ``sftlf`` and ``areacella``) in the AtmosphereBench
-  submission layout (``<exp>/<member>/`` for member experiments, ``<exp>/``
-  for single-member ones, or ``--flat``). 3-D fields are interpolated to
-  pressure levels with ``jcm.analysis.to_pressure_levels``; an input whose
+- **A CMOR writer, and one source table for both CMOR tools.**
+  ``tools/cmor_writer.py`` converts JCM output files or a run directory into
+  one CMOR variable per file (the ``Amon`` and ``day`` tables and the ``fx``
+  fields ``sftlf`` and ``areacella``), named
+  ``<var>_<table>_<model>_<experiment>_<member>_<grid>_<dates>.nc``. It knows
+  no experiment: the variables, the pressure levels and the output directory
+  are options. 3-D fields are interpolated to pressure levels (by default
+  ``plev19`` monthly and ``plev8`` daily) with
+  ``jcm.analysis.to_pressure_levels``; an input whose
   cadence does not fit the table is refused. Sub-daily input is aggregated to
   calendar days: with averaged input each interval is weighted by the time it
   spends in the day (so unequal intervals and intervals that cross midnight

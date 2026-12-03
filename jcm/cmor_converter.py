@@ -1,7 +1,8 @@
 """Shared JCM-to-CMOR variable mapping, CF metadata, and NetCDF writer.
 
-Both ``tools/aerocom_cmor.py`` (AeroCom phase-4 / ACI submissions) and
-``tools/atmospherebench_cmor.py`` (CMIP6 / AtmosphereBench submissions) build
+Both ``tools/aerocom_cmor.py`` (AeroCom names and file conventions, on model
+levels) and ``tools/cmor_writer.py`` (the ``Amon``, ``day`` and ``fx`` CMOR
+tables, on pressure levels) build
 on this module so variable mappings, fallback priorities, physical constants,
 and CF coordinate metadata live in one place and cannot drift apart.
 
@@ -12,8 +13,8 @@ Design choices
   wins). Both exporters read it, so they always resolve the same field.
 * **Two cloud covers, each chosen once:** :data:`SOURCES` ``["clt"]`` is the
   model's own diagnosed total cloud cover, which is what the AeroCom converter
-  writes as ``clt`` (as a fraction). :func:`extract_clt`, which the CMIP6
-  exporter uses, prefers the MODIS-simulator cover ``cltmodis`` (in percent),
+  writes as ``clt`` (as a fraction). :func:`extract_clt`, which the CMOR
+  writer uses, prefers the MODIS-simulator cover ``cltmodis`` (in percent),
   because a ``clt`` that is scored against a satellite retrieval has to be
   what that instrument would have seen; it falls back to the diagnosed cover,
   with a warning, when the run carried no simulator.
@@ -58,11 +59,11 @@ FX_VARS = frozenset({"sftlf", "areacella"})
 #: 3D CMOR variables that live on ``plev`` when pressure-interpolated.
 PLEV_VARS = frozenset({"ta", "hus", "hur", "ua", "va", "zg"})
 
-#: Regex for CMIP6 variant labels such as ``r1i1p1f1``.
+#: Regex for CMIP variant labels such as ``r1i1p1f1``.
 _VARIANT_RE = re.compile(r"^r\d+i\d+p\d+f\d+$")
 
 #: CF metadata for core CMOR variables:
-#: ``cmor_name -> (cmip6_units, standard_name, long_name)``.
+#: ``cmor_name -> (units, standard_name, long_name)``.
 CMOR_META: dict[str, tuple[str, str, str]] = {
     "tas": ("K", "air_temperature", "Near-Surface Air Temperature"),
     "tasmax": ("K", "air_temperature", "Daily Maximum Near-Surface Air Temperature"),
@@ -173,7 +174,7 @@ _EXTRA_CF_STANDARD_NAMES: dict[str, str] = {
     "ang4487aer": "angstrom_exponent_of_ambient_aerosol_in_air",
 }
 
-#: Unified CF standard-name table shared by AeroCom and AtmosphereBench writers.
+#: The CF standard names both CMOR tools write.
 CF_STANDARD_NAMES: dict[str, str] = {
     **{cmor: meta[1] for cmor, meta in CMOR_META.items()},
     **_EXTRA_CF_STANDARD_NAMES,
@@ -280,7 +281,7 @@ def validate_token(flag: str, value: str, *, max_len: int | None = None) -> str:
 
 
 def validate_variant_label(member: str) -> str:
-    """Validate a CMIP6 variant label such as ``r1i1p1f1``."""
+    """Validate a CMIP variant label such as ``r1i1p1f1``."""
     if not _VARIANT_RE.match(member):
         raise ValueError(
             f"--member={member!r}: expected CMIP variant label like 'r1i1p1f1'."
@@ -430,9 +431,9 @@ def extract_clt(ds: xr.Dataset, *, units: str = "%") -> xr.DataArray | None:
     """Extract the total cloud cover ``clt`` to compare with a satellite retrieval.
 
     Prefers the MODIS-simulator cover (``cltmodis``, corrected for night with
-    ``cosp_sunlit``): the MODIS monthly product is the reference AtmosphereBench
-    scores ``clt`` against, and the simulator applies that instrument's
-    detection threshold and view from above. A run without the simulator falls
+    ``cosp_sunlit``): the MODIS monthly product is a common observational
+    reference for total cloud cover, and the simulator applies that
+    instrument's detection threshold and view from above. A run without the simulator falls
     back to the model's diagnosed cover (:data:`SOURCES` ``["clt"]``) with a
     warning, because that cover counts cloud the instrument would not see.
 
