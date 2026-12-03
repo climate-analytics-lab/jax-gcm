@@ -316,6 +316,10 @@ class CloudsatCosp(PhysicsTerm):
         "reffclwmodis", "reffclimodis", "lwpmodis", "iwpmodis",
         "clmodis", "jpdftaureliqmodis", "jpdftaureicemodis",
         "lwpreffmodis", "iwpreffmodis",
+        # MODIS extras (enable_modis and modis_extra): the total optical
+        # thickness, weighted by ``cltmodis`` like ``tauwmodis`` is by
+        # ``clwmodis``, and the ice-topped tau x CTP histogram.
+        "tautmodis", "clmodisice",
         # Cloud_cci water paths from the MODIS retrievals (enable_modis),
         # all-sky and zero outside their own daylight companion.
         "lwpcci", "iwpcci", "cosp_sunlit_cci",
@@ -337,7 +341,7 @@ class CloudsatCosp(PhysicsTerm):
     def __init__(self, ncolumns: int = 40, overlap: int = 3, seed: int = 0,
                  lut_path=None, enable_calipso: bool = False,
                  enable_modis: bool = False, enable_isccp: bool = False,
-                 isccp_emsfc_lw: float = 0.98):
+                 isccp_emsfc_lw: float = 0.98, modis_extra: bool = False):
         """Configure the simulator; loads the radar Z-scale LUT eagerly.
 
         ncolumns trades subcolumn sampling noise against cost (COSP's
@@ -370,6 +374,9 @@ class CloudsatCosp(PhysicsTerm):
         self.enable_calipso = bool(enable_calipso)
         self.enable_modis = bool(enable_modis)
         self.enable_isccp = bool(enable_isccp)
+        # ``tautmodis`` and ``clmodisice`` are only written on request, since
+        # the histogram adds 49 output fields to every MODIS run.
+        self.modis_extra = bool(modis_extra) and self.enable_modis
         self.isccp_emsfc_lw = float(isccp_emsfc_lw)
 
     def __call__(
@@ -583,6 +590,18 @@ class CloudsatCosp(PhysicsTerm):
                 "iwpreffmodis":
                     _flat_hist(_defined(modis_out.iwp_vs_reff_ice)) * 0.01,
             })
+            if self.modis_extra:
+                # Total optical thickness: jcosp's mean over ALL detected
+                # cloudy subcolumns, stored cloud-fraction weighted like the
+                # phase-resolved ``tauwmodis``/``tauimodis`` (so the time-mean
+                # ratio with ``cltmodis`` is the in-cloud mean). The ice-topped
+                # tau x CTP histogram has the layout and the percent -> fraction
+                # conversion of ``clmodis``, and needs the same ``cosp_sunlit``
+                # daytime correction.
+                extra["tautmodis"] = (_defined(modis_out.tau_total)
+                                      * extra["cltmodis"])
+                extra["clmodisice"] = (
+                    _flat_hist(_defined(modis_out.tau_vs_ctp_ice)) * 0.01)
             # Cloud_cci's water paths from the same subcolumn retrievals
             # (module docstring, "Cloud_cci water paths"). The subcolumn
             # stage is not day-masked by jcosp (only the column stage is),

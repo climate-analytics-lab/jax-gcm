@@ -312,6 +312,7 @@ def jam_aerosol_physics(
     optics: bool = True,
     optics_backend: str = "jcm",
     optics_diagnostics: bool = False,
+    split_deposition_fluxes: bool = False,
     ham_optics_tables_dir: str | os.PathLike | None = None,
     optics_ni_550: Mapping[str, float] | None = None,
     seasalt: SeaSaltParameters | None = None,
@@ -362,6 +363,12 @@ def jam_aerosol_physics(
             design — the implementation lives in this repository, so it
             gets a selector here rather than requiring an out-of-tree
             subclass and a manual ``physics.replace(...)``.
+        split_deposition_fluxes: also publish the per-species gravitational
+            settling flux ``sed_<species>`` and the surface-collection flux
+            ``turb_dry_<species>`` (species other than dust, which already
+            has ``sed_du`` / ``turb_dry_du``), the split of the combined
+            ``dry_<species>``. Off by default:
+            no extra key is published or computed.
         ham_optics_tables_dir: directory holding HAM's authentic Mie LUT
             NetCDF files for ``optics_backend="ham_lut"`` (see
             ``ham_mie_tables.load_ham_mie_tables``). ``None`` (default)
@@ -591,7 +598,9 @@ def jam_aerosol_physics(
         # previous step, so they have to be zeroed once per step.
         from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
             ResetEmissionFluxes)
-        emissions = [ResetEmissionFluxes(), *emissions]
+        emissions = [
+            ResetEmissionFluxes(split_deposition=split_deposition_fluxes),
+            *emissions]
     chemistry = [
         # Sulfur chemistry: oxidants → gas-phase DMS/SO2 oxidation, producing
         # the H2SO4/SOAG gas the core condenses + nucleates this same step.
@@ -699,8 +708,10 @@ def jam_aerosol_physics(
         # contact + immersion freezing rates (#953). After ARG: HAM's
         # activated number per class is ARG's.
         IceNucleation(spec=spec, classes=freezing_classes),
-        StokesSedimentation(params=sedimentation, spec=spec),
-        CAMDryDeposition(params=drydep, spec=spec),
+        StokesSedimentation(params=sedimentation, spec=spec,
+                            split_fluxes=split_deposition_fluxes),
+        CAMDryDeposition(params=drydep, spec=spec,
+                         split_fluxes=split_deposition_fluxes),
         # Cloud-borne cycling (#602): activation transfer + resuspension
         # against the current step's cloud field, so it runs in the
         # post-cloud block, before the aqueous chemistry that splits its

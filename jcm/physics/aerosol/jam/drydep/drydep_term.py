@@ -87,10 +87,18 @@ class SlinnDryDeposition(PhysicsTerm):
         params: DryDepParameters | None = None,
         *,
         spec: ModalAerosolSpec | None = None,
+        split_fluxes: bool = False,
     ):
-        """Hold params and the population."""
+        """Hold params and the population.
+
+        ``split_fluxes`` also publishes the per-species surface-collection
+        flux ``turb_dry_<species>``, the part of ``dry_<species>`` that is
+        not gravitational settling (``echam_physics(
+        jam_split_deposition_fluxes=...)``); off, nothing extra is published.
+        """
         self.params = nnx.Param(params or DryDepParameters.default())
         self._spec = spec or MAM4_SPEC
+        self._split_fluxes = bool(split_fluxes)
         if carry_mode(self._spec):
             # In carry mode the store term must run upstream each step
             # (name-set fixing + vertical mixing); requiring its key makes
@@ -221,6 +229,11 @@ class SlinnDryDeposition(PhysicsTerm):
             diagnostics, flux_tends,
             diagnostics["air_density"], diagnostics["layer_thickness"],
             kind="dry")
+        if self._split_fluxes:
+            diagnostics = accumulate_deposition_fluxes(
+                diagnostics, flux_tends,
+                diagnostics["air_density"], diagnostics["layer_thickness"],
+                kind="turb_dry")
         # Separate the dust dry sinks so lifetime changes can be attributed
         # to settling versus surface collection rather than to their sum.
         diagnostics = {**diagnostics, "turb_dry_du": -sum([
@@ -240,9 +253,10 @@ class CAMDryDeposition(SlinnDryDeposition):
     """
 
     def __init__(self, params: DryDepParameters | None = None, *,
-                 spec: ModalAerosolSpec | None = None):
+                 spec: ModalAerosolSpec | None = None,
+                 split_fluxes: bool = False):
         """Hold host resistance parameters and coordinate-dependent cover."""
-        super().__init__(params, spec=spec)
+        super().__init__(params, spec=spec, split_fluxes=split_fluxes)
         self._fractions = nnx.Variable(jnp.eye(11)[6, :, None])
 
     def cache_coords(self, coords):

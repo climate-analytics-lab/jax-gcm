@@ -50,6 +50,23 @@ DEPOSITED_SPECIES: tuple[str, ...] = (
 )
 
 
+# Dry removal splits into gravitational settling (``sed_*``) and surface
+# collection (``turb_dry_*``: turbulent/Brownian). ``dry_*`` above is their
+# sum and stays as it is. Dust already has the split under the names
+# ``sed_du`` / ``turb_dry_du``, so it is not repeated here. Published only
+# when the removal terms are built with ``split_fluxes=True``
+# (``echam_physics(jam_split_deposition_fluxes=True)``), so a run that does
+# not ask for it carries no extra keys.
+SPLIT_SPECIES: tuple[str, ...] = tuple(
+    s for s in DEPOSITED_SPECIES if s != "du")
+
+
+def split_flux_keys() -> tuple[str, ...]:
+    """Keys of the opt-in sedimentation / surface-collection split."""
+    return (tuple(f"sed_{s}" for s in SPLIT_SPECIES)
+            + tuple(f"turb_dry_{s}" for s in SPLIT_SPECIES))
+
+
 def _species_of(tracer_name: str) -> str | None:
     """Species a tracer name belongs to, or None if it is not aerosol mass.
 
@@ -115,15 +132,17 @@ def emission_flux_keys() -> tuple[str, ...]:
     return tuple(f"emi_{s}" for s in EMITTED_SPECIES)
 
 
-def all_flux_keys() -> tuple[str, ...]:
+def all_flux_keys(split_deposition: bool = False) -> tuple[str, ...]:
     """Every per-step-reset flux key any helper in this module publishes.
 
     The reset term zeroes the whole family — emissions, biomass-burning
     splits, both deposition kinds, and the emission-wind provenance flag —
     because all of them are per-step state that would otherwise carry over
-    via the threaded-back diagnostics dict.
+    via the threaded-back diagnostics dict. ``split_deposition`` adds the
+    opt-in ``sed_*`` / ``turb_dry_*`` family (:func:`split_flux_keys`).
     """
-    return (emission_flux_keys()
+    extra = split_flux_keys() if split_deposition else ()
+    return (extra + emission_flux_keys()
             + tuple(f"emi_bb_{s}" for s in BB_SPECIES)
             + tuple(f"dry_{s}" for s in DEPOSITED_SPECIES)
             + tuple(f"wet_{s}" for s in DEPOSITED_SPECIES)
@@ -146,8 +165,12 @@ def accumulate_deposition_fluxes(
     or ``wet_`` (scavenging) family. Same additive/reset semantics as the emission
     keys — several terms may remove the same species.
     """
-    if kind not in ("dry", "wet"):
-        raise ValueError(f"kind must be 'dry' or 'wet'; got {kind!r}")
+    if kind not in ("dry", "wet", "sed", "turb_dry"):
+        raise ValueError(
+            f"kind must be 'dry', 'wet', 'sed' or 'turb_dry'; got {kind!r}")
+    # ``sed`` / ``turb_dry`` are the split of ``dry`` (see
+    # ``SPLIT_SPECIES``); the sum of the two is the ``dry`` flux.
+    kept = SPLIT_SPECIES if kind in ("sed", "turb_dry") else DEPOSITED_SPECIES
     dm = air_density * layer_thickness
     horiz = dm.shape[1:]
     dtype = dm.dtype
@@ -155,14 +178,14 @@ def accumulate_deposition_fluxes(
     totals: dict[str, jnp.ndarray] = {}
     for name, tend in tracer_tendencies.items():
         species = _species_of(name)
-        if species is None or species not in DEPOSITED_SPECIES:
+        if species is None or species not in kept:
             continue
         if jnp.ndim(tend) < 1:
             continue
         totals[species] = totals.get(species, 0.0) - jnp.sum(tend * dm, axis=0)
 
     out = dict(diagnostics)
-    for species in DEPOSITED_SPECIES:
+    for species in kept:
         key = f"{kind}_{species}"
         prev = out.get(key)
         if prev is None:
@@ -192,6 +215,8 @@ class ResetEmissionFluxes(PhysicsTerm):
     category: ClassVar[str] = "aerosol_emissions"
     requires: ClassVar[tuple[str, ...]] = ()
     provides: ClassVar[tuple[str, ...]] = all_flux_keys()
+    # The opt-in ``sed_*`` / ``turb_dry_*`` split is an instance-level
+    # addition (see ``__init__``).
     output_attrs: ClassVar[dict[str, dict[str, str]]] = {
         "emi_soag": {"units": "kg m-2 s-1",
                      "long_name": "SOAG surface emission flux on CAM carbon-equivalent basis"},
@@ -201,8 +226,28 @@ class ResetEmissionFluxes(PhysicsTerm):
                         "long_name": "dust surface loss by turbulent dry deposition"},
     }
 
+    def __init__(self, split_deposition: bool = False):
+        """Zero the flux keys; ``split_deposition`` adds the opt-in family.
+
+        ``split_deposition`` also zeroes the ``sed_*`` / ``turb_dry_*`` keys
+        (:data:`SPLIT_SPECIES`); off, the key set is exactly the
+        ``dry_*`` / ``wet_*`` / ``emi_*`` family.
+        """
+        self._keys = all_flux_keys(split_deposition)
+        if split_deposition:
+            self.provides = self._keys
+            attrs = dict(type(self).output_attrs)
+            for k in split_flux_keys():
+                kind, _, sp = k.rpartition("_")
+                attrs[k] = {
+                    "units": "kg m-2 s-1", "positive": "down",
+                    "long_name": (
+                        f"{'gravitational settling' if kind == 'sed' else 'turbulent/Brownian dry deposition'}"
+                        f" mass flux of {sp} (the dry_{sp} flux is the sum of the two)")}
+            self.output_attrs = attrs
+
     def __call__(self, state, diagnostics, forcing, terrain):
         zero = jnp.zeros(state.temperature.shape[1:],
                          dtype=state.temperature.dtype)
         return (PhysicsTendency.zeros(state.temperature.shape),
-                {**diagnostics, **{k: zero for k in all_flux_keys()}})
+                {**diagnostics, **{k: zero for k in self._keys}})

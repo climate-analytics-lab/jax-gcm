@@ -272,11 +272,13 @@ def echam_physics(
     jam_prescribed_speciated: bool = False,
     jam_volcanic: bool = False,
     jam_convective_transport: bool = True,
+    jam_split_deposition_fluxes: bool = False,
     convective_updraft_precip_cover: bool | None = None,
     enable_cosp: bool = False,
     cosp_ncolumns: int = 40,
     cosp_calipso: bool = False,
     cosp_modis: bool = False,
+    cosp_modis_extra: bool = False,
     cosp_isccp: bool = False,
     aerosol_free_interval: int | None = None,
     radiation_use_host_effective_radii: bool = False,
@@ -678,6 +680,12 @@ def echam_physics(
         jam_volcanic: include volcanic SO₂ (#1190), continuous degassing plus
             eruptions; inert (with a run-start warning) until
             ``forcing.volcanic_file`` supplies the sources.
+        jam_split_deposition_fluxes: also publish the per-species
+            gravitational-settling flux ``sed_<species>`` and surface-collection
+            flux ``turb_dry_<species>`` (sulfate, black carbon, organics, sea
+            salt; dust always has ``sed_du`` / ``turb_dry_du``), the two parts
+            whose sum is the combined ``dry_<species>``. Off by default: no
+            extra key is computed or published. ``aerosol_module="jam"`` only.
         convective_updraft_precip_cover: choose the fractional precipitation
             cover ECHAM ``cuflx`` uses for the sub-cloud rain evaporation
             (``mo_cufluxdts.f90:414-420``, jax-gcm#812). ``None`` (default)
@@ -756,8 +764,20 @@ def echam_physics(
             metrics). Diagnostic-only; adds no tendency. See
             ``jcm.physics.diagnostics.aerocom``.
         aerocom_groups: Which diagnostic groups to compute
-            (``cloud``/``column``/``plev``/``aerosol``); a run
-            pays only for the groups it selects.
+            (``cloud``/``column``/``plev``/``aerosol``/``nearsurface``/
+            ``aerosol_surface``/``cloud_base``/``aerosol_mmr``/
+            ``vertical_velocity``/``ccn``/``ccn3d``); a run pays only for the
+            groups it selects. ``aerosol_surface`` is 2-D aerosol fields
+            near the ground and in the column (fine-mode AOD, Angstrom
+            exponent, extinction at heights above ground, surface and
+            boundary-layer concentrations, surface PM, organic and
+            aerosol-water burdens); ``cloud_base`` is 2-D lower-tropospheric
+            stability, liquid cloud layer count and base height, and the
+            convective rain/snow split; ``aerosol_mmr`` is the 3-D aerosol
+            mass mixing ratios; ``vertical_velocity`` is the 3-D upward air
+            velocity. ``ccn`` is the 2-D CCN and size-binned number fields,
+            ``ccn3d`` the 3-D CCN fields. See
+            ``jcm.physics.diagnostics.aerocom.AerocomDiagnostics``.
         aerocom_optics: Add the AeroCom per-species / per-mode /
             spectral aerosol optics diagnostics (jax-gcm#584). Requires
             ``aerosol_module="jam"``; a second Mie sweep at the
@@ -783,6 +803,11 @@ def echam_physics(
             the all-sky liquid and ice water paths as ESA Cloud_cci
             retrieves them, with their daylight companion
             ``cosp_sunlit_cci``.
+        cosp_modis_extra: With ``cosp_modis``, also write ``tautmodis`` (the
+            MODIS total cloud optical thickness, weighted by ``cltmodis``)
+            and ``clmodisice`` (the optical-thickness / cloud-top-pressure
+            histogram of ice-topped clouds). Off by default: the histogram is
+            49 further output fields (see ``cosp_cloudsat``).
         cosp_isccp: Also run the ISCCP (ICARUS) simulator on that
             realization (``clisccp`` tau/CTP histogram and
             ``cltisccp``); see jax-gcm#597. Its products are daytime-only
@@ -1304,6 +1329,12 @@ def echam_physics(
     # plumes, no species) or with the aerosol module off would otherwise
     # produce an output file silently missing the very fields the run was
     # configured to get.
+    if jam_split_deposition_fluxes and aerosol_module != "jam":
+        raise ValueError(
+            "jam_split_deposition_fluxes=True needs aerosol_module='jam' — "
+            "the sed_/turb_dry_ split is taken from the JAM sedimentation and "
+            f"dry-deposition terms, which aerosol_module={aerosol_module!r} "
+            "does not compose.")
     if aerocom_optics and aerosol_module != "jam":
         raise ValueError(
             "aerocom_optics=True needs aerosol_module='jam' — the per-species "
@@ -1361,6 +1392,7 @@ def echam_physics(
             volcanic=jam_volcanic,
             convective_transport=jam_convective_transport,
             optics_diagnostics=aerocom_optics,
+            split_deposition_fluxes=jam_split_deposition_fluxes,
         )
         # The per-band Mie optics are only consumed by the interval-gated
         # radiation term, so the optics term skips recomputing them on the
@@ -1460,6 +1492,7 @@ def echam_physics(
         cosp_terms = [CloudsatCosp(ncolumns=cosp_ncolumns,
                                    enable_calipso=cosp_calipso,
                                    enable_modis=cosp_modis,
+                                   modis_extra=cosp_modis_extra,
                                    enable_isccp=cosp_isccp)]
 
     omega_terms: list[PhysicsTerm] = []
