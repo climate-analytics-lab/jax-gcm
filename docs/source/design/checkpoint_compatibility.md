@@ -273,6 +273,42 @@ and a later launch of the same command continues from the file. The rules
 below are what make a failed or killed save harmless and a lost checkpoint
 loud.
 
+**Cadence.** `run.checkpoint_every` (sim-days; 0, the default, is every
+chunk) spaces the saves out. A save is due in three cases:
+
+- at the first healthy chunk boundary past each multiple of it on the model
+  clock, counted from the last save, so a multiple crossed by an unhealthy
+  chunk is made up at the next healthy one;
+- at the first healthy chunk of a fresh start, because until a checkpoint
+  exists a relaunch is refused (see "No silent re-initialisation" below) and
+  that window must stay one chunk long;
+- at the run's last chunk, so a finished run leaves its end state.
+
+The multiples are instants of the model clock, so a resumed run saves at the
+same ones as an uninterrupted run; each attempt adds a save at its own
+first chunk or end. The staged month and the `archive_ckpt_every` copies are
+written only with a save and follow the same cadence.
+
+Between saves the output files run ahead of the restart state. That is the
+situation the loop already handles past an unhealthy chunk with
+`run.bail_on_unhealthy=false`: a resume re-integrates from the checkpoint
+and writes every chunk, snapshot and monthly file of those days again, from
+the same trajectory (the same fields; the provenance attributes that record
+wall time differ). This holds for a relaunch with the same configuration. A
+relaunch that changes which files the run writes (another `chunk_days`,
+`save_chunks=false`, fewer snapshot variables, a shorter run) leaves the
+killed attempt's files for the days after the checkpoint in place under
+their old names; that was already so for the one chunk after a checkpoint
+and is now so for up to one cadence.
+
+What the cadence costs is that re-integration, up to `checkpoint_every`
+sim-days per kill, and a `.prev` that is one cadence older than the live
+file. It also widens the loss when a run stops on an unhealthy chunk: the
+last restartable state is the last save, not the last healthy chunk. With
+`run.bail_on_unhealthy=false` and an unhealthy last chunk, which is not
+checkpointed, every relaunch repeats up to one cadence where it used to
+repeat one chunk.
+
 **Write protocol.** `jcm.checkpoint.atomic_open` serialises to
 `<path>.tmp` in the same directory, flushes and `fsync`s it, and only then
 renames. With `keep_previous` (what the loop passes) the old file is renamed
@@ -286,7 +322,8 @@ they were and removes the partial `.tmp`, which would otherwise keep holding
 the space whose absence caused the failure. Between the two renames only
 `.prev` is a whole checkpoint; that two-syscall window is why the resume
 reads it. A complete `.tmp` found after a kill is not trusted: nothing
-validated it, and `.prev` costs one chunk.
+validated it, and `.prev` costs one chunk (one `run.checkpoint_every`, if
+that is set).
 
 **Resume order.** The live file, then `.prev`. A WARNING from
 `jcm.runners` names the file used and why the other was passed over. Only a
@@ -295,7 +332,7 @@ empty, truncated, not a jcm payload) falls through, and an unreadable live
 file is moved to `<path>.bad` so the next rotation cannot overwrite the good
 `.prev` with it. A *readable* file this build refuses (another grid, physics
 composition, precision or a newer schema, see above) raises as it always did,
-because `.prev` is the same run's one-chunk-older state and would be refused
+because `.prev` is the same run's previous checkpoint and would be refused
 alike; falling back would only resume an older state under a jcm that had just
 said it could not read the newer one. If both files exist and neither decodes,
 the run stops and names them. The monthly stream follows the clock the
@@ -322,7 +359,9 @@ There is no override flag; deleting the files is the explicit act. Without
 same prefix remains an ordinary overwrite. A run killed after writing chunk 0
 but before its first checkpoint completed is refused too, since nothing
 distinguishes it from a lost checkpoint and clearing the directory is cheap
-next to the alternative.
+next to the alternative. That window is one chunk's host work whatever
+`run.checkpoint_every` is: a fresh start checkpoints its first healthy
+chunk.
 
 The launchers that decide whether a directory is "fresh" read the same
 files: `tools/release_validation` and the Derecho job generator treat `.prev`
