@@ -90,6 +90,26 @@ New capabilities
   carries sampling noise that averages down over gridpoints and time steps.
   Needs a ``jax-cosp`` with ``jcosp.surrogate``. See
   :doc:`design/surrogate_gradients`.
+
+- **The AeroCom MMPPE emission parameters are settable from the command line.**
+  Per-species scales for anthropogenic and biomass-burning SO2, BC and OC
+  (``emi_ant_*``, ``emi_bb_*``), separate accumulation and coarse sea-salt
+  scales (``emi_ss_acc``, ``emi_ss_coa``, Long scheme), a linear dust flux
+  scale (``emi_du``) and the emitted BC/OC count median radius for fossil and
+  biomass burning (``emi_cmr_ff``, ``emi_cmr_bb``, M7), set as
+  ``++physics.anthropogenic_params.emi_bb_oc=2.0`` and so on. Each defaults to
+  the current behaviour exactly: no output changes unless one is set. See
+  :doc:`design/jam`.
+
+- **Daily biomass-burning emissions beside monthly anthropogenic ones.** A
+  second ``forcing.emissions_file`` product carrying
+  ``emis_biomass_burning_{so2,bc,oc}`` on a daily time axis, read ``by_date``,
+  is held per day while the anthropogenic product stays monthly. A chunked run
+  now hands each chunk only the samples that bracket it for any emission stream
+  sampled more often than weekly, through the same ``jcm.nudging.window_forcing``
+  call as the nudging target, so a host stepping ``Model.run``/``Model.resume``
+  gets both windowed by one call; monthly streams are unchanged. See :doc:`design/jam`.
+  
 - **``run.checkpoint_every``: checkpoint a chunked run less often than every
   chunk.** A number of sim-days; 0, the default, keeps a checkpoint after
   every healthy chunk. With a larger value the checkpoint and the pending
