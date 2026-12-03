@@ -91,20 +91,25 @@ New capabilities
   Needs a ``jax-cosp`` with ``jcosp.surrogate``. See
   :doc:`design/surrogate_gradients`.
 
-- **The AeroCom CMOR tool converts a whole run into Phase 4 submission
+- **The AeroCom CMOR tool converts a whole run, and takes conventions from
   files.** ``tools/aerocom_cmor.py --run-prefix <run output prefix> --stream
   monthly|snapshots --year Y`` writes one compressed file per variable per
   year (time concatenated, ``time_bounds`` on the monthly stream), reading the
-  3-hourly snapshot stream in memory-bounded passes. ``--convention aerocom4``
-  (AP4-CTRL and aci-baseline file names, AP4-CTRL sheet variable names) and
-  ``--convention mmppe`` (MMPPE file names with ``--simulation`` and
-  ``--ensemble-id``, MMPPE variable names such as ``rsutaf``, ``loadso4``,
-  ``cdnctop``, and only the variables MMPPE lists) are new; ``--six-hourly``
-  keeps every second 3-hourly snapshot. The snapshot files' underscored
-  names (``radiation_toa_sw_up``) now convert, ``ang550865aer`` is mapped, and
-  every field of a stream is either converted or reported with a reason.
-  The default single-file behaviour is unchanged apart from three new files
-  where the run has the fields (``zhalf``, ``phalf``, ``seddust``).
+  3-hourly snapshot stream in memory-bounded passes; ``--every-hours N`` keeps
+  the samples taken at hours divisible by N. ``--convention-file`` loads a
+  YAML file (``load_convention``) that gives a protocol's file-name template
+  (with ``--simulation`` and ``--member``), the names it uses for the default
+  names, the quantities it forms from several model fields, the list of names
+  it asks for (optionally restricting the output to them, and reporting the
+  ones the stream does not provide), and notes for the report; the tool itself
+  carries no protocol's tables. The snapshot files' underscored names
+  (``radiation_toa_sw_up``) now convert, ``ang550865aer`` is mapped, 55 more
+  model fields have default names (CCN, aerosol and cloud diagnostics, number
+  mixing ratios, interface heights and pressures, per-species sedimentation),
+  and every field of a stream is either converted or reported with a reason.
+  ``albedo`` is no longer written under the default names: the model's field is
+  zero at night, so its time mean is not an albedo (a convention can derive it
+  from the mean fluxes).
 
 - **``run.checkpoint_every``: checkpoint a chunked run less often than every
   chunk.** A number of sim-days; 0, the default, keeps a checkpoint after
