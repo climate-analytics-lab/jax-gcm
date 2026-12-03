@@ -51,18 +51,18 @@ import numpy as np
 
 import jcm.constants as c
 from jcm.forcing import ForcingData
-from jcm.physics.diagnostics.aerocom_mmppe import (
-    OUTPUT_ATTRS as _MMPPE_OUTPUT_ATTRS,
-    PROVIDES as _MMPPE_PROVIDES,
+from jcm.physics.diagnostics.aerocom_aerosol import (
+    OUTPUT_ATTRS as _AEROSOL_OUTPUT_ATTRS,
+    PROVIDES as _AEROSOL_PROVIDES,
     height_above_ground,
-    mmppe3d_group,
-    mmppe_group,
+    aerosol_mmr_group,
+    aerosol_surface_group,
 )
-from jcm.physics.diagnostics.aerocom_mmppe_cloud import (
-    OUTPUT_ATTRS as _MMPPE_CLOUD_OUTPUT_ATTRS,
-    PROVIDES as _MMPPE_CLOUD_PROVIDES,
-    cloud_mmppe3d_group,
-    cloud_mmppe_group,
+from jcm.physics.diagnostics.aerocom_cloud import (
+    OUTPUT_ATTRS as _CLOUD_OUTPUT_ATTRS,
+    PROVIDES as _CLOUD_PROVIDES,
+    vertical_velocity_group,
+    cloud_base_group,
 )
 from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics.radiation.cloud_optics import post_physics_effective_radii
@@ -557,12 +557,12 @@ class AerocomDiagnostics(PhysicsTerm):
         exponent, the 355 nm extinction at eight heights above ground, surface
         and 1 km sulfate, black carbon and PM1/PM2.5/PM10 mass concentrations,
         organic and aerosol-water burdens (see
-        :mod:`jcm.physics.diagnostics.aerocom_mmppe`; the group also switches
+        :mod:`jcm.physics.diagnostics.aerocom_aerosol`; the group also switches
         on the ``sed_*`` / ``turb_dry_*`` deposition split in the JAM removal
         terms, which ``echam_physics`` wires). Cloud side: ``lts1000``
         (theta(700 hPa) - theta(1000 hPa)), ``n_liq_layer``, ``cbh`` and the
         convective rain/snow split ``prc_rain``/``prc_snow`` (see
-        :mod:`jcm.physics.diagnostics.aerocom_mmppe_cloud`).
+        :mod:`jcm.physics.diagnostics.aerocom_cloud`).
     ``mmppe3d``
         Every 3-D (model-level) request of the same protocols: the aerosol
         mass mixing ratios ``mmrso4``/``mmrbc``/``mmroa``/``mmrdust``/
@@ -627,14 +627,14 @@ class AerocomDiagnostics(PhysicsTerm):
         # aerosol (per-tracer burdens are named from the active tracer set)
         "aerocom_N70", "aerocom_N100", "aerocom_PM1", "aerocom_PM10",
         *(f"aerocom_burden_{sp}" for sp in _BURDEN_SPECIES),
-        # mmppe (jcm.physics.diagnostics.aerocom_mmppe)
-        *_MMPPE_PROVIDES,
-        *_MMPPE_CLOUD_PROVIDES,
+        # mmppe (jcm.physics.diagnostics.aerocom_aerosol)
+        *_AEROSOL_PROVIDES,
+        *_CLOUD_PROVIDES,
         # ccn / ccn3d
         *_CCN_PROVIDES,
     )
     output_attrs: ClassVar[dict[str, dict[str, str]]] = {
-        **_MMPPE_OUTPUT_ATTRS, **_MMPPE_CLOUD_OUTPUT_ATTRS, **_CCN_OUTPUT_ATTRS}
+        **_AEROSOL_OUTPUT_ATTRS, **_CLOUD_OUTPUT_ATTRS, **_CCN_OUTPUT_ATTRS}
 
     ALL_GROUPS: ClassVar[tuple[str, ...]] = (
         "cloud", "column", "plev", "aerosol", "nearsurface", "mmppe", "mmppe3d",
@@ -766,13 +766,13 @@ class AerocomDiagnostics(PhysicsTerm):
             out.update(self._nearsurface_group(
                 state, diagnostics, terrain, temperature, p_full))
         if "mmppe" in self.groups:
-            out.update(mmppe_group(self, state, diagnostics, p_half))
-            out.update(cloud_mmppe_group(
+            out.update(aerosol_surface_group(self, state, diagnostics, p_half))
+            out.update(cloud_base_group(
                 state, diagnostics, clouds, temperature, p_half, p_full,
                 qc, qi, r_liq_um * 1e-6, r_ice_um * 1e-6))
         if "mmppe3d" in self.groups:
-            out.update(mmppe3d_group(self, state, diagnostics, p_half))
-            out.update(cloud_mmppe3d_group(diagnostics, p_full))
+            out.update(aerosol_mmr_group(self, state, diagnostics, p_half))
+            out.update(vertical_velocity_group(diagnostics, p_full))
         if "ccn" in self.groups or "ccn3d" in self.groups:
             out.update(self._ccn_group(
                 state, diagnostics, p_half,
@@ -1248,7 +1248,7 @@ class AerocomDiagnostics(PhysicsTerm):
         Where the fields are sampled: ``sf`` is the lowest model level;
         ``bl`` is linear in height between the levels bracketing 1 km above
         the ground (height of the level above the ground elevation of
-        ``aerocom_mmppe.ground_height``; the nearest level when 1 km is
+        ``aerocom_aerosol.ground_height``; the nearest level when 1 km is
         outside the column);
         ``vi`` integrates the number per kg of air with dp/g, so no height
         field is needed (same convention as ``cdnum``). Without ``_jam_state``

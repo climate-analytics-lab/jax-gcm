@@ -746,8 +746,8 @@ def echam_physics(
             the groups it selects.
             ``mmppe`` is every 2-D field of the AeroCom MMPPE / aci-baseline
             request that no other group carries (aerosol side:
-            ``jcm.physics.diagnostics.aerocom_mmppe``; cloud side:
-            ``aerocom_mmppe_cloud``) and also switches on the ``sed_*`` /
+            ``jcm.physics.diagnostics.aerocom_aerosol``; cloud side:
+            ``aerocom_cloud``) and also switches on the ``sed_*`` /
             ``turb_dry_*`` deposition split. ``mmppe3d`` is every 3-D one
             (``mmr*`` and ``wa``). ``ccn`` is the 2-D CCN and size-binned
             number fields, ``ccn3d`` the 3-D CCN fields.

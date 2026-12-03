@@ -7,7 +7,7 @@ of the post-physics state and of keys that upstream terms already publish, and
 dispatched from the ``mmppe`` (2-D fields) and ``mmppe3d`` (3-D model-level
 fields) groups of that term. Off unless ``physics.aerocom_groups`` lists the
 group; nothing here runs otherwise. The cloud-side fields of the same two
-groups are in :mod:`jcm.physics.diagnostics.aerocom_mmppe_cloud`.
+groups are in :mod:`jcm.physics.diagnostics.aerocom_cloud`.
 
 Fields (all keys carry the ``aerocom_`` prefix, then the protocol name):
 
@@ -265,7 +265,7 @@ def pm_surface_mass(state, diagnostics, spec, jam, sigmas, cut_m, level=-1):
     return total
 
 
-def mmppe3d_group(term, state, diagnostics, p_half) -> dict:
+def aerosol_mmr_group(term, state, diagnostics, p_half) -> dict:
     """Compute the aerosol 3-D (``mmppe3d``) fields: the ``mmr*`` set."""
     from jcm.physics.aerosol.jam.microphysics.mam4_data import MAM4_SPEC
     nlev = p_half.shape[0] - 1
@@ -281,7 +281,7 @@ def mmppe3d_group(term, state, diagnostics, p_half) -> dict:
     return out
 
 
-def mmppe_group(term, state, diagnostics, p_half) -> dict:
+def aerosol_surface_group(term, state, diagnostics, p_half) -> dict:
     """Compute the 2-D ``mmppe`` aerosol fields for ``term`` (an ``AerocomDiagnostics``)."""
     from jcm.physics.aerosol.jam.microphysics.mam4_data import MAM4_SPEC
     out: dict[str, jnp.ndarray] = {}

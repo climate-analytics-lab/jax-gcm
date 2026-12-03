@@ -1,7 +1,7 @@
 """AeroCom aci-baseline / MMPPE cloud, radiation and meteorology fields.
 
 The aerosol-side fields of the same groups are in
-:mod:`jcm.physics.diagnostics.aerocom_mmppe`.
+:mod:`jcm.physics.diagnostics.aerocom_aerosol`.
 
 The extra cloud-side fields the two protocols request that the base groups of
 :mod:`jcm.physics.diagnostics.aerocom` do not already write. They are
@@ -33,7 +33,7 @@ Fields (jcm name -> protocol name)
 * ``aerocom_wa`` -> ``wa``: upward air velocity, ``-omega / (rho g)``.
 
 Protocol fields that need nothing new, and the ones that cannot be written
-here, are tabulated in ``docs/source/design/aerocom_mmppe_cloud_diagnostics.md``.
+here, are tabulated in ``docs/source/design/aerocom_cloud_diagnostics.md``.
 
 The frame is the physics-internal one: TOA-first, vertical on axis 0
 (see the module docstring of :mod:`jcm.physics.diagnostics.aerocom`).
@@ -102,7 +102,7 @@ def liquid_cloud_layers(
     ``cbh`` is the height above the ground of the base of the lowest liquid
     cloud level, taken at the half level (interface) under that level, so it
     is the geometric base of the cloud-bearing layer, not its mid-point. The
-    ground is ``z_ground`` (``aerocom_mmppe.ground_height``): the lowest
+    ground is ``z_ground`` (``aerocom_aerosol.ground_height``): the lowest
     interface of ``z_half`` is an extrapolation that sits below the ground,
     so the base of a cloud filling the lowest level is the ground itself and
     the other bases are measured from it. Columns with no liquid cloud level
@@ -216,7 +216,7 @@ def upward_air_velocity(omega: jnp.ndarray, air_density: jnp.ndarray) -> jnp.nda
     return -omega / (air_density * c.grav)
 
 
-def cloud_mmppe_group(state, diagnostics, clouds, temperature, p_half, p_full,
+def cloud_base_group(state, diagnostics, clouds, temperature, p_half, p_full,
                 qc, qi, r_liq_m, r_ice_m) -> dict:
     """Compute the 2-D ``mmppe`` group: LTS, liquid layers and base, convective split.
 
@@ -226,7 +226,7 @@ def cloud_mmppe_group(state, diagnostics, clouds, temperature, p_half, p_full,
     """
     from jcm.physics.diagnostics.aerocom import (
         _cloud_optical_depth, _post_physics)
-    from jcm.physics.diagnostics.aerocom_mmppe import ground_height
+    from jcm.physics.diagnostics.aerocom_aerosol import ground_height
     horiz = state.temperature.shape[1:]
     dtype = temperature.dtype
     out = {}
@@ -249,7 +249,7 @@ def cloud_mmppe_group(state, diagnostics, clouds, temperature, p_half, p_full,
     return out
 
 
-def cloud_mmppe3d_group(diagnostics, p_full) -> dict:
+def vertical_velocity_group(diagnostics, p_full) -> dict:
     """Compute the 3-D ``mmppe3d`` group: ``wa``.
 
     Zero-filled when the dycore omega provider is off (the key set must not

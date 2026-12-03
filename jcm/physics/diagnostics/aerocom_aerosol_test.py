@@ -1,4 +1,4 @@
-"""Tests for the AeroCom MMPPE aerosol group (``aerocom_mmppe``)."""
+"""Tests for the AeroCom MMPPE aerosol group (``aerocom_aerosol``)."""
 
 import unittest
 
@@ -17,12 +17,12 @@ from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
 from jcm.physics.aerosol.jam.jam_state import JamAerosolState
 from jcm.physics.aerosol.jam.microphysics.m7_data import M7_SPEC
 from jcm.physics.diagnostics.aerocom import AerocomDiagnostics
-from jcm.physics.diagnostics.aerocom_mmppe import (
+from jcm.physics.diagnostics.aerocom_aerosol import (
     EC355_HEIGHTS_M,
     PM_CUTS_M,
     interp_height_agl,
-    mmppe3d_group,
-    mmppe_group,
+    aerosol_mmr_group,
+    aerosol_surface_group,
 )
 
 NLEV, NCOL = 6, 2
@@ -114,17 +114,17 @@ class HeightInterpolationTest(unittest.TestCase):
 class MmppeGroupTest(unittest.TestCase):
     def setUp(self):
         self.p_half, self.state, self.diag, self.z_full = _scene()
-        self.out2d = mmppe_group(_term(), self.state, self.diag, self.p_half)
-        self.out3d = mmppe3d_group(_term(), self.state, self.diag, self.p_half)
+        self.out2d = aerosol_surface_group(_term(), self.state, self.diag, self.p_half)
+        self.out3d = aerosol_mmr_group(_term(), self.state, self.diag, self.p_half)
         self.out = {**self.out2d, **self.out3d}
 
     def test_the_two_groups_split_the_keys_by_rank(self):
-        from jcm.physics.diagnostics.aerocom_mmppe import MMR_3D_KEYS
+        from jcm.physics.diagnostics.aerocom_aerosol import MMR_3D_KEYS
         self.assertEqual(set(self.out3d), set(MMR_3D_KEYS))
         self.assertFalse(set(self.out2d) & set(MMR_3D_KEYS))
 
     def test_every_provided_key_is_emitted_with_the_right_rank(self):
-        from jcm.physics.diagnostics.aerocom_mmppe import MMR_3D_KEYS, PROVIDES
+        from jcm.physics.diagnostics.aerocom_aerosol import MMR_3D_KEYS, PROVIDES
         self.assertEqual(set(self.out), set(PROVIDES))
         for k, v in self.out.items():
             expect = (NLEV, NCOL) if k in MMR_3D_KEYS else (NCOL,)
@@ -142,7 +142,7 @@ class MmppeGroupTest(unittest.TestCase):
         diag = dict(self.diag)
         diag["od440aer"] = jnp.asarray([0.4 * (440 / 550) ** -alpha, 0.0])
         diag["od670aer"] = jnp.asarray([0.4 * (670 / 550) ** -alpha, 0.0])
-        out = mmppe_group(_term(), self.state, diag, self.p_half)
+        out = aerosol_surface_group(_term(), self.state, diag, self.p_half)
         np.testing.assert_allclose(
             np.asarray(out["aerocom_ang440670aer"]), [alpha, 0.0], rtol=1e-5)
 
@@ -218,7 +218,7 @@ class MmppeGroupTest(unittest.TestCase):
         r = jnp.zeros((7, NLEV, NCOL)).at[0].set(1e-8)
         jam = self.diag["_jam_state"].copy(r_dry=r, r_wet=2.0 * r)
         diag = {**self.diag, "_jam_state": jam}
-        out = mmppe3d_group(_term(), _State(tracers), diag, self.p_half)
+        out = aerosol_mmr_group(_term(), _State(tracers), diag, self.p_half)
         v_dry = 1.841e-9 / M7_SPEC.species_props("so4").density
         np.testing.assert_allclose(
             np.asarray(out["aerocom_mmraerh2o"]), 1000.0 * v_dry * 7.0, rtol=1e-5)
@@ -227,8 +227,8 @@ class MmppeGroupTest(unittest.TestCase):
         p_half, state, diag, _ = _scene()
         for k in ("_jam_state", "ec355aer", "od440aer", "od670aer"):
             diag.pop(k)
-        out = {**mmppe_group(_term(), state, diag, p_half),
-               **mmppe3d_group(_term(), state, diag, p_half)}
+        out = {**aerosol_surface_group(_term(), state, diag, p_half),
+               **aerosol_mmr_group(_term(), state, diag, p_half)}
         for k in ("aerocom_mmraerh2o", "aerocom_pm10sf", "aerocom_ec355aer_20m",
                   "aerocom_ang440670aer"):
             self.assertFalse(np.asarray(out[k]).any(), k)
@@ -327,7 +327,7 @@ class MmppeEndToEndTest(unittest.TestCase):
         return np.asarray(self.ds[k])
 
     def test_all_new_fields_are_present_and_finite(self):
-        from jcm.physics.diagnostics.aerocom_mmppe import PROVIDES
+        from jcm.physics.diagnostics.aerocom_aerosol import PROVIDES
         for k in PROVIDES:
             self.assertIn(k, self.ds.data_vars)
             self.assertTrue(np.isfinite(self._a(k)).all(), k)
@@ -365,7 +365,7 @@ class AngstromGradientTest(unittest.TestCase):
 
     def _angstrom(self, od440, od670):
         diag = {**self.diag, "od440aer": od440, "od670aer": od670}
-        return mmppe_group(_term(), self.state, diag, self.p_half)[
+        return aerosol_surface_group(_term(), self.state, diag, self.p_half)[
             "aerocom_ang440670aer"].sum()
 
     def test_gradients_are_finite_for_an_aerosol_free_column(self):
@@ -431,7 +431,7 @@ class GroundHeightTest(unittest.TestCase):
         return state, diagnostics
 
     def test_ground_is_recovered_on_l47_and_l95_at_sea_level_and_over_a_plateau(self):
-        from jcm.physics.diagnostics.aerocom_mmppe import (
+        from jcm.physics.diagnostics.aerocom_aerosol import (
             ground_height,
             height_above_ground,
         )
@@ -449,7 +449,7 @@ class GroundHeightTest(unittest.TestCase):
             self.assertTrue((agl[-1] > 0.0).all() and (agl[-1] < 60.0).all())
 
     def test_a_height_field_is_sampled_at_the_target_height_above_ground(self):
-        from jcm.physics.diagnostics.aerocom_mmppe import (
+        from jcm.physics.diagnostics.aerocom_aerosol import (
             height_above_ground,
             interp_height_agl,
         )
@@ -475,7 +475,7 @@ class AerosolFreeColumnGradientTest(unittest.TestCase):
 
         def total(tr, od):
             st = _State(tr, state.temperature, state.specific_humidity)
-            out = mmppe_group(_term(), st, {**diag, **od}, p_half)
+            out = aerosol_surface_group(_term(), st, {**diag, **od}, p_half)
             return sum(jnp.sum(v) for v in out.values())
 
         grads = jax.grad(total, argnums=(0, 1))(tracers, optics)

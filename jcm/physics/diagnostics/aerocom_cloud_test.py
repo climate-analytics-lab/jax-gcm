@@ -1,4 +1,4 @@
-"""Tests for the aci-baseline / MMPPE cloud-side fields of ``aerocom_mmppe_cloud``.
+"""Tests for the aci-baseline / MMPPE cloud-side fields of ``aerocom_cloud``.
 
 Known-answer tests on constructed columns, plus one short end-to-end run of
 the term inside the ECHAM stack.
@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 import jcm.constants as c
-from jcm.physics.diagnostics import aerocom_mmppe_cloud as mm
+from jcm.physics.diagnostics import aerocom_cloud as mm
 from jcm.physics.diagnostics.aerocom import AerocomDiagnostics
 
 
@@ -209,13 +209,13 @@ class UpwardAirVelocityTest(unittest.TestCase):
 
     def test_group_without_omega_is_zero_filled_at_full_shape(self):
         p = jnp.ones((5, 3))
-        out = mm.cloud_mmppe3d_group({}, p)
+        out = mm.vertical_velocity_group({}, p)
         self.assertEqual(out["aerocom_wa"].shape, p.shape)
         self.assertEqual(float(jnp.abs(out["aerocom_wa"]).max()), 0.0)
 
     def test_group_uses_the_dycore_omega(self):
         p = jnp.ones((5, 3))
-        out = mm.cloud_mmppe3d_group(
+        out = mm.vertical_velocity_group(
             {"_dycore_fields": {"omega": -jnp.ones((5, 3))},
              "air_density": jnp.ones((5, 3))}, p)
         np.testing.assert_allclose(np.asarray(out["aerocom_wa"]), 1.0 / c.grav,
