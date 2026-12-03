@@ -1,4 +1,4 @@
-"""Tests for the AeroCom MMPPE aerosol group (``aerocom_aerosol``)."""
+"""Tests for the AeroCom aerosol_surface / aerosol_mmr groups (``aerocom_aerosol``)."""
 
 import unittest
 
@@ -87,7 +87,7 @@ def _scene():
     return p_half, _State(tracers, temperature, humidity), diagnostics, z_full
 
 
-def _term(groups=("mmppe",)):
+def _term(groups=("aerosol_surface",)):
     return AerocomDiagnostics(groups=groups, aerosol_spec=M7_SPEC)
 
 
@@ -111,7 +111,7 @@ class HeightInterpolationTest(unittest.TestCase):
             np.asarray(interp_height_agl(field, z_agl, 1000.0)), 8.0, rtol=1e-6)
 
 
-class MmppeGroupTest(unittest.TestCase):
+class AerosolGroupsTest(unittest.TestCase):
     def setUp(self):
         self.p_half, self.state, self.diag, self.z_full = _scene()
         self.out2d = aerosol_surface_group(_term(), self.state, self.diag, self.p_half)
@@ -236,7 +236,7 @@ class MmppeGroupTest(unittest.TestCase):
 
 class GroupSelectionTest(unittest.TestCase):
     def test_group_is_known_and_off_by_default(self):
-        for g in ("mmppe", "mmppe3d"):
+        for g in ("aerosol_surface", "aerosol_mmr"):
             self.assertIn(g, AerocomDiagnostics.ALL_GROUPS)
             self.assertNotIn(g, AerocomDiagnostics().groups)
 
@@ -314,7 +314,7 @@ class DepositionSplitTest(unittest.TestCase):
 
 
 @pytest.mark.slow
-class MmppeEndToEndTest(unittest.TestCase):
+class AerosolGroupsEndToEndTest(unittest.TestCase):
     """The group and the split inside a real (tiny) M7 step."""
 
     @classmethod
@@ -334,7 +334,7 @@ class MmppeEndToEndTest(unittest.TestCase):
                 jam_microphysics="m7_placeholder", jam_cloud_borne=False,
                 enable_aerocom=True, aerocom_optics=True,
                 jam_split_deposition_fluxes=True,
-                aerocom_groups=("aerosol", "mmppe", "mmppe3d")))
+                aerocom_groups=("aerosol", "aerosol_surface", "aerosol_mmr")))
         st = model.dycore.to_physics_state(
             model.initial_state(physics_state=None, random_seed=0))
         tr = dict(st.tracers)
@@ -471,8 +471,8 @@ class GroundHeightTest(unittest.TestCase):
             ground = np.asarray(ground_height(state, diag))[:, 0]
             np.testing.assert_allclose(ground, orog, atol=1.0, err_msg=str(nlev))
             # The extrapolated bottom interface is the wrong origin: it lies
-            # 20-30 m below the ground, the offset the protocol heights would
-            # otherwise carry.
+            # 20-30 m below the ground, the offset every height above ground
+            # would otherwise carry.
             offset = ground - np.asarray(diag["height_half"][-1])[:, 0]
             self.assertTrue(((offset > 20.0) & (offset < 30.0)).all(), offset)
             agl = np.asarray(height_above_ground(state, diag))

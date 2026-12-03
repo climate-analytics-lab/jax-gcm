@@ -974,7 +974,8 @@ def _want_omega(cfg: DictConfig, physics=None) -> bool:
     with ``plev`` in ``aerocom_groups``), whose wap/w500/w700 would
     otherwise be silently zero-filled: exactly the kind of
     valid-looking-but-empty submission file nobody catches until review.
-    The ``mmppe3d`` group (``wa = -omega / (rho g)``) needs it likewise.
+    The ``vertical_velocity`` group (``wa = -omega / (rho g)``) needs it
+    likewise.
     """
     explicit = cfg.get("dycore", {}).get("compute_omega", None)
     if explicit is not None:
@@ -984,7 +985,7 @@ def _want_omega(cfg: DictConfig, physics=None) -> bool:
         return True
     phys = cfg.get("physics", {})
     return bool(phys.get("enable_aerocom", False)) and any(
-        g in (phys.get("aerocom_groups") or ()) for g in ("plev", "mmppe3d"))
+        g in (phys.get("aerocom_groups") or ()) for g in ("plev", "vertical_velocity"))
 
 
 def _configured_total_seconds(cfg: DictConfig, start_time) -> int:

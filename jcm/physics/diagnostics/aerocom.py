@@ -385,17 +385,14 @@ def _post_physics_tracer(state, diagnostics, name, default=None):
     return jnp.maximum(q + dq * dt, 0.0)
 
 
-# --- CCN and size-binned aerosol number (AeroCom MMPPE / aci-baseline) ------
-# jcm names are the protocols' own names with ``aerocom_`` prefixed, like the
-# other fields here. Mapping from the protocols' spellings:
-#   MMPPE ccn01/ccn03/ccn05 (3-D)            -> aerocom_ccn01/03/05
-#   MMPPE ccn0Xsf, aci-baseline -             -> aerocom_ccn0Xsf (lowest level)
-#   MMPPE one-at-a-time ``ccns.3``            -> aerocom_ccn03sf
-#   MMPPE ccn01bl/ccn03bl = aci-baseline ccn0.1bl/ccn0.3bl (1 km above the
-#     surface, S = 0.1 / 0.3 %)               -> aerocom_ccn01bl/03bl
-#   MMPPE ccn01vi/ccn03vi = aci-baseline colccn.1/colccn.3 = MMPPE one-at-a-time
-#     ``ccncol.3`` (column integral, S = 0.1 / 0.3 %; the ICON-HAM_5d_OAT.csv
-#     header column ``ccncol.3`` is S = 0.3 %)  -> aerocom_ccn01vi/03vi
+# --- CCN and size-binned aerosol number ------------------------------------
+# Key names (``aerocom_`` prefix, then):
+#   ccn01/ccn03/ccn05       3-D CCN number at S = 0.1 / 0.3 / 0.5 %
+#   ccn0Xsf                 the same at the lowest model level
+#   ccn01bl/ccn03bl         S = 0.1 / 0.3 % at 1 km above the surface
+#   ccn01vi/ccn03vi         column integral of the S = 0.1 / 0.3 % CCN number
+#   conccn<lo>_<hi>sf       dry-diameter-binned number at the lowest level
+#   conccn150vi             column number above D = 150 nm
 # Supersaturations as fractions (0.1 % = 0.001).
 _CCN_SUPERSATURATIONS = {"01": 0.001, "03": 0.003, "05": 0.005}
 _CCN_3D_KEYS = tuple(f"aerocom_ccn{t}" for t in _CCN_SUPERSATURATIONS)
@@ -551,23 +548,33 @@ class AerocomDiagnostics(PhysicsTerm):
         split (``prcr``/``prcs``/``prsn``) and the activation cloud-base
         updraft ``wbase``.
 
-    ``mmppe``
-        Every 2-D request of the MMPPE / aci-baseline protocols that no other
-        group carries. Aerosol side: fine-mode AOD, the 440-670 nm Angstrom
-        exponent, the 355 nm extinction at eight heights above ground, surface
-        and 1 km sulfate, black carbon and PM1/PM2.5/PM10 mass concentrations,
-        organic and aerosol-water burdens (see
-        :mod:`jcm.physics.diagnostics.aerocom_aerosol`; the group also switches
-        on the ``sed_*`` / ``turb_dry_*`` deposition split in the JAM removal
-        terms, which ``echam_physics`` wires). Cloud side: ``lts1000``
-        (theta(700 hPa) - theta(1000 hPa)), ``n_liq_layer``, ``cbh`` and the
-        convective rain/snow split ``prc_rain``/``prc_snow`` (see
-        :mod:`jcm.physics.diagnostics.aerocom_cloud`).
-    ``mmppe3d``
-        Every 3-D (model-level) request of the same protocols: the aerosol
-        mass mixing ratios ``mmrso4``/``mmrbc``/``mmroa``/``mmrdust``/
-        ``mmrss``/``mmraerh2o`` and the upward air velocity ``wa``. A separate
+    ``aerosol_surface``
+        Near-surface and column aerosol quantities that the ``aerosol`` group
+        does not carry (2-D; :mod:`jcm.physics.diagnostics.aerocom_aerosol`):
+        the fine-mode (nucleation + Aitken + accumulation) AOD at 550 nm, the
+        440-670 nm Angstrom exponent, the 355 nm extinction at eight heights
+        above ground (20 m to 10 km), dry sulfate and black-carbon mass
+        concentrations at the lowest level (and sulfate 1 km above ground),
+        dry PM1/PM2.5/PM10 mass concentration at the lowest level, and the
+        organic-matter and aerosol-water burdens. The optics-derived fields
+        need ``aerocom_optics=true``.
+    ``cloud_base``
+        Cloud-base and stability quantities that the ``cloud`` group does not
+        carry (2-D; :mod:`jcm.physics.diagnostics.aerocom_cloud`):
+        ``lts1000`` (theta(700 hPa) - theta(1000 hPa), where ``plev``'s
+        ``lts`` uses the lowest model level), the number of liquid cloud
+        layers ``n_liq_layer``, the liquid cloud base height above ground
+        ``cbh``, and the convective rain/snow split ``prc_rain``/
+        ``prc_snow`` by the convection scheme's own phase.
+    ``aerosol_mmr``
+        The 3-D (model-level) mass mixing ratios ``mmrso4``/``mmrbc``/
+        ``mmroa``/``mmrdust``/``mmrss``/``mmraerh2o`` of sulfate, black
+        carbon, organic matter, dust, sea salt and aerosol water. A separate
         group so a run can take the 2-D set without the 3-D memory.
+    ``vertical_velocity``
+        The upward air velocity ``wa = -omega / (rho g)`` [m s-1] at every
+        model level. Needs the dycore omega provider, which the runner
+        enables for this group (see ``dycore.compute_omega``).
     ``ccn``
         2-D CCN at S = 0.1/0.3/0.5 % at the lowest level (``ccn01sf``,
         ``ccn03sf``, ``ccn05sf``), 1 km above the surface (``ccn01bl``,
@@ -627,8 +634,9 @@ class AerocomDiagnostics(PhysicsTerm):
         # aerosol (per-tracer burdens are named from the active tracer set)
         "aerocom_N70", "aerocom_N100", "aerocom_PM1", "aerocom_PM10",
         *(f"aerocom_burden_{sp}" for sp in _BURDEN_SPECIES),
-        # mmppe (jcm.physics.diagnostics.aerocom_aerosol)
+        # aerosol_surface, aerosol_mmr (jcm.physics.diagnostics.aerocom_aerosol)
         *_AEROSOL_PROVIDES,
+        # cloud_base, vertical_velocity (jcm.physics.diagnostics.aerocom_cloud)
         *_CLOUD_PROVIDES,
         # ccn / ccn3d
         *_CCN_PROVIDES,
@@ -637,8 +645,8 @@ class AerocomDiagnostics(PhysicsTerm):
         **_AEROSOL_OUTPUT_ATTRS, **_CLOUD_OUTPUT_ATTRS, **_CCN_OUTPUT_ATTRS}
 
     ALL_GROUPS: ClassVar[tuple[str, ...]] = (
-        "cloud", "column", "plev", "aerosol", "nearsurface", "mmppe", "mmppe3d",
-        "ccn", "ccn3d")
+        "cloud", "column", "plev", "aerosol", "nearsurface", "aerosol_surface",
+        "cloud_base", "aerosol_mmr", "vertical_velocity", "ccn", "ccn3d")
     # ``"thermo_run"`` is always same-step fresh (``MoistAirColumnState``
     # seeds it every step, first in the composition, and every temperature-
     # or-humidity-changing term upstream of this terminal diagnostic
@@ -743,7 +751,7 @@ class AerocomDiagnostics(PhysicsTerm):
         # the CMOR writer needs this rather than the raw CloudData field.
         # GRID-MEAN under both schemes, so the CMOR'd cdnc3d means one thing.
         out["aerocom_cdnc3d"] = cdnc_gm
-        if "cloud" in self.groups or "mmppe" in self.groups:
+        if "cloud" in self.groups or "cloud_base" in self.groups:
             # The radii of the condensate these groups read, not the
             # radiation's (formed from the step-start condensate, before the
             # microphysics): see ``post_physics_effective_radii``.
@@ -765,13 +773,15 @@ class AerocomDiagnostics(PhysicsTerm):
         if "nearsurface" in self.groups:
             out.update(self._nearsurface_group(
                 state, diagnostics, terrain, temperature, p_full))
-        if "mmppe" in self.groups:
+        if "aerosol_surface" in self.groups:
             out.update(aerosol_surface_group(self, state, diagnostics, p_half))
+        if "cloud_base" in self.groups:
             out.update(cloud_base_group(
                 state, diagnostics, clouds, temperature, p_half, p_full,
                 qc, qi, r_liq_um * 1e-6, r_ice_um * 1e-6))
-        if "mmppe3d" in self.groups:
+        if "aerosol_mmr" in self.groups:
             out.update(aerosol_mmr_group(self, state, diagnostics, p_half))
+        if "vertical_velocity" in self.groups:
             out.update(vertical_velocity_group(diagnostics, p_full))
         if "ccn" in self.groups or "ccn3d" in self.groups:
             out.update(self._ccn_group(
@@ -1241,9 +1251,9 @@ class AerocomDiagnostics(PhysicsTerm):
         code, but ``koehler_ab`` only knows the M7 species tokens, so its
         ``B`` is sulfate/sea-salt only; not validated for MAM4.
 
-        Size bins (``conccn*``) use the DRY diameter: the protocols do not
-        say, ICON-HAM's modal number thresholds are dry sizes, and N70/N100
-        here are dry too. Whole population (all modes, soluble or not).
+        Size bins (``conccn*``) use the DRY diameter, as N70/N100 do (and as
+        ICON-HAM's modal number thresholds are defined). Whole population
+        (all modes, soluble or not).
 
         Where the fields are sampled: ``sf`` is the lowest model level;
         ``bl`` is linear in height between the levels bracketing 1 km above

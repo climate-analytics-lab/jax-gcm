@@ -1,4 +1,4 @@
-"""Tests for the aci-baseline / MMPPE cloud-side fields of ``aerocom_cloud``.
+"""Tests for the cloud_base / vertical_velocity fields of ``aerocom_cloud``.
 
 Known-answer tests on constructed columns, plus one short end-to-end run of
 the term inside the ECHAM stack.
@@ -224,7 +224,7 @@ class UpwardAirVelocityTest(unittest.TestCase):
 
 class ColumnIntegralTest(unittest.TestCase):
     def test_cdnum_is_the_mass_weighted_sum_of_qnc(self):
-        """The column droplet number (MMPPE ``cdncvi``) is sum(qnc dp/g)."""
+        """The column droplet number (the column droplet number ``cdnum``) is sum(qnc dp/g)."""
         nlev, nx = 6, 2
         term = AerocomDiagnostics(groups=("column",))
         p_half = jnp.linspace(0.0, 1e5, nlev + 1)[:, None] * jnp.ones((1, nx))
@@ -240,14 +240,15 @@ class ColumnIntegralTest(unittest.TestCase):
 
 class GroupWiringTest(unittest.TestCase):
     def test_groups_are_known_and_off_by_default(self):
-        AerocomDiagnostics(groups=("mmppe", "mmppe3d"))
+        AerocomDiagnostics(groups=("cloud_base", "vertical_velocity"))
         for preset in ("echam-jam-aerocom.yaml",):
             import pathlib
             import re
             text = (pathlib.Path(__file__).parents[2] / "config" / "physics"
                     / preset).read_text()
             m = re.search(r"^aerocom_groups:\s*\[(.*)\]", text, re.M)
-            self.assertNotIn("mmppe", m.group(1))
+            for g in ("cloud_base", "vertical_velocity"):
+                self.assertNotIn(g, m.group(1))
 
     def test_every_new_key_is_declared_and_attributed(self):
         keys = {"aerocom_lts1000", "aerocom_n_liq_layer", "aerocom_cbh",
@@ -255,21 +256,26 @@ class GroupWiringTest(unittest.TestCase):
         self.assertTrue(keys <= set(AerocomDiagnostics.provides))
         self.assertTrue(keys <= set(AerocomDiagnostics.output_attrs))
 
-    def test_runner_switches_omega_on_for_the_3d_group(self):
+    def test_runner_switches_omega_on_for_the_vertical_velocity_group(self):
         from omegaconf import OmegaConf
 
         from jcm.runners import _want_omega
         cfg = OmegaConf.create({"physics": {
-            "enable_aerocom": True, "aerocom_groups": ["mmppe3d"]}})
+            "enable_aerocom": True, "aerocom_groups": ["vertical_velocity"]}})
         self.assertTrue(_want_omega(cfg))
         cfg = OmegaConf.create({"physics": {
-            "enable_aerocom": True, "aerocom_groups": ["mmppe"]}})
+            "enable_aerocom": True, "aerocom_groups": ["cloud_base"]}})
         self.assertFalse(_want_omega(cfg))
 
 
 class EndToEndTest(unittest.TestCase):
-    def test_groups_run_in_the_echam_stack(self):
-        """A short run: every new field is produced, finite and bounded."""
+    """The groups inside a short run of the ECHAM stack."""
+
+    CLOUD_BASE = ("aerocom_lts1000", "aerocom_n_liq_layer", "aerocom_cbh",
+                  "aerocom_prc_rain", "aerocom_prc_snow")
+
+    @staticmethod
+    def _run(groups):
         from jcm.model import Model
         from jcm.physics.echam.echam_levels import get_echam_levels
         from jcm.physics.echam.testing import idealized_echam_physics
@@ -282,21 +288,32 @@ class EndToEndTest(unittest.TestCase):
             time_step=15.0,
             physics=idealized_echam_physics(
                 cloud_scheme="2m", enable_aerocom=True, diagnose_omega=True,
-                aerocom_groups=("cloud", "mmppe", "mmppe3d")))
-        ds = model.run(total_time="1 hour", save_interval="1 hour").to_xarray()
-        for key in ("aerocom_lts1000", "aerocom_n_liq_layer", "aerocom_cbh",
-                    "aerocom_prc_rain", "aerocom_prc_snow", "aerocom_wa"):
+                aerocom_groups=groups))
+        return model.run(total_time="1 hour", save_interval="1 hour").to_xarray()
+
+    def test_cloud_base_group_alone(self):
+        """Every cloud_base field is produced, finite and bounded; nothing else."""
+        ds = self._run(("cloud_base",))
+        for key in self.CLOUD_BASE:
             self.assertIn(key, ds.data_vars)
-            arr = np.asarray(ds[key])
-            self.assertTrue(np.isfinite(arr).all(), key)
-        self.assertEqual(ds["aerocom_wa"].ndim, 4)
+            self.assertTrue(np.isfinite(np.asarray(ds[key])).all(), key)
+        self.assertNotIn("aerocom_wa", ds.data_vars)
+        self.assertNotIn("aerocom_cod", ds.data_vars)    # the cloud group
         self.assertEqual(ds["aerocom_lts1000"].attrs["units"], "K")
         n = np.asarray(ds["aerocom_n_liq_layer"])
         self.assertGreaterEqual(n.min(), 0.0)
         cbh = np.asarray(ds["aerocom_cbh"])
         self.assertGreaterEqual(cbh.min(), 0.0)
         self.assertTrue((cbh[n == 0] == 0.0).all())
-        self.assertGreater(np.abs(np.asarray(ds["aerocom_wa"])).max(), 0.0)
+
+    def test_vertical_velocity_group_alone(self):
+        ds = self._run(("vertical_velocity",))
+        wa = np.asarray(ds["aerocom_wa"])
+        self.assertEqual(ds["aerocom_wa"].ndim, 4)
+        self.assertTrue(np.isfinite(wa).all())
+        self.assertGreater(np.abs(wa).max(), 0.0)
+        for key in self.CLOUD_BASE:
+            self.assertNotIn(key, ds.data_vars)
 
 
 if __name__ == "__main__":
