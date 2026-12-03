@@ -668,7 +668,7 @@ def test_adapter_chunk_size_matches_unchunked_and_differentiable(core_dtype):
 # does not name the m7/m7_jax package.
 
 
-def _xfail_without_mmppe_arguments():
+def _xfail_without_sulfate_arguments():
     """Declare the test an expected failure on a core lacking the new arguments.
 
     ``kappa_so4`` / ``n_so4_monolayers`` need a ``step_all_soa`` that takes
@@ -709,24 +709,24 @@ def _assert_same_core_output(first, second):
             np.asarray(getattr(out1["_jam_state"], name)), err_msg=name)
 
 
-def test_mmppe_options_none_is_the_unset_core_bit_for_bit():
+def test_sulfate_options_none_is_the_unset_core_bit_for_bit():
     """Passing ``None`` for both options is the unset core, with exact equality."""
     _assert_same_core_output(
         _run_core(), _run_core(kappa_so4=None, n_so4_monolayers=None))
 
 
-def test_mmppe_options_explicit_defaults_match_the_unset_core_bit_for_bit():
+def test_sulfate_options_explicit_defaults_match_the_unset_core_bit_for_bit():
     """``kappa_so4=0.6`` and ``n_so4_monolayers=1.0`` are M7's own values.
 
     The explicit defaults must reproduce the unset core with exact equality.
     """
-    _xfail_without_mmppe_arguments()
+    _xfail_without_sulfate_arguments()
     _assert_same_core_output(
         _run_core(), _run_core(kappa_so4=0.6, n_so4_monolayers=1.0))
 
 
 def test_kappa_so4_reaches_water_uptake_and_the_jam_state_kappa():
-    _xfail_without_mmppe_arguments()
+    _xfail_without_sulfate_arguments()
     _, lo = _run_core(kappa_so4=0.3)
     _, hi = _run_core(kappa_so4=0.8)
     lo, hi = lo["_jam_state"], hi["_jam_state"]
@@ -743,7 +743,7 @@ def test_kappa_so4_reaches_water_uptake_and_the_jam_state_kappa():
 
 
 def test_n_so4_monolayers_slows_ageing_out_of_the_insoluble_modes():
-    _xfail_without_mmppe_arguments()
+    _xfail_without_sulfate_arguments()
     tend_few, _ = _run_core(n_so4_monolayers=0.3)
     tend_many, _ = _run_core(n_so4_monolayers=5.0)
     # Ageing removes number from the insoluble Aitken mode (n_ki < 0); needing
@@ -753,7 +753,7 @@ def test_n_so4_monolayers_slows_ageing_out_of_the_insoluble_modes():
     assert np.all(many >= few) and np.any(many > few)
 
 
-def test_mmppe_options_validate_and_name_a_missing_core_feature(monkeypatch):
+def test_sulfate_options_validate_and_name_a_missing_core_feature(monkeypatch):
     from jcm.physics.aerosol.jam.microphysics import m7_jax as mod
 
     with pytest.raises(ValueError, match="kappa_so4"):

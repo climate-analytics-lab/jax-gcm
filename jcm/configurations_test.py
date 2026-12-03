@@ -491,7 +491,7 @@ class TestConfigurationsAcceptance(unittest.TestCase):
 
     @pytest.mark.requires_extra("m7")
     def test_jam_m7_kappa_and_coating_overrides_reach_the_core(self):
-        """The two AeroCom MMPPE parameters of the M7 core are Hydra-settable.
+        """The M7 core's sulfate kappa and coating options are Hydra-settable.
 
         ``++physics.jam_microphysics_options.kappa_so4=X`` (sulfate kappa) and
         ``...n_so4_monolayers=X`` (ageing coating layers) merge into the
@@ -514,7 +514,7 @@ class TestConfigurationsAcceptance(unittest.TestCase):
                  "++physics.jam_microphysics_options.n_so4_monolayers=2.5"])
             physics = runners.build_physics(cfg, _t63l47_coords())
         core = next(t for t in physics.terms if t.name == "jam_m7_jax_microphysics")
-        self.assertEqual(core._mmppe_kwargs,
+        self.assertEqual(core._sulfate_kwargs,
                          {"sulfate_kappa": 0.45, "so4_coating_threshold": 2.5})
         self.assertEqual(core._options["nucleation_scheme"], 1)
 

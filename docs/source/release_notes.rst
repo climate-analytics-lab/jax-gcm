@@ -125,7 +125,6 @@ New capabilities
   Needs an ``m7-jax`` whose ``step_all_soa`` takes ``sulfate_kappa`` and
   ``so4_coating_threshold`` (construction says so when it does not).
 
-
 Bug fixes
 ^^^^^^^^^
 

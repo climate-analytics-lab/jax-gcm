@@ -191,7 +191,7 @@ direct port of `m7`, and keeping its units keeps every threshold (`cmin_aernl`,
 
 Static options (compile-time): `nwater`, `nsnucl`, `nonucl`, `lscond`,
 `lscoag`, selected from the factory via
-`jam_microphysics_options` (e.g. `{nucleation_scheme: 2}`). Two M7 parameters of the AeroCom perturbed-parameter ensemble are options
+`jam_microphysics_options` (e.g. `{nucleation_scheme: 2}`). Two M7 parameters are options
 there too: `kappa_so4` (sulfate κ, M7 default 0.6: the core's κ-table water
 uptake and the sulfate κ in `_jam_state`) and `n_so4_monolayers` (sulfate
 layers needed to age an insoluble particle, `m7_coat`'s

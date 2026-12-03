@@ -252,12 +252,12 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         for name, value in (("kappa_so4", kappa_so4), ("n_so4_monolayers", n_so4_monolayers)):
             if value is not None and not float(value) >= 0.0:
                 raise ValueError(f"{name} must be >= 0, got {value}.")
-        self._mmppe_kwargs = {}
+        self._sulfate_kwargs = {}
         if kappa_so4 is not None:
-            self._mmppe_kwargs["sulfate_kappa"] = float(kappa_so4)
+            self._sulfate_kwargs["sulfate_kappa"] = float(kappa_so4)
         if n_so4_monolayers is not None:
-            self._mmppe_kwargs["so4_coating_threshold"] = float(n_so4_monolayers)
-        missing = sorted(set(self._mmppe_kwargs)
+            self._sulfate_kwargs["so4_coating_threshold"] = float(n_so4_monolayers)
+        missing = sorted(set(self._sulfate_kwargs)
                          - set(inspect.signature(step_all_soa).parameters))
         if missing:
             raise ValueError(
@@ -434,7 +434,7 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
                   if forest is not None else zeros)
         in_pbl = self._in_pbl(state, diagnostics, terrain, temperature, q, shape, cdt)
 
-        step_kwargs = dict(self._options, **self._mmppe_kwargs)
+        step_kwargs = dict(self._options, **self._sulfate_kwargs)
         if self._options["nucleation_scheme"] == 2:
             step_kwargs["kazil_lovejoy_table"] = self._prepared_kazil_table(cdt)
             step_kwargs["ion_pair_rate"] = self._gcr_ion_pair_rate(
