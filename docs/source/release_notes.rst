@@ -126,13 +126,34 @@ New capabilities
   Needs a ``jax-cosp`` with ``jcosp.surrogate``. See
   :doc:`design/surrogate_gradients`.
 
-- **The AeroCom MMPPE emission parameters are settable from the command line.**
+- **The AeroCom CMOR tool converts a whole run, and takes conventions from
+  files.** ``tools/aerocom_cmor.py --run-prefix <run output prefix> --stream
+  monthly|snapshots --year Y`` writes one compressed file per variable per
+  year (time concatenated, ``time_bounds`` on the monthly stream), reading the
+  3-hourly snapshot stream in memory-bounded passes; ``--every-hours N`` keeps
+  the samples taken at hours divisible by N. ``--convention-file`` loads a
+  YAML file (``load_convention``) that gives a protocol's file-name template
+  (with ``--simulation`` and ``--member``), the names it uses for the default
+  names, the quantities it forms from several model fields, the list of names
+  it asks for (optionally restricting the output to them, and reporting the
+  ones the stream does not provide), and notes for the report; the tool itself
+  carries no protocol's tables. The snapshot files' underscored names
+  (``radiation_toa_sw_up``) now convert, ``ang550865aer`` is mapped, 55 more
+  model fields have default names (CCN, aerosol and cloud diagnostics, number
+  mixing ratios, interface heights and pressures, per-species sedimentation),
+  and every field of a stream is either converted or reported with a reason.
+  ``albedo`` is no longer written under the default names: the model's field is
+  zero at night, so its time mean is not an albedo (a convention can derive it
+  from the mean fluxes).
+
+- **Per-species emission scales and emitted sizes are settable from the command line.**
   Per-species scales for anthropogenic and biomass-burning SO2, BC and OC
-  (``emi_ant_*``, ``emi_bb_*``), separate accumulation and coarse sea-salt
-  scales (``emi_ss_acc``, ``emi_ss_coa``, Long scheme), a linear dust flux
-  scale (``emi_du``) and the emitted BC/OC count median radius for fossil and
-  biomass burning (``emi_cmr_ff``, ``emi_cmr_bb``, M7), set as
-  ``++physics.anthropogenic_params.emi_bb_oc=2.0`` and so on. Each defaults to
+  (``anthropogenic_{so2,bc,oc}_scale``, ``biomass_burning_{so2,bc,oc}_scale``),
+  separate accumulation and coarse sea-salt scales (``accumulation_scale``,
+  ``coarse_scale``, Long scheme), a linear dust flux scale (``flux_scale``) and
+  the emitted BC/OC count median radius in nm for fossil and biomass burning
+  (``fossil_fuel_cmr_nm``, ``biomass_burning_cmr_nm``, M7), set as
+  ``++physics.anthropogenic_params.biomass_burning_oc_scale=2.0`` and so on. Each defaults to
   the current behaviour exactly: no output changes unless one is set. See
   :doc:`design/jam`.
 
@@ -144,7 +165,6 @@ New capabilities
   sampled more often than weekly, through the same ``jcm.nudging.window_forcing``
   call as the nudging target, so a host stepping ``Model.run``/``Model.resume``
   gets both windowed by one call; monthly streams are unchanged. See :doc:`design/jam`.
-
   
 - **AeroCom CCN and size-binned aerosol number diagnostics.** Two new
   ``physics.aerocom_groups`` entries, both off unless listed and computing
@@ -164,7 +184,6 @@ New capabilities
   ``tools/aerocom_cmor.py``. Written for the M7 population; the MAM4 species
   have no HAM electrolyte entry beyond sulfate and sea salt.
 
-  
 - **``run.checkpoint_every``: checkpoint a chunked run less often than every
   chunk.** A number of sim-days; 0, the default, keeps a checkpoint after
   every healthy chunk. With a larger value the checkpoint and the pending
@@ -185,6 +204,18 @@ New capabilities
   unhealthy chunk (``run.bail_on_unhealthy=false``) is now archived at the
   next checkpoint, where it used to be skipped. See
   :doc:`running_at_scale` and :doc:`design/checkpoint_compatibility`.
+
+- **More JAM aerosol and warm-rain parameters are settable.** The imaginary
+  refractive index of an aerosol species at 550 nm
+  (``physics.jam_optics_ni_550.<species>``, both optics backends; the
+  species' shortwave spectrum is scaled as a whole), a scale on the activated
+  droplet number (``activation.aero_scale``) and on the activation vertical
+  velocity (``activation.w_scale``, ARG and HAM's updraft PDF), the two
+  exponents of the Khairoutdinov-Kogan autoconversion rate
+  (``microphysics_2m.ccraut_cdnc_expo``, and ``ccraut_lwp_expo``, which sets
+  ``exm1_1`` and ``exp_1`` together), a scale on accumulation-mode dry
+  deposition (``drydep.acc_scale``) and one on the gas-phase SO2 + OH rate
+  (``sulfur_gas.so2_oh_scale``). Every default leaves the model unchanged.
 
 Bug fixes
 ^^^^^^^^^

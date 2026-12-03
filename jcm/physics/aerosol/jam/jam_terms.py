@@ -314,6 +314,7 @@ def jam_aerosol_physics(
     optics_diagnostics: bool = False,
     split_deposition_fluxes: bool = False,
     ham_optics_tables_dir: str | os.PathLike | None = None,
+    optics_ni_550: Mapping[str, float] | None = None,
     seasalt: SeaSaltParameters | None = None,
     seasalt_scheme: str = "gong",
     dms: DmsParameters | None = None,
@@ -373,6 +374,9 @@ def jam_aerosol_physics(
             ``ham_mie_tables.load_ham_mie_tables``). ``None`` (default)
             reads the ``HAM_INPUT_DIR`` environment variable; ignored for
             ``optics_backend="jcm"``.
+        optics_ni_550: imaginary refractive index at 550 nm per species,
+            ``{"bc": 0.4}`` (``JamOpticsTerm``'s ``species_ni_550``). Both
+            backends read it. ``None`` (default) leaves the tabulated indices.
         wetdep_scheme: ``WetScavenging``'s stratiform below-cloud and
             in-cloud nucleation pathways (jax-gcm#1017). ``"jcm"`` (default)
             is CAM's Slinn-table below-cloud impaction with the implicit
@@ -693,7 +697,8 @@ def jam_aerosol_physics(
             "'ham_lut'."
         )
     optics_terms = [
-        optics_cls(spec=spec, optics_diagnostics=optics_diagnostics, **optics_extra_kwargs)
+        optics_cls(spec=spec, optics_diagnostics=optics_diagnostics,
+                   species_ni_550=optics_ni_550, **optics_extra_kwargs)
     ] if optics else []
     post_core = [
         _activation_term(activation_scheme, activation, spec, arg_variant,

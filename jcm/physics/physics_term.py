@@ -663,6 +663,12 @@ def with_field_overrides(base, overrides: Mapping[str, Any] | None, *,
 
     """
     overrides = dict(overrides or {})
+    # A class may offer config-only spellings that stand for several of its
+    # fields at once (``CloudParams2M.ccraut_lwp_expo``), so that one number
+    # cannot be set inconsistently with the fields derived from it.
+    expand = getattr(type(base), "expand_field_overrides", None)
+    if expand is not None:
+        overrides = expand(overrides)
     valid = {f.name for f in dataclasses.fields(base)}
     unknown = sorted(set(overrides) - valid)
     if unknown:
