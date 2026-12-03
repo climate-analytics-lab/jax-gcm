@@ -7,6 +7,73 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
+- Added new hooks that downstream models had to patch ``jcm`` internals for
+  (#1237); each is now a config key or a public argument, and every default
+  leaves existing behaviour unchanged.
+
+  - **A tracer can opt out of the semi-Lagrangian mass fixers.**
+    ``TracerSpec(conserved=False)`` declares a tracer whose physics imposes a
+    value (an age-of-air clock, a tracer relaxed to a profile). It is
+    transported and limited like any other, but neither the local
+    Bermejo-Conde fixer nor the global proportional one restores its
+    pre-transport mass. Two terms declaring the same tracer must agree on the
+    flag (:doc:`design/tracer_mass_conservation`).
+  - **Choose which variables a run writes.** ``run.output_keep`` and
+    ``run.output_drop`` (``output_keep=`` / ``output_drop=`` on ``Model.run``
+    and ``Model.resume``) select the written variables. Unselected diagnostics
+    and prognostics are pruned before the output accumulation, so they cost no
+    device time or memory; the chunked health gate still computes the fields it
+    reads. An unknown name raises before the integration starts. A selected run
+    agrees with an unselected one to round-off, not bit for bit
+    (:doc:`design/output_selection`).
+  - **User-supplied hybrid level tables.** A hybrid grid can name its own
+    half-level table with ``grid.level_table``: inline ``a``/``b`` coefficients
+    or a netCDF file carrying ``vct_a``/``vct_b``. ECHAM's level-dependent
+    hyperdiffusion orders are mapped onto it by reference pressure. A user
+    table with 47 or 95 levels does not pull the built-in table's ozone or
+    oxidant bundle: ``auto`` raises and says what to supply.
+  - **A nudging top that follows latitude.** ``nudging.lat_top`` sets a
+    tropical and a polar top pressure with a smooth blend between and a
+    vertical taper, so one run can keep nudging the tropical upper troposphere
+    while leaving the extratropical lowermost stratosphere free. ``null`` keeps
+    the single ``min_pressure_hpa`` step (:doc:`design/era5_nudging`).
+  - **Hines launch level as a pressure.** ``launch_pressure_hpa`` on
+    ``HinesGwd`` (``hines_launch_pressure_hpa`` on ``echam_physics``) is
+    resolved once to the nearest full level, for vertical tables where ECHAM's
+    count of ten levels above the surface lands somewhere else. The count is
+    now settable too (``launch_level``); the default is unchanged.
+  - **Held-Suarez on the column-vectorized path.** ``HeldSuarez`` is
+    broadcasting-native, so ``held_suarez_physics(vectorize_columns=True)``
+    composes it with column-only terms. Whole-grid results are bit-identical.
+  - **Small keys.** ``dycore.sl_departure_iterations`` sets the
+    semi-Lagrangian departure-point iteration count (default 1), and
+    ``run.health.max_q_gkg`` makes the health gate's humidity ceiling
+    configurable (default 100 g/kg, ``null`` disables it).
+  - **Drive JCM from a host process.** ``jcm.configurations.from_config``
+    builds the model, forcing and ``run_kwargs`` from any composed config, a
+    downstream overlay's included; ``load`` is now compose-then-``from_config``
+    and takes an ``extra_config_dir``. ``jcm.nudging.window_forcing`` puts one
+    segment's window of a host-resident nudging target on the device, the same
+    call the chunked runner makes, so a caller alternating ``Model.run`` and
+    ``Model.resume`` no longer carries the whole target there.
+    ``runners.apply_log_level`` is public. A co-simulation host needs no
+    ``runners._*`` call (:doc:`design/packaged_config_tree`).
+  - **The ERA5 prefetch regrids in time chunks.** ``python -m jcm.data.era5``
+    streams each chunk into the cache file, so its peak host memory follows the
+    chunk (a 4 GiB working set by default, ``--time-chunk`` to change it) and
+    not the window. Cache files and keys are unchanged.
+
+- **ERA5 nudging targets after January 2023.** ``nudging=era5`` and
+  ``init=era5`` read WeatherBench2, which stops on 10 January 2023. A run
+  whose window ends later now takes the target from Google's public
+  ARCO-ERA5 store (anonymous read) automatically, on the same 13 pressure
+  levels and through the same regridding, so a date that both stores hold
+  gives the same T63L47 target to interpolation rounding. Windows that end
+  before that date still use WeatherBench2 and their cache files are
+  unchanged. ``jcm.data.era5.dataset_on_model_grid`` and ``nudging_target``
+  take ``source="auto"|"wb2"|"arco"``, and the prefetch command
+  ``python -m jcm.data.era5`` takes ``--source``.
+
 - **The COSP satellite diagnostics have gradients.** Every simulated cloud
   cover, histogram and occurrence frequency the COSP term publishes
   (``cltmodis``, ``clmodis``, ``cltisccp``, ``cltcalipso``, the CloudSat
@@ -24,6 +91,27 @@ New capabilities
   Needs a ``jax-cosp`` with ``jcosp.surrogate``. See
   :doc:`design/surrogate_gradients`.
 
+- **``run.checkpoint_every``: checkpoint a chunked run less often than every
+  chunk.** A number of sim-days; 0, the default, keeps a checkpoint after
+  every healthy chunk. With a larger value the checkpoint and the pending
+  month's state are written after a fresh start's first healthy chunk, at
+  the first healthy chunk boundary past each multiple of it on the model
+  clock, and always after the run's last chunk.
+  Short chunks bound device memory, but with many output variables the
+  restart state is the largest write of each chunk (20–25 s of the 32–36 s of
+  host work per 1-day chunk in the T63L47 JAM-M7 AeroCom configuration), and
+  on a busy host it alone can exceed the chunk's integration. A resume
+  re-integrates from the last checkpoint, up to ``run.checkpoint_every``
+  sim-days back, and (with the same configuration) writes the chunk,
+  snapshot and monthly files of those days again with the same fields; a run
+  that stops on an unhealthy chunk restarts from the last checkpoint, not
+  the last healthy chunk. ``run.archive_ckpt_every`` copies are made
+  at the first checkpoint past each multiple, so they follow the cadence.
+  One difference without the option: an archive multiple crossed by an
+  unhealthy chunk (``run.bail_on_unhealthy=false``) is now archived at the
+  next checkpoint, where it used to be skipped. See
+  :doc:`running_at_scale` and :doc:`design/checkpoint_compatibility`.
+
 - **The M7 core's sulfate hygroscopicity and ageing coating are options.**
   ``jam_microphysics_options.kappa_so4`` sets the sulfate kappa of the core's
   water uptake (and of sulfate in the aerosol state a kappa-Koehler activation
@@ -37,14 +125,48 @@ New capabilities
   Needs an ``m7-jax`` whose ``step_all_soa`` takes ``sulfate_kappa`` and
   ``so4_coating_threshold`` (construction says so when it does not).
 
+
 Bug fixes
 ^^^^^^^^^
 
+- **Saved omega belongs to the saved state** (#1237). ``omega`` in the output
+  was diagnosed from the state the last step started from, one time step
+  behind the ``u``, ``v`` and ``T`` saved beside it. Snapshot frames are now
+  re-diagnosed on the saved state and interval means are aligned to the same
+  post-step states as the dynamics fields. The omega the physics reads is
+  unchanged.
+- **Tracer tendencies accumulate on the whole-grid physics path** (#1237).
+  With ``vectorize_columns=False``, a term returning a tracer tendency raised
+  a tree-structure error. ``PhysicsTendency`` now adds as a union over tracer
+  keys, as the column-vectorized path already did.
+- **Run provenance cannot stop a run** (#1237). A modified tracked binary or
+  non-UTF-8 file crashed the git probe with ``UnicodeDecodeError``. The
+  dirty-tree fingerprint is now hashed over git's raw bytes, and every probe
+  that cannot produce its value records a ``<probe failed: ...>`` marker
+  instead of raising. The fingerprint of a dirty tree, and so its
+  ``run_hash``, differs from the one earlier versions recorded for the same
+  tree (:doc:`design/run_provenance`).
+- **Provenance keeps what a Python-built model recorded** (#1236). In a
+  process that never called ``start_run()``, the first ``collect()`` emptied
+  the input and fact registries, so they were missing from the output
+  attributes, the sidecar and ``run_hash``. ``start_run()`` is now the only
+  call that clears them.
+- **Terrain SSO statistics on another grid are ignored, not loaded raw**
+  (#1237). ``terrain.kind=from_file`` with a file coarser than the model grid
+  interpolated the orography but kept the file's subgrid-orography fields at
+  their own shape, which crashed Lott-Miller at the first step and was
+  silently zeroed by the dust scheme. They are now dropped with a warning
+  and derived from the interpolated orography, as ``TerrainData.from_file``
+  does. A run with Lott-Miller drag still needs a terrain file built for its
+  grid.
+- **Hines warns where its default launch level does not exist** (#1237). On
+  a grid with ten levels or fewer the default launch level falls off the top
+  of the column and the scheme applies no drag. It now says so; results are
+  unchanged.
 - **McICA sub-columns are the same with ``jax_enable_x64`` on or off.** The
   rank draws are float32 in every precision mode. They were the session's
   default float, so a run with x64 enabled (importing ``mam4_jax`` enables it)
   sampled a different cloud stream from the same run without.
-  
 - **The global mean reduces only the horizontal axes** (#1233).
   ``jcm.analysis.global_mean`` used to reduce every dimension not on a list
   of known non-horizontal ones. That list missed the SLIM ``soil_layer`` and
@@ -122,6 +244,23 @@ Dependencies
   3.1.0) provides, and refuses to start on an older checkout with a message
   that names the release.
 
+
+Changed behaviour
+^^^^^^^^^^^^^^^^^
+
+- **The MACv2-SP total-column AOD output includes the natural background.**
+  Where the MACv2 natural aerosol background is composed with the MACv2-SP
+  plumes (by default in the ``echam`` 1M, ``echam-rrtmgp-2m`` and
+  ``echam-rrtmgp-2m-cosp`` packages, and in ``echam_physics()`` with the
+  simple plumes on RRTMGP), ``macsp.od550aer`` is the 550 nm optical depth
+  of the column the radiation sees, plumes plus background: 0.128 in the
+  global annual mean, where it was the plumes' 0.038 alone in 3.1. The
+  plumes' own column stays available as ``macsp.aod_anthropogenic``, and the
+  background's two modes as ``natural_od550_coarse`` and
+  ``natural_od550_fine``. The release health gate reads ``macsp.od550aer``,
+  so it now gates the total. No radiative flux changes: the field is
+  diagnostic. The four non-JAM ECHAM release-matrix bands are redrawn for
+  it. See the aerosol section of the model description.
 
 v3.1.0 (2026-11-24)
 -------------------
