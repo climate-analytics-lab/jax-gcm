@@ -114,6 +114,16 @@ New capabilities
 Bug fixes
 ^^^^^^^^^
 
+- **JAM wet deposition ignores rounding remainders** (#1221). An emptied
+  in-cloud pool whose formation ledger was a rounding remainder
+  (3e-26 kg/kg) got a scavenged fraction of 1, and a crystal-number
+  remainder (1e-11 per kg) where the two-moment scheme removed all the ice
+  gave modes an in-ice share, so whether a cell's whole cloud-borne store
+  rained out or was released turned on whether a remainder was exactly
+  zero. The fractions now divide by the pool floored at ``zmin = 1e-10``,
+  so a formation of at least ``zmin`` still removes everything and a
+  remainder removes nothing, and the crystal number has 1e-3 per kg
+  subtracted. Both are continuous, and forward results change slightly.
 - **Saved omega belongs to the saved state** (#1237). ``omega`` in the output
   was diagnosed from the state the last step started from, one time step
   behind the ``u``, ``v`` and ``T`` saved beside it. Snapshot frames are now

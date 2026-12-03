@@ -508,6 +508,11 @@ whose condensate fully converted to precipitation reaches `cloud_subm_2` with
 a zero pool, `peffwat = 0`, and **no scavenging in exactly the step with the
 largest removal** — the reference has the dead zone itself. jcm keeps the
 faithful zeroing, because the marker is information — a zero pool with a
-positive formation rate identifies the fully-converting cell — but maps the
-marker to scavenged fraction **1**, not 0: the droplets became precipitation,
-and everything they carried went with them.
+formation ledger of at least `zmin` identifies the fully-converting cell — and
+divides the ledger by the pool floored at `zmin`, so that cell's scavenged
+fraction is **1**, not 0: the droplets became precipitation, and everything
+they carried went with them. A ledger below `zmin` gives `ledger / zmin`. The
+ledger of an emptied cell can be a rounding remainder (3e-26 kg/kg was
+measured, #1221), and the floored division gives it a fraction of order
+1e-16; a `ledger > 0` test would give it 1, so a remainder would decide
+whether the cell's whole cloud-borne store rains out or is released.

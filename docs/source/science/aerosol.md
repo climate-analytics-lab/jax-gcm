@@ -514,6 +514,22 @@ no aerosol is held in ice cloud at all.
   is not scavenged there. It loads the tropical tropopause and lower
   stratosphere (sea salt reaching 60 hPa within days of a January start). See
   {doc}`../design/jam_cloud_borne_ice_phase`.
+- `science` / `differentiability` — the conversions ``c_wat`` / ``c_ice``
+  divide the step's formation ledger by the process-time pool floored at
+  HAMMOZ's ``zmin = 1e-10`` (``incloud_scavenged_fractions``). Where the
+  microphysics emptied the pool in the step, HAMMOZ's own conversion is 0;
+  here a formation of at least ``zmin`` gives 1, because the condensate
+  became precipitation and took its aerosol with it (see
+  {doc}`../design/lohmann_2m_column_processes`). Below ``zmin`` the
+  conversion falls linearly to 0, so a rounding remainder in the ledger
+  (3e-26 kg/kg was measured) removes nothing. The crystal number the ice
+  share reads has 1e-3 per kg subtracted and is clipped at zero, so the
+  remainder the microphysics leaves where it removed all the ice reads as
+  no crystals. Both are continuous: no cell's whole cloud-borne store turns
+  on whether a remainder is exactly zero. The alternative, testing the
+  remainders against zero, lets a 1e-12 start perturbation flip such cells,
+  and those flips were measured to set the noise floor of a 1-hour finite
+  difference of global sulfate.
 
 **Status & known limitations.** HAM's in-cloud scavenged fraction is nucleation
 *plus* impaction. This reservoir carries the nucleation half; the impaction of
