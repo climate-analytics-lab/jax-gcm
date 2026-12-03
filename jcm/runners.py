@@ -2220,6 +2220,9 @@ def initial_state_kwargs(cfg: DictConfig, model: Model) -> dict:
 
 
 def _run_full(cfg: DictConfig, model: Model | None = None) -> ModelPredictions:
+    # A malformed value is refused whether or not this run is chunked, and
+    # before the model is built.
+    _checkpoint_every_seconds(cfg)
     if model is None:
         model = build_model(cfg)
 
@@ -2556,6 +2559,12 @@ def _reject_full_mode_only_knobs(cfg: DictConfig) -> None:
             "run.mode=full (got chunk_days="
             f"{cfg.run.get('chunk_days', 0)!r}, checkpoint_path={ckpt!r}). "
             "Unset them for this mode.")
+    every = cfg.run.get("checkpoint_every", 0)
+    if every:
+        raise ValueError(
+            f"run.mode={mode!r} writes no checkpoint: run.checkpoint_every "
+            f"applies only to run.mode=full (got {every!r}). Unset it for "
+            "this mode.")
 
 
 def _run_prescribed(cfg: DictConfig, time_step_model: Model | None = None):
@@ -2741,10 +2750,11 @@ def _check_resume_mirror_revision(ckpt_path, recorded) -> None:
 def _load_resume_checkpoint(model, ckpt_path: str, metadata: dict) -> str | None:
     """Restore ``model`` from the newest readable checkpoint; return its path.
 
-    The live file is tried first, then ``<ckpt_path>.prev``. ``.prev`` is a
-    whole checkpoint one chunk older (or the only one, when a save was killed
+    The live file is tried first, then ``<ckpt_path>.prev``. ``.prev`` is
+    the whole checkpoint before it, one chunk older or one
+    ``run.checkpoint_every`` (or the only one, when a save was killed
     between rotating the live file away and renaming the new one in), so
-    resuming from it costs one chunk of integration, not the run. Which file
+    resuming from it costs that much integration, not the run. Which file
     was used is logged as a WARNING, because it is not the usual case.
 
     A live file that cannot be *decoded* is moved to ``<ckpt_path>.bad``: the
@@ -2773,8 +2783,8 @@ def _load_resume_checkpoint(model, ckpt_path: str, metadata: dict) -> str | None
             continue
         if candidate != ckpt_path:
             logger.warning(
-                "checkpoint %s is %s; resuming from %s, one chunk older. A "
-                "previous save did not complete.", ckpt_path,
+                "checkpoint %s is %s; resuming from %s, the checkpoint "
+                "before it. A previous save did not complete.", ckpt_path,
                 "unreadable" if unreadable else "missing", candidate)
         return candidate
     if unreadable:
@@ -2826,6 +2836,29 @@ def _refuse_silent_reinitialisation(ckpt_path: str, output_prefix: str) -> None:
         f"{ckpt_path} (an archive *.ckpt, if run.archive_ckpt_every was "
         "set); to start a new run, point run.output_prefix and "
         "run.checkpoint_path at an empty directory, or delete these files.")
+
+
+def _checkpoint_every_seconds(cfg: DictConfig) -> int:
+    """Return ``run.checkpoint_every`` in whole seconds; 0 is every chunk.
+
+    The value is in sim-days, like ``run.chunk_days``. Unset, ``null`` and 0
+    all mean the checkpoint follows every healthy chunk.
+    """
+    import math
+    import numbers
+
+    from jcm.date import parse_duration_seconds
+
+    every = cfg.run.get("checkpoint_every", 0)
+    if every is None:
+        return 0
+    # ``bool`` is a ``Real``: ``true`` must not read as one day.
+    if (isinstance(every, bool) or not isinstance(every, numbers.Real)
+            or not math.isfinite(every) or every < 0):
+        raise ValueError(
+            f"run.checkpoint_every={every!r} must be a number of sim-days, "
+            "0 or more (0 checkpoints after every chunk).")
+    return parse_duration_seconds(every) if every > 0 else 0
 
 
 def _copy_atomically(src: str, dst: str) -> None:
@@ -2952,7 +2985,11 @@ def run_chunked(
     sim-day count are persisted after each chunk and (if a checkpoint
     exists at startup) restored before the loop begins, so a preempted run
     resumes at the chunk boundary it last reached without redoing the
-    integration. A new checkpoint is written beside the old one and renamed
+    integration. ``cfg.run.checkpoint_every`` (sim-days) spaces the
+    checkpoints further apart than the chunks: a resume then starts at the
+    last checkpoint, re-integrates the chunks after it and rewrites their
+    output files. A new
+    checkpoint is written beside the old one and renamed
     over it, the old one kept as ``<checkpoint_path>.prev``; a resume falls
     back to ``.prev`` when the live file is missing or undecodable. When no
     checkpoint can be resumed but the directory already holds the run's chunk
@@ -2995,6 +3032,8 @@ def run_chunked(
         return int(elapsed.days) * 86400 + int(elapsed.seconds)
 
     ckpt_path = cfg.run.get("checkpoint_path", None)
+    # Validated here, before any integration, like the schedule checks below.
+    checkpoint_every_seconds = _checkpoint_every_seconds(cfg)
 
     # #1145: configurable health-gate ceilings, following the same
     # ``cfg.run.get(..., <default>)`` pattern as ``bail_on_unhealthy`` above.
@@ -3110,6 +3149,11 @@ def run_chunked(
     started_at_days = elapsed_sim_days
     bailed = False
     last_params = None
+    # The model clock of the newest checkpoint on disk (the run's start
+    # when there is none), and whether there is one. Only the I/O thread
+    # changes them.
+    last_ckpt_seconds = elapsed_seconds
+    have_ckpt = resumed_from_ckpt
     # Host-side display count; purely cosmetic (the loop below stops on
     # ``elapsed_seconds``, not on this), so an off-by-one from an
     # already-partial final chunk only affects the bar's "of N" label.
@@ -3127,7 +3171,7 @@ def run_chunked(
         the chunk boundary (never the model's live state, which by then is
         the next chunk's).
         """
-        nonlocal last_params
+        nonlocal last_params, last_ckpt_seconds, have_ckpt
         host_t0 = time.perf_counter()
         elapsed_sim_days = job.elapsed_seconds / 86400.0
         # ``ds_full`` holds what the model computed; the gate and the budget
@@ -3236,7 +3280,29 @@ def run_chunked(
         # 0 = off) additionally keeps permanent copies so a later experiment
         # can restart from before a slowly-developing failure, not just from
         # the last two chunk boundaries.
-        if ckpt_path and ok:
+        #
+        # ``checkpoint_every`` (sim-days, 0 = every chunk) spaces the
+        # checkpoints out: one is due at the first healthy chunk boundary
+        # past each multiple of it on the model clock, and always at the
+        # run's last chunk, so a finished run leaves its end state. Counted
+        # from the last checkpoint rather than the last chunk, so a multiple
+        # crossed by an unhealthy chunk is made up at the next healthy one.
+        # A fresh start also checkpoints its first healthy chunk whatever
+        # the cadence: until a checkpoint exists, a relaunch finds this
+        # run's chunk files with nothing to resume and is refused
+        # (``_refuse_silent_reinitialisation``), and that window must stay
+        # one chunk long, not one cadence.
+        # Between checkpoints the outputs run ahead of the restart state,
+        # exactly as they do past an unhealthy chunk with
+        # ``bail_on_unhealthy=false``: a resume re-integrates from the
+        # checkpoint and rewrites them.
+        ckpt_due = (
+            checkpoint_every_seconds <= 0
+            or not have_ckpt
+            or job.elapsed_seconds >= total_seconds
+            or (job.elapsed_seconds // checkpoint_every_seconds
+                > last_ckpt_seconds // checkpoint_every_seconds))
+        if ckpt_path and ok and ckpt_due:
             from jcm.checkpoint import save_checkpoint
 
             if accumulator is not None:
@@ -3255,15 +3321,19 @@ def run_chunked(
                 _commit_monthly_stream(ckpt_path)
             print(f"  Saved checkpoint to {ckpt_path}")
             archive_every = float(cfg.run.get("archive_ckpt_every", 0.0) or 0.0)
-            # Archive at the first chunk boundary past each interval multiple,
+            # Archive at the first checkpoint past each interval multiple,
             # so the cadence need not divide chunk_days (30-day chunks with
             # archive_ckpt_every=100 archive at days 120, 210, 300, ...). The
-            # relative tolerance keeps a fractional cadence on schedule:
+            # multiple is looked for since the previous checkpoint, which is
+            # the previous chunk unless ``checkpoint_every`` or an unhealthy
+            # chunk left a gap. The relative tolerance keeps a fractional
+            # cadence on schedule:
             # elapsed accumulates by summing chunks, so a nominal 0.9 arrives
             # as 0.8999999999999999 and would otherwise slip a whole chunk.
             tol = 1e-6 * archive_every
-            previous_days = (job.elapsed_seconds
-                             - job.cur_chunk_seconds) / 86400.0
+            previous_days = last_ckpt_seconds / 86400.0
+            last_ckpt_seconds = job.elapsed_seconds
+            have_ckpt = True
             if archive_every > 0 and (
                 int((elapsed_sim_days + tol) // archive_every)
                 > int((previous_days + tol) // archive_every)
@@ -3282,6 +3352,10 @@ def run_chunked(
                     _copy_atomically(f"{ckpt_path}.monthly",
                                      f"{archive}.monthly")
                 print(f"  Archived checkpoint {archive}")
+        elif ckpt_path and ok:
+            print("  Checkpoint not due (run.checkpoint_every="
+                  f"{cfg.run.get('checkpoint_every')}); last at sim-day "
+                  f"{last_ckpt_seconds / 86400.0:.12g}")
         elif ckpt_path:
             print("  Checkpoint NOT updated (unhealthy chunk) — restart from "
                   f"{ckpt_path}")

@@ -2043,8 +2043,9 @@ column. ``Macv2NaturalAerosol`` adds what the plumes sit on: the coarse mode
 (dust, sea salt) and the pre-industrial fine mode of the MACv2 climatology
 (Kinne 2019), the climatology the plumes were fitted to. Its global annual-mean
 optical depth at 550 nm is 0.090 (coarse 0.058, fine 0.032), against the
-plumes' 0.03. It is composed directly after ``Macv2SpAerosol`` in the ``echam``
-(1M), ``echam-rrtmgp-2m`` and ``echam-rrtmgp-2m-cosp`` packages and by
+plumes' 0.038, for a total of 0.128. It is composed directly after
+``Macv2SpAerosol`` in the ``echam`` (1M), ``echam-rrtmgp-2m`` and
+``echam-rrtmgp-2m-cosp`` packages and by
 ``echam_physics()`` with the simple plumes on RRTMGP, and reads the per-grid
 ``macv2_natural_aerosol`` bundle through ``forcing.natural_aerosol_file``
 (``auto`` by default; see {doc}`boundary_conditions`).
@@ -2071,8 +2072,9 @@ plumes' 0.03. It is composed directly after ``Macv2SpAerosol`` in the ``echam``
 - **Twomey factor.** Unchanged: MACv2-SP normalises it with its own background
   optical depth (Stevens et al. 2017), and the climatology does not enter it.
 - **Diagnostics.** ``natural_od550_coarse`` and ``natural_od550_fine`` are the
-  two modes' column optical depths at 550 nm. ``macsp.od550aer`` stays the
-  plumes' own, so the total column is the sum of the three.
+  two modes' column optical depths at 550 nm, and ``macsp.od550aer`` is the
+  total column the radiation sees: the plumes' plus the two modes'.
+  ``macsp.aod_anthropogenic`` is the plumes' alone.
 
 **What ECHAM/CAM does.** ECHAM6 reads the Kinne climatology as its standard
 tropospheric aerosol (``iaero = 3``, ``mo_aero_kinne.f90``: MAC-v1, Kinne et
