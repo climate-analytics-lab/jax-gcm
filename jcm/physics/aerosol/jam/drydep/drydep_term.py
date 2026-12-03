@@ -82,8 +82,9 @@ class SlinnDryDeposition(PhysicsTerm):
         """Hold params and the population.
 
         ``split_fluxes`` also publishes the per-species surface-collection
-        flux ``turb_dry_<species>`` (AeroCom ``mmppe`` group); off, nothing
-        extra is published.
+        flux ``turb_dry_<species>``, the part of ``dry_<species>`` that is
+        not gravitational settling (``echam_physics(
+        jam_split_deposition_fluxes=...)``); off, nothing extra is published.
         """
         self.params = nnx.Param(params or DryDepParameters.default())
         self._spec = spec or MAM4_SPEC

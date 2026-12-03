@@ -248,19 +248,48 @@ class GroupSelectionTest(unittest.TestCase):
                          set(all_flux_keys()) | set(split_flux_keys()))
         self.assertEqual(set(reset.output_attrs) >= set(split_flux_keys()), True)
 
-    def test_factory_switches_the_split_on_only_with_the_group(self):
+
+class DepositionSplitSwitchTest(unittest.TestCase):
+    """``echam_physics(jam_split_deposition_fluxes=...)`` is its own switch."""
+
+    KW = dict(aerosol_module="jam", cloud_scheme="2m",
+              jam_microphysics="m7_placeholder", jam_cloud_borne=False)
+
+    def _terms(self, **kw):
+        from jcm.physics.aerosol.jam.drydep.drydep_term import CAMDryDeposition
+        from jcm.physics.aerosol.jam.sedimentation.sedi_term import (
+            StokesSedimentation)
         from jcm.physics.echam.echam_terms import echam_physics
-        kw = dict(aerosol_module="jam", cloud_scheme="2m",
-                  jam_microphysics="m7_placeholder", jam_cloud_borne=False,
-                  enable_aerocom=True)
+        phys = echam_physics(**self.KW, **kw)
+        return tuple(next(t for t in phys.terms if isinstance(t, cls))
+                     for cls in (ResetEmissionFluxes, StokesSedimentation,
+                                 CAMDryDeposition))
 
-        def split_on(groups):
-            phys = echam_physics(aerocom_groups=groups, **kw)
-            reset = next(t for t in phys.terms if isinstance(t, ResetEmissionFluxes))
-            return set(split_flux_keys()) <= set(reset.provides)
+    def test_the_argument_reaches_the_three_terms(self):
+        reset, sedi, dry = self._terms(jam_split_deposition_fluxes=True)
+        self.assertTrue(set(split_flux_keys()) <= set(reset.provides))
+        self.assertTrue(sedi._split_fluxes)
+        self.assertTrue(dry._split_fluxes)
 
-        self.assertFalse(split_on(["aerosol"]))
-        self.assertTrue(split_on(["aerosol", "mmppe"]))
+    def test_default_publishes_no_extra_key(self):
+        reset, sedi, dry = self._terms()
+        self.assertEqual(set(reset.provides), set(all_flux_keys()))
+        self.assertFalse(set(split_flux_keys()) & set(reset.provides))
+        self.assertFalse(sedi._split_fluxes)
+        self.assertFalse(dry._split_fluxes)
+
+    def test_no_aerocom_group_is_involved(self):
+        """The split is tied to no diagnostics group."""
+        reset, _, _ = self._terms(
+            jam_split_deposition_fluxes=True, enable_aerocom=True,
+            aerocom_groups=["aerosol"])
+        self.assertTrue(set(split_flux_keys()) <= set(reset.provides))
+
+    def test_needs_jam(self):
+        from jcm.physics.echam.echam_terms import echam_physics
+        with self.assertRaisesRegex(ValueError, "jam_split_deposition_fluxes"):
+            echam_physics(aerosol_module="macv2sp",
+                          jam_split_deposition_fluxes=True)
 
 
 class DepositionSplitTest(unittest.TestCase):
@@ -304,6 +333,7 @@ class MmppeEndToEndTest(unittest.TestCase):
                 aerosol_module="jam", cloud_scheme="2m",
                 jam_microphysics="m7_placeholder", jam_cloud_borne=False,
                 enable_aerocom=True, aerocom_optics=True,
+                jam_split_deposition_fluxes=True,
                 aerocom_groups=("aerosol", "mmppe", "mmppe3d")))
         st = model.dycore.to_physics_state(
             model.initial_state(physics_state=None, random_seed=0))

@@ -366,7 +366,7 @@ def jam_aerosol_physics(
             settling flux ``sed_<species>`` and the surface-collection flux
             ``turb_dry_<species>`` (species other than dust, which already
             has ``sed_du`` / ``turb_dry_du``), the split of the combined
-            ``dry_<species>`` that AeroCom MMPPE asks for. Off by default:
+            ``dry_<species>``. Off by default:
             no extra key is published or computed.
         ham_optics_tables_dir: directory holding HAM's authentic Mie LUT
             NetCDF files for ``optics_backend="ham_lut"`` (see

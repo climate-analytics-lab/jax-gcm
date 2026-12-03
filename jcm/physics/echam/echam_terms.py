@@ -271,6 +271,7 @@ def echam_physics(
     jam_prescribed_speciated: bool = False,
     jam_volcanic: bool = False,
     jam_convective_transport: bool = True,
+    jam_split_deposition_fluxes: bool = False,
     convective_updraft_precip_cover: bool | None = None,
     enable_cosp: bool = False,
     cosp_ncolumns: int = 40,
@@ -663,6 +664,12 @@ def echam_physics(
         jam_volcanic: include volcanic SO₂ (#1190), continuous degassing plus
             eruptions; inert (with a run-start warning) until
             ``forcing.volcanic_file`` supplies the sources.
+        jam_split_deposition_fluxes: also publish the per-species
+            gravitational-settling flux ``sed_<species>`` and surface-collection
+            flux ``turb_dry_<species>`` (sulfate, black carbon, organics, sea
+            salt; dust always has ``sed_du`` / ``turb_dry_du``), the two parts
+            whose sum is the combined ``dry_<species>``. Off by default: no
+            extra key is computed or published. ``aerosol_module="jam"`` only.
         convective_updraft_precip_cover: choose the fractional precipitation
             cover ECHAM ``cuflx`` uses for the sub-cloud rain evaporation
             (``mo_cufluxdts.f90:414-420``, jax-gcm#812). ``None`` (default)
@@ -1303,6 +1310,12 @@ def echam_physics(
     # plumes, no species) or with the aerosol module off would otherwise
     # produce an output file silently missing the very fields the run was
     # configured to get.
+    if jam_split_deposition_fluxes and aerosol_module != "jam":
+        raise ValueError(
+            "jam_split_deposition_fluxes=True needs aerosol_module='jam' — "
+            "the sed_/turb_dry_ split is taken from the JAM sedimentation and "
+            f"dry-deposition terms, which aerosol_module={aerosol_module!r} "
+            "does not compose.")
     if aerocom_optics and aerosol_module != "jam":
         raise ValueError(
             "aerocom_optics=True needs aerosol_module='jam' — the per-species "
@@ -1354,8 +1367,7 @@ def echam_physics(
             volcanic=jam_volcanic,
             convective_transport=jam_convective_transport,
             optics_diagnostics=aerocom_optics,
-            split_deposition_fluxes=(
-                enable_aerocom and "mmppe" in tuple(aerocom_groups)),
+            split_deposition_fluxes=jam_split_deposition_fluxes,
         )
         # The per-band Mie optics are only consumed by the interval-gated
         # radiation term, so the optics term skips recomputing them on the

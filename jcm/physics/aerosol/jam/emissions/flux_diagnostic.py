@@ -50,12 +50,13 @@ DEPOSITED_SPECIES: tuple[str, ...] = (
 )
 
 
-# MMPPE separates sedimentation (``sed_*``) from dry deposition proper
-# (``turb_dry_*``: turbulent/Brownian surface collection). ``dry_*`` above is
-# their sum and stays as it is. Dust already has the split under the names
+# Dry removal splits into gravitational settling (``sed_*``) and surface
+# collection (``turb_dry_*``: turbulent/Brownian). ``dry_*`` above is their
+# sum and stays as it is. Dust already has the split under the names
 # ``sed_du`` / ``turb_dry_du``, so it is not repeated here. Published only
-# when the removal terms are built with ``split_fluxes=True`` (the AeroCom
-# ``mmppe`` group), so a run that does not ask for it carries no extra keys.
+# when the removal terms are built with ``split_fluxes=True``
+# (``echam_physics(jam_split_deposition_fluxes=True)``), so a run that does
+# not ask for it carries no extra keys.
 SPLIT_SPECIES: tuple[str, ...] = tuple(
     s for s in DEPOSITED_SPECIES if s != "du")
 
@@ -167,7 +168,7 @@ def accumulate_deposition_fluxes(
     if kind not in ("dry", "wet", "sed", "turb_dry"):
         raise ValueError(
             f"kind must be 'dry', 'wet', 'sed' or 'turb_dry'; got {kind!r}")
-    # ``sed`` / ``turb_dry`` are the MMPPE split of ``dry`` (see
+    # ``sed`` / ``turb_dry`` are the split of ``dry`` (see
     # ``SPLIT_SPECIES``); the sum of the two is the ``dry`` flux.
     kept = SPLIT_SPECIES if kind in ("sed", "turb_dry") else DEPOSITED_SPECIES
     dm = air_density * layer_thickness
@@ -229,8 +230,8 @@ class ResetEmissionFluxes(PhysicsTerm):
         """Zero the flux keys; ``split_deposition`` adds the opt-in family.
 
         ``split_deposition`` also zeroes the ``sed_*`` / ``turb_dry_*`` keys
-        (AeroCom MMPPE ``mmppe`` group); off, the key set is exactly the
-        historical one.
+        (:data:`SPLIT_SPECIES`); off, the key set is exactly the
+        ``dry_*`` / ``wet_*`` / ``emi_*`` family.
         """
         self._keys = all_flux_keys(split_deposition)
         if split_deposition:
