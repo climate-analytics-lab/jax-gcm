@@ -270,6 +270,89 @@ class CadenceTest(_CmorTestCase):
                 np.testing.assert_allclose(da.isel(time=day).values, want, rtol=1e-5)
 
 
+class DailyAggregationTest(_CmorTestCase):
+    """Sub-daily intervals are apportioned to calendar days by the time spent in each."""
+
+    @staticmethod
+    def _intervals(edges_hours, values, start="1979-01-01") -> xr.Dataset:
+        """Consecutive intervals with the given edges [h from ``start``] and tas values."""
+        t0 = np.datetime64(start, "h")
+        edges = (t0 + np.asarray(edges_hours) * np.timedelta64(1, "h")).astype("datetime64[ns]")
+        bounds = np.stack([edges[:-1], edges[1:]], axis=-1)
+        ds = _make_synthetic_jcm_dataset(bounds[:, 0], bounds)
+        ds["surface.temperature_2m"].values[:] = np.asarray(values, dtype=np.float32)[:, None, None]
+        return ds
+
+    def _daily(self, ds, variables=("tas", "tasmax", "tasmin")):
+        self.convert(ds, table="day", variables=list(variables), fx_vars=())
+        return {v: self.read(v)[v] for v in variables}
+
+    def test_unequal_intervals_are_weighted_by_duration(self):
+        # 6 h at 280 K then 18 h at 304 K: the day's mean is 298 K, not 292 K
+        out = self._daily(self._intervals([0, 6, 24, 30, 48], [280.0, 304.0, 280.0, 304.0]))
+        np.testing.assert_allclose(out["tas"].values, 298.0, rtol=1e-6)
+        np.testing.assert_allclose(out["tasmax"].values, 304.0, rtol=1e-6)
+        np.testing.assert_allclose(out["tasmin"].values, 280.0, rtol=1e-6)
+        self.assertEqual(out["tas"].sizes["time"], 2)
+
+    def test_an_interval_crossing_midnight_is_shared_between_the_two_days(self):
+        a, b, c_, d = 280.0, 290.0, 300.0, 310.0
+        out = self._daily(self._intervals([0, 18, 36, 54, 72], [a, b, c_, d]))
+        want_mean = [(18 * a + 6 * b) / 24, (12 * b + 12 * c_) / 24, (6 * c_ + 18 * d) / 24]
+        for day in range(3):
+            np.testing.assert_allclose(out["tas"].isel(time=day).values, want_mean[day], rtol=1e-6)
+        # an interval that touches a day counts towards that day's extremes
+        np.testing.assert_allclose(out["tasmax"].mean(("lat", "lon")).values, [b, c_, d], rtol=1e-6)
+        np.testing.assert_allclose(out["tasmin"].mean(("lat", "lon")).values, [a, b, c_], rtol=1e-6)
+
+    def test_days_only_partly_covered_are_left_out(self):
+        # 12:00 on the 1st to 00:00 on the 3rd: only the 2nd is a whole day
+        ds = self._intervals([12, 18, 24, 30, 36, 42, 48], [1.0, 2.0, 280.0, 284.0, 288.0, 292.0])
+        written = self.convert(ds, table="day", variables=["tas"], fx_vars=())
+        self.assertEqual(written["tas"], "tas_day_JCM_amip_r1i1p1f1_gn_19790102-19790102.nc")
+        out = self.read("tas")
+        self.assertEqual(out.sizes["time"], 1)
+        np.testing.assert_allclose(out["tas"].values, 286.0, rtol=1e-6)
+        np.testing.assert_array_equal(
+            out["time_bounds"].values[0],
+            np.array(["1979-01-02", "1979-01-03"], dtype="datetime64[ns]"),
+        )
+
+    def test_input_without_a_complete_day_is_refused(self):
+        ds = self._intervals([6, 12, 18], [280.0, 290.0])
+        with self.assertRaisesRegex(ValueError, "no complete calendar day"):
+            self.convert(ds, table="day", variables=["tas"], fx_vars=())
+
+    def test_missing_samples_are_skipped_in_the_weighted_mean(self):
+        ds = self._intervals([0, 6, 12, 18, 24], [280.0, 290.0, 300.0, 310.0])
+        ds["surface.temperature_2m"].values[1] = np.nan
+        out = self._daily(ds, variables=("tas",))
+        np.testing.assert_allclose(out["tas"].values, (280.0 + 300.0 + 310.0) / 3, rtol=1e-6)
+
+    def test_instantaneous_samples_count_equally_on_the_day_of_their_stamp(self):
+        ds = self._intervals([0, 6, 12, 18, 24], [280.0, 290.0, 300.0, 310.0])
+        ds = ds.drop_vars("time_bounds")
+        del ds["time"].attrs["bounds"]
+        out = self._daily(ds)
+        np.testing.assert_allclose(out["tas"].values, 295.0, rtol=1e-6)
+        np.testing.assert_allclose(out["tasmax"].values, 310.0, rtol=1e-6)
+        np.testing.assert_allclose(out["tasmin"].values, 280.0, rtol=1e-6)
+
+    def test_cftime_intervals(self):
+        import cftime
+
+        ds = self._intervals([0, 6, 24, 30, 48], [280.0, 304.0, 282.0, 306.0])
+        stamps = ds["time_bounds"].values
+        bounds = np.empty(stamps.shape, dtype=object)
+        for idx, stamp in np.ndenumerate(stamps):
+            year, month, day, hour = (int(x) for x in str(stamp)[:13].replace("T", "-").split("-"))
+            bounds[idx] = cftime.DatetimeNoLeap(year, month, day, hour)
+        ds = ds.drop_vars("time_bounds").assign_coords(time=("time", bounds[:, 0], {"bounds": "time_bounds"}))
+        ds["time_bounds"] = (("time", "bounds"), bounds)
+        out = self._daily(ds, variables=("tas",))
+        np.testing.assert_allclose(out["tas"].mean(("lat", "lon")).values, [298.0, 300.0], rtol=1e-6)
+
+
 class SourceFallbackTest(_CmorTestCase):
     """Fallback sources, unit handling, and pre-interpolated inputs."""
 

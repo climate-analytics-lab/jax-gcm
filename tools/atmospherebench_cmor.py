@@ -115,28 +115,133 @@ _MONTHLY_FILE_RE = re.compile(r"^(?P<prefix>.+)_monthly_\d{4}-\d{2}\.nc$")
 _CHUNK_FILE_RE = re.compile(r"^(?P<prefix>.+)_day(?P<day>\d+(?:\.\d+)?)\.nc$")
 
 
+def _seconds_since(values, origin) -> np.ndarray:
+    """Seconds from ``origin`` to each of ``values`` (datetime64 or cftime)."""
+    values = np.asarray(values)
+    if np.issubdtype(values.dtype, np.datetime64):
+        return (values - origin) / np.timedelta64(1, "s")
+    return np.array([(v - origin).total_seconds() for v in values.ravel()],
+                    dtype=np.float64).reshape(values.shape)
+
+
+def _midnight(value):
+    """Return 00:00 of the calendar day that holds ``value`` (datetime64 or cftime)."""
+    if isinstance(value, np.datetime64):
+        return value.astype("datetime64[D]").astype(value.dtype)
+    return value.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _day_starts(origin, n_days: int) -> np.ndarray:
+    """Return the first ``n_days`` midnights from ``origin`` (itself a midnight)."""
+    if isinstance(origin, np.datetime64):
+        return origin + np.arange(n_days) * np.timedelta64(1, "D")
+    return np.array([origin + datetime.timedelta(days=k) for k in range(n_days)])
+
+
 def _resample_subdaily_to_daily(ds: xr.Dataset) -> xr.Dataset:
-    """Aggregate a sub-daily JCM Dataset into daily means plus ``tasmax``/``tasmin``."""
+    """Aggregate a sub-daily JCM Dataset to calendar-day means plus ``tasmax``/``tasmin``.
+
+    With averaging intervals (``time_bounds``), every interval contributes to
+    each calendar day in proportion to the time it spends in that day. The
+    intervals of a run need not be equal (a save interval is cut short at a
+    month edge) and need not end at midnight, so neither an unweighted mean
+    nor assigning an interval to the day of its time stamp gives the daily
+    mean. A day the intervals do not cover completely is left out: a mean over
+    part of a day is not a daily mean. ``tasmax``/``tasmin`` are the extremes
+    of the intervals that touch the day, which bound the true extremes from
+    inside because a mean hides the extreme within its interval.
+
+    Without intervals (instantaneous samples) every sample belongs to the day
+    of its time stamp and counts equally.
+    """
+    bounds = get_time_bounds(ds)
     ds_no_bounds = ds.drop_vars(time_bounds_names(ds))
-
-    # Extract raw sub-daily near-surface temperature before averaging so we can
-    # compute daily tasmax and tasmin.
+    # Raw sub-daily near-surface temperature, for the daily extremes.
     tas_raw = extract_tas(ds_no_bounds)
-    daily = ds_no_bounds.resample(time="1D").mean(keep_attrs=True)
-    if tas_raw is not None:
-        if "tasmax" not in daily.data_vars:
-            daily["tasmax"] = tas_raw.resample(time="1D").max(keep_attrs=True)
-        if "tasmin" not in daily.data_vars:
-            daily["tasmin"] = tas_raw.resample(time="1D").min(keep_attrs=True)
 
-    tvals = daily.coords["time"].values
-    if len(tvals) > 0:
+    widths = None
+    if bounds is not None and bounds.shape[0] > 0:
+        origin = _midnight(bounds.values[0, 0])
+        edges = _seconds_since(bounds.values, origin)
+        widths = edges[:, 1] - edges[:, 0]
+    if widths is None or not np.any(widths > 0.0):
+        daily = ds_no_bounds.resample(time="1D").mean(keep_attrs=True)
+        if tas_raw is not None:
+            if "tasmax" not in daily.data_vars:
+                daily["tasmax"] = tas_raw.resample(time="1D").max(keep_attrs=True)
+            if "tasmin" not in daily.data_vars:
+                daily["tasmin"] = tas_raw.resample(time="1D").min(keep_attrs=True)
+        day_values = daily.coords["time"].values
+    else:
+        day_s = 86400.0
+        n_days = int(np.ceil(edges[:, 1].max() / day_s))
+        lo = np.arange(n_days)[:, None] * day_s
+        # seconds each interval (column) spends in each calendar day (row)
+        overlap = np.clip(
+            np.minimum(edges[None, :, 1], lo + day_s) - np.maximum(edges[None, :, 0], lo),
+            0.0, None,
+        )
+        # a day is complete when the intervals cover it to within a second
+        complete = overlap.sum(axis=1) >= day_s - 1.0
+        if not complete.any():
+            raise ValueError(
+                "The sub-daily input covers no complete calendar day, so no "
+                "daily mean can be formed from it."
+            )
+        if not complete.all():
+            print(
+                f"INFO tools/atmospherebench_cmor.py: {int((~complete).sum())} "
+                "calendar day(s) only partly covered by the input were left out.",
+                file=sys.stderr,
+            )
+        overlap = overlap[complete]
+        day_values = _day_starts(origin, n_days)[complete]
+        weights = xr.DataArray(overlap, dims=("day", "time"))
+
+        def _weighted_mean(da: xr.DataArray) -> xr.DataArray:
+            # weighted over the valid samples only, as a plain mean skips NaN
+            valid = da.notnull()
+            num = xr.dot(weights, da.fillna(0.0), dim="time")
+            den = xr.dot(weights, valid.astype(np.float64), dim="time")
+            out = (num / den.where(den > 0.0)).astype(da.dtype, copy=False)
+            out.attrs = dict(da.attrs)
+            return out
+
+        def _extreme(da: xr.DataArray, how: str) -> xr.DataArray:
+            parts = [
+                getattr(da.isel(time=np.nonzero(row > 0.0)[0]), how)("time", keep_attrs=True)
+                for row in overlap
+            ]
+            return xr.concat(parts, dim="day")
+
+        data_vars = {}
+        for name, da in ds_no_bounds.data_vars.items():
+            if "time" not in da.dims:
+                data_vars[name] = da
+            elif da.dtype.kind in "fiub":
+                data_vars[name] = _weighted_mean(
+                    da if da.dtype.kind == "f" else da.astype(np.float64)
+                )
+            # a non-numeric time series has no mean and is not exported
+        daily = xr.Dataset(data_vars, attrs=dict(ds.attrs))
+        if tas_raw is not None:
+            if "tasmax" not in daily.data_vars:
+                daily["tasmax"] = _extreme(tas_raw, "max")
+            if "tasmin" not in daily.data_vars:
+                daily["tasmin"] = _extreme(tas_raw, "min")
+        daily = daily.rename({"day": "time"}).assign_coords(time=("time", day_values))
+        daily["time"].attrs = {
+            k: v for k, v in ds["time"].attrs.items() if k != "bounds"
+        }
+        daily["time"].encoding = dict(ds["time"].encoding)
+
+    if len(day_values) > 0:
         one_day = (
             np.timedelta64(1, "D")
-            if isinstance(tvals[0], np.datetime64)
+            if isinstance(day_values[0], np.datetime64)
             else datetime.timedelta(days=1)
         )
-        tb = np.stack([tvals, tvals + one_day], axis=-1)
+        tb = np.stack([day_values, day_values + one_day], axis=-1)
         daily["time_bounds"] = xr.DataArray(tb, dims=("time", "bounds"))
         daily["time"].attrs["bounds"] = "time_bounds"
     return daily

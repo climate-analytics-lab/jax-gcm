@@ -224,9 +224,12 @@ New capabilities
   submission layout (``<exp>/<member>/`` for member experiments, ``<exp>/``
   for single-member ones, or ``--flat``). 3-D fields are interpolated to
   pressure levels with ``jcm.analysis.to_pressure_levels``; an input whose
-  cadence does not fit the table is refused, and sub-daily input is
-  resampled to daily means with ``tasmax``/``tasmin``. ``clt`` is the
-  MODIS-simulator cover (``cltmodis`` corrected
+  cadence does not fit the table is refused. Sub-daily input is aggregated to
+  calendar days: with averaged input each interval is weighted by the time it
+  spends in the day (so unequal intervals and intervals that cross midnight
+  are apportioned correctly), days the input does not cover completely are
+  left out, and ``tasmax``/``tasmin`` are the extremes of the intervals that
+  touch the day. ``clt`` is the MODIS-simulator cover (``cltmodis`` corrected
   for night with ``cosp_sunlit``) when the run carried the simulator, and the
   model's diagnosed cover, with a warning, when it did not. The JCM-to-CMOR
   source table, CF standard names, file-name token check and the atomic
