@@ -10,12 +10,13 @@ Design choices
 * **One source table:** :data:`SOURCES` lists, for every CMOR variable, the
   JCM fields that can supply it in fallback priority order (first present
   wins). Both exporters read it, so they always resolve the same field.
-* **Single source priority for ``clt``:** Both exporters read total cloud cover
-  in the order ``clouds.total_cloud_cover`` -> ``aerocom_clt`` ->
-  ``radiation.total_cloud_cover`` -> ``shortwave_rad.cloudc``, preferring the
-  model's instantaneous maximum-random overlap cover over McICA sub-column
-  noise (see :mod:`jcm.analysis`). Each protocol converts to its requested unit
-  (fraction ``"1"`` for AeroCom, percent ``"%"`` for CMIP6 / AtmosphereBench).
+* **Two cloud covers, each chosen once:** :data:`SOURCES` ``["clt"]`` is the
+  model's own diagnosed total cloud cover, which is what the AeroCom converter
+  writes as ``clt`` (as a fraction). :func:`extract_clt`, which the CMIP6
+  exporter uses, prefers the MODIS-simulator cover ``cltmodis`` (in percent),
+  because a ``clt`` that is scored against a satellite retrieval has to be
+  what that instrument would have seen; it falls back to the diagnosed cover,
+  with a warning, when the run carried no simulator.
 * **Live physical constants:** Earth radius (``c.rearth``) and gravity
   (``c.grav``) are read from :mod:`jcm.constants` on attribute access so
   ``areacella``, ``prw``, and ``zg`` stay consistent with the model's sphere
@@ -199,8 +200,19 @@ _FLUX_POSITIVE: dict[str, str] = {
 
 #: JCM source field(s) for each CMOR variable, highest priority first (first
 #: present wins). Unit conversions are not tabled here: see :func:`to_cmor_units`.
+#:
+#: Where the AeroCom diagnostics term publishes a field for a name (``tas``,
+#: ``uas``, ``vas``, ``clt``) it comes first, so a run that enabled the term
+#: converts to the same values whichever host scheme also published a
+#: near-surface or cloud-cover field. The alternatives are not interchangeable:
+#: in the January 2010 mean of a nudged T63L47 JAM run the surface scheme's
+#: 2 m temperature and ``aerocom_tas`` differ by 0.45 K rms (0.24 K in the
+#: global mean), and the three cloud covers have global means of 0.52
+#: (``aerocom_clt``, cloud seen from above with an optical-depth threshold),
+#: 0.64 (``clouds.total_cloud_cover``) and 0.69
+#: (``radiation.total_cloud_cover``).
 SOURCES: dict[str, tuple[str, ...]] = {
-    "tas": ("surface.temperature_2m", "aerocom_tas"),
+    "tas": ("aerocom_tas", "surface.temperature_2m"),
     "ts": ("surface.surface_temperature", "surface.skin_temperature"),
     "evspsbl": (
         "surface.evaporation",
@@ -226,13 +238,13 @@ SOURCES: dict[str, tuple[str, ...]] = {
     "ps": ("surface_pressure", "surface_exchange.surface_pressure"),
     "psl": ("aerocom_psl",),
     "huss": ("surface.humidity_2m",),
-    "uas": ("vertical_diffusion.wind_10m_u", "aerocom_uas"),
-    "vas": ("vertical_diffusion.wind_10m_v", "aerocom_vas"),
+    "uas": ("aerocom_uas", "vertical_diffusion.wind_10m_u"),
+    "vas": ("aerocom_vas", "vertical_diffusion.wind_10m_v"),
     "tasmax": ("tasmax",),
     "tasmin": ("tasmin",),
     "clt": (
-        "clouds.total_cloud_cover",
         "aerocom_clt",
+        "clouds.total_cloud_cover",
         "radiation.total_cloud_cover",
         "shortwave_rad.cloudc",
     ),
@@ -289,10 +301,32 @@ def _to_percent(da: xr.DataArray) -> xr.DataArray:
     return da if _is_percent(da) else da * 100.0
 
 
-def _source_scale(src: str, default: float = 1.0) -> float:
-    """Return the multiplicative JCM -> CMOR factor for ``src`` (live constants win)."""
+def source_scale(src: str, default: float = 1.0) -> float:
+    """Return the multiplicative JCM -> CMOR factor for ``src`` (live constants win).
+
+    Call it when the data is converted, not when a table is built: a source in
+    :data:`_LIVE_SCALES` takes its factor from the model constants as they are
+    at that moment.
+    """
     live = _LIVE_SCALES.get(src)
     return live() if live is not None else default
+
+
+#: Below this, the time mean of a companion field (a validity count, the
+#: sunlit fraction, a cloud cover used as a weight) counts as "never valid"
+#: and the ratio is undefined, instead of 0/~0 blowing up to noise.
+COMPANION_EPS = 1e-9
+
+
+def safe_ratio(num: xr.DataArray, den: xr.DataArray) -> xr.DataArray:
+    """``num / den``, NaN (undefined) wherever ``den`` is ~0.
+
+    The COSP simulator fields are stored so that the time mean of a field
+    divided by the time mean of its companion is the CFMIP quantity (see the
+    "Time-mean safety" section of
+    :mod:`jcm.physics.diagnostics.cosp_cloudsat`); this is that division.
+    """
+    return num / den.where(den > COMPANION_EPS)
 
 
 def to_cmor_units(
@@ -317,7 +351,7 @@ def to_cmor_units(
     if units == "%":
         da = _to_percent(da)
     else:
-        scale = _source_scale(src, scale)
+        scale = source_scale(src, scale)
         if scale != 1.0:
             da = da * scale
     if offset != 0.0:
@@ -370,16 +404,54 @@ def extract_tas(ds: xr.Dataset) -> xr.DataArray | None:
     return ds["temperature"].isel(level=sfc_idx, drop=True)
 
 
-def extract_clt(ds: xr.Dataset, *, units: str = "%") -> xr.DataArray | None:
-    """Extract total cloud cover ``clt`` using the shared source priority.
+def _modis_cloud_cover(ds: xr.Dataset) -> xr.DataArray | None:
+    """Return the MODIS-simulator total cloud cover as a fraction, or None.
 
-    Returns values in ``[0, 100]`` when ``units="%"`` (CMIP6 / AtmosphereBench)
-    or ``[0, 1]`` when ``units="1"`` (AeroCom).
+    ``cltmodis`` is zero at night, so its time mean is the daytime cover times
+    the sunlit fraction; dividing by the time mean of ``cosp_sunlit`` gives the
+    daytime-mean cover a MODIS retrieval reports (NaN where the sun never rose
+    in the averaging period, where MODIS has no retrieval either). Without the
+    companion the mean is too low by the sunlit fraction, so it is not used.
     """
-    src = _first_present(ds, SOURCES["clt"])
-    if src is None:
+    if "cltmodis" not in ds.data_vars:
         return None
-    da = ds[src]
+    if "cosp_sunlit" not in ds.data_vars:
+        warnings.warn(
+            "'cltmodis' is present without its 'cosp_sunlit' companion, so its "
+            "time mean cannot be corrected for night; not using it for 'clt'.",
+            UserWarning,
+            stacklevel=3,
+        )
+        return None
+    return safe_ratio(ds["cltmodis"], ds["cosp_sunlit"])
+
+
+def extract_clt(ds: xr.Dataset, *, units: str = "%") -> xr.DataArray | None:
+    """Extract the total cloud cover ``clt`` to compare with a satellite retrieval.
+
+    Prefers the MODIS-simulator cover (``cltmodis``, corrected for night with
+    ``cosp_sunlit``): the MODIS monthly product is the reference AtmosphereBench
+    scores ``clt`` against, and the simulator applies that instrument's
+    detection threshold and view from above. A run without the simulator falls
+    back to the model's diagnosed cover (:data:`SOURCES` ``["clt"]``) with a
+    warning, because that cover counts cloud the instrument would not see.
+
+    Returns values in ``[0, 100]`` when ``units="%"`` or ``[0, 1]`` when
+    ``units="1"``.
+    """
+    da = _modis_cloud_cover(ds)
+    if da is None:
+        src = _first_present(ds, SOURCES["clt"])
+        if src is None:
+            return None
+        warnings.warn(
+            f"No MODIS-simulator cloud cover in the input; writing the model's "
+            f"diagnosed cover {src!r} as 'clt'. It is not what a satellite "
+            "retrieval sees, so part of any difference from one is definition.",
+            UserWarning,
+            stacklevel=2,
+        )
+        da = ds[src]
     if units == "%":
         return _to_percent(da).clip(0.0, 100.0)
     if units == "1":
@@ -467,15 +539,18 @@ def shared_source_entries(
 
     Covers every CMOR variable in ``vert_by_cmor`` using the canonical fallback
     priority in :data:`SOURCES`, so downstream exporters share the exact same
-    source priority without duplicating mappings. ``scale`` records the
-    conversion :func:`to_cmor_units` applies for the entry's units.
+    source priority without duplicating mappings. A table that is read with
+    the last present row winning takes the rows in reverse. ``scale`` records
+    the conversion :func:`to_cmor_units` applies for the entry's units; for a
+    source in :data:`_LIVE_SCALES` it is the factor at the time of the call,
+    and :func:`source_scale` gives the current one.
     """
     overrides = units_overrides or {}
     out: dict[str, tuple[str, str, str, float, float]] = {}
     for cmor, vert in vert_by_cmor.items():
         units = overrides.get(cmor, CMOR_META[cmor][0])
         for src in SOURCES[cmor]:
-            scale = 100.0 if units == "%" else _source_scale(src)
+            scale = 100.0 if units == "%" else source_scale(src)
             out[src] = (cmor, units, vert, scale, 0.0)
     return out
 
@@ -715,11 +790,18 @@ def write_netcdf_atomic(
     target: pathlib.Path,
     *,
     encoding: Mapping[str, dict] | None = None,
+    unlimited_dims: Sequence[str] | None = None,
 ) -> None:
-    """Write ``ds`` to ``target`` via a sibling temp file and atomic ``os.replace``."""
+    """Write ``ds`` to ``target`` via a sibling temp file and atomic ``os.replace``.
+
+    A reader, or a run that is interrupted, never sees a partly written
+    ``target``. ``encoding`` and ``unlimited_dims`` are passed to
+    :meth:`xarray.Dataset.to_netcdf`.
+    """
     tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}"
     try:
-        ds.to_netcdf(tmp_path, encoding=dict(encoding) if encoding else None)
+        ds.to_netcdf(tmp_path, encoding=dict(encoding) if encoding else None,
+                     unlimited_dims=unlimited_dims)
         os.replace(tmp_path, target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

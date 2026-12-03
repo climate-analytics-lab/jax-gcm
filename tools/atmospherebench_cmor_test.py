@@ -386,25 +386,68 @@ class ConvertOptionsTest(_CmorTestCase):
             with self.subTest(bad), self.assertRaises(ValueError):
                 self.convert(ds, **bad)
 
-    def test_aerocom_and_atmospherebench_share_clt_source_priority(self):
-        """Both CMOR exporters select the same ``clt`` source field."""
+    @staticmethod
+    def _with_field(ds, name, value):
+        like = ds["clouds.total_cloud_cover"]
+        ds[name] = (like.dims, np.full(like.shape, value, dtype=np.float32))
+        return ds
+
+    def _aerocom_value(self, ds, cmor):
         from tools import aerocom_cmor
 
-        ds = _monthly_dataset()
-        # Deliberately set radiation.total_cloud_cover differently from
-        # clouds.total_cloud_cover (0.62) to prove both tools pick the same source.
-        ds["radiation.total_cloud_cover"] = (
-            ds["clouds.total_cloud_cover"].dims,
-            np.full(ds["clouds.total_cloud_cover"].shape, 0.72, dtype=np.float32),
-        )
-        self.convert(ds, table="Amon", variables=["clt"])
+        ac_dir = self.tmp / f"ac-{cmor}"
+        written, _ = aerocom_cmor.convert(ds, "JCM", "CTRL", "1979", "monthly", ac_dir)
+        with xr.open_dataset(ac_dir / next(f for f in written if f"_{cmor}_" in f)) as out:
+            return out[cmor].load()
+
+    def test_both_exporters_take_the_diagnosed_cloud_cover_from_the_same_source(self):
+        ds = self._with_field(_monthly_dataset(), "radiation.total_cloud_cover", 0.72)
+        # without a simulator the CMIP6 exporter says the cover is the diagnosed one
+        with self.assertWarnsRegex(UserWarning, "No MODIS-simulator cloud cover"):
+            self.convert(ds, table="Amon", variables=["clt"])
+        np.testing.assert_allclose(self.read("clt")["clt"].values, 62.0, rtol=1e-5)
+        np.testing.assert_allclose(self._aerocom_value(ds, "clt").values, 0.62, rtol=1e-5)
+        # the AeroCom diagnostics term's cover comes before either scheme's
+        ds = self._with_field(ds, "aerocom_clt", 0.5)
+        with self.assertWarnsRegex(UserWarning, "aerocom_clt"):
+            self.convert(ds, table="Amon", variables=["clt"])
+        np.testing.assert_allclose(self.read("clt")["clt"].values, 50.0, rtol=1e-5)
+        np.testing.assert_allclose(self._aerocom_value(ds, "clt").values, 0.5, rtol=1e-5)
+
+    def test_clt_is_the_modis_simulator_cover_corrected_for_night(self):
+        ds = self._with_field(_monthly_dataset(), "cltmodis", 0.3)
+        ds = self._with_field(ds, "cosp_sunlit", 0.5)
+        ds["cosp_sunlit"].values[:, 0, :] = 0.0  # a longitude the sun never reached
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.convert(ds, table="Amon", variables=["clt"])
+        clt = self.read("clt")["clt"].transpose("time", "lon", "lat")
+        np.testing.assert_allclose(clt.values[:, 1:, :], 60.0, rtol=1e-5)
+        self.assertTrue(np.isnan(clt.values[:, 0, :]).all())
+        # the AeroCom converter's cltmodis is the same corrected field, and its
+        # clt stays the diagnosed cover
+        modis = self._aerocom_value(ds, "cltmodis").transpose("time", "lon", "lat")
+        np.testing.assert_allclose(modis.values[:, 1:, :], 60.0, rtol=1e-5)
+        np.testing.assert_allclose(self._aerocom_value(ds, "clt").values, 0.62, rtol=1e-5)
+
+    def test_cltmodis_without_its_sunlit_companion_is_not_used(self):
+        ds = self._with_field(_monthly_dataset(), "cltmodis", 0.3)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.convert(ds, table="Amon", variables=["clt"])
+        messages = " ".join(str(w.message) for w in caught)
+        self.assertIn("cosp_sunlit", messages)
+        self.assertIn("No MODIS-simulator cloud cover", messages)
         np.testing.assert_allclose(self.read("clt")["clt"].values, 62.0, rtol=1e-5)
 
-        ac_dir = self.tmp / "ac"
-        ac_written, _ = aerocom_cmor.convert(ds, "JCM", "CTRL", "1979", "monthly", ac_dir)
-        ac_clt_file = next(f for f in ac_written if "_clt_" in f)
-        with xr.open_dataset(ac_dir / ac_clt_file) as ac_ds:
-            np.testing.assert_allclose(ac_ds["clt"].values, 0.62, rtol=1e-5)
+    def test_aerocom_name_table_takes_the_shared_names_from_the_shared_sources(self):
+        """Every AeroCom row for a shared name is a row of the shared table, best last."""
+        from jcm import cmor_converter
+        from tools import aerocom_cmor
+
+        for cmor in aerocom_cmor._SHARED_VERT:
+            rows = [src for src, row in aerocom_cmor.NAME_MAP.items() if row[0] == cmor]
+            self.assertEqual(rows, list(reversed(cmor_converter.SOURCES[cmor])), cmor)
 
 
 class CliTest(_CmorTestCase):

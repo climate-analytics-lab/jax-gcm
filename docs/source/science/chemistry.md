@@ -66,6 +66,8 @@ consumes it.
   ECHAM-HAM ``mo_ham_chemistry.f90::ham_gas_chemistry`` (prescribed-oxidant), rate
   constants verbatim (DMS+OH abstraction/addition, DMS+NO₃, SO₂+OH+M Troe), sulfur
   conserved atom-for-atom, integrated with stable exponential decay.
+  ``SulfurGasParameters.so2_oh_scale`` multiplies the SO₂+OH rate constant (1 by
+  default); the in-cloud path has its own ``AqueousSulfurParameters.rate_scale``.
 - **Aqueous sulfur** (``aqueous.py::AqueousSulfur``) is a full port of ECHAM-HAM
   ``mo_ham_chemistry.f90::ham_wet_chemistry`` (Feichter et al. 1996), with **no
   kinetics simplification** — H₂O₂ and O₃ pathways over sub-steps, cloud-droplet

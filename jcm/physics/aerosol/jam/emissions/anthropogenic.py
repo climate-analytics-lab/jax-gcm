@@ -40,6 +40,7 @@ MAM4 (``spec.sector_emission is None``) is unaffected.
 from __future__ import annotations
 
 import warnings
+import dataclasses
 from typing import ClassVar
 
 import jax.numpy as jnp
@@ -51,6 +52,8 @@ from jcm.physics.aerosol.jam.emissions.distributors import (
     particle_mean_mass,
 )
 from jcm.physics.aerosol.jam.emissions.ham_sectors import (
+    CMR_BB,
+    CMR_FF,
     SECTOR_ROUTING,
     cmr_to_emission_diameter,
 )
@@ -76,6 +79,13 @@ from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
     accumulate_emission_fluxes, emission_flux_keys)
 
 
+#: HAM's default emitted count median radii in nm (the unit of the
+#: ``fossil_fuel_cmr_nm`` / ``biomass_burning_cmr_nm`` parameters); the number
+#: ratios below are taken against exactly these values.
+_CMR_FF_NM = CMR_FF * 1.0e9
+_CMR_BB_NM = CMR_BB * 1.0e9
+
+
 @tree_math.struct
 class EmissionParameters:
     """Differentiable per-super-sector emission knobs (HAMMOZ defaults).
@@ -90,6 +100,35 @@ class EmissionParameters:
     injection_thickness: jnp.ndarray    # (n_sector,) [m]
     so4_primary_fraction: jnp.ndarray   # (n_sector,) [-]
     scale: jnp.ndarray                  # overall emission scale
+
+    # Per-species emission scales and emitted sizes. Every field defaults to
+    # the unscaled HAM behaviour, so none of them changes a run that does not
+    # set it; they are applied with ``scale`` still on top.
+    # ``anthropogenic_*_scale``: scale on the three CEDS anthropogenic super-sectors'
+    # SO2 / BC / OC (including their residential / energy subset channels);
+    # ``biomass_burning_*_scale``: the same for the ``biomass_burning`` super-sector. The
+    # primary-sulfate share is a fraction of the scaled SO2, so it follows the
+    # SO2 scale. Biogenic OC (``emis_biogenic_oc``) is in neither group.
+    anthropogenic_so2_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
+    anthropogenic_bc_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
+    anthropogenic_oc_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
+    biomass_burning_so2_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
+    biomass_burning_bc_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
+    biomass_burning_oc_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
+    # Emitted count median RADIUS [nm] of BC and OC (M7 sector classes only):
+    # ``fossil_fuel_cmr_nm`` for the fossil-like classes (HAM ``cmr_ff``, default
+    # 30 nm), ``biomass_burning_cmr_nm`` for the biomass-like ones (``cmr_bb``, 75 nm).
+    # Mass is unchanged; the emitted number scales as (default / value)**3.
+    fossil_fuel_cmr_nm: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(_CMR_FF_NM))
+    biomass_burning_cmr_nm: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(_CMR_BB_NM))
 
     @classmethod
     def default(cls) -> "EmissionParameters":
@@ -165,7 +204,8 @@ class AnthropogenicEmissions(PhysicsTerm):
         v = emis.get(name) if emis is not None else None
         return v is not None and jnp.size(v) == ncols
 
-    def _emit_sector_species(self, add_mass, weights, species, flux, ham_class):
+    def _emit_sector_species(self, add_mass, weights, species, flux, ham_class,
+                             number_scale=None):
         """Emit ``species``'s flux into HAM class ``ham_class``'s own targets.
 
         Mass goes to ``mass_name(species, mode.short)``; number uses HAM's
@@ -175,6 +215,10 @@ class AnthropogenicEmissions(PhysicsTerm):
         freshly emitted particles sit at its own prescribed size, which
         differs from the mode's steady-state geometry (see
         ``emissions/ham_sectors.py``).
+
+        ``number_scale`` multiplies the emitted number (not the mass); it is
+        the ``(default cmr / cmr)**3`` ratio of a perturbed emitted size, and
+        exactly 1 at the default.
         """
         density = self._spec.species_props(species).density
         for target in self._sector_policy.targets[ham_class].get(species, ()):
@@ -184,11 +228,32 @@ class AnthropogenicEmissions(PhysicsTerm):
             if target.has_number:
                 diameter = cmr_to_emission_diameter(target.cmr_m, mode.geom_std_dev)
                 m_p = particle_mean_mass(mode, density, emission_diameter=diameter)
-                add_mass(number_name(mode.short), mass_flux / m_p, weights)
+                number_flux = mass_flux / m_p
+                if number_scale is not None:
+                    number_flux = number_flux * number_scale
+                add_mass(number_name(mode.short), number_flux, weights)
             # else: HAM gives this target (biogenic's soluble Aitken/
             # accumulation) no explicit number tendency at all -- the
             # soluble biogenic particles are assumed to condense onto
             # existing particles rather than nucleate new ones.
+
+    @staticmethod
+    def _cmr_number_scale(p, species, ham_class):
+        """Emitted-number ratio for a perturbed BC/OC emitted size, else ``None``.
+
+        Only BC and OC of the fossil-like classes (``fossil`` and
+        ``energy_ships``, HAM ``cmr_ff``) and of ``biomass_like`` (``cmr_bb``)
+        are resized; primary sulfate and the biogenic class keep their own
+        sizes. The ratio is ``(default / value)**3`` at fixed mass and σ, and
+        exactly 1.0 (bit for bit) at the default.
+        """
+        if species not in ("bc", "oc"):
+            return None
+        if ham_class in ("fossil", "energy_ships"):
+            return (_CMR_FF_NM / p.fossil_fuel_cmr_nm) ** 3
+        if ham_class == "biomass_like":
+            return (_CMR_BB_NM / p.biomass_burning_cmr_nm) ** 3
+        return None
 
     def validate_forcing(self, forcing, run_window=None) -> None:
         """Report the M7 emission channels the run's forcing lacks.
@@ -247,15 +312,25 @@ class AnthropogenicEmissions(PhysicsTerm):
             add_mass(number_name(mode.short),
                      flux2d * mode.number_factor / density, weights)
 
+        # Per-species scales, by group. Each field is read by name so
+        # the unread-parameter guard (jcm/parameter_fields_test.py) sees it.
+        group_scale = {
+            "ant": {"so2": p.anthropogenic_so2_scale, "bc": p.anthropogenic_bc_scale,
+                    "oc": p.anthropogenic_oc_scale},
+            "bb": {"so2": p.biomass_burning_so2_scale, "bc": p.biomass_burning_bc_scale, "oc": p.biomass_burning_oc_scale},
+        }
         emi_bb: dict[str, jnp.ndarray] = {}
         for i, sector in enumerate(SUPER_SECTORS):
             weights = gaussian_injection_weights(
                 height_full, dz,
                 p.injection_height[i], p.injection_thickness[i],
             )
-            so2 = p.scale * self._flux(forcing, f"emis_{sector}_so2", ncols)
-            bc = p.scale * self._flux(forcing, f"emis_{sector}_bc", ncols)
-            oc = p.scale * self._flux(forcing, f"emis_{sector}_oc", ncols)
+            # Per-species scale of this super-sector's group.
+            sp_scale = group_scale[
+                "bb" if sector == "biomass_burning" else "ant"]
+            so2 = p.scale * self._flux(forcing, f"emis_{sector}_so2", ncols) * sp_scale["so2"]
+            bc = p.scale * self._flux(forcing, f"emis_{sector}_bc", ncols) * sp_scale["bc"]
+            oc = p.scale * self._flux(forcing, f"emis_{sector}_oc", ncols) * sp_scale["oc"]
 
             # SO2 → primary SO4 + g_so2 gas remainder (S-conserving); the gas
             # remainder is independent of mode targets, so this is unchanged
@@ -300,14 +375,18 @@ class AnthropogenicEmissions(PhysicsTerm):
                         # quantity (SO2 for so4, matching the main channels'
                         # own convention); scale it the same way as the
                         # parent flux before splitting mass.
-                        raw = p.scale * self._flux(forcing, channel, ncols)
+                        raw = (p.scale * self._flux(forcing, channel, ncols)
+                               * sp_scale['so2' if species == 'so4' else species])
                         subset_raw = raw if species != "so4" else frac * raw * self._so2_to_so4_mass
                         subset_flux = subset_raw * scale
                         main_flux = main_flux - subset_flux
-                self._emit_sector_species(add_mass, weights, species, main_flux, main_class)
+                self._emit_sector_species(
+                    add_mass, weights, species, main_flux, main_class,
+                    self._cmr_number_scale(p, species, main_class))
                 if subset_flux is not None:
                     self._emit_sector_species(
-                        add_mass, weights, species, subset_flux, subset_class)
+                        add_mass, weights, species, subset_flux, subset_class,
+                        self._cmr_number_scale(p, species, subset_class))
 
         if self._sector_policy is not None and "biogenic" in self._sector_policy.targets:
             # Standalone channel, no super-sector: no OM:OC scaling at all

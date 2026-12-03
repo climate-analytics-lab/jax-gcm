@@ -51,6 +51,22 @@ enable_aerocom: true
 # column: water-vapour path, column number, albedo
 # plev: winds on pressure surfaces + LTS
 # aerosol: per-species burdens + N70/N100/PM1/PM10 (needs the JAM module)
+# Not in the default list below; add them to the list to use:
+# aerosol_surface: fine-mode AOD, Angstrom exponent, 355 nm extinction at
+#   heights above ground, surface/boundary-layer concentrations, surface PM,
+#   organic and aerosol-water burdens (2-D; needs the JAM module, and the
+#   optics-derived fields need aerocom_optics, true below)
+# cloud_base: LTS from theta(700 hPa) - theta(1000 hPa), liquid cloud layer
+#   count and base height, convective rain/snow split (2-D)
+# aerosol_mmr: 3-D mass mixing ratios of sulfate, black carbon, organics,
+#   dust, sea salt and aerosol water (memory-heavy, so a separate group)
+# vertical_velocity: 3-D upward air velocity (the runner enables the dycore
+#   omega provider for it)
+# ccn, ccn3d: CCN at S = 0.1/0.3/0.5 % and dry-size-binned number; ``ccn`` is
+#   2-D, ``ccn3d`` adds the 3-D ccn01/03/05 (the memory-heavy part, so a
+#   separate group).
+# The per-species sed_*/turb_dry_* deposition split is not a group:
+# physics.jam_split_deposition_fluxes=true switches it on.
 # The plev group's wap/w500/w700 come from the dycore omega provider,
 # which the runner enables automatically for this preset (see
 # dycore.compute_omega; set it false to opt out and zero-fill them).

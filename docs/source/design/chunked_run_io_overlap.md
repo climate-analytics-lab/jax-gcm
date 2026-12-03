@@ -42,6 +42,83 @@ removes all of it from the wall clock. Writing less was not the lever: the
 checkpoint and the staged month are what make a 5-day-chunk run resumable
 bit for bit, and they are kept every chunk.
 
+## Many output variables: fetch once, convert once
+
+The overlap only hides host work that is shorter than the integration it
+runs beside. A configuration that writes far more variables per chunk, in
+shorter chunks, turned that around. With JAM-M7, the AeroCom diagnostics,
+the no-aerosol radiation call and the CALIPSO, MODIS and ISCCP simulators
+(`+configuration=t63-echam-jam ++physics.enable_aerocom=true
+++physics.enable_cosp=true ...`, 1,472 output variables), nudged, in 1-day
+chunks with 3-hourly snapshots and monthly means, one A100 integrates a day
+in 45 s and the host work for that day took 91–99 s. The main thread waits
+for chunk *n*'s job before queueing chunk *n + 1*'s, so the run advanced
+at the host's pace: 38 simulated days per hour where the device could do 78.
+
+Timed per call on the I/O thread (five 1-day chunks from a spun-up 1 August
+state, measured 2026-12-01 on `dev`; the ranges are over the four chunks
+whose host work has an integration running beside it):
+
+| per 1-day chunk | before | after |
+| --- | --- | --- |
+| integration (main thread) | 44.5–45.3 s | 45.8–46.2 s |
+| convert to xarray (after: fetch, then convert) | 7.8–10.9 s | 2.3–3.0 s |
+| `_monthly_input` | 51.8–60.8 s | 0.5–0.6 s |
+| monthly accumulator update | 3.8–7.0 s | 4.3–6.9 s |
+| health check | 1.6–2.6 s | 1.0–1.5 s |
+| snapshot file | 0.1–0.3 s | 0.1–0.3 s |
+| monthly stream state (2.1 GB) | 7.0–8.0 s | 6.8–8.9 s |
+| checkpoint (2.8 GB) | 13.0–17.0 s | 12.9–16.3 s |
+| host work in total | 91–99 s | 32–36 s |
+| a new chunk starts every | 91–99 s | 46.0–46.4 s |
+
+Two things cost the time, and neither was output being written.
+
+* `_monthly_input` replaced each device-backed variable by assigning it back
+  through the Dataset. Each assignment re-merges every variable the Dataset
+  holds, so the loop is quadratic in the variable count: 43–52 s of CPU
+  with 1,472 variables.
+  It now sets the fetched buffers on the Variable objects of its own shallow
+  copy, which touches nothing else.
+* The trajectory stayed on the device through `to_xarray`. Naming and
+  reshaping the physics fields was then one device operation per variable,
+  and every later read of a variable was its own device-to-host transfer,
+  issued from the I/O thread while the next chunk held the device. With the
+  quadratic loop gone that wait did not go away; it moved to the next
+  reader, the health check, which took 29–30 s of wall clock on 2–4 s of
+  CPU (measured at 3.1.0 with only the first change applied). The loop now
+  fetches the chunk's whole prediction tree in one `jax.device_get`
+  (`ModelPredictions.on_host`) and converts that, as `snapshot_dataset` and
+  the observation datasets already did for theirs.
+
+`to_xarray` itself is unchanged: called on a trajectory that is still on the
+device it returns device-backed variables as before, so nothing changes for
+a caller outside the chunk loop. Fetching inside `to_xarray` instead would
+change what direct callers get: the arrays
+`jax.device_get` returns are read-only, so `ds["t"] -= 273.15` raises where
+it used to rebind, and NumPy promotes float32 against float64 weights where
+JAX with x64 off does not, so `monthly_means()` and weighted means would
+come back float64 with values differing at float32 rounding.
+
+The monthly file (1,487 variables), the snapshot files and both restart
+files are identical to the unchanged code's: the netCDF files variable by
+variable, the restart files byte for byte. What is left of
+the host work is the per-chunk restart state: the checkpoint and the staged
+month are 20–25 s of the remaining 32–36 s at this size, written every chunk
+by default. It runs beside the integration, so it costs wall clock only if
+it grows past one chunk's integration time again. It does on a host whose
+CPUs or disk are busy: in one run made with the workstation at a load
+average near 157 the checkpoint took 27–46 s and the staged month 15–22 s,
+and the run was host-bound again at 72–105 s per chunk.
+
+`run.checkpoint_every` (sim-days) takes the restart state off the per-chunk
+path: the checkpoint and the staged month are written at the first healthy
+chunk boundary past each multiple of it, after a fresh start's first chunk
+and after the last chunk. A resumed run still follows the uninterrupted
+one's trajectory; what changes is where it resumes from. It re-integrates
+from the last checkpoint and writes the files of those days again. See
+[the checkpoint design page](checkpoint_compatibility.md).
+
 ## What the overlap preserves
 
 * **Order.** One worker, so chunks' host work runs one at a time in chunk
