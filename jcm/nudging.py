@@ -168,6 +168,19 @@ def samples_per_span(target: NudgingTarget, span_seconds: float) -> int | None:
     return int(np.ceil(span_seconds / spacing)) + 2
 
 
+def finest_dated_spacing(tree) -> int | None:
+    """Return the finest sample spacing [s] of any dated leaf in ``tree``.
+
+    ``tree`` is any pytree holding :class:`TimeSeries` leaves (a
+    :class:`NudgingTarget`, or the ``anthropogenic_emissions`` mapping).
+    ``None`` when no leaf is dated or no dated leaf has two samples.
+    """
+    import numpy as np
+    spacings = [int(np.diff(_host_epoch_seconds(x.times)).min())
+                for x in _dated_leaves(tree) if x.values.shape[0] > 1]
+    return min(spacings, default=None)
+
+
 def window_target(target: NudgingTarget, start_seconds: int,
                   n_samples: int) -> NudgingTarget:
     """Return ``n_samples`` samples of each dated leaf from ``start_seconds`` on.
@@ -216,23 +229,38 @@ def _epoch_seconds(when) -> int:
     return int(np.datetime64(when, "s").astype(np.int64))
 
 
+#: A dated emission stream sampled more often than this [s] is windowed per
+#: segment alongside the nudging target; coarser (monthly) streams are left
+#: whole, as their year of samples is small.
+EMISSION_WINDOW_BELOW_SECONDS = 7 * 86400
+
+
 def window_forcing(forcing, start, span_seconds: float, *, n_samples=None):
-    """Return ``forcing`` with its nudging target cut to one segment's window.
+    """Return ``forcing`` with its dated streams cut to one segment's window.
 
     A host that steps the model itself (``Model.run`` then repeated
-    ``Model.resume``) keeps the whole nudging target in host memory and calls
-    this before each call, so only the samples that segment can look up are on
-    the device. :func:`jcm.runners.run_chunked` windows each chunk through this
+    ``Model.resume``) keeps the whole nudging target, and any sub-weekly
+    emission stream (daily fire emissions), in host memory and calls this
+    before each call, so only the samples that segment can look up are on the
+    device. :func:`jcm.runners.run_chunked` windows each chunk through this
     same function, so a segmented run and a chunked run see identical samples.
+
+    Both streams are cut by the same rule, so one call serves both: a
+    separate emission helper would force every stepping host to remember to
+    call it and to pass it the same ``start`` and ``span_seconds``.
 
     The window is :func:`samples_per_span` samples long (the segment, plus the
     sample at or before its start and one past its end for an interpolating
     leaf) and starts at the last sample at or before ``start``
     (:func:`window_target`). Its length depends only on ``span_seconds`` and
-    the target's spacing, never on ``start``, so every segment of one length
+    the stream's spacing, never on ``start``, so every segment of one length
     has one shape and the compiled program is reused. A window that would run
     past the end of the series is clamped to end there, and a ``persist="hold"``
-    leaf then holds its last sample as the whole series would.
+    leaf then holds its last sample as the whole series would. The nudging
+    target is windowed whatever its spacing; the
+    ``forcing.anthropogenic_emissions`` mapping only when its finest dated
+    spacing is below :data:`EMISSION_WINDOW_BELOW_SECONDS` (monthly streams
+    go whole).
 
     Args:
         forcing: a :class:`~jcm.forcing.ForcingData`.
@@ -242,25 +270,33 @@ def window_forcing(forcing, start, span_seconds: float, *, n_samples=None):
         span_seconds: the longest segment this call will integrate, in
             seconds. A host that integrates a fixed segment passes that length
             every time.
-        n_samples: override the window length (default
+        n_samples: override the nudging target's window length (default
             :func:`samples_per_span` of ``span_seconds``).
 
     Returns:
-        ``forcing`` with the windowed target moved to the device; ``forcing``
-        itself when it has no target or the target has no dated leaf.
+        ``forcing`` with the windowed streams moved to the device; ``forcing``
+        itself when it has neither a windowable target nor a sub-weekly dated
+        emission stream.
 
     """
     import jax
     import jax.numpy as jnp
+    start_s = _epoch_seconds(start)
+    changes = {}
     target = getattr(forcing, "nudging_target", None)
-    if target is None:
-        return forcing
-    n = samples_per_span(target, span_seconds) if n_samples is None else n_samples
-    if n is None:
-        return forcing
-    windowed = window_target(target, _epoch_seconds(start), n)
-    return forcing.copy(nudging_target=jax.tree_util.tree_map(
-        jnp.asarray, windowed))
+    if target is not None:
+        n = (samples_per_span(target, span_seconds)
+             if n_samples is None else n_samples)
+        if n is not None:
+            changes["nudging_target"] = jax.tree_util.tree_map(
+                jnp.asarray, window_target(target, start_s, n))
+    emis = getattr(forcing, "anthropogenic_emissions", None)
+    spacing = None if not emis else finest_dated_spacing(emis)
+    if spacing is not None and spacing < EMISSION_WINDOW_BELOW_SECONDS:
+        n_emis = samples_per_span(emis, span_seconds)
+        changes["anthropogenic_emissions"] = jax.tree_util.tree_map(
+            jnp.asarray, window_target(emis, start_s, n_emis))
+    return forcing.copy(**changes) if changes else forcing
 
 
 # ---------------------------------------------------------------------------
