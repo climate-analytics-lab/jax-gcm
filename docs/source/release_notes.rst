@@ -110,7 +110,9 @@ New capabilities
   sampled more often than weekly, through the same ``jcm.nudging.window_forcing``
   call as the nudging target, so a host stepping ``Model.run``/``Model.resume``
   gets both windowed by one call; monthly streams are unchanged. See :doc:`design/jam`.
-  
+
+
+
 - **``run.checkpoint_every``: checkpoint a chunked run less often than every
   chunk.** A number of sim-days; 0, the default, keeps a checkpoint after
   every healthy chunk. With a larger value the checkpoint and the pending
@@ -131,6 +133,18 @@ New capabilities
   unhealthy chunk (``run.bail_on_unhealthy=false``) is now archived at the
   next checkpoint, where it used to be skipped. See
   :doc:`running_at_scale` and :doc:`design/checkpoint_compatibility`.
+
+- **More JAM aerosol and warm-rain parameters are settable.** The imaginary
+  refractive index of an aerosol species at 550 nm
+  (``physics.jam_optics_ni_550.<species>``, both optics backends; the
+  species' shortwave spectrum is scaled as a whole), a scale on the activated
+  droplet number (``activation.aero_scale``) and on the activation vertical
+  velocity (``activation.w_scale``, ARG and HAM's updraft PDF), the two
+  exponents of the Khairoutdinov-Kogan autoconversion rate
+  (``microphysics_2m.ccraut_cdnc_expo``, and ``ccraut_lwp_expo``, which sets
+  ``exm1_1`` and ``exp_1`` together), a scale on accumulation-mode dry
+  deposition (``drydep.acc_scale``) and one on the gas-phase SO2 + OH rate
+  (``sulfur_gas.so2_oh_scale``). Every default leaves the model unchanged.
 
 Bug fixes
 ^^^^^^^^^

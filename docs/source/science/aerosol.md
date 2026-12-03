@@ -233,6 +233,16 @@ via `jam_aerosol_physics(optics_backend="ham_lut")` /
 the seam's "no registry" design, see
 {doc}`../design/jam_optics_mode_seam`.
 
+A species' imaginary refractive index at 550 nm can be set
+(``species_ni_550``; ``physics.jam_optics_ni_550.<species>`` in a config). The
+species' shortwave index, at every band and diagnostic wavelength, is
+multiplied by ``target / k(550 nm)``, so the 550 nm value is exact and the
+spectral shape is kept; the longwave index and the real part are unchanged. It
+acts on the per-species table both backends volume-mix before their Mie step.
+Under ``HamLutOpticsTerm`` the nearest-neighbour read steps by about 11 % in
+the mode's mixed imaginary index, so the response is a staircase. Unset by
+default.
+
 The default optics preserve the mass response on a mode whose ``dg`` sits on
 a size bound: at fixed geometry and composition, doubling mass doubles
 optical depth before the existing layer cap, via the volume normalization
@@ -265,6 +275,16 @@ underflows and the closed form returns NaN. Two shape-coefficient variants are s
 ``echam-jam-m7`` uses HAM's own activation (``ham_arg``; see *HAM activation*
 below).
 (``jcm/physics/aerosol/jam/activation/arg.py``, ``arg_term.py``.)
+
+Both activation terms, this one and ``HamActivation``, carry two multipliers
+that default to 1. ``w_scale`` scales the activation vertical velocity before
+the ``w_min`` floor; for HAM's updraft PDF it scales the centre and the width,
+the width's floor included, so the PDF is that of the scaled velocity.
+``aero_scale`` scales the activated droplet number where the term forms it.
+The per-mode activated fractions the scavenging reads stay fractions of each
+mode's own number; the freezing classes of the ice-nucleation term carry the
+same factor as the droplet number, so the freezing fractions do not depend on
+it.
 
 **What ECHAM/CAM does.** This is CAM's ``ndrop.F90`` structure
 (``activate_modal`` / ``maxsat``, f1/f2 shape factors, volume-weighted κ-mixing,
@@ -898,7 +918,9 @@ over, and the ``echam-jam-m7`` preset sets its own (below). Anthropogenic emissi
 super-sectors with in-model differentiable speciation or CAM6/MAM4-faithful
 already-speciated per-tracer fields. Dry deposition
 (``jcm/physics/aerosol/jam/drydep/``) is a resistance-in-series scheme over CAM's eleven land-cover classes with
-the Zhang et al. (2001) surface-collection law; sedimentation
+the Zhang et al. (2001) surface-collection law, with a multiplier on the
+surface-collection velocity of the accumulation modes
+(``DryDepParameters.acc_scale``, 1 by default; settling is not scaled); sedimentation
 (``sedimentation/``) is per-moment Stokes settling with Cunningham slip; wet
 scavenging (``jcm/physics/aerosol/jam/wetdep/``) is in-cloud nucleation + in-cloud impaction +
 below-cloud impaction + a **re-evaporation re-injection ledger** that returns carried aerosol to the
