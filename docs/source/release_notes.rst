@@ -165,6 +165,19 @@ New capabilities
   sampled more often than weekly, through the same ``jcm.nudging.window_forcing``
   call as the nudging target, so a host stepping ``Model.run``/``Model.resume``
   gets both windowed by one call; monthly streams are unchanged. See :doc:`design/jam`.
+
+- **A new AeroCom field for the activation updraft.** The ``nearsurface``
+  group now also writes ``aerocom_wb_activ`` [m/s], the protocol's ``wb``: the
+  PDF-weighted mean updraft over the positive bins the droplet activation
+  integrates (its own weights, ``w_scale`` included, normalised by their sum),
+  or the single characteristic updraft where the activation uses one, at the
+  lowest cloudy level (zero without cloud), sampled like ``aerocom_wbase``.
+  It is not ``aerocom_wbase`` (``0.7 sqrt(2 TKE)``, unchanged), and with HAM's
+  updraft PDF (the ``echam-jam-m7`` preset) it is not the PDF centre
+  ``-omega/(g rho) * w_scale`` either, which is signed. It is zero when no JAM
+  activation term is composed and adds nothing when the AeroCom diagnostics
+  are off. It can be listed in ``run.snapshot_variables`` like the other 2-D
+  AeroCom fields.
   
 - **AeroCom CCN and size-binned aerosol number diagnostics.** Two new
   ``physics.aerocom_groups`` entries, both off unless listed and computing

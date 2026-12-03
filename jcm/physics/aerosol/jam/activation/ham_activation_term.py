@@ -35,6 +35,7 @@ from jcm.physics.aerosol.jam.activation.ham_activation import (
     ham_arg,
     ham_logtail,
     ham_updraft,
+    ham_updraft_mean,
     koehler_ab,
     lin_leaitch,
     mode_col,
@@ -179,6 +180,28 @@ class HamActivation(PhysicsTerm):
         if "vertical_diffusion" in diagnostics:
             return diagnostics["vertical_diffusion"].tke
         return jnp.zeros(shape)
+
+    def updraft_mean(self, diagnostics, tke, omega, air_density):
+        """Mean updraft [m/s] over the bins this term's activation integrates.
+
+        The same call and arguments as ``__call__`` makes to
+        :func:`~ham_activation.ham_updraft`, reduced by
+        :func:`~ham_activation.ham_updraft_mean`: the PDF-weighted mean of
+        the positive bins for ``nactivpdf != 0``, the single updraft
+        otherwise and for Lin & Leaitch. Used by the AeroCom ``wb_activ``
+        diagnostic; ``diagnostics`` is unused here (it keeps the signature
+        common with ``ArgActivation``).
+        """
+        params = self.params.get_value()
+        if self._scheme == "lin_leaitch":
+            return ham_updraft_mean(
+                tke, omega, air_density, params.w_min,
+                params.fact_tke_lin_leaitch, n_pdf_bins=None,
+                w_scale=params.w_scale)
+        return ham_updraft_mean(
+            tke, omega, air_density, params.w_min, params.fact_tke,
+            n_pdf_bins=self._n_pdf_bins(), w_sigma_min=params.w_sigma_min,
+            w_scale=params.w_scale)
 
     def _mass_view(self, state, diagnostics):
         """Per-(species, mode) mass mixing ratios from the operator-split

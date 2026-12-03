@@ -26,6 +26,7 @@ constant. It is therefore *not* a hard ``requires`` (no term provides it yet).
 from __future__ import annotations
 
 import dataclasses
+from types import SimpleNamespace
 from typing import ClassVar
 
 import jax.numpy as jnp
@@ -157,6 +158,19 @@ class ArgActivation(PhysicsTerm):
             w = jnp.full(shape, params.updraft_default)
         w = jnp.asarray(w)
         return jnp.maximum(w * params.w_scale.astype(w.dtype), params.w_min)
+
+    def updraft_mean(self, diagnostics, tke, omega, air_density):
+        """Return the characteristic activation updraft [m/s] (single updraft).
+
+        ARG here uses one updraft, so its mean is that value, from
+        :meth:`_updraft` (``updraft_velocity`` if published, else the given
+        ``tke``). ``omega`` and ``air_density`` are unused. Used by the
+        AeroCom ``wb`` diagnostic.
+        """
+        params = self.params.get_value()
+        if "updraft_velocity" not in diagnostics:
+            diagnostics = {"vertical_diffusion": SimpleNamespace(tke=tke)}
+        return self._updraft(diagnostics, tke.shape, params)
 
     def __call__(self, state, diagnostics, forcing, terrain):
         params = self.params.get_value()
