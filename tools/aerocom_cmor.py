@@ -306,7 +306,7 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     "aerocom_conccn250_500sf": ("conccn250_500sf", "m-3", "Surface", 1.0, 0.0),
     "aerocom_conccn500_800sf": ("conccn500_800sf", "m-3", "Surface", 1.0, 0.0),
     "aerocom_conccn150vi": ("conccn150vi", "m-2", "Column", 1.0, 0.0),
-    # aerosol (diagnostic groups mmppe, mmppe3d)
+    # aerosol (diagnostic groups aerosol_surface, aerosol_mmr)
     "aerocom_od550aer_fine": ("od550aer_fine", "1", "Column", 1.0, 0.0),
     "aerocom_ang440670aer": ("angstrm440_670", "1", "Column", 1.0, 0.0),
     "aerocom_so4sf": ("so4sf", "kg m-3", "Surface", 1.0, 0.0),
@@ -334,7 +334,8 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     "sed_poa": ("sedpoa", "kg m-2 s-1", "Surface", 1.0, 0.0),
     "sed_soa": ("sedsoa", "kg m-2 s-1", "Surface", 1.0, 0.0),
     "sed_moa": ("sedmoa", "kg m-2 s-1", "Surface", 1.0, 0.0),
-    # cloud (diagnostic groups mmppe, mmppe3d; COSP extras behind cosp_modis_extra)
+    # cloud (diagnostic groups cloud_base, vertical_velocity; COSP extras behind
+    # cosp_modis_extra)
     "aerocom_lts1000": ("lts", "K", "Surface", 1.0, 0.0),
     "aerocom_n_liq_layer": ("n_liq_layer", "1", "Column", 1.0, 0.0),
     "aerocom_cbh": ("cbh", "m", "Surface", 1.0, 0.0),
@@ -1196,8 +1197,7 @@ def _filename(convention, model, experiment, var, vert, period, freq,
 # or were assumed.  Appended to the ``comment`` attribute of the file; a
 # convention's own ``caveats`` take precedence for the names it gives.
 CAVEATS: dict[str, str] = {
-    "dryso4": "jcm dry deposition = sedimentation + turbulent dry deposition "
-              "(the protocol separates sed*)",
+    "dryso4": "jcm dry deposition = sedimentation + turbulent dry deposition",
     "drybc": "jcm dry deposition = sedimentation + turbulent dry deposition",
     "dryss": "jcm dry deposition = sedimentation + turbulent dry deposition",
     "lts": "theta(700 hPa) - theta(lowest model level), not theta(1000 hPa)",
@@ -1205,8 +1205,6 @@ CAVEATS: dict[str, str] = {
     "nmrcdnc": "grid-mean droplet number concentration / air density",
     "wbase": "NOT the activation updraft: 0.7*sqrt(2*TKE) at the lowest "
              "cloudy level",
-    "w500": "Pa s-1 (the AeroCom aci text says hPa s-1)",
-    "w700": "Pa s-1 (the AeroCom aci text says hPa s-1)",
 }
 
 # Fields that are in the model output on purpose and have no AeroCom name.
