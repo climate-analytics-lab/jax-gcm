@@ -749,15 +749,19 @@ def echam_physics(
             ``jcm.physics.diagnostics.aerocom``.
         aerocom_groups: Which diagnostic groups to compute
             (``cloud``/``column``/``plev``/``aerosol``/``nearsurface``/
-            ``mmppe``/``mmppe3d``/``ccn``/``ccn3d``); a run pays only for
-            the groups it selects.
-            ``mmppe`` is every 2-D field of the AeroCom MMPPE / aci-baseline
-            request that no other group carries (aerosol side:
-            ``jcm.physics.diagnostics.aerocom_aerosol``; cloud side:
-            ``aerocom_cloud``) and also switches on the ``sed_*`` /
-            ``turb_dry_*`` deposition split. ``mmppe3d`` is every 3-D one
-            (``mmr*`` and ``wa``). ``ccn`` is the 2-D CCN and size-binned
-            number fields, ``ccn3d`` the 3-D CCN fields.
+            ``aerosol_surface``/``cloud_base``/``aerosol_mmr``/
+            ``vertical_velocity``/``ccn``/``ccn3d``); a run pays only for the
+            groups it selects. ``aerosol_surface`` is 2-D aerosol fields
+            near the ground and in the column (fine-mode AOD, Angstrom
+            exponent, extinction at heights above ground, surface and
+            boundary-layer concentrations, surface PM, organic and
+            aerosol-water burdens); ``cloud_base`` is 2-D lower-tropospheric
+            stability, liquid cloud layer count and base height, and the
+            convective rain/snow split; ``aerosol_mmr`` is the 3-D aerosol
+            mass mixing ratios; ``vertical_velocity`` is the 3-D upward air
+            velocity. ``ccn`` is the 2-D CCN and size-binned number fields,
+            ``ccn3d`` the 3-D CCN fields. See
+            ``jcm.physics.diagnostics.aerocom.AerocomDiagnostics``.
         aerocom_optics: Add the AeroCom per-species / per-mode /
             spectral aerosol optics diagnostics (jax-gcm#584). Requires
             ``aerosol_module="jam"``; a second Mie sweep at the
@@ -784,11 +788,10 @@ def echam_physics(
             retrieves them, with their daylight companion
             ``cosp_sunlit_cci``.
         cosp_modis_extra: With ``cosp_modis``, also write ``tautmodis`` (the
-            MODIS total cloud optical thickness, MMPPE ``codmodis``) and
-            ``clmodisice`` (the ice-topped optical-thickness / cloud-top-
-            pressure histogram the aci-baseline ERFaci decomposition asks
-            for). Off by default: the histogram is 49 further output fields
-            (see ``cosp_cloudsat``).
+            MODIS total cloud optical thickness, weighted by ``cltmodis``)
+            and ``clmodisice`` (the optical-thickness / cloud-top-pressure
+            histogram of ice-topped clouds). Off by default: the histogram is
+            49 further output fields (see ``cosp_cloudsat``).
         cosp_isccp: Also run the ISCCP (ICARUS) simulator on that
             realization (``clisccp`` tau/CTP histogram and
             ``cltisccp``); see jax-gcm#597. Its products are daytime-only

@@ -316,8 +316,7 @@ class CloudsatCosp(PhysicsTerm):
         "reffclwmodis", "reffclimodis", "lwpmodis", "iwpmodis",
         "clmodis", "jpdftaureliqmodis", "jpdftaureicemodis",
         "lwpreffmodis", "iwpreffmodis",
-        # MODIS extras of the aci-baseline ERFaci decomposition / MMPPE
-        # ``codmodis`` (enable_modis and modis_extra): the total optical
+        # MODIS extras (enable_modis and modis_extra): the total optical
         # thickness, weighted by ``cltmodis`` like ``tauwmodis`` is by
         # ``clwmodis``, and the ice-topped tau x CTP histogram.
         "tautmodis", "clmodisice",

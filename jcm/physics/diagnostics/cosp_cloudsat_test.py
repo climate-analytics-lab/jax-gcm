@@ -464,8 +464,8 @@ class JointHistogramTest(unittest.TestCase):
 
 
 class ModisExtraTest(unittest.TestCase):
-    """``tautmodis`` and ``clmodisice`` (``modis_extra``): MMPPE ``codmodis``
-    and the aci-baseline ERFaci ice-topped CTP-tau histogram.
+    """``tautmodis`` and ``clmodisice`` (``modis_extra``): the MODIS total
+    optical thickness and the ice-topped CTP-tau histogram.
     """
 
     @classmethod

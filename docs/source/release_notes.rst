@@ -7,39 +7,40 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
-- **The AeroCom MMPPE and aci-baseline requests are complete, apart from
-  ``wb``: two new diagnostic groups, ``mmppe`` (2-D) and ``mmppe3d`` (3-D).**
-  ``physics.aerocom_groups`` accepts both; neither is in a preset's list, and
-  nothing is computed or published without them. ``mmppe`` adds, with the
-  ``aerocom_`` prefix, on the aerosol side: ``od550aer_fine`` (nucleation,
-  Aitken and accumulation modes), ``ang440670aer``, ``ec355aer_<h>m`` (the
-  355 nm extinction coefficient at 20, 200, 500, 1000, 2000, 3500, 6000 and
-  10000 m above ground, linear in height, ready for
-  ``run.snapshot_variables``), ``so4sf``, ``so4bl`` (1 km above ground),
-  ``bcsf``, ``pm1sf``, ``pm2p5sf``, ``pm10sf`` (dry mass, aerodynamic cuts,
-  the same treatment as the model-level ``aerocom_PM1``/``aerocom_PM10``),
-  ``loadoa`` and ``loadaerh2o``; and on the cloud side: ``lts1000`` (the
-  protocols' theta(700 hPa) - theta(1000 hPa); ``aerocom_lts`` is unchanged),
-  ``n_liq_layer`` and ``cbh`` (liquid cloud layer count and base height above
-  ground, on the cloud-top code's detection thresholds) and
-  ``prc_rain``/``prc_snow`` (convective precipitation split by the
-  convection scheme's own phase). ``mmppe3d`` adds the model-level mass mixing
-  ratios ``mmrso4``, ``mmrbc``, ``mmroa``, ``mmrdust``, ``mmrss`` and
-  ``mmraerh2o`` (aerosol water, by the optics term's own growth-factor rule)
-  and the upward air velocity ``wa`` (it switches the dycore omega provider
-  on). The ``mmppe`` group also publishes the settling flux ``sed_<species>``
-  and the surface-collection flux ``turb_dry_<species>`` separately for
-  sulfate, black carbon, organics and sea salt; their sum is the existing
-  ``dry_<species>``, which is unchanged (dust already had ``sed_du`` and
-  ``turb_dry_du``). ``physics.cosp_modis_extra=true`` adds the MODIS total
+- **Four new AeroCom diagnostic groups: ``aerosol_surface``, ``cloud_base``,
+  ``aerosol_mmr`` and ``vertical_velocity``.** ``physics.aerocom_groups``
+  accepts them; none is in a preset's list, and nothing is computed or
+  published without them. All keys carry the ``aerocom_`` prefix.
+  ``aerosol_surface`` (2-D) adds ``od550aer_fine`` (nucleation, Aitken and
+  accumulation modes), ``ang440670aer``, ``ec355aer_<h>m`` (the 355 nm
+  extinction coefficient at 20, 200, 500, 1000, 2000, 3500, 6000 and 10000 m
+  above ground, linear in height, ready for ``run.snapshot_variables``),
+  ``so4sf``, ``so4bl`` (1 km above ground), ``bcsf``, ``pm1sf``, ``pm2p5sf``,
+  ``pm10sf`` (dry mass, aerodynamic cuts, the same treatment as the
+  model-level ``aerocom_PM1``/``aerocom_PM10``), ``loadoa`` and
+  ``loadaerh2o``. ``cloud_base`` (2-D) adds ``lts1000`` (theta(700 hPa) -
+  theta(1000 hPa); ``aerocom_lts`` is unchanged), ``n_liq_layer`` and ``cbh``
+  (liquid cloud layer count and base height above ground, on the cloud-top
+  code's detection thresholds) and ``prc_rain``/``prc_snow`` (convective
+  precipitation split by the convection scheme's own phase).
+  ``aerosol_mmr`` (3-D) adds the model-level mass mixing ratios ``mmrso4``,
+  ``mmrbc``, ``mmroa``, ``mmrdust``, ``mmrss`` and ``mmraerh2o`` (aerosol
+  water, by the optics term's own growth-factor rule). ``vertical_velocity``
+  (3-D) adds the upward air velocity ``wa`` and switches the dycore omega
+  provider on. Two switches select further output, independent of the
+  groups. ``physics.jam_split_deposition_fluxes=true`` (JAM only) publishes
+  the settling flux ``sed_<species>`` and the surface-collection flux
+  ``turb_dry_<species>`` separately for sulfate, black carbon, organics and
+  sea salt; their sum is the existing ``dry_<species>``, which is unchanged
+  (dust already had ``sed_du`` and ``turb_dry_du``).
+  ``physics.cosp_modis_extra=true`` (with ``cosp_modis``) adds the MODIS total
   optical thickness ``tautmodis`` and the ice-topped CTP-tau histogram
   ``clmodisice``. The optics-derived aerosol fields need
   ``aerocom_optics=true`` and update at the radiation cadence. No existing
   output changes. jcm has no SO2 dry or wet deposition process, so ``dryso2``
-  and ``wetso2`` are not produced, and ``wb`` (the activation updraft at cloud
-  base) is not written because the M7 activation draws its updraft from a PDF
-  and does not publish it. See :doc:`design/aerocom_mmppe_cloud_diagnostics`
-  for the field-by-field status against both protocols.
+  and ``wetso2`` are not produced, and the activation updraft at cloud base
+  is not written because the M7 activation draws its updraft from a PDF and
+  does not publish it.
 
 - Added new hooks that downstream models had to patch ``jcm`` internals for
   (#1237); each is now a config key or a public argument, and every default
@@ -116,14 +117,12 @@ New capabilities
   
 - **AeroCom CCN and size-binned aerosol number diagnostics.** Two new
   ``physics.aerocom_groups`` entries, both off unless listed and computing
-  nothing when absent, produce the fields the MMPPE and aci-baseline
-  protocols ask for. ``ccn3d`` gives the 3-D CCN number at supersaturation
+  nothing when absent. ``ccn3d`` gives the 3-D CCN number at supersaturation
   0.1, 0.3 and 0.5 % (``aerocom_ccn01``, ``aerocom_ccn03``, ``aerocom_ccn05``,
   m-3). ``ccn`` gives the same at the lowest level (``ccn01sf``,
   ``ccn03sf``, ``ccn05sf``), 1 km above the surface (``ccn01bl``,
-  ``ccn03bl``, the aci-baseline ``ccn0.1bl``/``ccn0.3bl``), column-integrated
-  (``ccn01vi``, ``ccn03vi``, m-2; the aci-baseline ``colccn.1``/``colccn.3``
-  and the MMPPE one-at-a-time ``ccncol.3``), and the dry-diameter-binned
+  ``ccn03bl``), column-integrated (``ccn01vi``, ``ccn03vi``, m-2), and the
+  dry-diameter-binned
   number at the lowest level (``conccn30_50sf``, ``conccn50_100sf``,
   ``conccn100_500sf``, ``conccn250_500sf``, ``conccn500_800sf``) and
   ``conccn150vi`` (D > 150 nm). CCN counts the interstitial particles of the

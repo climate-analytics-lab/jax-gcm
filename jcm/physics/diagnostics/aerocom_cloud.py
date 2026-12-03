@@ -1,39 +1,34 @@
-"""AeroCom aci-baseline / MMPPE cloud, radiation and meteorology fields.
+"""AeroCom cloud-base, stability and vertical-velocity diagnostics.
 
-The aerosol-side fields of the same groups are in
+The ``cloud_base`` (2-D) and ``vertical_velocity`` (3-D) groups of
+:class:`~jcm.physics.diagnostics.aerocom.AerocomDiagnostics`: cloud-base and
+stability fields that the base groups of :mod:`jcm.physics.diagnostics.aerocom`
+do not write. Neither is in any preset's group list; a run asks for them with
+``physics.aerocom_groups=[..., cloud_base, vertical_velocity]``. Everything is
+a pure function of the post-physics state, emitted as a grid-box mean or an
+instantaneous value like the rest of the term. The aerosol-side groups are in
 :mod:`jcm.physics.diagnostics.aerocom_aerosol`.
 
-The extra cloud-side fields the two protocols request that the base groups of
-:mod:`jcm.physics.diagnostics.aerocom` do not already write. They are
-computed by the ``mmppe`` (2-D) and ``mmppe3d`` (3-D) groups of
-:class:`~jcm.physics.diagnostics.aerocom.AerocomDiagnostics`, which are not
-in any preset's group list: a run asks for them with
-``physics.aerocom_groups=[..., mmppe, mmppe3d]``. Everything is a pure
-function of the post-physics state, emitted as a grid-box mean or an
-instantaneous value like the rest of the term.
+Fields (all keys carry the ``aerocom_`` prefix):
 
-Fields (jcm name -> protocol name)
-----------------------------------
-``mmppe`` group (2-D, usable in ``run.snapshot_variables``):
+``cloud_base`` group (2-D, usable in ``run.snapshot_variables``):
 
-* ``aerocom_lts1000`` -> ``lts``: theta(700 hPa) - theta(1000 hPa), the
-  protocols' definition. ``aerocom_lts`` (theta at the lowest model level)
-  is unchanged and still written by the ``plev`` group.
-* ``aerocom_n_liq_layer`` -> ``n_liq_layer`` and ``aerocom_cbh`` -> ``cbh``:
-  see :func:`liquid_cloud_layers`.
-* ``aerocom_prc_rain`` / ``aerocom_prc_snow`` -> ``prcr`` / ``prcs``: the
-  convective precipitation split by the convection scheme's own phase
-  (``convection.precip_conv_snow``), which is what the surface-exchange
-  contract and ``surface_exchange.precipitation`` use. ``aerocom_prcr`` /
+* ``lts1000``: theta(700 hPa) - theta(1000 hPa), see :func:`lts_700_1000`.
+  ``aerocom_lts`` (theta at the lowest model level) is a different quantity
+  and is still written by the ``plev`` group.
+* ``n_liq_layer`` and ``cbh``: the number of liquid cloud layers and the
+  liquid cloud base height above ground, see :func:`liquid_cloud_layers`.
+* ``prc_rain`` / ``prc_snow``: the convective precipitation split by the
+  convection scheme's own phase (``convection.precip_conv_snow``), which is
+  what the surface-exchange contract and ``surface_exchange.precipitation``
+  use, see :func:`convective_precipitation_split`. ``aerocom_prcr`` /
   ``aerocom_prcs`` of the ``nearsurface`` group split the same flux by the
   lowest-level temperature instead and are left as they were.
 
-``mmppe3d`` group (3-D, model levels):
+``vertical_velocity`` group (3-D, model levels):
 
-* ``aerocom_wa`` -> ``wa``: upward air velocity, ``-omega / (rho g)``.
-
-Protocol fields that need nothing new, and the ones that cannot be written
-here, are tabulated in ``docs/source/design/aerocom_cloud_diagnostics.md``.
+* ``wa``: upward air velocity, ``-omega / (rho g)``, see
+  :func:`upward_air_velocity`.
 
 The frame is the physics-internal one: TOA-first, vertical on axis 0
 (see the module docstring of :mod:`jcm.physics.diagnostics.aerocom`).
@@ -48,10 +43,10 @@ import jcm.constants as c
 
 # A layer counts as a LIQUID cloud layer when at least this share of its
 # condensate is liquid (``qc / (qc + qi)``, the ``phase3d`` the cloud-top
-# sampler weights by). The protocols fix no threshold for a discrete layer
-# count (the cloud-top Fortran weights each layer by the continuous phase);
-# one half is the plain majority, so a mixed-phase layer is booked to the
-# phase that holds most of its condensate.
+# sampler weights by). A discrete layer count needs a threshold where the
+# cloud-top sampler weights each layer by the continuous phase; one half is
+# the plain majority, so a mixed-phase layer is booked to the phase that holds
+# most of its condensate.
 LIQUID_PHASE_THRESHOLD = 0.5
 
 # Reference pressures of the lower-tropospheric stability [Pa].
@@ -87,12 +82,11 @@ def liquid_cloud_layers(
     """Count the liquid cloud layers and find the liquid cloud base height.
 
     A model level is a *liquid cloud level* when it passes the cloud
-    detection of the aci-baseline cloud-top code, ``cod3d > THRES_COD`` and
+    detection of the cloud-top sampler, ``cod3d > THRES_COD`` and
     ``f3d > THRES_CLD`` (0.3 and 0.001), and is liquid-dominated
-    (``phase3d > LIQUID_PHASE_THRESHOLD``). The protocols give the base and
-    layer-count diagnostics no Fortran of their own, so the same thresholds
-    are used. Unlike the cloud-top sampler, the count is not limited to the
-    cloud seen from above: a layer under a thicker cloud still counts.
+    (``phase3d > LIQUID_PHASE_THRESHOLD``). Unlike the cloud-top sampler,
+    the count is not limited to the cloud seen from above: a layer under a
+    thicker cloud still counts.
 
     ``n_liq_layer`` is the number of vertically contiguous runs of liquid
     cloud levels: two liquid cloud levels with a level that is not a liquid
@@ -151,7 +145,6 @@ def liquid_cloud_layers(
 def lts_700_1000(temperature: jnp.ndarray, pressure_full: jnp.ndarray) -> jnp.ndarray:
     """Lower-tropospheric stability, theta(700 hPa) - theta(1000 hPa) [K].
 
-    The definition of both protocols (aci-baseline ``lts``, MMPPE ``lts``).
     ``theta = T (1e5 Pa / p)^kappa`` with the model's own kappa, formed at
     the model levels and interpolated to the two pressures linearly in
     ``log p``.
@@ -159,11 +152,11 @@ def lts_700_1000(temperature: jnp.ndarray, pressure_full: jnp.ndarray) -> jnp.nd
     A column whose pressure range does not reach a target (700 hPa over high
     terrain, 1000 hPa wherever the surface pressure is below 1000 hPa, which
     includes ordinary low-pressure systems over the ocean) takes the
-    potential temperature of its lowest model level for that target. The
-    protocols say nothing on that case, and nothing is extrapolated below the
-    ground. The value is therefore not the protocol's where the surface
-    pressure is below 1000 hPa: there it is theta(700 hPa) - theta(lowest
-    level), the quantity ``aerocom_lts`` forms everywhere.
+    potential temperature of its lowest model level for that target:
+    nothing is extrapolated below the ground. Where the surface pressure is
+    below 1000 hPa the value is therefore theta(700 hPa) - theta(lowest
+    level), the quantity ``aerocom_lts`` forms everywhere, rather than the
+    value at the fixed 1000 hPa level.
 
     Args:
         temperature: ``(nlev, *horiz)``, TOA-first.
@@ -185,9 +178,8 @@ def convective_precipitation_split(
     The convection scheme's own phase split: snow is
     ``convection.precip_conv_snow`` and rain is the rest of
     ``convection.precip_conv``. Together with the stratiform rain and snow
-    (``clouds.precip_rain`` / ``clouds.precip_snow``, MMPPE ``prlr`` /
-    ``prls``) they sum to the total precipitation ``pr``
-    (``surface_exchange.precipitation``). Zero where the composition has no
+    (``clouds.precip_rain`` / ``clouds.precip_snow``) they sum to the total
+    precipitation ``surface_exchange.precipitation``. Zero where the composition has no
     convection term.
 
     Args:
@@ -218,7 +210,7 @@ def upward_air_velocity(omega: jnp.ndarray, air_density: jnp.ndarray) -> jnp.nda
 
 def cloud_base_group(state, diagnostics, clouds, temperature, p_half, p_full,
                 qc, qi, r_liq_m, r_ice_m) -> dict:
-    """Compute the 2-D ``mmppe`` group: LTS, liquid layers and base, convective split.
+    """Compute the 2-D ``cloud_base`` group: LTS, liquid layers and base, convective split.
 
     ``qc``/``qi``/``r_liq_m``/``r_ice_m`` are the post-physics condensate and
     the effective radii of it, as the cloud group takes them, so the layer
@@ -250,7 +242,7 @@ def cloud_base_group(state, diagnostics, clouds, temperature, p_half, p_full,
 
 
 def vertical_velocity_group(diagnostics, p_full) -> dict:
-    """Compute the 3-D ``mmppe3d`` group: ``wa``.
+    """Compute the 3-D ``vertical_velocity`` group: ``wa``.
 
     Zero-filled when the dycore omega provider is off (the key set must not
     change with the configuration; ``runners._want_omega`` switches the

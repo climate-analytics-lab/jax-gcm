@@ -1,22 +1,23 @@
-"""AeroCom MMPPE aerosol-side diagnostics (the ``mmppe`` and ``mmppe3d`` groups).
+"""AeroCom aerosol diagnostics: the ``aerosol_surface`` and ``aerosol_mmr`` groups.
 
-The MMPPE protocol (``Model Output Variables``) asks for a handful of aerosol
-quantities that no other :class:`~jcm.physics.diagnostics.aerocom.
-AerocomDiagnostics` group carries. They are collected here, as pure functions
-of the post-physics state and of keys that upstream terms already publish, and
-dispatched from the ``mmppe`` (2-D fields) and ``mmppe3d`` (3-D model-level
-fields) groups of that term. Off unless ``physics.aerocom_groups`` lists the
-group; nothing here runs otherwise. The cloud-side fields of the same two
-groups are in :mod:`jcm.physics.diagnostics.aerocom_cloud`.
+Aerosol quantities that no other :class:`~jcm.physics.diagnostics.aerocom.
+AerocomDiagnostics` group carries: near-surface and fixed-height
+concentrations, fine-mode and spectral optical properties, organic and
+aerosol-water burdens, and the 3-D species mass mixing ratios. They are pure
+functions of the post-physics state and of keys that upstream terms already
+publish, dispatched from the ``aerosol_surface`` (2-D fields) and
+``aerosol_mmr`` (3-D model-level fields) groups of that term. Off unless
+``physics.aerocom_groups`` lists the group; nothing here runs otherwise.
+The cloud-side groups are in :mod:`jcm.physics.diagnostics.aerocom_cloud`.
 
-Fields (all keys carry the ``aerocom_`` prefix, then the protocol name):
+Fields (all keys carry the ``aerocom_`` prefix):
 
-2-D
+2-D, group ``aerosol_surface``
     ``od550aer_fine`` (nucleation + Aitken + accumulation modes),
-    ``ang440670aer``, ``ec355aer_<h>m`` for the eight protocol heights above
-    ground, ``so4sf``/``so4bl``/``bcsf``, ``pm1sf``/``pm2p5sf``/``pm10sf``,
-    ``loadoa``, ``loadaerh2o``.
-3-D (model levels, group ``mmppe3d``)
+    ``ang440670aer``, ``ec355aer_<h>m`` for ``h`` = 20, 200, 500, 1000, 2000,
+    3500, 6000 and 10000 m above ground, ``so4sf``/``so4bl``/``bcsf``,
+    ``pm1sf``/``pm2p5sf``/``pm10sf``, ``loadoa``, ``loadaerh2o``.
+3-D (model levels), group ``aerosol_mmr``
     ``mmrso4``, ``mmrbc``, ``mmroa``, ``mmrdust``, ``mmrss``, ``mmraerh2o``.
 
 Conventions, stated once
@@ -24,9 +25,10 @@ Conventions, stated once
 * Vertical frame: TOA-first, as everywhere in the physics (see
   ``aerocom.py``). Heights above ground are ``height_full`` minus the
   ground elevation recovered by :func:`ground_height` (not the extrapolated
-  ``height_half[-1]``, which sits about 25 m below the ground). Interpolation is linear in height; targets
-  below the lowest full level or above the highest take the nearest layer
-  value rather than extrapolating.
+  ``height_half[-1]``, which sits about 25 m below the ground; the other
+  consumers of that interface are tracked in #1259). Interpolation is linear
+  in height; targets below the lowest full level or above the highest take
+  the nearest layer value rather than extrapolating.
 * Mass concentrations are mixing ratio times air density, from the
   post-physics tracers (as the burdens are). ``so4`` etc. are the species
   totals the burdens use (interstitial + cloud-borne). Dry mass: aerosol
@@ -54,13 +56,13 @@ import jax.numpy as jnp
 
 import jcm.constants as c
 
-# Protocol heights [m above ground level] for the 6-hourly ec355aer.
+# Heights [m above ground level] of the ``ec355aer_<h>m`` fields.
 EC355_HEIGHTS_M: tuple[int, ...] = (20, 200, 500, 1000, 2000, 3500, 6000, 10000)
 
 # Height of the "bl" fields [m above ground level].
 BL_HEIGHT_M = 1000.0
 
-# Modes that make up the protocol's "fine mode": nucleation, Aitken and
+# Modes that make up the "fine mode": nucleation, Aitken and
 # accumulation, soluble or not. M7 shorts first; MAM4's accumulation, Aitken
 # and primary-carbon modes (all sub-micron by construction) follow. Coarse
 # modes (M7 ``cs``/``ci``, MAM4 ``cor``) are deliberately absent.
@@ -124,16 +126,20 @@ def ground_height(state, diagnostics):
     sea level and carries the dycore's own (spectrally truncated) orography.
     ``height_half[-1]`` is not the ground: ``MoistAirColumnState`` builds it
     by extrapolating half the gap between the two lowest full levels, which
-    puts it about 25 m below the surface on both the L47 and L95 tables.
-    ``terrain.orog`` is not it either, because the dycore integrates from the
-    truncated modal orography, which differs from the grid field by hundreds
-    of metres over steep terrain. The ground is therefore recovered from the
+    puts it about 25 m below the surface on both the L47 and L95 tables,
+    wherever the column is (the other consumers of that interface are
+    tracked in #1259). ``terrain.orog`` is not it either, because the dycore
+    integrates from the truncated modal orography, which differs from the
+    grid field by hundreds of metres over steep terrain (T31: rms 155 m,
+    maximum 1.35 km). The ground is therefore recovered from the
     hydrostatic step the dycore integrates, the Simmons-Burridge lowest-layer
     relation ``Phi_N = Phi_s + R alpha_N Tv_N`` with
     ``alpha_N = 1 - (p_{N-1/2} / dp_N) ln(p_s / p_{N-1/2})`` and the virtual
     temperature loaded by condensate (``state_bridge`` forms it the same way),
     so ``z_full[-1] - R alpha_N Tv_N / g`` is the surface the geopotential
-    was built on.
+    was built on (it reproduces a dinosaur geopotential's orography to under
+    1 m on both vertical tables). Every height-above-ground field (``ec355aer_<h>m``,
+    ``so4bl``, ``ccn01bl``/``ccn03bl``, ``cbh``) takes its ground from here.
 
     Returns ``None`` when the diagnostics carry no ``height_full`` or
     ``pressure_half`` (a host without the moist-air term).
@@ -266,7 +272,7 @@ def pm_surface_mass(state, diagnostics, spec, jam, sigmas, cut_m, level=-1):
 
 
 def aerosol_mmr_group(term, state, diagnostics, p_half) -> dict:
-    """Compute the aerosol 3-D (``mmppe3d``) fields: the ``mmr*`` set."""
+    """Compute the 3-D ``aerosol_mmr`` fields: the ``mmr*`` set."""
     from jcm.physics.aerosol.jam.microphysics.mam4_data import MAM4_SPEC
     nlev = p_half.shape[0] - 1
     zero3 = jnp.zeros((nlev,) + tuple(p_half.shape[1:]), dtype=p_half.dtype)
@@ -282,7 +288,7 @@ def aerosol_mmr_group(term, state, diagnostics, p_half) -> dict:
 
 
 def aerosol_surface_group(term, state, diagnostics, p_half) -> dict:
-    """Compute the 2-D ``mmppe`` aerosol fields for ``term`` (an ``AerocomDiagnostics``)."""
+    """Compute the 2-D ``aerosol_surface`` fields for ``term`` (an ``AerocomDiagnostics``)."""
     from jcm.physics.aerosol.jam.microphysics.mam4_data import MAM4_SPEC
     out: dict[str, jnp.ndarray] = {}
     nlev = p_half.shape[0] - 1
