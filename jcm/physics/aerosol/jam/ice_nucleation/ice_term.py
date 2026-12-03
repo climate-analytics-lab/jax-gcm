@@ -138,7 +138,7 @@ class IceNucleation(PhysicsTerm):
             # HAM's nact_strat: ARG's activated fraction of the class times the
             # number ARG activated it from (floored at 0 as ARG floors it), so
             # the classes sum to ``activated_cdnc``. ``number_scale`` is the
-            # ``activ_aero`` factor the activation term put on
+            # ``aero_scale`` factor the activation term put on
             # ``activated_cdnc``; applying it here keeps the classes summing
             # to that CDNC, so the freezing fractions (class number over
             # ``activated_cdnc``) do not depend on it.

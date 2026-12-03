@@ -265,7 +265,7 @@ class SulfurGasTermTest(unittest.TestCase):
 
 
 class So2OhScaleTest(unittest.TestCase):
-    """``so2_oh_scale`` (AeroCom MMPPE ``chem_so2``, gas-phase half)."""
+    """``so2_oh_scale``, the multiplier on the gas-phase SO2 + OH rate."""
 
     def _call(self, scale=None, dt=1800.0):
         shape = (2,)

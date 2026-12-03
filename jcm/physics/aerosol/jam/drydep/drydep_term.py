@@ -52,7 +52,7 @@ class DryDepParameters:
     # starts with ``"accum"`` (MAM4 ``accum``; M7 ``accumulation_soluble`` and
     # ``accumulation_insoluble``) -- for both moments and both phases. It does
     # NOT touch gravitational settling, which is ``StokesSedimentation``'s,
-    # nor the other modes. The AeroCom MMPPE parameter ``drydep_acc``.
+    # nor the other modes.
     acc_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
 

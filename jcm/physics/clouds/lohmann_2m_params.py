@@ -283,9 +283,8 @@ class CloudParams2M:
         liquid-water exponent (2.47). Integrated over a step it needs two
         numbers derived from that ``n``: ``exm1_1 = n - 1`` and
         ``exp_1 = -1 / (n - 1)`` (``precip.autoconversion_and_accretion``). A
-        config that wants to change ``n`` as the AeroCom MMPPE does
-        (``micro_ccraut_lwp_expo``) therefore sets ``ccraut_lwp_expo``, and
-        both fields follow; setting only one of them would leave the sink
+        config that wants to change ``n`` therefore sets
+        ``ccraut_lwp_expo``, and both fields follow; setting only one of them would leave the sink
         integral inconsistent with the rate it integrates. Giving the
         exponent together with either derived field is ambiguous and
         raises. Called by

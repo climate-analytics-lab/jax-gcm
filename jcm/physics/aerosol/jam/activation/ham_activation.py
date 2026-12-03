@@ -375,8 +375,8 @@ def ham_updraft(tke, omega, air_density, w_min, fact_tke, n_pdf_bins=None,
         w_sigma_min: floor on the PDF's standard deviation
             ``sqrt(2/3 TKE)`` [m/s] (``aero_activ_updraft_sigma``); read
             only by the PDF path, where ``w_min`` and ``fact_tke`` are not.
-        w_scale: multiplier on the activation vertical velocity (the AeroCom
-            MMPPE ``activ_cwturb``; not a HAM parameter, ``1`` is HAM). It
+        w_scale: multiplier on the activation vertical velocity (not a HAM
+            parameter; ``1`` is HAM). It
             scales the velocity distribution as HAM diagnoses it: the
             large-scale and turbulent parts of the single updraft, and for
             the PDF both its centre (``w_large``) and its width ``sigma_w``,

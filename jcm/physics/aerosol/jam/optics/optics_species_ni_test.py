@@ -1,8 +1,8 @@
-"""``species_ni_550``: the AeroCom MMPPE ``rad_bc_ni`` / ``rad_oc_ni``.
+"""``species_ni_550``: a species' imaginary refractive index at 550 nm.
 
 The imaginary refractive index of a species at 550 nm is set by scaling its
-whole shortwave index by ``target / k(550 nm)`` (the protocol's rule for a
-wavelength-dependent index). It must hold for both optics backends -- the
+whole shortwave index by ``target / k(550 nm)``, which keeps the spectral
+shape. It must hold for both optics backends -- the
 Gauss-Hermite quadrature and HAM's table lookup -- because both read the
 species index through the same per-species table before their Mie step.
 """

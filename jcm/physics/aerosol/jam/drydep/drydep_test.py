@@ -185,7 +185,7 @@ class DryDepTermTest(unittest.TestCase):
         self.assertTrue(np.isfinite(float(g)))
 
 class DryDepAccScaleTest(unittest.TestCase):
-    """``acc_scale`` (AeroCom MMPPE ``drydep_acc``) on both populations."""
+    """``acc_scale`` on both populations."""
 
     @staticmethod
     def _run(spec, acc_scale=None, term_cls=SlinnDryDeposition):

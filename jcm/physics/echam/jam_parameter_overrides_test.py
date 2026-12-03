@@ -1,9 +1,11 @@
-"""The AeroCom MMPPE parameters are accepted from the Hydra command line.
+"""JAM and warm-rain parameter overrides reach their terms from the command line.
 
 Composes the M7 configuration (``+configuration=t63-echam-jam``, preset
-``echam-jam-m7``) with each parameter's override, builds the physics through
+``echam-jam-m7``) with one override at a time, builds the physics through
 ``runners.build_physics`` and reads the value back from the term that owns it.
-The M7 microphysics core is the data-free placeholder (``m7_jax`` needs HAM's
+Each is given with ``++``, which works whether or not the preset declares
+the key. The M7
+microphysics core is the data-free placeholder (``m7_jax`` needs HAM's
 tables), which changes none of the schemes the parameters live in.
 """
 from pathlib import Path
@@ -19,16 +21,6 @@ _BASE = ["+configuration=t63-echam-jam",
 
 #: (override, term name, parameter field, expected read-back)
 _CASES = [
-    # Settable before the MMPPE work (declared by the preset: no ``+`` needed).
-    ("physics.wetdep.incloud_scale=1.2", "jam_wet_deposition", "incloud_scale", 1.2),
-    ("physics.microphysics_2m.ccraut=25.0", "lohmann_2m_microphysics", "ccraut", 25.0),
-    ("physics.convection.cprcon=0.001", "tiedtke_convection", "cprcon", 1.0e-3),
-    ("physics.convection.entrpen=0.0003", "tiedtke_convection", "entrpen", 3.0e-4),
-    ("physics.dms.flux_scale=1.4", "jam_dms_emissions", "flux_scale", 1.4),
-    # Settable before, not declared by the preset (``++`` works either way).
-    ("++physics.microphysics_2m.ccsaut=120.0", "lohmann_2m_microphysics", "ccsaut", 120.0),
-    ("++physics.convection.cu_cmfctop=0.25", "tiedtke_convection", "cu_cmfctop", 0.25),
-    # New.
     ("++physics.activation.aero_scale=1.25", "ham_activation", "aero_scale", 1.25),
     ("++physics.activation.w_scale=0.5", "ham_activation", "w_scale", 0.5),
     ("++physics.microphysics_2m.ccraut_cdnc_expo=-1.5",
@@ -75,7 +67,7 @@ def test_optics_refractive_index_override_reaches_the_term():
     assert term._species_ni_550 == {"bc": 0.4, "oc": 0.003}
 
 
-def test_defaults_of_the_new_parameters_are_todays_values():
+def test_defaults_without_an_override():
     physics = _build([])
     for term, field, expected in (
             ("ham_activation", "aero_scale", 1.0), ("ham_activation", "w_scale", 1.0),

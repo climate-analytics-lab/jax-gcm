@@ -339,8 +339,7 @@ def echam_physics(
             ``ccraut_cdnc_expo`` is the droplet-number exponent of the
             autoconversion rate; ``ccraut_lwp_expo`` is a config-only spelling
             of the liquid-water exponent that sets ``exm1_1`` and ``exp_1``
-            together (AeroCom MMPPE ``micro_ccraut_cdnc_expo`` and
-            ``micro_ccraut_lwp_expo``).
+            together.
         radiation: Override for ``RadiationParameters`` of the named
             radiation scheme. When omitted, :func:`default_radiation_parameters`
             supplies them (``aerosol_module="jam"`` takes ECHAM-HAM's 2M + ARG
@@ -406,11 +405,11 @@ def echam_physics(
         sulfur_gas: Override for the gas-phase sulfur
             :class:`~jcm.physics.aerosol.jam.chemistry.sulfur_gas.SulfurGasParameters`
             (``soag_production``; ``so2_oh_scale``, the scale on the SO2 + OH
-            rate, the gas-phase half of the AeroCom MMPPE ``chem_so2``).
-            JAM only.
+            rate). JAM only.
         aqueous: Override for the in-cloud aqueous sulfur
             :class:`~jcm.physics.aerosol.jam.chemistry.aqueous.AqueousSulfurParameters`
-            (``rate_scale``). JAM only.
+            (``rate_scale``, the multiplier on the sulfate produced in cloud
+            per step; it is not capped at the SO2 a cell holds). JAM only.
         activation: Override for the ARG activation
             :class:`~jcm.physics.aerosol.jam.activation.arg_term.ArgParameters`
             (the TKE updraft closure, ``tke_factor`` and ``w_min``; the
@@ -418,8 +417,7 @@ def echam_physics(
             with ``jam_activation_scheme="ham_*"``, for HAM's
             ``HamActivationParameters``. Both carry ``w_scale`` (the scale on
             the activation vertical velocity) and ``aero_scale`` (the scale on
-            the activated number), the AeroCom MMPPE ``activ_cwturb`` and
-            ``activ_aero``. JAM only.
+            the activated number). JAM only.
         cloud_borne_exchange: Override for the interstitial/cloud-borne
             exchange
             :class:`~jcm.physics.aerosol.jam.cloud_borne.CloudBorneExchangeParameters`
@@ -433,8 +431,7 @@ def echam_physics(
             :class:`~jcm.physics.aerosol.jam.drydep.drydep_term.DryDepParameters`
             (``z_ref`` and ``z0``; the ``u_star_default`` fallback is never
             read here and warns; ``acc_scale``, the scale on the
-            accumulation-mode deposition velocity, the AeroCom MMPPE
-            ``drydep_acc``). JAM only.
+            accumulation-mode deposition velocity). JAM only.
         wetdep: Override for the JAM wet-scavenging
             :class:`~jcm.physics.aerosol.jam.wetdep.wetdep_term.WetDepParameters`
             (``incloud_scale``, the multiplier on the stratiform in-cloud
@@ -597,8 +594,7 @@ def echam_physics(
             reads the ``HAM_INPUT_DIR`` environment variable instead;
             ignored for ``jam_optics_backend="jcm"``.
         jam_optics_ni_550: imaginary refractive index at 550 nm per species,
-            e.g. ``{"bc": 0.4, "oc": 0.003}`` -- the AeroCom MMPPE's
-            ``rad_bc_ni`` / ``rad_oc_ni``. The species' whole shortwave
+            e.g. ``{"bc": 0.4, "oc": 0.003}``. The species' whole shortwave
             index is scaled by ``value / k(550 nm)`` (spectral shape kept),
             for both optics backends (``JamOpticsTerm``'s
             ``species_ni_550``). ``None`` (default): the tabulated indices.

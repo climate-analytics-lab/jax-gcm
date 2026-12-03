@@ -1,4 +1,4 @@
-"""``activ_aero`` and ``activ_cwturb``: the two AeroCom MMPPE activation scales.
+"""``aero_scale`` and ``w_scale``: the two multipliers of the activation terms.
 
 ``aero_scale`` multiplies the activated number the activation term publishes,
 once. ``w_scale`` multiplies the vertical velocity it activates with: for ARG

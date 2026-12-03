@@ -256,17 +256,22 @@ class JamOpticsTerm(PhysicsTerm):
 
         ``species_ni_550`` sets the imaginary refractive index of the named
         species at 550 nm (positive, absorbing): ``{"bc": 0.4, "oc": 0.003}``.
-        This is the AeroCom MMPPE's ``rad_bc_ni`` / ``rad_oc_ni`` (absolute
-        values), and the protocol's rule for a wavelength-dependent index
-        applies: the species' whole shortwave imaginary index (every SW band
-        and the 355-865 nm diagnostic wavelengths) is multiplied by
-        ``target / k(550 nm)``, which sets the 550 nm value exactly and keeps
-        the spectral shape; the longwave index is not touched. It acts on
+        The values are absolute. The species' whole shortwave imaginary index
+        (every SW band and the 355-865 nm diagnostic wavelengths) is
+        multiplied by ``target / k(550 nm)``, which sets the 550 nm value
+        exactly and keeps the spectral shape; the longwave index and the real
+        part are not touched. It acts on
         :mod:`refractive_index`'s per-species table, which every backend reads
         before its Mie step (``inputs.m_n`` / ``inputs.m_k`` are the
         volume-mixed index), so it holds for ``HamLutOpticsTerm`` too: HAM's
         lookup tables are indexed by the refractive index and are not
-        regenerated for a different species index. ``None`` (default) leaves
+        regenerated for a different species index. That lookup is
+        nearest-neighbour on a log grid of the mode's mixed imaginary index
+        (201 points from 1e-9 to 1, steps of about 11 %), so with
+        ``HamLutOpticsTerm`` the response of a mode's absorption is a
+        staircase, and a species that contributes little to the mixed index
+        (organic carbon beside black carbon) can leave the selected cell
+        unchanged for a small change. ``None`` (default) leaves
         every index as tabulated. A species the population does not carry, or
         a non-positive value, raises.
         """

@@ -368,9 +368,8 @@ def jam_aerosol_physics(
             reads the ``HAM_INPUT_DIR`` environment variable; ignored for
             ``optics_backend="jcm"``.
         optics_ni_550: imaginary refractive index at 550 nm per species,
-            ``{"bc": 0.4}`` (``JamOpticsTerm``'s ``species_ni_550``; the
-            AeroCom MMPPE ``rad_bc_ni`` / ``rad_oc_ni``). Both backends read
-            it. ``None`` (default) leaves the tabulated indices.
+            ``{"bc": 0.4}`` (``JamOpticsTerm``'s ``species_ni_550``). Both
+            backends read it. ``None`` (default) leaves the tabulated indices.
         wetdep_scheme: ``WetScavenging``'s stratiform below-cloud and
             in-cloud nucleation pathways (jax-gcm#1017). ``"jcm"`` (default)
             is CAM's Slinn-table below-cloud impaction with the implicit

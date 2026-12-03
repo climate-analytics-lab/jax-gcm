@@ -66,12 +66,12 @@ class HamActivationParameters:
     # mo_activ.f90:69: the floor on the updraft PDF's width sqrt(2/3 TKE),
     # the only tunable the PDF path (nactivpdf != 0) reads.
     w_sigma_min: jnp.ndarray
-    # AeroCom MMPPE ``activ_cwturb``: multiplies the vertical velocity the
+    # Multiplies the vertical velocity the
     # activation sees (see :func:`~ham_activation.ham_updraft`). Not a HAM
     # parameter; 1 is HAM.
     w_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
-    # AeroCom MMPPE ``activ_aero``: multiplies the activated droplet number
+    # Multiplies the activated droplet number
     # this term publishes (``activated_cdnc``, ``activation_potential`` and the
     # ``activated_fraction`` derived from them), once, where it is formed.
     # The per-mode activated fractions in ``_jam_activation`` are not scaled:
@@ -303,7 +303,7 @@ class HamActivation(PhysicsTerm):
                 0.0,
             )
 
-        # ``activ_aero``: the one place the activated number is scaled; the
+        # ``aero_scale``: the one place the activated number is scaled; the
         # published keys below and the fraction derived from it all read it.
         scale = params.aero_scale.astype(cdncact.dtype)
         cdncact = cdncact * scale

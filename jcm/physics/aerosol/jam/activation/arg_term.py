@@ -52,7 +52,7 @@ class JamActivationData:
 
     number_frac: jnp.ndarray   # activated number fraction [-]
     mass_frac: jnp.ndarray     # activated mass fraction [-]
-    # The ``activ_aero`` factor the term applied to ``activated_cdnc``. The
+    # The ``aero_scale`` factor the term applied to ``activated_cdnc``. The
     # fractions above are ratios of a mode's own number and stay unscaled, so
     # a consumer that rebuilds an activated NUMBER from them (the freezing
     # classes, which divide it by ``activated_cdnc``) multiplies by this to
@@ -67,13 +67,13 @@ class ArgParameters:
     updraft_default: jnp.ndarray   # fallback characteristic updraft [m/s]
     tke_factor: jnp.ndarray        # w = sqrt(tke_factor * TKE)
     w_min: jnp.ndarray             # minimum updraft [m/s]
-    # AeroCom MMPPE ``activ_cwturb``: multiplies the characteristic updraft
+    # Multiplies the characteristic updraft
     # (whichever of the three sources supplies it) before the ``w_min`` floor,
     # so for the TKE-derived updraft it is the same as scaling ``tke_factor``
     # by its square. 1 leaves the updraft unchanged.
     w_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
-    # AeroCom MMPPE ``activ_aero``: multiplies the activated droplet number
+    # Multiplies the activated droplet number
     # this term publishes (``activated_cdnc``, ``activation_potential`` and
     # ``activated_fraction``), once, where it is formed. The per-mode
     # activated fractions in ``_jam_activation`` are not scaled; the factor is
@@ -186,7 +186,7 @@ class ArgActivation(PhysicsTerm):
             variant=self._variant,
         ))
 
-        # ``activ_aero``: scaled once here; the alias and the fraction below
+        # ``aero_scale``: applied once here; the alias and the fraction below
         # carry the same factor.
         scale = params.aero_scale.astype(activated_cdnc.dtype)
         activated_cdnc = activated_cdnc * scale

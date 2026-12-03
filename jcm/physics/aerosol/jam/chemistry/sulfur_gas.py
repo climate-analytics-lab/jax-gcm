@@ -144,10 +144,10 @@ class SulfurGasParameters:
 
     soag_production: jnp.ndarray   # prescribed SOAG source [kg/kg/s], BL-weighted
     # Multiplies the SO2 + OH rate constant (SO2 -> H2SO4, the gas-phase
-    # SO2 -> sulfate path). The in-cloud path is ``AqueousSulfurParameters.
-    # rate_scale``; the AeroCom MMPPE ``chem_so2`` sets both to the same
-    # factor. 1 is the published rate. The DMS oxidation rates are not scaled
-    # (that is the separate ``chem_dms`` parameter).
+    # SO2 -> sulfate path). The in-cloud path has its own scale,
+    # ``AqueousSulfurParameters.rate_scale``; scaling all SO2 oxidation means
+    # setting both. 1 is the published rate. The DMS oxidation rates are not
+    # scaled.
     so2_oh_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
 

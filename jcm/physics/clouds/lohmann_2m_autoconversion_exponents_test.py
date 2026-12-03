@@ -1,8 +1,7 @@
-"""The KK2000 autoconversion exponents are parameters (AeroCom MMPPE).
+"""The KK2000 autoconversion exponents are parameters.
 
-``ccraut_cdnc_expo`` (``micro_ccraut_cdnc_expo``) is the exponent of the
-droplet number, ``ccraut_lwp_expo`` (``micro_ccraut_lwp_expo``) the exponent of
-the in-cloud liquid water, which sets the two coupled sink-integral fields
+``ccraut_cdnc_expo`` is the exponent of the droplet number,
+``ccraut_lwp_expo`` the exponent of the in-cloud liquid water, which sets the two coupled sink-integral fields
 ``exm1_1`` and ``exp_1``. The defaults are the literals the scheme used before
 they were parameters, so the default rate must match the old expression bit
 for bit.
