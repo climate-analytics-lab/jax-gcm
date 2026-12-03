@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from jcm.physics.aerosol.jam.chemistry.oxidants import OxidantField
+from jcm.physics.aerosol.jam.chemistry.oxidants import OxidantField, air_number_density
 from jcm.physics.aerosol.jam.chemistry.sulfur_gas import (
     SulfurGasChemistry,
     _k_dms_no3,
@@ -262,6 +262,60 @@ class SulfurGasTermTest(unittest.TestCase):
 
         g = jax.grad(loss)(jnp.asarray(2.0e-15))
         self.assertTrue(np.isfinite(float(g)))
+
+
+class So2OhScaleTest(unittest.TestCase):
+    """``so2_oh_scale``, the multiplier on the gas-phase SO2 + OH rate."""
+
+    def _call(self, scale=None, dt=1800.0):
+        shape = (2,)
+        kw = {} if scale is None else {"so2_oh_scale": jnp.asarray(scale)}
+        return sulfur_gas_tendencies(
+            dms=jnp.zeros(shape), so2=jnp.full(shape, 1.0e-9),
+            temperature=jnp.full(shape, 280.0), pressure=jnp.full(shape, 9.0e4),
+            oh=jnp.full(shape, 2.0e6), no3=jnp.zeros(shape),
+            dt=jnp.asarray(dt), soag_production=jnp.asarray(0.0), **kw)
+
+    def test_default_is_one_bit_for_bit(self):
+        a, b = self._call(), self._call(1.0)
+        for k in a:
+            np.testing.assert_array_equal(np.asarray(a[k]), np.asarray(b[k]))
+        self.assertEqual(float(SulfurGasChemistry().params.get_value()
+                               .so2_oh_scale), 1.0)
+
+    def test_scales_the_rate_constant(self):
+        # The loss is so2 * (1 - exp(-s * k * dt)), the k of the published
+        # rate: a scale s is exactly s in the rate, so in the small-k*dt
+        # limit the H2SO4 production scales by s.
+        n_air = air_number_density(jnp.asarray(280.0), jnp.asarray(9.0e4))
+        k = float(_k_so2_oh(jnp.asarray(280.0), n_air)) * 2.0e6
+        for s in (0.5, 2.0):
+            out = self._call(s, dt=1800.0)
+            lost = 1.0e-9 * (1.0 - math.exp(-s * k * 1800.0))
+            want = lost * float(GAS_SPECIES["h2so4"].molar_mass
+                                / GAS_SPECIES["so2"].molar_mass) / 1800.0
+            np.testing.assert_allclose(
+                np.asarray(out[gas_name("h2so4")]), want, rtol=2e-4)
+            # Sulfur is conserved: what SO2 loses H2SO4 gains.
+            np.testing.assert_allclose(
+                np.asarray(out[gas_name("so2")]) * float(_M["h2so4"] / _M["so2"]),
+                -np.asarray(out[gas_name("h2so4")]), rtol=1e-5)
+        base = self._call()[gas_name("h2so4")]
+        self.assertTrue(bool(jnp.all(self._call(2.0)[gas_name("h2so4")] > base)))
+        self.assertTrue(bool(jnp.all(self._call(0.5)[gas_name("h2so4")] < base)))
+
+    def test_does_not_touch_dms_oxidation(self):
+        shape = (2,)
+        def dms_tend(scale):
+            return sulfur_gas_tendencies(
+                dms=jnp.full(shape, 1.0e-10), so2=jnp.zeros(shape),
+                temperature=jnp.full(shape, 280.0),
+                pressure=jnp.full(shape, 9.0e4), oh=jnp.full(shape, 2.0e6),
+                no3=jnp.zeros(shape), dt=jnp.asarray(1800.0),
+                soag_production=jnp.asarray(0.0),
+                so2_oh_scale=jnp.asarray(scale))[gas_name("dms")]
+        np.testing.assert_array_equal(np.asarray(dms_tend(1.0)),
+                                      np.asarray(dms_tend(3.0)))
 
 
 if __name__ == "__main__":

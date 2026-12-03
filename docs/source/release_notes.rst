@@ -111,13 +111,14 @@ New capabilities
   zero at night, so its time mean is not an albedo (a convention can derive it
   from the mean fluxes).
 
-- **The AeroCom MMPPE emission parameters are settable from the command line.**
+- **Per-species emission scales and emitted sizes are settable from the command line.**
   Per-species scales for anthropogenic and biomass-burning SO2, BC and OC
-  (``emi_ant_*``, ``emi_bb_*``), separate accumulation and coarse sea-salt
-  scales (``emi_ss_acc``, ``emi_ss_coa``, Long scheme), a linear dust flux
-  scale (``emi_du``) and the emitted BC/OC count median radius for fossil and
-  biomass burning (``emi_cmr_ff``, ``emi_cmr_bb``, M7), set as
-  ``++physics.anthropogenic_params.emi_bb_oc=2.0`` and so on. Each defaults to
+  (``anthropogenic_{so2,bc,oc}_scale``, ``biomass_burning_{so2,bc,oc}_scale``),
+  separate accumulation and coarse sea-salt scales (``accumulation_scale``,
+  ``coarse_scale``, Long scheme), a linear dust flux scale (``flux_scale``) and
+  the emitted BC/OC count median radius in nm for fossil and biomass burning
+  (``fossil_fuel_cmr_nm``, ``biomass_burning_cmr_nm``, M7), set as
+  ``++physics.anthropogenic_params.biomass_burning_oc_scale=2.0`` and so on. Each defaults to
   the current behaviour exactly: no output changes unless one is set. See
   :doc:`design/jam`.
 
@@ -129,6 +130,8 @@ New capabilities
   sampled more often than weekly, through the same ``jcm.nudging.window_forcing``
   call as the nudging target, so a host stepping ``Model.run``/``Model.resume``
   gets both windowed by one call; monthly streams are unchanged. See :doc:`design/jam`.
+
+
 
 - **``run.checkpoint_every``: checkpoint a chunked run less often than every
   chunk.** A number of sim-days; 0, the default, keeps a checkpoint after
@@ -150,6 +153,18 @@ New capabilities
   unhealthy chunk (``run.bail_on_unhealthy=false``) is now archived at the
   next checkpoint, where it used to be skipped. See
   :doc:`running_at_scale` and :doc:`design/checkpoint_compatibility`.
+
+- **More JAM aerosol and warm-rain parameters are settable.** The imaginary
+  refractive index of an aerosol species at 550 nm
+  (``physics.jam_optics_ni_550.<species>``, both optics backends; the
+  species' shortwave spectrum is scaled as a whole), a scale on the activated
+  droplet number (``activation.aero_scale``) and on the activation vertical
+  velocity (``activation.w_scale``, ARG and HAM's updraft PDF), the two
+  exponents of the Khairoutdinov-Kogan autoconversion rate
+  (``microphysics_2m.ccraut_cdnc_expo``, and ``ccraut_lwp_expo``, which sets
+  ``exm1_1`` and ``exp_1`` together), a scale on accumulation-mode dry
+  deposition (``drydep.acc_scale``) and one on the gas-phase SO2 + OH rate
+  (``sulfur_gas.so2_oh_scale``). Every default leaves the model unchanged.
 
 Bug fixes
 ^^^^^^^^^

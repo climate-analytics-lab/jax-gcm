@@ -20,6 +20,7 @@ the lead integrates it into the ``echam-jam-m7`` preset).
 
 from __future__ import annotations
 
+import dataclasses
 from typing import ClassVar
 
 import jax.numpy as jnp
@@ -65,6 +66,20 @@ class HamActivationParameters:
     # mo_activ.f90:69: the floor on the updraft PDF's width sqrt(2/3 TKE),
     # the only tunable the PDF path (nactivpdf != 0) reads.
     w_sigma_min: jnp.ndarray
+    # Multiplies the vertical velocity the
+    # activation sees (see :func:`~ham_activation.ham_updraft`). Not a HAM
+    # parameter; 1 is HAM.
+    w_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
+    # Multiplies the activated droplet number
+    # this term publishes (``activated_cdnc``, ``activation_potential`` and the
+    # ``activated_fraction`` derived from them), once, where it is formed.
+    # The per-mode activated fractions in ``_jam_activation`` are not scaled:
+    # they are fractions of a mode's own number and stay in [0, 1]; the factor
+    # itself rides along as ``_jam_activation.number_scale``. Not a HAM
+    # parameter; 1 is HAM.
+    aero_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
 
     @classmethod
     def default(cls) -> "HamActivationParameters":
@@ -73,6 +88,8 @@ class HamActivationParameters:
             fact_tke=jnp.asarray(0.7),
             fact_tke_lin_leaitch=jnp.asarray(1.33),
             w_sigma_min=jnp.asarray(W_SIGMA_MIN),
+            w_scale=jnp.asarray(1.0),
+            aero_scale=jnp.asarray(1.0),
         )
 
 
@@ -220,7 +237,8 @@ class HamActivation(PhysicsTerm):
             # never uses the updraft PDF): mo_activ.f90:120-125's OWN
             # turbulent-velocity correction (1.33 vs 0.7) applies here.
             w, _ = ham_updraft(tke, omega, air_density, params.w_min,
-                                params.fact_tke_lin_leaitch, n_pdf_bins=None)
+                                params.fact_tke_lin_leaitch, n_pdf_bins=None,
+                                w_scale=params.w_scale)
             # convective-cut outputs (na_cv, cdncact_cv) are not part of
             # this term's contract -- only the stratiform pair is used.
             na, _na_cv, cdncact, _cdncact_cv = lin_leaitch(
@@ -253,7 +271,8 @@ class HamActivation(PhysicsTerm):
             n_pdf_bins = self._n_pdf_bins()
             w, pwpdf = ham_updraft(tke, omega, air_density, params.w_min,
                                     params.fact_tke, n_pdf_bins=n_pdf_bins,
-                                    w_sigma_min=params.w_sigma_min)
+                                    w_sigma_min=params.w_sigma_min,
+                                    w_scale=params.w_scale)
             esw = saturation_vapor_pressure(state.temperature, phase="water")
             cdncact, number_frac, _activated_number, _sm, _smax, rc = ham_arg(
                 aer.r_dry, number_vol, a_coef, b_coef, can_activate, sigma_g,
@@ -284,6 +303,10 @@ class HamActivation(PhysicsTerm):
                 0.0,
             )
 
+        # ``aero_scale``: the one place the activated number is scaled; the
+        # published keys below and the fraction derived from it all read it.
+        scale = params.aero_scale.astype(cdncact.dtype)
+        cdncact = cdncact * scale
         activated_fraction = jnp.where(
             n_total > 0.0, cdncact / jnp.where(n_total > 0.0, n_total, 1.0), 0.0)
 
@@ -298,5 +321,6 @@ class HamActivation(PhysicsTerm):
             "activated_fraction": activated_fraction,
             "_jam_activation": JamActivationData(
                 number_frac=number_frac, mass_frac=mass_frac,
+                number_scale=scale,
             ),
         }

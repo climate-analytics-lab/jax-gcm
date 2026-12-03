@@ -79,8 +79,9 @@ from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
     accumulate_emission_fluxes, emission_flux_keys)
 
 
-#: HAM's default emitted count median radii in nm (the unit the AeroCom MMPPE
-#: protocol uses); the ratios below are taken against exactly these values.
+#: HAM's default emitted count median radii in nm (the unit of the
+#: ``fossil_fuel_cmr_nm`` / ``biomass_burning_cmr_nm`` parameters); the number
+#: ratios below are taken against exactly these values.
 _CMR_FF_NM = CMR_FF * 1.0e9
 _CMR_BB_NM = CMR_BB * 1.0e9
 
@@ -100,33 +101,33 @@ class EmissionParameters:
     so4_primary_fraction: jnp.ndarray   # (n_sector,) [-]
     scale: jnp.ndarray                  # overall emission scale
 
-    # AeroCom MMPPE emission perturbations (named as the protocol names them).
-    # Every field defaults to today's behaviour, so none of them changes a run
-    # that does not set it; they are read with ``scale`` still applied on top.
-    # ``emi_ant_*``: scale on the three CEDS anthropogenic super-sectors'
+    # Per-species emission scales and emitted sizes. Every field defaults to
+    # the unscaled HAM behaviour, so none of them changes a run that does not
+    # set it; they are applied with ``scale`` still on top.
+    # ``anthropogenic_*_scale``: scale on the three CEDS anthropogenic super-sectors'
     # SO2 / BC / OC (including their residential / energy subset channels);
-    # ``emi_bb_*``: the same for the ``biomass_burning`` super-sector. The
+    # ``biomass_burning_*_scale``: the same for the ``biomass_burning`` super-sector. The
     # primary-sulfate share is a fraction of the scaled SO2, so it follows the
     # SO2 scale. Biogenic OC (``emis_biogenic_oc``) is in neither group.
-    emi_ant_so2: jnp.ndarray = dataclasses.field(
+    anthropogenic_so2_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
-    emi_ant_bc: jnp.ndarray = dataclasses.field(
+    anthropogenic_bc_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
-    emi_ant_oc: jnp.ndarray = dataclasses.field(
+    anthropogenic_oc_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
-    emi_bb_so2: jnp.ndarray = dataclasses.field(
+    biomass_burning_so2_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
-    emi_bb_bc: jnp.ndarray = dataclasses.field(
+    biomass_burning_bc_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
-    emi_bb_oc: jnp.ndarray = dataclasses.field(
+    biomass_burning_oc_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
     # Emitted count median RADIUS [nm] of BC and OC (M7 sector classes only):
-    # ``emi_cmr_ff`` for the fossil-like classes (HAM ``cmr_ff``, default
-    # 30 nm), ``emi_cmr_bb`` for the biomass-like ones (``cmr_bb``, 75 nm).
+    # ``fossil_fuel_cmr_nm`` for the fossil-like classes (HAM ``cmr_ff``, default
+    # 30 nm), ``biomass_burning_cmr_nm`` for the biomass-like ones (``cmr_bb``, 75 nm).
     # Mass is unchanged; the emitted number scales as (default / value)**3.
-    emi_cmr_ff: jnp.ndarray = dataclasses.field(
+    fossil_fuel_cmr_nm: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(_CMR_FF_NM))
-    emi_cmr_bb: jnp.ndarray = dataclasses.field(
+    biomass_burning_cmr_nm: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(_CMR_BB_NM))
 
     @classmethod
@@ -249,9 +250,9 @@ class AnthropogenicEmissions(PhysicsTerm):
         if species not in ("bc", "oc"):
             return None
         if ham_class in ("fossil", "energy_ships"):
-            return (_CMR_FF_NM / p.emi_cmr_ff) ** 3
+            return (_CMR_FF_NM / p.fossil_fuel_cmr_nm) ** 3
         if ham_class == "biomass_like":
-            return (_CMR_BB_NM / p.emi_cmr_bb) ** 3
+            return (_CMR_BB_NM / p.biomass_burning_cmr_nm) ** 3
         return None
 
     def validate_forcing(self, forcing, run_window=None) -> None:
@@ -311,12 +312,12 @@ class AnthropogenicEmissions(PhysicsTerm):
             add_mass(number_name(mode.short),
                      flux2d * mode.number_factor / density, weights)
 
-        # MMPPE per-species scales, by group. Each field is read by name so
+        # Per-species scales, by group. Each field is read by name so
         # the unread-parameter guard (jcm/parameter_fields_test.py) sees it.
         group_scale = {
-            "ant": {"so2": p.emi_ant_so2, "bc": p.emi_ant_bc,
-                    "oc": p.emi_ant_oc},
-            "bb": {"so2": p.emi_bb_so2, "bc": p.emi_bb_bc, "oc": p.emi_bb_oc},
+            "ant": {"so2": p.anthropogenic_so2_scale, "bc": p.anthropogenic_bc_scale,
+                    "oc": p.anthropogenic_oc_scale},
+            "bb": {"so2": p.biomass_burning_so2_scale, "bc": p.biomass_burning_bc_scale, "oc": p.biomass_burning_oc_scale},
         }
         emi_bb: dict[str, jnp.ndarray] = {}
         for i, sector in enumerate(SUPER_SECTORS):
@@ -324,7 +325,7 @@ class AnthropogenicEmissions(PhysicsTerm):
                 height_full, dz,
                 p.injection_height[i], p.injection_thickness[i],
             )
-            # MMPPE per-species scale of this super-sector's group.
+            # Per-species scale of this super-sector's group.
             sp_scale = group_scale[
                 "bb" if sector == "biomass_burning" else "ant"]
             so2 = p.scale * self._flux(forcing, f"emis_{sector}_so2", ncols) * sp_scale["so2"]

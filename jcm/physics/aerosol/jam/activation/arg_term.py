@@ -25,6 +25,7 @@ constant. It is therefore *not* a hard ``requires`` (no term provides it yet).
 
 from __future__ import annotations
 
+import dataclasses
 from typing import ClassVar
 
 import jax.numpy as jnp
@@ -51,6 +52,12 @@ class JamActivationData:
 
     number_frac: jnp.ndarray   # activated number fraction [-]
     mass_frac: jnp.ndarray     # activated mass fraction [-]
+    # The ``aero_scale`` factor the term applied to ``activated_cdnc``. The
+    # fractions above are ratios of a mode's own number and stay unscaled, so
+    # a consumer that rebuilds an activated NUMBER from them (the freezing
+    # classes, which divide it by ``activated_cdnc``) multiplies by this to
+    # stay on the same footing as that CDNC. 1 when no scale is applied.
+    number_scale: jnp.ndarray | float = 1.0
 
 
 @tree_math.struct
@@ -60,6 +67,20 @@ class ArgParameters:
     updraft_default: jnp.ndarray   # fallback characteristic updraft [m/s]
     tke_factor: jnp.ndarray        # w = sqrt(tke_factor * TKE)
     w_min: jnp.ndarray             # minimum updraft [m/s]
+    # Multiplies the characteristic updraft
+    # (whichever of the three sources supplies it) before the ``w_min`` floor,
+    # so for the TKE-derived updraft it is the same as scaling ``tke_factor``
+    # by its square. 1 leaves the updraft unchanged.
+    w_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
+    # Multiplies the activated droplet number
+    # this term publishes (``activated_cdnc``, ``activation_potential`` and
+    # ``activated_fraction``), once, where it is formed. The per-mode
+    # activated fractions in ``_jam_activation`` are not scaled; the factor is
+    # carried there as ``number_scale`` for consumers that form per-class
+    # activated numbers.
+    aero_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
 
     @classmethod
     def default(cls) -> "ArgParameters":
@@ -67,6 +88,8 @@ class ArgParameters:
             updraft_default=jnp.asarray(0.3),
             tke_factor=jnp.asarray(2.0 / 3.0),
             w_min=jnp.asarray(0.1),
+            w_scale=jnp.asarray(1.0),
+            aero_scale=jnp.asarray(1.0),
         )
 
 
@@ -132,7 +155,8 @@ class ArgActivation(PhysicsTerm):
                 turbulent, jnp.sqrt(jnp.where(turbulent, w_sq, 1.0)), 0.0)
         else:
             w = jnp.full(shape, params.updraft_default)
-        return jnp.maximum(w, params.w_min)
+        w = jnp.asarray(w)
+        return jnp.maximum(w * params.w_scale.astype(w.dtype), params.w_min)
 
     def __call__(self, state, diagnostics, forcing, terrain):
         params = self.params.get_value()
@@ -162,6 +186,12 @@ class ArgActivation(PhysicsTerm):
             variant=self._variant,
         ))
 
+        # ``aero_scale``: applied once here; the alias and the fraction below
+        # carry the same factor.
+        scale = params.aero_scale.astype(activated_cdnc.dtype)
+        activated_cdnc = activated_cdnc * scale
+        activated_fraction = activated_fraction * scale
+
         tendency = PhysicsTendency.zeros(state.temperature.shape)
         return tendency, {
             **diagnostics,
@@ -173,5 +203,6 @@ class ArgActivation(PhysicsTerm):
             "activated_fraction": activated_fraction,
             "_jam_activation": JamActivationData(
                 number_frac=number_frac, mass_frac=mass_frac,
+                number_scale=scale,
             ),
         }
