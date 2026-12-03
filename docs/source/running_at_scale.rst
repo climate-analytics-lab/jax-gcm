@@ -637,6 +637,24 @@ nudging is automatically masked off above ``nudging.min_pressure_hpa`` (default
 ``pbl_levels``, ``nudge_temperature``, ``freq``). Wiring nudging in code against
 an arbitrary reference dataset is covered in :doc:`advanced_features`.
 
+WeatherBench2's ERA5 ends on 10 January 2023. When the run window ends after
+that date, :mod:`jcm.data.era5` takes the whole window from Google's public
+ARCO-ERA5 store (``gs://gcp-public-data-arco-era5/ar/``, anonymous read, 0.25
+degree hourly, filled to a few months before today and listed by
+``jcm.data.era5.arco_coverage()``) with no extra option. The same 13 pressure
+levels are used and the 0.25 degree fields are area-averaged onto the grid of
+the matching WB2 store before the regridding above, so the two sources agree to
+interpolation rounding. A download is large and slow (about 350 MB per time
+step, one 6-hourly year is roughly 500 GB to fetch): prefetch it with
+``python -m jcm.data.era5 --grid echam_t63_l47_hybrid --start 2024-06-30 --end
+2026-01-02 --freq 12h``. The fetch is cached per month, so an interrupted
+prefetch resumes, and a 6-hourly target reuses the pieces of a 12-hourly one.
+Both sources return the same samples for the same arguments: the 6-hourly
+00/06/12/18 UTC axis, ``start`` and ``end`` inclusive (a date-only bound covers
+its whole day, a timestamp is that instant), the first sample at or after
+``start``, then every ``freq`` step from it, so a ``start`` of 03:00 begins at
+06:00. Set ``JCM_ERA5_CACHE`` to put the cache elsewhere.
+
 Multi-device parallelization
 ----------------------------
 

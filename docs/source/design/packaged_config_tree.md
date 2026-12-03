@@ -145,7 +145,9 @@ segment and one after, for an interpolating leaf), moved to the device. The
 window length depends only on the span and the target's spacing, so equal
 segments share one compiled program; a window past the end of the series is
 clamped to end there, and a `persist="hold"` leaf holds its last sample. A
-forcing with no target, or with only a static or climatological one, is returned
-unchanged. `runners.run_chunked` windows each chunk through this same function,
-so a segmented run is bit-identical to the same chunks of a chunked run and to
+forcing with no target, or with only a static or climatological one, and no
+emission stream sampled more often than weekly, is returned unchanged. The same
+call cuts a sub-weekly `anthropogenic_emissions` stream (daily fire emissions)
+by the same rule; monthly streams go whole. `runners.run_chunked` windows each
+chunk through this same function, so a segmented run is bit-identical to the same chunks of a chunked run and to
 the same segments with the whole target attached.

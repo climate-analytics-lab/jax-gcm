@@ -98,6 +98,17 @@ New capabilities
     chunk (a 4 GiB working set by default, ``--time-chunk`` to change it) and
     not the window. Cache files and keys are unchanged.
 
+- **ERA5 nudging targets after January 2023.** ``nudging=era5`` and
+  ``init=era5`` read WeatherBench2, which stops on 10 January 2023. A run
+  whose window ends later now takes the target from Google's public
+  ARCO-ERA5 store (anonymous read) automatically, on the same 13 pressure
+  levels and through the same regridding, so a date that both stores hold
+  gives the same T63L47 target to interpolation rounding. Windows that end
+  before that date still use WeatherBench2 and their cache files are
+  unchanged. ``jcm.data.era5.dataset_on_model_grid`` and ``nudging_target``
+  take ``source="auto"|"wb2"|"arco"``, and the prefetch command
+  ``python -m jcm.data.era5`` takes ``--source``.
+
 - **The COSP satellite diagnostics have gradients.** Every simulated cloud
   cover, histogram and occurrence frequency the COSP term publishes
   (``cltmodis``, ``clmodis``, ``cltisccp``, ``cltcalipso``, the CloudSat
@@ -114,6 +125,26 @@ New capabilities
   carries sampling noise that averages down over gridpoints and time steps.
   Needs a ``jax-cosp`` with ``jcosp.surrogate``. See
   :doc:`design/surrogate_gradients`.
+
+- **The AeroCom MMPPE emission parameters are settable from the command line.**
+  Per-species scales for anthropogenic and biomass-burning SO2, BC and OC
+  (``emi_ant_*``, ``emi_bb_*``), separate accumulation and coarse sea-salt
+  scales (``emi_ss_acc``, ``emi_ss_coa``, Long scheme), a linear dust flux
+  scale (``emi_du``) and the emitted BC/OC count median radius for fossil and
+  biomass burning (``emi_cmr_ff``, ``emi_cmr_bb``, M7), set as
+  ``++physics.anthropogenic_params.emi_bb_oc=2.0`` and so on. Each defaults to
+  the current behaviour exactly: no output changes unless one is set. See
+  :doc:`design/jam`.
+
+- **Daily biomass-burning emissions beside monthly anthropogenic ones.** A
+  second ``forcing.emissions_file`` product carrying
+  ``emis_biomass_burning_{so2,bc,oc}`` on a daily time axis, read ``by_date``,
+  is held per day while the anthropogenic product stays monthly. A chunked run
+  now hands each chunk only the samples that bracket it for any emission stream
+  sampled more often than weekly, through the same ``jcm.nudging.window_forcing``
+  call as the nudging target, so a host stepping ``Model.run``/``Model.resume``
+  gets both windowed by one call; monthly streams are unchanged. See :doc:`design/jam`.
+
   
 - **AeroCom CCN and size-binned aerosol number diagnostics.** Two new
   ``physics.aerocom_groups`` entries, both off unless listed and computing
@@ -132,6 +163,7 @@ New capabilities
   and ``run.snapshot_variables`` (2-D ones), and are mapped by
   ``tools/aerocom_cmor.py``. Written for the M7 population; the MAM4 species
   have no HAM electrolyte entry beyond sulfate and sea salt.
+
   
 - **``run.checkpoint_every``: checkpoint a chunked run less often than every
   chunk.** A number of sim-days; 0, the default, keeps a checkpoint after

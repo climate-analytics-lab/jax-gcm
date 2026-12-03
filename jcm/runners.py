@@ -3415,9 +3415,10 @@ def run_chunked(
                                             total_seconds - elapsed_seconds)
                     cur_save_interval = save_interval
                 cur_chunk = f"{cur_chunk_seconds} seconds"
-                # Only the nudging samples that bracket this chunk go to the
-                # device; one window length for every chunk keeps the
-                # compiled program shared.
+                # Only the nudging samples (and the samples of a sub-weekly
+                # emission stream) that bracket this chunk go to the device;
+                # one window length for every chunk keeps the compiled
+                # program shared.
                 chunk_forcing = window_forcing(
                     forcing,
                     int(_host_epoch_seconds(model.start_time)) + elapsed_seconds,
