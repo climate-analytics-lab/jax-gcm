@@ -445,8 +445,8 @@ second thread's bar raises ``RuntimeError``.
 
 Multi-day integrations on preemptible compute (spot instances, Slurm
 ``--requeue`` queues, NRP Nautilus) can be killed at short notice. Set
-``run.checkpoint_path`` to make a chunked run resumable: after each chunk the
-runner persists the modal + physics state and the elapsed sim-day count to that
+``run.checkpoint_path`` to make a chunked run resumable: after each chunk
+(or less often, see ``run.checkpoint_every`` below) the runner persists the modal + physics state and the elapsed sim-day count to that
 file. The new file is written and flushed beside the old one and renamed over
 it, the old one kept as ``<path>.prev``, so a kill or a full disk mid-write
 leaves a checkpoint to resume from. When the same command is launched again,
@@ -462,8 +462,31 @@ directory stops with an error instead of starting over them: restore a
 checkpoint, or give the run an empty directory. See
 :doc:`design/checkpoint_compatibility`.
 
+Set ``run.checkpoint_every`` (sim-days; 0, the default, = every chunk) to
+write the checkpoint less often than the chunks end. The chunk length bounds
+device memory and sets how often output is written and the state is
+health-checked; with many output variables the restart state is the largest
+write of each chunk, and it need not follow the same clock. The checkpoint is
+then written after a fresh start's first healthy chunk, at the first
+healthy chunk boundary past each multiple of ``run.checkpoint_every`` (which
+need not divide ``run.chunk_days``) and always after the run's last chunk::
+
+   python -m jcm.main +configuration=t63-echam-jam \
+       run.chunk_days=1 run.checkpoint_every=10 \
+       run.checkpoint_path=/scratch/$USER/echam_t63.ckpt
+
+A resume then re-integrates from the last checkpoint, up to
+``run.checkpoint_every`` sim-days back, and, relaunched with the same
+configuration, writes the chunk, snapshot and monthly files of those days
+again with the same fields. Choose it from what a preemption may cost: at 78
+simulated days per hour, 10 sim-days is under 8 minutes of repeated
+integration per kill. A run that stops on an unhealthy chunk also restarts
+from the last checkpoint rather than the last healthy chunk.
+``<path>.prev`` is one cadence older than the live file rather than one
+chunk.
+
 Set ``run.archive_ckpt_every`` (sim-days; 0 = off) to also copy the rotating
-checkpoint to a dated, never-overwritten archive at the first chunk boundary
+checkpoint to a dated, never-overwritten archive at the first checkpoint
 past each interval multiple (the cadence need not divide ``run.chunk_days``),
 so a later experiment can restart from before a slowly-developing failure.
 
@@ -506,7 +529,8 @@ With a checkpoint, the pending month is persisted as
 ``{run.checkpoint_path}.monthly``: staged as ``.monthly.new`` just before
 each checkpoint and promoted once the checkpoint is committed (the previous
 state rotates to ``.monthly.prev``), copied beside every
-``archive_ckpt_every`` archive, and restored on resume. The state matching the
+``archive_ckpt_every`` archive, and restored on resume. With
+``run.checkpoint_every`` it is staged only at the chunks that checkpoint. The state matching the
 checkpoint is never overwritten before its successor is committed, so
 repeated kills at any point still resume, and a checkpoint with no monthly
 state at its instant is refused rather than dropping or double-counting
@@ -612,6 +636,24 @@ nudging is automatically masked off above ``nudging.min_pressure_hpa`` (default
 60); see ``jcm/config/nudging/era5.yaml`` for the knobs (``tau_hours``,
 ``pbl_levels``, ``nudge_temperature``, ``freq``). Wiring nudging in code against
 an arbitrary reference dataset is covered in :doc:`advanced_features`.
+
+WeatherBench2's ERA5 ends on 10 January 2023. When the run window ends after
+that date, :mod:`jcm.data.era5` takes the whole window from Google's public
+ARCO-ERA5 store (``gs://gcp-public-data-arco-era5/ar/``, anonymous read, 0.25
+degree hourly, filled to a few months before today and listed by
+``jcm.data.era5.arco_coverage()``) with no extra option. The same 13 pressure
+levels are used and the 0.25 degree fields are area-averaged onto the grid of
+the matching WB2 store before the regridding above, so the two sources agree to
+interpolation rounding. A download is large and slow (about 350 MB per time
+step, one 6-hourly year is roughly 500 GB to fetch): prefetch it with
+``python -m jcm.data.era5 --grid echam_t63_l47_hybrid --start 2024-06-30 --end
+2026-01-02 --freq 12h``. The fetch is cached per month, so an interrupted
+prefetch resumes, and a 6-hourly target reuses the pieces of a 12-hourly one.
+Both sources return the same samples for the same arguments: the 6-hourly
+00/06/12/18 UTC axis, ``start`` and ``end`` inclusive (a date-only bound covers
+its whole day, a timestamp is that instant), the first sample at or after
+``start``, then every ``freq`` step from it, so a ``start`` of 03:00 begins at
+06:00. Set ``JCM_ERA5_CACHE`` to put the cache elsewhere.
 
 Multi-device parallelization
 ----------------------------

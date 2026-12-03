@@ -63,6 +63,17 @@ New capabilities
     chunk (a 4 GiB working set by default, ``--time-chunk`` to change it) and
     not the window. Cache files and keys are unchanged.
 
+- **ERA5 nudging targets after January 2023.** ``nudging=era5`` and
+  ``init=era5`` read WeatherBench2, which stops on 10 January 2023. A run
+  whose window ends later now takes the target from Google's public
+  ARCO-ERA5 store (anonymous read) automatically, on the same 13 pressure
+  levels and through the same regridding, so a date that both stores hold
+  gives the same T63L47 target to interpolation rounding. Windows that end
+  before that date still use WeatherBench2 and their cache files are
+  unchanged. ``jcm.data.era5.dataset_on_model_grid`` and ``nudging_target``
+  take ``source="auto"|"wb2"|"arco"``, and the prefetch command
+  ``python -m jcm.data.era5`` takes ``--source``.
+
 - **The COSP satellite diagnostics have gradients.** Every simulated cloud
   cover, histogram and occurrence frequency the COSP term publishes
   (``cltmodis``, ``clmodis``, ``cltisccp``, ``cltcalipso``, the CloudSat
@@ -94,7 +105,28 @@ New capabilities
   every field of a stream is either converted or reported with a reason.
   The default single-file behaviour is unchanged apart from three new files
   where the run has the fields (``zhalf``, ``phalf``, ``seddust``).
-  
+
+- **``run.checkpoint_every``: checkpoint a chunked run less often than every
+  chunk.** A number of sim-days; 0, the default, keeps a checkpoint after
+  every healthy chunk. With a larger value the checkpoint and the pending
+  month's state are written after a fresh start's first healthy chunk, at
+  the first healthy chunk boundary past each multiple of it on the model
+  clock, and always after the run's last chunk.
+  Short chunks bound device memory, but with many output variables the
+  restart state is the largest write of each chunk (20–25 s of the 32–36 s of
+  host work per 1-day chunk in the T63L47 JAM-M7 AeroCom configuration), and
+  on a busy host it alone can exceed the chunk's integration. A resume
+  re-integrates from the last checkpoint, up to ``run.checkpoint_every``
+  sim-days back, and (with the same configuration) writes the chunk,
+  snapshot and monthly files of those days again with the same fields; a run
+  that stops on an unhealthy chunk restarts from the last checkpoint, not
+  the last healthy chunk. ``run.archive_ckpt_every`` copies are made
+  at the first checkpoint past each multiple, so they follow the cadence.
+  One difference without the option: an archive multiple crossed by an
+  unhealthy chunk (``run.bail_on_unhealthy=false``) is now archived at the
+  next checkpoint, where it used to be skipped. See
+  :doc:`running_at_scale` and :doc:`design/checkpoint_compatibility`.
+
 Bug fixes
 ^^^^^^^^^
 
