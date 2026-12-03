@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Mapping
 from typing import Any, ClassVar, NamedTuple
 
 import jax
@@ -241,7 +242,8 @@ class JamOpticsTerm(PhysicsTerm):
     }
 
     def __init__(self, *, spec: ModalAerosolSpec | None = None,
-                 optics_diagnostics: bool = False):
+                 optics_diagnostics: bool = False,
+                 species_ni_550: Mapping[str, float] | None = None):
         """Build the Mie lookup table and hold the population.
 
         ``optics_diagnostics`` enables the AeroCom per-species / per-mode /
@@ -251,12 +253,55 @@ class JamOpticsTerm(PhysicsTerm):
         as the radiative optics, so the incremental cost is
         ``(len(_DIAG_WAVELENGTHS_NM) + 1) / n_sw_band`` of the (already gated)
         aerosol optics rather than a per-step cost.
+
+        ``species_ni_550`` sets the imaginary refractive index of the named
+        species at 550 nm (positive, absorbing): ``{"bc": 0.4, "oc": 0.003}``.
+        The values are absolute. The species' whole shortwave imaginary index
+        (every SW band and the 355-865 nm diagnostic wavelengths) is
+        multiplied by ``target / k(550 nm)``, which sets the 550 nm value
+        exactly and keeps the spectral shape; the longwave index and the real
+        part are not touched. It acts on
+        :mod:`refractive_index`'s per-species table, which every backend reads
+        before its Mie step (``inputs.m_n`` / ``inputs.m_k`` are the
+        volume-mixed index), so it holds for ``HamLutOpticsTerm`` too: HAM's
+        lookup tables are indexed by the refractive index and are not
+        regenerated for a different species index. That lookup is
+        nearest-neighbour on a log grid of the mode's mixed imaginary index
+        (201 points from 1e-9 to 1, steps of about 11 %), so with
+        ``HamLutOpticsTerm`` the response of a mode's absorption is a
+        staircase, and a species that contributes little to the mixed index
+        (organic carbon beside black carbon) can leave the selected cell
+        unchanged for a small change. ``None`` (default) leaves
+        every index as tabulated. A species the population does not carry, or
+        a non-positive value, raises.
         """
         self._spec = spec or MAM4_SPEC
+        self._species_ni_550 = self._check_species_ni_550(
+            self._spec, species_ni_550)
         self._lut = self._build_mie_lut()
         self._cache = None   # set by cache_band_config
         self._radiation_interval_s: float | None = None
         self._optics_diagnostics = bool(optics_diagnostics)
+
+    @staticmethod
+    def _check_species_ni_550(spec, species_ni_550):
+        """Return ``species_ni_550`` as a plain dict after validating it."""
+        if not species_ni_550:
+            return {}
+        carried = {sp for m in spec.modes for sp in m.species}
+        out = {}
+        for sp, k in dict(species_ni_550).items():
+            if sp not in carried:
+                raise ValueError(
+                    f"species_ni_550 names {sp!r}, which this population does "
+                    f"not carry; it carries {sorted(carried)} (M7's organic "
+                    "carbon is 'oc', MAM4's primary organic matter 'poa').")
+            if not float(k) > 0.0:
+                raise ValueError(
+                    f"species_ni_550[{sp!r}] must be a positive imaginary "
+                    f"refractive index, got {k}.")
+            out[sp] = float(k)
+        return out
 
     def optics_diagnostic_keys(self) -> tuple[str, ...]:
         """Diagnostics keys the optics diagnostic publishes (static).
@@ -322,6 +367,14 @@ class JamOpticsTerm(PhysicsTerm):
             n_lw, k_lw = refractive_index_at(sp, jnp.asarray(lw_nm))
             ri_sw[sp] = (np.asarray(n_sw), np.asarray(k_sw))
             ri_lw[sp] = (np.asarray(n_lw), np.asarray(k_lw))
+        # ``species_ni_550``: one factor per species from its tabulated 550 nm
+        # value, applied to every SW wavelength (see ``__init__``).
+        ni_factor = {}
+        for sp, target in self._species_ni_550.items():
+            _, k550 = refractive_index_at(sp, jnp.asarray(_AOD_REF_NM))
+            ni_factor[sp] = target / float(k550)
+            n_sw, k_sw = ri_sw[sp]
+            ri_sw[sp] = (n_sw, k_sw * ni_factor[sp])
         # SW band whose centre is closest to 550 nm — the band the column AOD
         # diagnostic reports (exact 550 nm with RRTMGP's banding; the single
         # broadband centre for grey radiation).
@@ -349,6 +402,8 @@ class JamOpticsTerm(PhysicsTerm):
             for sp in species:
                 n_d, k_d = refractive_index_at(sp, diag_nm)
                 ri_diag[sp] = (np.asarray(n_d), np.asarray(k_d))
+                if sp in ni_factor:
+                    ri_diag[sp] = (ri_diag[sp][0], ri_diag[sp][1] * ni_factor[sp])
         self._cache = _OpticsCache(sw_nm, lw_nm, ri_sw, ri_lw, aod_idx, aod_nm,
                                    ang_idx, ang_nm, ri_diag)
 

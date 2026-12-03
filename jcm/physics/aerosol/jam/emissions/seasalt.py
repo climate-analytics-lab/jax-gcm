@@ -319,13 +319,13 @@ class SeaSaltParameters:
     wind_exponent: jnp.ndarray       # Gong's u10 exponent (default 3.41)
     wind_exponent_long: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(_PPWW_LONG))  # Long's u10 exponent
-    # AeroCom MMPPE emi_ss_acc / emi_ss_coa: extra scale on the accumulation
+    # ``accumulation_scale`` / ``coarse_scale``: extra scale on the accumulation
     # / coarse class (HAM's AS / CS, by size) on top of ``scale``. Read by the
     # Long path only (the Gong path has no fixed two-class split and refuses a
     # non-unit value at construction); 1 reproduces the unscaled flux.
-    emi_ss_acc: jnp.ndarray = dataclasses.field(
+    accumulation_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
-    emi_ss_coa: jnp.ndarray = dataclasses.field(
+    coarse_scale: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(1.0))
 
     @classmethod
@@ -372,7 +372,7 @@ class SeaSaltEmissions(PhysicsTerm):
         if scheme == "gong":
             p0 = self.params.get_value()
             try:
-                bad = [n for n in ("emi_ss_acc", "emi_ss_coa")
+                bad = [n for n in ("accumulation_scale", "coarse_scale")
                        if float(getattr(p0, n)) != 1.0]
             except (TypeError, jax.errors.ConcretizationTypeError):
                 bad = []   # traced at construction: cannot check
@@ -498,13 +498,13 @@ class SeaSaltEmissions(PhysicsTerm):
                 u10, sst, seafrac)
             accum_short, coarse_short = (c.short for c in self._long_classes)
             tracer_tends[mass_name("ss", accum_short)] = bottom(
-                p.scale * mass_as * p.emi_ss_acc)
+                p.scale * mass_as * p.accumulation_scale)
             tracer_tends[number_name(accum_short)] = bottom(
-                p.scale * number_as * p.emi_ss_acc)
+                p.scale * number_as * p.accumulation_scale)
             tracer_tends[mass_name("ss", coarse_short)] = bottom(
-                p.scale * mass_cs * p.emi_ss_coa)
+                p.scale * mass_cs * p.coarse_scale)
             tracer_tends[number_name(coarse_short)] = bottom(
-                p.scale * number_cs * p.emi_ss_coa)
+                p.scale * number_cs * p.coarse_scale)
         tendency = PhysicsTendency(
             u_wind=jnp.zeros_like(state.u_wind),
             v_wind=jnp.zeros_like(state.v_wind),

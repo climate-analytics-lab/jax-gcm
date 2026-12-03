@@ -7,6 +7,41 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
+- **Four new AeroCom diagnostic groups: ``aerosol_surface``, ``cloud_base``,
+  ``aerosol_mmr`` and ``vertical_velocity``.** ``physics.aerocom_groups``
+  accepts them; none is in a preset's list, and nothing is computed or
+  published without them. All keys carry the ``aerocom_`` prefix.
+  ``aerosol_surface`` (2-D) adds ``od550aer_fine`` (nucleation, Aitken and
+  accumulation modes), ``ang440670aer``, ``ec355aer_<h>m`` (the 355 nm
+  extinction coefficient at 20, 200, 500, 1000, 2000, 3500, 6000 and 10000 m
+  above ground, linear in height, ready for ``run.snapshot_variables``),
+  ``so4sf``, ``so4bl`` (1 km above ground), ``bcsf``, ``pm1sf``, ``pm2p5sf``,
+  ``pm10sf`` (dry mass, aerodynamic cuts, the same treatment as the
+  model-level ``aerocom_PM1``/``aerocom_PM10``), ``loadoa`` and
+  ``loadaerh2o``. ``cloud_base`` (2-D) adds ``lts1000`` (theta(700 hPa) -
+  theta(1000 hPa); ``aerocom_lts`` is unchanged), ``n_liq_layer`` and ``cbh``
+  (liquid cloud layer count and base height above ground, on the cloud-top
+  code's detection thresholds) and ``prc_rain``/``prc_snow`` (convective
+  precipitation split by the convection scheme's own phase).
+  ``aerosol_mmr`` (3-D) adds the model-level mass mixing ratios ``mmrso4``,
+  ``mmrbc``, ``mmroa``, ``mmrdust``, ``mmrss`` and ``mmraerh2o`` (aerosol
+  water, by the optics term's own growth-factor rule). ``vertical_velocity``
+  (3-D) adds the upward air velocity ``wa`` and switches the dycore omega
+  provider on. Two switches select further output, independent of the
+  groups. ``physics.jam_split_deposition_fluxes=true`` (JAM only) publishes
+  the settling flux ``sed_<species>`` and the surface-collection flux
+  ``turb_dry_<species>`` separately for sulfate, black carbon, organics and
+  sea salt; their sum is the existing ``dry_<species>``, which is unchanged
+  (dust already had ``sed_du`` and ``turb_dry_du``).
+  ``physics.cosp_modis_extra=true`` (with ``cosp_modis``) adds the MODIS total
+  optical thickness ``tautmodis`` and the ice-topped CTP-tau histogram
+  ``clmodisice``. The optics-derived aerosol fields need
+  ``aerocom_optics=true`` and update at the radiation cadence. No existing
+  output changes. jcm has no SO2 dry or wet deposition process, so ``dryso2``
+  and ``wetso2`` are not produced, and the activation updraft at cloud base
+  is not written because the M7 activation draws its updraft from a PDF and
+  does not publish it.
+
 - Added new hooks that downstream models had to patch ``jcm`` internals for
   (#1237); each is now a config key or a public argument, and every default
   leaves existing behaviour unchanged.
@@ -91,13 +126,34 @@ New capabilities
   Needs a ``jax-cosp`` with ``jcosp.surrogate``. See
   :doc:`design/surrogate_gradients`.
 
-- **The AeroCom MMPPE emission parameters are settable from the command line.**
+- **The AeroCom CMOR tool converts a whole run, and takes conventions from
+  files.** ``tools/aerocom_cmor.py --run-prefix <run output prefix> --stream
+  monthly|snapshots --year Y`` writes one compressed file per variable per
+  year (time concatenated, ``time_bounds`` on the monthly stream), reading the
+  3-hourly snapshot stream in memory-bounded passes; ``--every-hours N`` keeps
+  the samples taken at hours divisible by N. ``--convention-file`` loads a
+  YAML file (``load_convention``) that gives a protocol's file-name template
+  (with ``--simulation`` and ``--member``), the names it uses for the default
+  names, the quantities it forms from several model fields, the list of names
+  it asks for (optionally restricting the output to them, and reporting the
+  ones the stream does not provide), and notes for the report; the tool itself
+  carries no protocol's tables. The snapshot files' underscored names
+  (``radiation_toa_sw_up``) now convert, ``ang550865aer`` is mapped, 55 more
+  model fields have default names (CCN, aerosol and cloud diagnostics, number
+  mixing ratios, interface heights and pressures, per-species sedimentation),
+  and every field of a stream is either converted or reported with a reason.
+  ``albedo`` is no longer written under the default names: the model's field is
+  zero at night, so its time mean is not an albedo (a convention can derive it
+  from the mean fluxes).
+
+- **Per-species emission scales and emitted sizes are settable from the command line.**
   Per-species scales for anthropogenic and biomass-burning SO2, BC and OC
-  (``emi_ant_*``, ``emi_bb_*``), separate accumulation and coarse sea-salt
-  scales (``emi_ss_acc``, ``emi_ss_coa``, Long scheme), a linear dust flux
-  scale (``emi_du``) and the emitted BC/OC count median radius for fossil and
-  biomass burning (``emi_cmr_ff``, ``emi_cmr_bb``, M7), set as
-  ``++physics.anthropogenic_params.emi_bb_oc=2.0`` and so on. Each defaults to
+  (``anthropogenic_{so2,bc,oc}_scale``, ``biomass_burning_{so2,bc,oc}_scale``),
+  separate accumulation and coarse sea-salt scales (``accumulation_scale``,
+  ``coarse_scale``, Long scheme), a linear dust flux scale (``flux_scale``) and
+  the emitted BC/OC count median radius in nm for fossil and biomass burning
+  (``fossil_fuel_cmr_nm``, ``biomass_burning_cmr_nm``, M7), set as
+  ``++physics.anthropogenic_params.biomass_burning_oc_scale=2.0`` and so on. Each defaults to
   the current behaviour exactly: no output changes unless one is set. See
   :doc:`design/jam`.
 
@@ -109,8 +165,24 @@ New capabilities
   sampled more often than weekly, through the same ``jcm.nudging.window_forcing``
   call as the nudging target, so a host stepping ``Model.run``/``Model.resume``
   gets both windowed by one call; monthly streams are unchanged. See :doc:`design/jam`.
-
-
+  
+- **AeroCom CCN and size-binned aerosol number diagnostics.** Two new
+  ``physics.aerocom_groups`` entries, both off unless listed and computing
+  nothing when absent. ``ccn3d`` gives the 3-D CCN number at supersaturation
+  0.1, 0.3 and 0.5 % (``aerocom_ccn01``, ``aerocom_ccn03``, ``aerocom_ccn05``,
+  m-3). ``ccn`` gives the same at the lowest level (``ccn01sf``,
+  ``ccn03sf``, ``ccn05sf``), 1 km above the surface (``ccn01bl``,
+  ``ccn03bl``), column-integrated (``ccn01vi``, ``ccn03vi``, m-2), and the
+  dry-diameter-binned
+  number at the lowest level (``conccn30_50sf``, ``conccn50_100sf``,
+  ``conccn100_500sf``, ``conccn250_500sf``, ``conccn500_800sf``) and
+  ``conccn150vi`` (D > 150 nm). CCN counts the interstitial particles of the
+  activating modes above the Kohler critical dry size, using the HAM
+  activation's own Kelvin and hygroscopicity coefficients at the local
+  temperature. All keys carry the ``aerocom_`` prefix, work in monthly means
+  and ``run.snapshot_variables`` (2-D ones), and are mapped by
+  ``tools/aerocom_cmor.py``. Written for the M7 population; the MAM4 species
+  have no HAM electrolyte entry beyond sulfate and sea salt.
 
 - **``run.checkpoint_every``: checkpoint a chunked run less often than every
   chunk.** A number of sim-days; 0, the default, keeps a checkpoint after
@@ -132,6 +204,18 @@ New capabilities
   unhealthy chunk (``run.bail_on_unhealthy=false``) is now archived at the
   next checkpoint, where it used to be skipped. See
   :doc:`running_at_scale` and :doc:`design/checkpoint_compatibility`.
+
+- **More JAM aerosol and warm-rain parameters are settable.** The imaginary
+  refractive index of an aerosol species at 550 nm
+  (``physics.jam_optics_ni_550.<species>``, both optics backends; the
+  species' shortwave spectrum is scaled as a whole), a scale on the activated
+  droplet number (``activation.aero_scale``) and on the activation vertical
+  velocity (``activation.w_scale``, ARG and HAM's updraft PDF), the two
+  exponents of the Khairoutdinov-Kogan autoconversion rate
+  (``microphysics_2m.ccraut_cdnc_expo``, and ``ccraut_lwp_expo``, which sets
+  ``exm1_1`` and ``exp_1`` together), a scale on accumulation-mode dry
+  deposition (``drydep.acc_scale``) and one on the gas-phase SO2 + OH rate
+  (``sulfur_gas.so2_oh_scale``). Every default leaves the model unchanged.
 
 - **The M7 core's sulfate hygroscopicity and ageing coating are options.**
   ``jam_microphysics_options.kappa_so4`` sets the sulfate kappa of the core's
