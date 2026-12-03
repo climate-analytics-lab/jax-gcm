@@ -231,9 +231,9 @@ New capabilities
   spends in the day (so unequal intervals and intervals that cross midnight
   are apportioned correctly), days the input does not cover completely are
   left out, and ``tasmax``/``tasmin`` are the extremes of the intervals that
-  touch the day. ``clt`` is the MODIS-simulator cover (``cltmodis`` corrected
-  for night with ``cosp_sunlit``) when the run carried the simulator, and the
-  model's diagnosed cover, with a warning, when it did not. The JCM-to-CMOR
+  touch the day. ``clt`` is the model's diagnosed cloud cover, and a run that
+  carried the MODIS simulator also gets ``cltmodis``, its time mean corrected
+  for night with ``cosp_sunlit``. The JCM-to-CMOR
   source table, CF standard names, file-name token check and the atomic
   NetCDF writer are in ``jcm/cmor_converter.py``, and ``tools/aerocom_cmor.py``
   takes them from there: the two tools resolve the 25 names they share from

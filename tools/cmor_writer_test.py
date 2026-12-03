@@ -485,43 +485,50 @@ class ConvertOptionsTest(_CmorTestCase):
 
     def test_both_exporters_take_the_diagnosed_cloud_cover_from_the_same_source(self):
         ds = self._with_field(_monthly_dataset(), "radiation.total_cloud_cover", 0.72)
-        # without a simulator the CMOR writer says the cover is the diagnosed one
-        with self.assertWarnsRegex(UserWarning, "No MODIS-simulator cloud cover"):
-            self.convert(ds, table="Amon", variables=["clt"])
+        self.convert(ds, table="Amon", variables=["clt"])
         np.testing.assert_allclose(self.read("clt")["clt"].values, 62.0, rtol=1e-5)
         np.testing.assert_allclose(self._aerocom_value(ds, "clt").values, 0.62, rtol=1e-5)
         # the AeroCom diagnostics term's cover comes before either scheme's
         ds = self._with_field(ds, "aerocom_clt", 0.5)
-        with self.assertWarnsRegex(UserWarning, "aerocom_clt"):
-            self.convert(ds, table="Amon", variables=["clt"])
+        self.convert(ds, table="Amon", variables=["clt"])
         np.testing.assert_allclose(self.read("clt")["clt"].values, 50.0, rtol=1e-5)
         np.testing.assert_allclose(self._aerocom_value(ds, "clt").values, 0.5, rtol=1e-5)
 
-    def test_clt_is_the_modis_simulator_cover_corrected_for_night(self):
+    def test_cltmodis_is_its_own_variable_corrected_for_night(self):
         ds = self._with_field(_monthly_dataset(), "cltmodis", 0.3)
         ds = self._with_field(ds, "cosp_sunlit", 0.5)
         ds["cosp_sunlit"].values[:, 0, :] = 0.0  # a longitude the sun never reached
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            self.convert(ds, table="Amon", variables=["clt"])
-        clt = self.read("clt")["clt"].transpose("time", "lon", "lat")
-        np.testing.assert_allclose(clt.values[:, 1:, :], 60.0, rtol=1e-5)
-        self.assertTrue(np.isnan(clt.values[:, 0, :]).all())
-        # the AeroCom converter's cltmodis is the same corrected field, and its
-        # clt stays the diagnosed cover
-        modis = self._aerocom_value(ds, "cltmodis").transpose("time", "lon", "lat")
+            self.convert(ds, table="Amon", variables=["clt", "cltmodis"])
+        # the simulator leaves the model's own cover alone
+        np.testing.assert_allclose(self.read("clt")["clt"].values, 62.0, rtol=1e-5)
+        out = self.read("cltmodis")["cltmodis"]
+        self.assertEqual(out.attrs["units"], "%")
+        self.assertEqual(out.attrs["standard_name"], "cloud_area_fraction")
+        modis = out.transpose("time", "lon", "lat")
         np.testing.assert_allclose(modis.values[:, 1:, :], 60.0, rtol=1e-5)
+        self.assertTrue(np.isnan(modis.values[:, 0, :]).all())
+        # the AeroCom converter writes the same two fields under the same names
+        aerocom = self._aerocom_value(ds, "cltmodis").transpose("time", "lon", "lat")
+        np.testing.assert_allclose(aerocom.values[:, 1:, :], 60.0, rtol=1e-5)
         np.testing.assert_allclose(self._aerocom_value(ds, "clt").values, 0.62, rtol=1e-5)
 
-    def test_cltmodis_without_its_sunlit_companion_is_not_used(self):
+    def test_cltmodis_without_its_sunlit_companion_is_not_written(self):
         ds = self._with_field(_monthly_dataset(), "cltmodis", 0.3)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            self.convert(ds, table="Amon", variables=["clt"])
-        messages = " ".join(str(w.message) for w in caught)
-        self.assertIn("cosp_sunlit", messages)
-        self.assertIn("No MODIS-simulator cloud cover", messages)
+            self.convert(ds, table="Amon", variables=["clt", "cltmodis"])
+        self.assertIn("cosp_sunlit", " ".join(str(w.message) for w in caught))
+        self.assertEqual(self.missing, ["cltmodis"])
         np.testing.assert_allclose(self.read("clt")["clt"].values, 62.0, rtol=1e-5)
+
+    def test_a_run_without_the_simulator_reports_cltmodis_as_unavailable(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.convert(_monthly_dataset(), table="Amon")
+        self.assertIn("cltmodis", self.missing)
+        self.assertIn("clt", self.written)
 
     def test_aerocom_name_table_takes_the_shared_names_from_the_shared_sources(self):
         """Every AeroCom row for a shared name is a row of the shared table, best last."""

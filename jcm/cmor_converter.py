@@ -11,13 +11,11 @@ Design choices
 * **One source table:** :data:`SOURCES` lists, for every CMOR variable, the
   JCM fields that can supply it in fallback priority order (first present
   wins). Both exporters read it, so they always resolve the same field.
-* **Two cloud covers, each chosen once:** :data:`SOURCES` ``["clt"]`` is the
-  model's own diagnosed total cloud cover, which is what the AeroCom converter
-  writes as ``clt`` (as a fraction). :func:`extract_clt`, which the CMOR
-  writer uses, prefers the MODIS-simulator cover ``cltmodis`` (in percent),
-  because a ``clt`` that is scored against a satellite retrieval has to be
-  what that instrument would have seen; it falls back to the diagnosed cover,
-  with a warning, when the run carried no simulator.
+* **Two cloud covers under their own names:** ``clt`` is the model's own
+  diagnosed total cloud cover (:data:`SOURCES` ``["clt"]``), in both tools.
+  ``cltmodis`` is the MODIS-simulator cover, which is what to compare with a
+  satellite retrieval; :func:`extract_cltmodis` corrects its time mean for
+  night, as the AeroCom converter does.
 * **Live physical constants:** Earth radius (``c.rearth``) and gravity
   (``c.grav``) are read from :mod:`jcm.constants` on attribute access so
   ``areacella``, ``prw``, and ``zg`` stay consistent with the model's sphere
@@ -111,6 +109,7 @@ CMOR_META: dict[str, tuple[str, str, str]] = {
         "Surface Upwelling Longwave Radiation",
     ),
     "clt": ("%", "cloud_area_fraction", "Total Cloud Cover Percentage"),
+    "cltmodis": ("%", "cloud_area_fraction", "MODIS Total Cloud Cover Percentage"),
     "prw": ("kg m-2", "atmosphere_mass_content_of_water_vapor", "Water Vapor Path"),
     "ps": ("Pa", "surface_air_pressure", "Surface Air Pressure"),
     "psl": ("Pa", "air_pressure_at_mean_sea_level", "Sea Level Pressure"),
@@ -147,7 +146,6 @@ _EXTRA_CF_STANDARD_NAMES: dict[str, str] = {
     "cllcalipso": "cloud_area_fraction_in_atmosphere_layer",
     "clmcalipso": "cloud_area_fraction_in_atmosphere_layer",
     "clhcalipso": "cloud_area_fraction_in_atmosphere_layer",
-    "cltmodis": "cloud_area_fraction",
     "cltisccp": "cloud_area_fraction",
     "dew2": "dew_point_temperature",
     "prsn": "snowfall_flux",
@@ -405,59 +403,49 @@ def extract_tas(ds: xr.Dataset) -> xr.DataArray | None:
     return ds["temperature"].isel(level=sfc_idx, drop=True)
 
 
-def _modis_cloud_cover(ds: xr.Dataset) -> xr.DataArray | None:
-    """Return the MODIS-simulator total cloud cover as a fraction, or None.
+def extract_clt(ds: xr.Dataset, *, units: str = "%") -> xr.DataArray | None:
+    """Extract the model's diagnosed total cloud cover ``clt``.
 
-    ``cltmodis`` is zero at night, so its time mean is the daytime cover times
-    the sunlit fraction; dividing by the time mean of ``cosp_sunlit`` gives the
-    daytime-mean cover a MODIS retrieval reports (NaN where the sun never rose
-    in the averaging period, where MODIS has no retrieval either). Without the
-    companion the mean is too low by the sunlit fraction, so it is not used.
+    Takes the first present field of :data:`SOURCES` ``["clt"]``. This is the
+    cover the model's own cloud scheme (or the AeroCom diagnostics term)
+    reports, not what a satellite would retrieve; the simulator's view is
+    :func:`extract_cltmodis`.
+
+    Returns values in ``[0, 100]`` when ``units="%"`` or ``[0, 1]`` when
+    ``units="1"``.
+    """
+    src = _first_present(ds, SOURCES["clt"])
+    if src is None:
+        return None
+    da = ds[src]
+    if units == "%":
+        return _to_percent(da).clip(0.0, 100.0)
+    if units == "1":
+        return (da / 100.0 if _is_percent(da) else da).clip(0.0, 1.0)
+    raise ValueError(f"Unsupported clt units {units!r}; expected '%' or '1'.")
+
+
+def extract_cltmodis(ds: xr.Dataset) -> xr.DataArray | None:
+    """Extract the MODIS-simulator total cloud cover ``cltmodis`` [%].
+
+    The model's ``cltmodis`` is zero at night, so its time mean is the daytime
+    cover times the sunlit fraction; dividing by the time mean of
+    ``cosp_sunlit`` gives the daytime-mean cover a MODIS retrieval reports
+    (NaN where the sun never rose in the averaging period, where MODIS has no
+    retrieval either). Without the companion the mean is too low by the sunlit
+    fraction, so the variable is then not written, with a warning.
     """
     if "cltmodis" not in ds.data_vars:
         return None
     if "cosp_sunlit" not in ds.data_vars:
         warnings.warn(
             "'cltmodis' is present without its 'cosp_sunlit' companion, so its "
-            "time mean cannot be corrected for night; not using it for 'clt'.",
-            UserWarning,
-            stacklevel=3,
-        )
-        return None
-    return safe_ratio(ds["cltmodis"], ds["cosp_sunlit"])
-
-
-def extract_clt(ds: xr.Dataset, *, units: str = "%") -> xr.DataArray | None:
-    """Extract the total cloud cover ``clt`` to compare with a satellite retrieval.
-
-    Prefers the MODIS-simulator cover (``cltmodis``, corrected for night with
-    ``cosp_sunlit``): the MODIS monthly product is a common observational
-    reference for total cloud cover, and the simulator applies that
-    instrument's detection threshold and view from above. A run without the simulator falls
-    back to the model's diagnosed cover (:data:`SOURCES` ``["clt"]``) with a
-    warning, because that cover counts cloud the instrument would not see.
-
-    Returns values in ``[0, 100]`` when ``units="%"`` or ``[0, 1]`` when
-    ``units="1"``.
-    """
-    da = _modis_cloud_cover(ds)
-    if da is None:
-        src = _first_present(ds, SOURCES["clt"])
-        if src is None:
-            return None
-        warnings.warn(
-            f"No MODIS-simulator cloud cover in the input; writing the model's "
-            f"diagnosed cover {src!r} as 'clt'. It is not what a satellite "
-            "retrieval sees, so part of any difference from one is definition.",
+            "time mean cannot be corrected for night; not writing it.",
             UserWarning,
             stacklevel=2,
         )
-        da = ds[src]
-    if units == "%":
-        return _to_percent(da).clip(0.0, 100.0)
-    if units == "1":
-        return (da / 100.0 if _is_percent(da) else da).clip(0.0, 1.0)
-    raise ValueError(f"Unsupported clt units {units!r}; expected '%' or '1'.")
+        return None
+    return _to_percent(safe_ratio(ds["cltmodis"], ds["cosp_sunlit"])).clip(0.0, 100.0)
 
 
 def extract_pr(ds: xr.Dataset) -> xr.DataArray | None:
@@ -524,6 +512,7 @@ def _areacella(ds: xr.Dataset) -> xr.DataArray | None:
 _DERIVED_EXTRACTORS: dict[str, Callable[[xr.Dataset], xr.DataArray | None]] = {
     "tas": extract_tas,
     "clt": extract_clt,
+    "cltmodis": extract_cltmodis,
     "pr": extract_pr,
     "prw": extract_prw,
     "sftlf": extract_sftlf,
