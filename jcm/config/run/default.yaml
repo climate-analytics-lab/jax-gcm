@@ -75,7 +75,8 @@ output_prefix: chunked_run
 # whose checkpoint has no monthly state at the same instant is refused.
 # With ``bail_on_unhealthy: false`` the stream keeps following the
 # integration while the checkpoint (and so the persisted month) stays at the
-# last healthy chunk: a later resume re-integrates from there and rewrites
+# last healthy chunk (the last checkpoint, with ``checkpoint_every``): a
+# later resume re-integrates from there and rewrites
 # any month file closed since, so files and restart state never disagree.
 monthly_means: false
 # Write each chunk's interval means to ``{output_prefix}_day{N}.nc``. Set
@@ -143,7 +144,8 @@ pressure_levels: null
 
 # Checkpointing for preemptible chunked runs. When set, the model state
 # (modal + physics carry) and elapsed sim-day count are saved to this
-# path after each chunk, written beside the old file and renamed over it
+# path after each chunk (or every ``checkpoint_every`` sim-days), written
+# beside the old file and renamed over it
 # (the old one kept as ``<path>.prev``); at startup the run resumes from the
 # file, or from ``.prev`` if it is missing or undecodable, skipping completed
 # chunks. flax msgpack format. If neither exists but the directory holds this
@@ -152,10 +154,28 @@ pressure_levels: null
 # disable.
 checkpoint_path: null
 
+# How often the checkpoint (and the pending month's state) is written, in
+# sim-days. 0 (default) writes it after every healthy chunk. A larger value
+# writes it after a fresh start's first healthy chunk, then at the first
+# healthy chunk boundary past each multiple of it on the model clock, and
+# always after the run's last chunk; it need not divide ``chunk_days``. The
+# restart state is the largest per-chunk write of a run with many output
+# variables, so short chunks (which bound device memory) need not mean a
+# restart write every chunk. The cost is on resume: the run re-integrates
+# from the last checkpoint, up to ``checkpoint_every`` sim-days back, and
+# (relaunched with the same configuration) writes the chunk, snapshot and
+# monthly files of those days again. A run that stops on an unhealthy chunk
+# likewise restarts from the last checkpoint, not the last healthy chunk.
+# ``.prev`` is then one cadence older than the live file, not one chunk. No
+# effect unless ``checkpoint_path`` is set.
+checkpoint_every: 0
+
 # Permanent checkpoint archives: every ``archive_ckpt_every`` sim-days (0 =
 # off) the rotating ``checkpoint_path`` is also copied to a dated, never-
 # overwritten archive, so a later experiment can restart from before a
-# slowly-developing failure. No effect unless ``checkpoint_path`` is set.
+# slowly-developing failure. The copy is made at the first checkpoint past
+# each multiple, so it follows ``checkpoint_every``. No effect unless
+# ``checkpoint_path`` is set.
 archive_ckpt_every: 0
 
 # Chunked-mode health gate: with ``chunk_days > 0`` the state is checked
