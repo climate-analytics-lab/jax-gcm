@@ -105,9 +105,19 @@ files are identical to the unchanged code's: the netCDF files variable by
 variable, the restart files byte for byte. What is left of
 the host work is the per-chunk restart state: the checkpoint and the staged
 month are 20–25 s of the remaining 32–36 s at this size, written every chunk
-because that is what makes the run resumable bit for bit. It runs beside the
-integration, so it costs wall clock only if it grows past one chunk's
-integration time again.
+by default. It runs beside the integration, so it costs wall clock only if
+it grows past one chunk's integration time again. It does on a host whose
+CPUs or disk are busy: in one run made with the workstation at a load
+average near 157 the checkpoint took 27–46 s and the staged month 15–22 s,
+and the run was host-bound again at 72–105 s per chunk.
+
+`run.checkpoint_every` (sim-days) takes the restart state off the per-chunk
+path: the checkpoint and the staged month are written at the first healthy
+chunk boundary past each multiple of it, after a fresh start's first chunk
+and after the last chunk. A resumed run still follows the uninterrupted
+one's trajectory; what changes is where it resumes from. It re-integrates
+from the last checkpoint and writes the files of those days again. See
+[the checkpoint design page](checkpoint_compatibility.md).
 
 ## What the overlap preserves
 
