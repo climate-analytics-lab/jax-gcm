@@ -11,11 +11,14 @@ Design choices
 * **One source table:** :data:`SOURCES` lists, for every CMOR variable, the
   JCM fields that can supply it in fallback priority order (first present
   wins). Both exporters read it, so they always resolve the same field.
-* **Two cloud covers under their own names:** ``clt`` is the model's own
-  diagnosed total cloud cover (:data:`SOURCES` ``["clt"]``), in both tools.
-  ``cltmodis`` is the MODIS-simulator cover, which is what to compare with a
-  satellite retrieval; :func:`extract_cltmodis` corrects its time mean for
-  night, as the AeroCom converter does.
+* **Cloud covers under their own names:** ``clt`` is the cloud scheme's own
+  total cloud cover (:data:`SOURCES` ``["clt"]``). ``cltmodis`` is the
+  MODIS-simulator cover, which is what to compare with a satellite retrieval;
+  :func:`extract_cltmodis` corrects its time mean for night, as the AeroCom
+  converter does. The AeroCom diagnostics term's ``aerocom_clt`` (cloud seen
+  from above with an optical-depth threshold) is a third definition and is
+  not a source of ``clt`` here; ``tools/aerocom_cmor.py`` prefers it for its
+  own ``clt`` with a row of its own.
 * **Live physical constants:** Earth radius (``c.rearth``) and gravity
   (``c.grav``) are read from :mod:`jcm.constants` on attribute access so
   ``areacella``, ``prw``, and ``zg`` stay consistent with the model's sphere
@@ -200,16 +203,19 @@ _FLUX_POSITIVE: dict[str, str] = {
 #: JCM source field(s) for each CMOR variable, highest priority first (first
 #: present wins). Unit conversions are not tabled here: see :func:`to_cmor_units`.
 #:
-#: Where the AeroCom diagnostics term publishes a field for a name (``tas``,
-#: ``uas``, ``vas``, ``clt``) it comes first, so a run that enabled the term
-#: converts to the same values whichever host scheme also published a
-#: near-surface or cloud-cover field. The alternatives are not interchangeable:
-#: in the January 2010 mean of a nudged T63L47 JAM run the surface scheme's
-#: 2 m temperature and ``aerocom_tas`` differ by 0.45 K rms (0.24 K in the
-#: global mean), and the three cloud covers have global means of 0.52
-#: (``aerocom_clt``, cloud seen from above with an optical-depth threshold),
-#: 0.64 (``clouds.total_cloud_cover``) and 0.69
-#: (``radiation.total_cloud_cover``).
+#: Where the AeroCom diagnostics term publishes a near-surface field
+#: (``tas``, ``uas``, ``vas``) it comes first, so a run that enabled the term
+#: converts to the same values whichever host scheme also published one. The
+#: alternatives are not interchangeable: in the January 2010 mean of a nudged
+#: T63L47 JAM run the surface scheme's 2 m temperature and ``aerocom_tas``
+#: differ by 0.45 K rms (0.24 K in the global mean).
+#:
+#: ``clt`` is the exception: its sources are the cloud scheme's and the
+#: radiation's cover only, so that it means the same whether or not the term
+#: ran. In the same January mean the covers are 0.64
+#: (``clouds.total_cloud_cover``) and 0.69 (``radiation.total_cloud_cover``),
+#: against 0.52 for the term's ``aerocom_clt``, which counts only cloud above
+#: an optical-depth threshold as seen from above.
 SOURCES: dict[str, tuple[str, ...]] = {
     "tas": ("aerocom_tas", "surface.temperature_2m"),
     "ts": ("surface.surface_temperature", "surface.skin_temperature"),
@@ -242,7 +248,6 @@ SOURCES: dict[str, tuple[str, ...]] = {
     "tasmax": ("tasmax",),
     "tasmin": ("tasmin",),
     "clt": (
-        "aerocom_clt",
         "clouds.total_cloud_cover",
         "radiation.total_cloud_cover",
         "shortwave_rad.cloudc",
@@ -406,10 +411,9 @@ def extract_tas(ds: xr.Dataset) -> xr.DataArray | None:
 def extract_clt(ds: xr.Dataset, *, units: str = "%") -> xr.DataArray | None:
     """Extract the model's diagnosed total cloud cover ``clt``.
 
-    Takes the first present field of :data:`SOURCES` ``["clt"]``. This is the
-    cover the model's own cloud scheme (or the AeroCom diagnostics term)
-    reports, not what a satellite would retrieve; the simulator's view is
-    :func:`extract_cltmodis`.
+    Takes the first present field of :data:`SOURCES` ``["clt"]``: the cover
+    the cloud scheme (or, failing that, the radiation) reports, not what a
+    satellite would retrieve. The simulator's view is :func:`extract_cltmodis`.
 
     Returns values in ``[0, 100]`` when ``units="%"`` or ``[0, 1]`` when
     ``units="1"``.

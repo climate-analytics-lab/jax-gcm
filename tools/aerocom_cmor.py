@@ -119,7 +119,8 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     # meteorology, cloud cover, water vapour path ---
     # ``shared_source_entries`` lists each name's sources best first; this
     # table is read last-wins, so the rows go in reversed.  ``clt`` is written
-    # as a fraction and ``hus`` in kg kg-1 here.  The ``geopotential`` row's
+    # as a fraction and ``hus`` in kg kg-1 here; the ``aerocom_clt`` row
+    # further down takes precedence over the shared ``clt`` rows.  The ``geopotential`` row's
     # 1/g is taken from the model constants when the data is converted
     # (``source_scale`` in ``_plan``), not from this table.
     **dict(reversed(shared_source_entries(
@@ -246,6 +247,11 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     # --- boundary layer ---
     "vertical_diffusion.pbl_height": ("hdtcbl", "m", "Surface", 1.0, 0.0),
     # --- AerocomDiagnostics term output ---
+    # the cover seen from above with the cloud-top fields' optical-depth
+    # threshold, which goes with ``ttop``/``cdr``/``cod`` below; it comes
+    # after the shared ``clt`` rows, so it is the ``clt`` a run with the term
+    # writes, and the cloud scheme's cover is the fallback
+    "aerocom_clt": ("clt", "1", "Column", 1.0, 0.0),
     "aerocom_ttop": ("ttop", "K", "Column", 1.0, 0.0),
     "aerocom_cdr": ("cdr", "m", "Column", 1.0, 0.0),
     "aerocom_icr": ("icr", "m", "Column", 1.0, 0.0),

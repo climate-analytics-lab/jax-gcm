@@ -483,16 +483,21 @@ class ConvertOptionsTest(_CmorTestCase):
         with xr.open_dataset(ac_dir / next(f for f in written if f"_{cmor}_" in f)) as out:
             return out[cmor].load()
 
-    def test_both_exporters_take_the_diagnosed_cloud_cover_from_the_same_source(self):
+    def test_clt_is_the_cloud_scheme_cover_whether_or_not_the_aerocom_term_ran(self):
         ds = self._with_field(_monthly_dataset(), "radiation.total_cloud_cover", 0.72)
         self.convert(ds, table="Amon", variables=["clt"])
         np.testing.assert_allclose(self.read("clt")["clt"].values, 62.0, rtol=1e-5)
         np.testing.assert_allclose(self._aerocom_value(ds, "clt").values, 0.62, rtol=1e-5)
-        # the AeroCom diagnostics term's cover comes before either scheme's
+        # the term's thresholded cover changes the AeroCom converter's clt only
         ds = self._with_field(ds, "aerocom_clt", 0.5)
         self.convert(ds, table="Amon", variables=["clt"])
-        np.testing.assert_allclose(self.read("clt")["clt"].values, 50.0, rtol=1e-5)
+        np.testing.assert_allclose(self.read("clt")["clt"].values, 62.0, rtol=1e-5)
         np.testing.assert_allclose(self._aerocom_value(ds, "clt").values, 0.5, rtol=1e-5)
+        # without the cloud scheme's cover both fall back to the radiation's
+        ds = ds.drop_vars(["clouds.total_cloud_cover", "aerocom_clt"])
+        self.convert(ds, table="Amon", variables=["clt"])
+        np.testing.assert_allclose(self.read("clt")["clt"].values, 72.0, rtol=1e-5)
+        np.testing.assert_allclose(self._aerocom_value(ds, "clt").values, 0.72, rtol=1e-5)
 
     def test_cltmodis_is_its_own_variable_corrected_for_night(self):
         ds = self._with_field(_monthly_dataset(), "cltmodis", 0.3)
@@ -531,13 +536,20 @@ class ConvertOptionsTest(_CmorTestCase):
         self.assertIn("clt", self.written)
 
     def test_aerocom_name_table_takes_the_shared_names_from_the_shared_sources(self):
-        """Every AeroCom row for a shared name is a row of the shared table, best last."""
+        """Every AeroCom row for a shared name is a row of the shared table, best last.
+
+        ``clt`` has one row more: the AeroCom diagnostics term's cover, last and
+        so preferred, which is not a shared source.
+        """
         from jcm import cmor_converter
         from tools import aerocom_cmor
 
+        own = {"clt": ["aerocom_clt"]}
         for cmor in aerocom_cmor._SHARED_VERT:
             rows = [src for src, row in aerocom_cmor.NAME_MAP.items() if row[0] == cmor]
-            self.assertEqual(rows, list(reversed(cmor_converter.SOURCES[cmor])), cmor)
+            expected = list(reversed(cmor_converter.SOURCES[cmor])) + own.get(cmor, [])
+            self.assertEqual(rows, expected, cmor)
+        self.assertNotIn("aerocom_clt", cmor_converter.SOURCES["clt"])
 
 
 class CliTest(_CmorTestCase):
