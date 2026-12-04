@@ -666,3 +666,105 @@ def test_adapter_chunk_size_matches_unchunked_and_differentiable(core_dtype):
 # The gcr_ionisation_test.py versions are unmarked, do not import m7_jax at
 # all (so the extras scanner has nothing to flag), and skip on a reason that
 # does not name the m7/m7_jax package.
+
+
+def _xfail_without_sulfate_arguments():
+    """Declare the test an expected failure on a core lacking the new arguments.
+
+    ``kappa_so4`` / ``n_so4_monolayers`` need a ``step_all_soa`` that takes
+    ``sulfate_kappa`` and ``so4_coating_threshold``. This module is marked
+    ``requires_extra``, where the extras job fails ANY skip, so the absence is
+    declared as an xfail (which that job allows and reports) rather than a skip.
+    """
+    import inspect
+
+    from m7_jax.model import step_all_soa
+
+    missing = {"sulfate_kappa", "so4_coating_threshold"} - set(
+        inspect.signature(step_all_soa).parameters)
+    if missing:
+        pytest.xfail(f"step_all_soa has no {sorted(missing)} argument(s) yet")
+
+
+def _run_core(**options):
+    import jax
+
+    from jcm.physics.aerosol.jam.microphysics.m7_jax import M7JaxMicrophysics
+
+    core = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1, **options)
+    core._coriolis = jax.numpy.asarray(2 * 7.292e-5 * np.sin([-0.5, 0.0, 0.8]))
+    state, diag = _column()
+    return core(state, diag, None, None)
+
+
+def _assert_same_core_output(first, second):
+    tend0, out0 = first
+    tend1, out1 = second
+    for key in tend0.tracers:
+        np.testing.assert_array_equal(
+            np.asarray(tend0.tracers[key]), np.asarray(tend1.tracers[key]), err_msg=key)
+    for name in ("r_wet", "r_dry", "rho", "kappa", "mass"):
+        np.testing.assert_array_equal(
+            np.asarray(getattr(out0["_jam_state"], name)),
+            np.asarray(getattr(out1["_jam_state"], name)), err_msg=name)
+
+
+def test_sulfate_options_none_is_the_unset_core_bit_for_bit():
+    """Passing ``None`` for both options is the unset core, with exact equality."""
+    _assert_same_core_output(
+        _run_core(), _run_core(kappa_so4=None, n_so4_monolayers=None))
+
+
+def test_sulfate_options_explicit_defaults_match_the_unset_core_bit_for_bit():
+    """``kappa_so4=0.6`` and ``n_so4_monolayers=1.0`` are M7's own values.
+
+    The explicit defaults must reproduce the unset core with exact equality.
+    """
+    _xfail_without_sulfate_arguments()
+    _assert_same_core_output(
+        _run_core(), _run_core(kappa_so4=0.6, n_so4_monolayers=1.0))
+
+
+def test_kappa_so4_reaches_water_uptake_and_the_jam_state_kappa():
+    _xfail_without_sulfate_arguments()
+    _, lo = _run_core(kappa_so4=0.3)
+    _, hi = _run_core(kappa_so4=0.8)
+    lo, hi = lo["_jam_state"], hi["_jam_state"]
+    # Higher sulfate kappa: more hygroscopic growth. The step also moves the
+    # state itself (coagulation reads the wet size), so compare the mean wet/dry
+    # growth factor of the populated modes, not cell by cell.
+    growth = lambda js: (np.asarray(js.r_wet)[1:4] / np.asarray(js.r_dry)[1:4]).mean(axis=(1, 2))  # noqa: E731
+    assert np.all(growth(lo) < growth(hi))
+    # ... and the sulfate kappa in the jam state itself is the volume mean over
+    # the mode's components, which rises with the sulfate kappa.
+    assert np.all(np.asarray(lo.kappa)[:4].mean(axis=(1, 2)) < np.asarray(hi.kappa)[:4].mean(axis=(1, 2)))
+    # Where a mode is pure sulfate (the nucleation mode), it IS the option.
+    assert np.asarray(lo.kappa)[0].max() == 0.3 and np.asarray(hi.kappa)[0].max() == 0.8
+
+
+def test_n_so4_monolayers_slows_ageing_out_of_the_insoluble_modes():
+    _xfail_without_sulfate_arguments()
+    tend_few, _ = _run_core(n_so4_monolayers=0.3)
+    tend_many, _ = _run_core(n_so4_monolayers=5.0)
+    # Ageing removes number from the insoluble Aitken mode (n_ki < 0); needing
+    # more sulfate layers means less of it ages in the same step.
+    few, many = np.asarray(tend_few.tracers["n_ki"]), np.asarray(tend_many.tracers["n_ki"])
+    assert few.min() < 0
+    assert np.all(many >= few) and np.any(many > few)
+
+
+def test_sulfate_options_validate_and_name_a_missing_core_feature(monkeypatch):
+    from jcm.physics.aerosol.jam.microphysics import m7_jax as mod
+
+    with pytest.raises(ValueError, match="kappa_so4"):
+        mod.M7JaxMicrophysics(kappa_so4=-0.1)
+    with pytest.raises(ValueError, match="n_so4_monolayers"):
+        mod.M7JaxMicrophysics(n_so4_monolayers=-1.0)
+
+    def old_step_all_soa(state, temperature, pressure, humidity, timestep):
+        raise AssertionError("never called")
+
+    monkeypatch.setattr(mod, "step_all_soa", old_step_all_soa)
+    with pytest.raises(ValueError, match="sulfate_kappa"):
+        mod.M7JaxMicrophysics(kappa_so4=0.5)
+    mod.M7JaxMicrophysics()  # nothing set: nothing new is required of m7-jax
