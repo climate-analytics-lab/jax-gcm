@@ -163,11 +163,33 @@ class TestInverseSquareQuotient(unittest.TestCase):
 
 class TestCheckGradients(unittest.TestCase):
 
-    # The projected slope is small after cancellation. On float32, starting
-    # at 1e-3 can select matching round-off at 3.9e-6 instead of the slope.
-    # Include coarser steps to resolve the slope before rounding dominates.
-    # Keep the checker and its wrong-gradient rejection tolerances unchanged.
+    # Tolerance for the positive smooth-function checks, which compare AD
+    # against a float32 central difference. ``self.args`` holds a sub-unit leaf
+    # (``x`` spans 0.1-1.0, RMS 0.63), and ``check_gradients`` displaces each
+    # leaf by a fraction of its own RMS, so that leaf moves by only ~0.63*eps —
+    # a smaller absolute step than the unit-scale direction the harness took
+    # before it went relative. The float32 secant's relative error is
+    # ~ulp(f)/(2*eps*RMS*|f'|), which for a sub-unit leaf floors the reference
+    # near 2e-3; rtol=1e-3 sat just under that floor and its pass/fail was
+    # decided by float32 rounding order (it passed on one platform and failed
+    # on CI by ~1.4e-3). 5e-3 clears the floor with margin on every seed while
+    # still catching any gradient error >= 1 % — a wrong gradient disagrees by
+    # O(1), as ``test_a_wrong_gradient_is_caught`` confirms. Real physics
+    # callers keep rtol=1e-3: their leaves are >= O(1), where the relative step
+    # scales the displacement UP and the secant is correspondingly cleaner.
     SMOOTH_RTOL = 5e-3
+    # Steps for the same checks. By the estimate above, every rung of
+    # ``DEFAULT_STEPS`` is already round-off dominated for this function, and
+    # below ~1e-5 a float32 secant is quantised to a few tens of ulps. On jax
+    # 0.12.1 the secants at 7.8e-6 and 3.9e-6 are bit-identical (-0.149980,
+    # 2.4 % from AD), their neighbour spread is exactly 0, and the walk accepts
+    # that rung as converged; on 0.12.0.1 they differ and the walk falls back
+    # to 5e-4 (error 1.2e-3). Starting the ladder at 8e-3, the walk stops at
+    # 4e-3 on both versions, where the slope rather than round-off sets the
+    # secant (error 1.8e-4). The rule that let a coincidence through
+    # is the checker's, tracked in #1264; this only keeps the self-test off it.
+    # The wrong-gradient test uses the same steps, so it shows they still
+    # reject an O(1) error.
     SMOOTH_STEPS = (8e-3, 4e-3, 2e-3, *DEFAULT_STEPS)
 
     def setUp(self):
