@@ -77,7 +77,12 @@ denominator. That is a property of the value, and it stays in the value.
 3. **One surrogate per shared quantity.** Apply it where the quantity is
    formed, not where it is used. Every term of a budget that reads a clipped
    cover then sees the same derivative, and the tangent-linear budget closes
-   as the nonlinear one does.
+   as the nonlinear one does. A tendency per unit air mass is formed as an
+   extensive ledger divided by the mass, and only the ledger is the
+   surrogate's: a budget weights the tendency by a mass that is itself an
+   argument, so a wrapped tendency would leave `Σ δm·(exact − surrogate)` in
+   the budget's tangent wherever the two values differ. Differentiate the
+   division by the mass exactly (`tiedtke_nordeng.py::_with_column_surrogate`).
 4. **Three tests.** `jcm.testing.check_surrogate_gradient` checks that the
    value equals `exact`'s exactly, that both derivative modes equal
    `surrogate`'s, and that they are adjoint. `check_gradients` on `surrogate`
@@ -236,8 +241,17 @@ fixed-start derivative. The wet-bulb calculation already uses the continuous
 evaporation-only `cuadjtq` clip, with the ordinary kink at saturation.
 
 The same weight blends every term of the water ledger, including detrained
-condensate, surface precipitation and the floor source, so both its value
-and tangent conserve water. The heat tendencies come from each candidate's
+condensate, surface precipitation and the floor source, so the interpolated
+column conserves water. Its tendencies are per unit air mass `m = Δp/g`
+(`cp·m` for temperature), and its values differ from the reference column's,
+so `_with_column_surrogate` takes from it the tangent of each layer's
+extensive ledger `m·X` and differentiates the division by `m` exactly:
+`δX = δX_interp + (X_interp − X_ref)·δm/m`. A perturbation that moves the
+layer mass, as surface pressure does through the host's interfaces, then
+closes the tangent water budget as one at fixed mass does; giving the
+reference tendencies the interpolant's own tangent would leave
+`Σ δm·(X_ref − X_interp)` in it. The values stay the reference's bit for
+bit. The heat tendencies come from each candidate's
 existing heat ledger; no heat source is added by interpolation. The other
 switches keep their configured surrogates. Finite-difference checks of the
 column interpolant isolate these switches with zero widths, and avoid their

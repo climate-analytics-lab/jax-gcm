@@ -238,8 +238,12 @@ Bug fixes
   physics values are unchanged. Explicit positive widths now blend complete
   shallow and deep column outputs, including their different closures;
   narrow widths can still amplify sensitivities. The other surrogate widths
-  keep their defaults. Cloud-base and type-interpolation tests check state
-  and parameter derivatives and the water ledger without external data.
+  keep their defaults. The interpolants supply the derivatives of the
+  extensive ledgers, and the division by the layer air mass is
+  differentiated exactly, so the tangent water budget also closes under a
+  surface-pressure perturbation. Cloud-base and type-interpolation tests
+  check state and parameter derivatives and the water ledger without
+  external data.
 - **Saved omega belongs to the saved state** (#1237). ``omega`` in the output
   was diagnosed from the state the last step started from, one time step
   behind the ``u``, ``v`` and ``T`` saved beside it. Snapshot frames are now

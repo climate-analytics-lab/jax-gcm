@@ -127,7 +127,10 @@ The decisions support named surrogate derivatives (``switches.py`` and
 value is ECHAM's. The default ``cloud_base_interpolation=True`` interpolates
 complete neighboring plumes at the dry parcel's saturation crossing for
 derivatives only. Both candidates run their own budgets and closures; their
-heat, water and flux outputs use the same interpolation weight. This removes
+heat, water and flux outputs use the same interpolation weight. The
+interpolant supplies the derivative of each layer's extensive ledger, and
+the division by the layer air mass is differentiated exactly, so the tangent
+column budgets close under a surface-pressure perturbation too. This removes
 the base-level jump from that interpolant while leaving other discrete
 decisions in place. Set it to ``False`` for a fixed-index derivative.
 The default ``lfs_interpolation=True`` similarly interpolates neighboring
