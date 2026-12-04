@@ -55,6 +55,21 @@ swappable microphysics core, expressed in JCM's composable architecture:
     equilibrium radii/density with **zero tendency** on the MAM4 / M7
     population: the bare `echam_physics()` default and test vehicle, keeping
     the Apache-2.0 harness importable with no optional dependency.
+- **Core execution** (`microphysics/base.py`, `ModalMicrophysicsTerm`): the
+  two package cores share how they run, as distinct from what they compute.
+  `enable_x64` sets the global precision and `core_dtype` the core's own
+  (a forward-only float32 path under a scoped `jax.enable_x64(False)`).
+  `chunk_size` (a `jam_microphysics_options` key, else the
+  `M7_JAX_CHUNK_SIZE`/`MAM4_JAX_CHUNK_SIZE` or `JAM_MICROPHYSICS_CHUNK_SIZE`
+  environment variable) tiles the grid's cells into fixed blocks integrated
+  under `jax.lax.scan` with `jax.checkpoint`, so a reverse pass holds one
+  block's intermediates instead of the whole grid's: an order of magnitude
+  less temporary device memory for a gradient, for a slower forward step.
+  Neither core couples cells, so chunking changes results only by
+  floating-point reassociation. It is off by default, the fastest forward
+  configuration; turn it on for gradients that would not otherwise fit. A
+  core fetches and clamps only its own tracers (`working_tracers(names=...)`),
+  not the whole tracer set.
 - **Tracers** (`tracer_layout.py`): interstitial aerosol mass and number are
   ordinary `state.tracers` entries (`m_`/`n_`, keyed by aerosol class), so the
   dynamical core transports them and existing diagnostics work. The
@@ -189,6 +204,27 @@ height/thickness and primary-SO₄ fraction are per-super-sector differentiable
 `EmissionParameters`, defaulting to the HAMMOZ values, so they can be calibrated
 by gradient through the model.
 
+### Per-species emission scales and emitted sizes
+
+`EmissionParameters`, `SeaSaltParameters` and `DustParameters` carry
+differentiable per-species emission scales and, for BC and OC, the emitted
+size, so a calibration or sensitivity study can move one source without touching
+the rest. Every one defaults to the unscaled HAM behaviour (scales 1, sizes at
+HAM's `cmr_ff` = 30 nm and `cmr_bb` = 75 nm) and is set with
+`++physics.<block>.<field>=`:
+
+| field (block) | acts on |
+| --- | --- |
+| `anthropogenic_so2_scale`, `anthropogenic_bc_scale`, `anthropogenic_oc_scale` (`anthropogenic_params`) | the surface, elevated-industrial and shipping super-sectors and their residential/energy subset channels; the primary-sulfate share is a fraction of the scaled SO2, so it follows `anthropogenic_so2_scale` |
+| `biomass_burning_so2_scale`, `biomass_burning_bc_scale`, `biomass_burning_oc_scale` (`anthropogenic_params`) | the `biomass_burning` super-sector, as above |
+| `fossil_fuel_cmr_nm`, `biomass_burning_cmr_nm` (`anthropogenic_params`, M7 only) | emitted count median **radius** [nm] of BC and OC for the fossil-like classes (default 30) and the biomass-like classes, which include the residential subset (default 75); mass is unchanged, the emitted number scales as (default / value)³. Primary sulfate and biogenic OC keep their own sizes |
+| `accumulation_scale`, `coarse_scale` (`seasalt`, Long scheme only) | HAM's accumulation and coarse class, mass and number together |
+| `flux_scale` (`dust`) | the whole dust mass and number flux, linearly, after every threshold and gate |
+
+Biogenic OC (`emis_biogenic_oc`) is in neither the anthropogenic nor the
+biomass-burning group and is not scaled by any of them. The existing overall
+`scale` still multiplies everything it multiplied before, on top of these.
+
 ### Emissions-file contract
 
 The model is driven by a user-supplied file on (or already interpolated to) the
@@ -213,6 +249,37 @@ from jcm.forcing import read_anthropogenic_emissions
 emis = read_anthropogenic_emissions(xr.open_dataset(emissions_file))
 forcing = forcing.copy(anthropogenic_emissions=emis)
 ```
+
+### A daily biomass-burning product beside a monthly anthropogenic one
+
+`forcing.emissions_file` may be a list, and each entry is read as its own
+product with its own time axis and alignment (the per-variable `TimeSeries`
+leaves merge; one variable may come from only one product). A daily fire
+inventory (GFED4s or GFED5.1 daily) therefore needs no new schema, only a
+second file:
+
+- **Anthropogenic product**: `emis_surface_combustion_*`, `emis_elevated_industrial_*`,
+  `emis_shipping_*` (and `emis_residential_*`, `emis_energy_*`, `emis_biogenic_oc`)
+  on a monthly `time` axis, as before. It must not carry `emis_biomass_burning_*`,
+  or the merge refuses the duplicate.
+- **Fire product**: `emis_biomass_burning_so2`, `emis_biomass_burning_bc`,
+  `emis_biomass_burning_oc`, dims `(time, lon, lat)` on the model grid, one record
+  per day, `time` stamped at **00:00 UTC** of the day it covers, values the daily
+  **mean flux rate** [kg m⁻² s⁻¹] with the units of the monthly contract (SO₂ as
+  SO₂, OC not OM). A record is held from its stamp to the next one (`by_date`);
+  daily fire emissions are not interpolated.
+- **Config**: `forcing.emissions_file=[<anthropogenic.nc>,<fire.nc>]` with one
+  alignment per product, e.g. `forcing.emissions_align=[by_date,by_date]`
+  (`wrap_year` for a 12-record climatology). A fire file per year may use the
+  `{year}` pattern with `forcing.years`. Out-of-range dates follow
+  `forcing.emissions_persist` (`strict` by default: the file must cover the run).
+
+A stream sampled more often than weekly is cut to the samples that bracket each
+segment before it goes to the model, by the same `jcm.nudging.window_forcing`
+call that cuts the nudging target (`run_chunked` makes it for every chunk; a
+host stepping `Model.run`/`Model.resume` itself makes it per call), so a year of
+daily fields is not carried by every segment; monthly streams are passed
+whole. A year of daily T63 fields is about 27 MB per species.
 
 ### Preparing a file from a source product
 

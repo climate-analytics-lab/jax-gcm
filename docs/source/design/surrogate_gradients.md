@@ -77,7 +77,12 @@ denominator. That is a property of the value, and it stays in the value.
 3. **One surrogate per shared quantity.** Apply it where the quantity is
    formed, not where it is used. Every term of a budget that reads a clipped
    cover then sees the same derivative, and the tangent-linear budget closes
-   as the nonlinear one does.
+   as the nonlinear one does. A tendency per unit air mass is formed as an
+   extensive ledger divided by the mass, and only the ledger is the
+   surrogate's: a budget weights the tendency by a mass that is itself an
+   argument, so a wrapped tendency would leave `Σ δm·(exact − surrogate)` in
+   the budget's tangent wherever the two values differ. Differentiate the
+   division by the mass exactly (`tiedtke_nordeng.py::_with_column_surrogate`).
 4. **Three tests.** `jcm.testing.check_surrogate_gradient` checks that the
    value equals `exact`'s exactly, that both derivative modes equal
    `surrogate`'s, and that they are adjoint. `check_gradients` on `surrogate`
@@ -123,6 +128,79 @@ scheme does (`speedy_vdiff._pbl_moisture_flux`).
 The cloud cover and the one-moment microphysics use it as recorded in their
 science pages.
 
+The COSP satellite simulators (`jcm.physics.diagnostics.cosp_cloudsat`, the
+optional `cosp` extra) follow the same convention inside `jax-cosp`, whose
+`docs/gradients.md` lists the sites and widths. Every simulated cover,
+histogram and occurrence frequency is a count of subcolumns passing hard
+tests, with the reference value and a derivative of two kinds. A threshold on
+a continuous retrieved quantity (a detection limit, a reflectivity class, a
+histogram bin edge) has a logistic step's derivative. The SCOPS subcolumn
+sampler is not smoothed, because a subcolumn turning cloudy changes its
+optical depth by a finite amount: it returns a weight per subcolumn, exactly
+one in value, whose derivative is that of the log-probability of the
+subcolumn's cloud profile, and every count over subcolumns is weighted by it.
+That weight is the only route by which a simulated cover responds to the
+model cloud fraction. The radar, MODIS and ISCCP receive it from `jax-cosp`'s
+joint driver; the CALIPSO path calls the column stage itself and passes
+`subcolumn_weight` on, to `distribute_hydrometeors`, to `lidar_column` and to
+the valid-subcolumn count it forms for the pooled GOCCP cover. A statistic
+added there from per-subcolumn output has to be weighted the same way, or it
+keeps its value and has no derivative in the cloud fraction. The derivative
+estimates that of the expected diagnostic over SCOPS draws, not of the sampled
+one, with sampling noise that averages down over gridpoints and time steps.
+
+SPEEDY's switches use it through the helpers of
+`jcm.physics.speedy.smoothing` (`surrogate_gate`, `surrogate_pos`,
+`surrogate_min`, `surrogate_max`, `surrogate_clip01`, `surrogate_sqrt`), each
+the hard operation's value with the derivatives of the matching smooth
+function. Every width defaults to 0, the reference derivative. SPEEDY's
+parameters are `tree_math` structs, which have no static fields, so its
+widths are pytree leaves; each surrogate holds its width fixed
+(`stop_gradient`), so a gradient with respect to a width is exactly zero, as
+for a static one.
+
+| Site | Exact value | Surrogate | Width |
+|---|---|---|---|
+| SPEEDY humidity trigger (`speedy_convection.py::_humidity_trigger`) | both RH tests `> rhbl`, gating `qdif` (a value jump) | one surrogate for the whole block: a sigmoid gate on the PBL-top test times a softplus surface excess (the surface test is the excess's own sign), so a column failing both tests keeps a derivative; the plume is computed to `ktop1` across the trigger branch so the tangent's column moisture balances its rain | `convection.trigger_smoothing`, an RH fraction (scaled by `qsat`) |
+| SPEEDY convective precipitation onset (`speedy_convection.py::_smooth_precnv`) | `max(fuq − fmass·qsatb, 0)`, the plume's cloud-top moisture flux above saturation | `cbmf · softplus(unit_excess)`, the onset per unit cloud-base mass flux: a switched-off plume sits exactly on the hinge's corner, where AD's tie rule gives its tangent half the plume's rain, in either sign of the excess; per unit, the corner has the plume's own rain yield (at width 0 the reference's right-hand derivative) and a running plume keeps the reference derivative | `convection.precnv_smoothing`, g/kg per unit cloud-base mass flux |
+| SPEEDY grid-point-storm heating cap (`speedy_condensation.py`) | `min(-dqlsc, cap)` | hyperbolic minimum | `condensation.cap_smoothing`, a fraction of the cap |
+| SPEEDY cloud cover (`speedy_shortwave.py::clouds`) | RH hinge and max over reference levels, the `pmaxcl` cap, `sqrt(max(eps, pr))`, the saturation at 1, the stratocumulus clips | softplus / hyperbolic min-max / softplus-pair clip; for the square root, `sqrt(pr+ + (w*pmaxcl)²)`, whose slope is bounded by `1/(2*w*pmaxcl)` where the reference's reaches ~1.6e4 per mm/day in drizzle | `shortwave_radiation.cover_smoothing`, a cover fraction |
+| SPEEDY soil-moisture-limited evaporation (`speedy_surface_flux.py`) | `max(wetness*qsat - q, 0)` and its `evap > 0` activity weight in the skin balance | softplus and its sigmoid derivative | `surface_flux.evap_smoothing`, g/kg |
+| SPEEDY shallow convection and moisture diffusion (`speedy_vdiff.py::_pbl_moisture_flux`) | at the lowest interface, `dmse >= 0` (jcm: `> 0`, differing only at a tie) choosing shallow convection `a_shc·max(drh, 0)` or moisture diffusion `a_vdi·drh` where `drh > drh0` (value jumps); the same onset above the PBL | one surrogate for the lowest interface's moisture flux: the two regimes crossfaded by a sigmoid in `dmse`, shallow convection's `max(drh, 0)` a softplus and the onset a sigmoid, so the `dmse` derivative is the jump the flux makes and is zero where neither regime carries a flux (below); sigmoid gates for the onsets above; softplus for the one-sided heat flux | `vertical_diffusion.mse_gate_smoothing` J/kg, `rh_gate_smoothing` an RH fraction |
+| SPEEDY boundary-layer condensation threshold (`speedy_condensation.py`) | `max(rhref[-1], rhblsc)`, the bottom level's threshold: the losing side (`rhblsc`, or the profile's `rhlsc` and `drhlsc`) has no derivative there, and below the profile value `rhlsc − drhlsc·(1 − σ²)` `rhblsc` has none at all | hyperbolic maximum | `condensation.bl_threshold_smoothing`, an RH fraction |
+| SPEEDY stability correction (`speedy_surface_flux.py::_smooth_clipped_excess`) | the surface-to-air excess clipped to `+dtheta` and, after the `astab` damping, to `−dtheta`: the factor is `1 ± fstab` on the plateaux, with no derivative in `dtheta` | one smooth clip of the damped excess: hyperbolic minimum at `+dtheta`, hyperbolic maximum at `−dtheta`, continuous through zero excess (the damping's kink stays) | `surface_flux.stability_smoothing`, K |
+| SPEEDY convection surface-pressure switch (`speedy_convection.py::_smooth_mass_flux_pressure_factor`) | `psa > psmin` masking `qdif`, and `psa·min(1, (psa − psmin)·2/(1 − psmin))` on the cloud-base mass flux: no derivative in `psmin` below the switch or above the cap, which at the default `psmin` is everywhere the surface pressure exceeds 900 hPa | one softplus-pair ramp in surface pressure carrying the switch (the factor is 0 at and below `psmin`); the mass flux is formed from the unmasked excess so the derivative reaches the plume, as for the trigger. The switch and the trigger are independent decisions multiplied together, so a column failing both keeps a zero derivative in each | `convection.psmin_smoothing`, normalised surface pressure |
+
+The square root is the singular-point case: in a multi-step adjoint of a
+high-resolution coupled run its reference slope produced isolated grid-point
+sensitivities orders of magnitude above their neighbours wherever it barely
+rained.
+
+The vertical diffusion's regime split is the case of a jump between two
+branches. Its smooth function crossfades the branches as the scheme evaluates
+them, so the derivative across the switch is the jump the flux makes, and none
+where crossing it changes nothing. Assembled decision by decision instead
+(each branch's sigmoid gates chained), it gave a column just below the switch
+with `drh < 0`, where neither branch carries a flux, the derivative of a
+reversed shallow-convection flux: in the tangent-linear model a positive
+feedback on the bottom humidity, since `dmse` grows with it. On T30 L8 twin
+forecasts at `mse_gate_smoothing` = 200 J/kg, a column that stayed within a
+width or two of the switch for four days multiplied the model's humidity
+tangent 2–10× every 12 hours, and the whitened 14-day tangent grew 4–220×
+with the forecast bit-identical. The feedback's gain falls as 1/width: the
+same derivative grew it up to 7×10⁴-fold at 50–100 J/kg, and stayed within
+11 % only from about 500 J/kg. The crossfade of the jump the flux makes
+keeps the 7- to 14-day tangent within 4 % of the width-0 one from 200 to
+2000 J/kg in seven members, and from 50 J/kg in the two members the
+decision-by-decision derivative grew. Across the switch,
+shallow convection dries the bottom layer faster than the diffusion does
+wherever `a_shc > a_vdi` (at the default relaxation times, unless deep
+convection halves `a_shc` under an inversion with `qsat[kx]` below about
+0.64·`qsat[nl1]`), so the jump damps the bottom humidity's tangent rather
+than feeding it. Where it reverses, the switch repels the forward model too,
+which leaves it rather than lingering, and the tangent's growth there is a
+sensitivity of the model rather than of the surrogate.
+
 ### Tiedtke column choices
 
 The cloud-base index controls the parcel, sub-cloud moisture budget, closure,
@@ -163,8 +241,17 @@ fixed-start derivative. The wet-bulb calculation already uses the continuous
 evaporation-only `cuadjtq` clip, with the ordinary kink at saturation.
 
 The same weight blends every term of the water ledger, including detrained
-condensate, surface precipitation and the floor source, so both its value
-and tangent conserve water. The heat tendencies come from each candidate's
+condensate, surface precipitation and the floor source, so the interpolated
+column conserves water. Its tendencies are per unit air mass `m = Δp/g`
+(`cp·m` for temperature), and its values differ from the reference column's,
+so `_with_column_surrogate` takes from it the tangent of each layer's
+extensive ledger `m·X` and differentiates the division by `m` exactly:
+`δX = δX_interp + (X_interp − X_ref)·δm/m`. A perturbation that moves the
+layer mass, as surface pressure does through the host's interfaces, then
+closes the tangent water budget as one at fixed mass does; giving the
+reference tendencies the interpolant's own tangent would leave
+`Σ δm·(X_ref − X_interp)` in it. The values stay the reference's bit for
+bit. The heat tendencies come from each candidate's
 existing heat ledger; no heat source is added by interpolation. The other
 switches keep their configured surrogates. Finite-difference checks of the
 column interpolant isolate these switches with zero widths, and avoid their
@@ -218,58 +305,6 @@ The other running-scheme widths keep their defaults. To select reference derivat
 all Tiedtke decisions in Python, use
 `ConvectionParameters.default(cloud_base_interpolation=False, lfs_interpolation=False, **{name: 0.0 for name in SURROGATE_WIDTH_FIELDS})`,
 with both names imported from `jcm.physics.convection.tiedtke_nordeng.types`.
-
-SPEEDY's switches use it through the helpers of
-`jcm.physics.speedy.smoothing` (`surrogate_gate`, `surrogate_pos`,
-`surrogate_min`, `surrogate_max`, `surrogate_clip01`, `surrogate_sqrt`), each
-the hard operation's value with the derivatives of the matching smooth
-function. Every width defaults to 0, the reference derivative. SPEEDY's
-parameters are `tree_math` structs, which have no static fields, so its
-widths are pytree leaves; each surrogate holds its width fixed
-(`stop_gradient`), so a gradient with respect to a width is exactly zero, as
-for a static one.
-
-| Site | Exact value | Surrogate | Width |
-|---|---|---|---|
-| SPEEDY humidity trigger (`speedy_convection.py::_humidity_trigger`) | both RH tests `> rhbl`, gating `qdif` (a value jump) | one surrogate for the whole block: a sigmoid gate on the PBL-top test times a softplus surface excess (the surface test is the excess's own sign), so a column failing both tests keeps a derivative; the plume is computed to `ktop1` across the trigger branch so the tangent's column moisture balances its rain | `convection.trigger_smoothing`, an RH fraction (scaled by `qsat`) |
-| SPEEDY convective precipitation onset (`speedy_convection.py::_smooth_precnv`) | `max(fuq − fmass·qsatb, 0)`, the plume's cloud-top moisture flux above saturation | `cbmf · softplus(unit_excess)`, the onset per unit cloud-base mass flux: a switched-off plume sits exactly on the hinge's corner, where AD's tie rule gives its tangent half the plume's rain, in either sign of the excess; per unit, the corner has the plume's own rain yield (at width 0 the reference's right-hand derivative) and a running plume keeps the reference derivative | `convection.precnv_smoothing`, g/kg per unit cloud-base mass flux |
-| SPEEDY grid-point-storm heating cap (`speedy_condensation.py`) | `min(-dqlsc, cap)` | hyperbolic minimum | `condensation.cap_smoothing`, a fraction of the cap |
-| SPEEDY cloud cover (`speedy_shortwave.py::clouds`) | RH hinge and max over reference levels, the `pmaxcl` cap, `sqrt(max(eps, pr))`, the saturation at 1, the stratocumulus clips | softplus / hyperbolic min-max / softplus-pair clip; for the square root, `sqrt(pr+ + (w*pmaxcl)²)`, whose slope is bounded by `1/(2*w*pmaxcl)` where the reference's reaches ~1.6e4 per mm/day in drizzle | `shortwave_radiation.cover_smoothing`, a cover fraction |
-| SPEEDY soil-moisture-limited evaporation (`speedy_surface_flux.py`) | `max(wetness*qsat - q, 0)` and its `evap > 0` activity weight in the skin balance | softplus and its sigmoid derivative | `surface_flux.evap_smoothing`, g/kg |
-| SPEEDY shallow convection and moisture diffusion (`speedy_vdiff.py::_pbl_moisture_flux`) | at the lowest interface, `dmse >= 0` (jcm: `> 0`, differing only at a tie) choosing shallow convection `a_shc·max(drh, 0)` or moisture diffusion `a_vdi·drh` where `drh > drh0` (value jumps); the same onset above the PBL | one surrogate for the lowest interface's moisture flux: the two regimes crossfaded by a sigmoid in `dmse`, shallow convection's `max(drh, 0)` a softplus and the onset a sigmoid, so the `dmse` derivative is the jump the flux makes and is zero where neither regime carries a flux (below); sigmoid gates for the onsets above; softplus for the one-sided heat flux | `vertical_diffusion.mse_gate_smoothing` J/kg, `rh_gate_smoothing` an RH fraction |
-| SPEEDY boundary-layer condensation threshold (`speedy_condensation.py`) | `max(rhref[-1], rhblsc)`, the bottom level's threshold: the losing side (`rhblsc`, or the profile's `rhlsc` and `drhlsc`) has no derivative there, and below the profile value `rhlsc − drhlsc·(1 − σ²)` `rhblsc` has none at all | hyperbolic maximum | `condensation.bl_threshold_smoothing`, an RH fraction |
-| SPEEDY stability correction (`speedy_surface_flux.py::_smooth_clipped_excess`) | the surface-to-air excess clipped to `+dtheta` and, after the `astab` damping, to `−dtheta`: the factor is `1 ± fstab` on the plateaux, with no derivative in `dtheta` | one smooth clip of the damped excess: hyperbolic minimum at `+dtheta`, hyperbolic maximum at `−dtheta`, continuous through zero excess (the damping's kink stays) | `surface_flux.stability_smoothing`, K |
-| SPEEDY convection surface-pressure switch (`speedy_convection.py::_smooth_mass_flux_pressure_factor`) | `psa > psmin` masking `qdif`, and `psa·min(1, (psa − psmin)·2/(1 − psmin))` on the cloud-base mass flux: no derivative in `psmin` below the switch or above the cap, which at the default `psmin` is everywhere the surface pressure exceeds 900 hPa | one softplus-pair ramp in surface pressure carrying the switch (the factor is 0 at and below `psmin`); the mass flux is formed from the unmasked excess so the derivative reaches the plume, as for the trigger. The switch and the trigger are independent decisions multiplied together, so a column failing both keeps a zero derivative in each | `convection.psmin_smoothing`, normalised surface pressure |
-
-The square root is the singular-point case: in a multi-step adjoint of a
-high-resolution coupled run its reference slope produced isolated grid-point
-sensitivities orders of magnitude above their neighbours wherever it barely
-rained.
-
-The vertical diffusion's regime split is the case of a jump between two
-branches. Its smooth function crossfades the branches as the scheme evaluates
-them, so the derivative across the switch is the jump the flux makes, and none
-where crossing it changes nothing. Assembled decision by decision instead
-(each branch's sigmoid gates chained), it gave a column just below the switch
-with `drh < 0`, where neither branch carries a flux, the derivative of a
-reversed shallow-convection flux: in the tangent-linear model a positive
-feedback on the bottom humidity, since `dmse` grows with it. On T30 L8 twin
-forecasts at `mse_gate_smoothing` = 200 J/kg, a column that stayed within a
-width or two of the switch for four days multiplied the model's humidity
-tangent 2–10× every 12 hours, and the whitened 14-day tangent grew 4–220×
-with the forecast bit-identical. The feedback's gain falls as 1/width: the
-same derivative grew it up to 7×10⁴-fold at 50–100 J/kg, and stayed within
-11 % only from about 500 J/kg. The crossfade of the jump the flux makes
-keeps the 7- to 14-day tangent within 4 % of the width-0 one from 200 to
-2000 J/kg in seven members, and from 50 J/kg in the two members the
-decision-by-decision derivative grew. Across the switch,
-shallow convection dries the bottom layer faster than the diffusion does
-wherever `a_shc > a_vdi` (at the default relaxation times, unless deep
-convection halves `a_shc` under an inversion with `qsat[kx]` below about
-0.64·`qsat[nl1]`), so the jump damps the bottom humidity's tangent rather
-than feeding it. Where it reverses, the switch repels the forward model too,
-which leaves it rather than lingering, and the tangent's growth there is a
-sensitivity of the model rather than of the surrogate.
 
 ## What a user has to know
 

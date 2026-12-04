@@ -163,6 +163,9 @@ class CloudParams2M:
     # KK2000-style integrated sink exponents (autoconversion)
     exm1_1: jnp.ndarray
     exp_1: jnp.ndarray
+    # The exponent of the in-cloud droplet number in the KK2000 rate
+    # ``ccraut * 1350 * Nc**ccraut_cdnc_expo * qc**n`` (Nc [cm^-3]).
+    ccraut_cdnc_expo: jnp.ndarray
 
     # Snow collection / accretion tuning
     fact_coll_eff: jnp.ndarray  # temp-dependent collection efficiency factor
@@ -272,6 +275,39 @@ class CloudParams2M:
             self, "aerosol_free_freezing",
             AerosolFreeFreezing(self.aerosol_free_freezing))
 
+    @staticmethod
+    def expand_field_overrides(overrides):
+        """Expand ``ccraut_lwp_expo`` into the two fields it sets.
+
+        The KK2000 autoconversion rate is ``A * qc**n`` with ``n`` the
+        liquid-water exponent (2.47). Integrated over a step it needs two
+        numbers derived from that ``n``: ``exm1_1 = n - 1`` and
+        ``exp_1 = -1 / (n - 1)`` (``precip.autoconversion_and_accretion``). A
+        config that wants to change ``n`` therefore sets
+        ``ccraut_lwp_expo``, and both fields follow; setting only one of them would leave the sink
+        integral inconsistent with the rate it integrates. Giving the
+        exponent together with either derived field is ambiguous and
+        raises. Called by
+        :func:`~jcm.physics.physics_term.with_field_overrides` before it
+        checks the keys.
+        """
+        overrides = dict(overrides or {})
+        if "ccraut_lwp_expo" not in overrides:
+            return overrides
+        both = {"exm1_1", "exp_1"} & set(overrides)
+        if both:
+            raise ValueError(
+                "ccraut_lwp_expo sets exm1_1 and exp_1 itself; do not also "
+                f"give {sorted(both)}.")
+        n = float(overrides.pop("ccraut_lwp_expo"))
+        if n <= 1.0:
+            raise ValueError(
+                f"ccraut_lwp_expo must exceed 1 (the sink integral divides "
+                f"by n - 1), got {n}.")
+        overrides["exm1_1"] = n - 1.0
+        overrides["exp_1"] = -1.0 / (n - 1.0)
+        return overrides
+
     @classmethod
     def default(
         cls,
@@ -326,6 +362,7 @@ class CloudParams2M:
         clc_min: float = 0.01,
         exm1_1: float = 2.47 - 1.0,
         exp_1: float = -1.0 / (2.47 - 1.0),
+        ccraut_cdnc_expo: float = -1.79,
         fact_coll_eff: float = 0.09,
         fact_tke: float = 0.7,
         cauloc: float = 3.0,
@@ -437,6 +474,7 @@ class CloudParams2M:
             clc_min=jnp.array(clc_min),
             exm1_1=jnp.array(exm1_1),
             exp_1=jnp.array(exp_1),
+            ccraut_cdnc_expo=jnp.array(ccraut_cdnc_expo),
             fact_coll_eff=jnp.array(fact_coll_eff),
             fact_tke=jnp.array(fact_tke),
             cauloc=jnp.array(cauloc),

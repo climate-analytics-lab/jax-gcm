@@ -1430,7 +1430,7 @@ def _convection_surrogate(inputs, config, use_updraft_cover=False):
     ``inputs`` contains the TOA-first arguments of the column kernel, except
     ``config`` and the static ``use_updraft_cover`` option. This function's
     values are for derivative checks only; the public entry point returns
-    the reference column's values through ``with_surrogate_gradient``.
+    the reference column's values through ``_with_column_surrogate``.
     """
     from .updraft import column_environment
 
@@ -1478,6 +1478,82 @@ def _convection_surrogate(inputs, config, use_updraft_cover=False):
     lower, weight = _cloud_base_bracket(env, base, found)
     columns = jax.vmap(at_base)(jnp.stack([base, lower]))
     return _blend_columns(columns, weight)
+
+
+#: Tendencies ``cudtdq``/``cududv`` divide by the layer air mass ``Δp/g``;
+#: the temperature tendency divides by ``cp·Δp/g`` instead (``zrcpm``).
+_PER_UNIT_MASS_TENDENCIES = ("dqdt", "dqc_dt", "dqi_dt", "dudt", "dvdt")
+
+
+def _ledger_divisors(column):
+    """Return the ledger's per-layer divisors ``(Δp/g, cp·Δp/g)``.
+
+    ``column`` is TOA-first. These are the divisors
+    ``_tiedtke_convection_toa_first`` applies, rebuilt the same way:
+    ``column_environment``'s interfaces (the host's ``pressure_half``, else
+    rebuilt from ``layer_mass`` or the full levels) and the moist heat
+    capacity of the step-start humidity.
+    """
+    from .half_levels import reconstruct_pressure_half
+
+    q_cp = column.get("humidity_m1")
+    cp = moist_isobaric_heat_capacity(
+        column["humidity"] if q_cp is None else q_cp)
+    paph = column.get("pressure_half")
+    if paph is None:
+        paph = reconstruct_pressure_half(column["pressure"], column.get("layer_mass"))
+    mass = (paph[1:] - paph[:-1]) / c.grav
+    return mass, cp * mass
+
+
+def _with_column_surrogate(exact, surrogate):
+    """Give ``exact``'s values the tangents of ``surrogate``'s extensive ledgers.
+
+    :func:`~jcm.physics.surrogate_gradient.with_surrogate_gradient` applied to
+    the tendencies as returned would give each per-unit-mass tendency
+    ``X = E/m`` (``m = Δp/g``, or ``cp·Δp/g`` for the temperature tendency)
+    the surrogate's tangent ``δX_s`` while its value stays the reference
+    ``X_r``. A budget formed with the mass, such as the column
+    water ``Σ m·(dqdt + dqc_dt + dqi_dt) + precip_conv − precip_floor_source``,
+    would then have the tangent ``Σ δm·(X_r − X_s)`` rather than zero wherever
+    a tangent moves the layer mass (a surface-pressure perturbation, through
+    the host's interfaces), because the interpolated column's values differ
+    from the reference column's. So the surrogate defines the tangent of the
+    extensive ledger ``E``, and the division by the mass is differentiated
+    exactly: ``δX = (δE_s − X_r·δm)/m = δX_s + (X_s − X_r)·δm/m``. Every
+    linear budget of the extensive ledgers then closes in the tangent exactly
+    as it does in the interpolated column. Dividing by the mass after the
+    rule instead would move the values by rounding; this keeps them the
+    reference's bit for bit. The other outputs (fluxes and rates per unit
+    area, plume and in-plume quantities) carry the surrogate's tangent
+    unchanged.
+    """
+
+    @jax.custom_jvp
+    def f(column, params):
+        return exact(column, params)
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+        # The value is taken from ``f`` so that a second differentiation
+        # meets this rule again, as in ``with_surrogate_gradient``.
+        tend, state = f(*primals)
+        (smooth, _), (d_tend, d_state) = jax.jvp(surrogate, primals, tangents)
+        (mass, heat_mass), (d_mass, d_heat_mass) = jax.jvp(
+            _ledger_divisors, (primals[0],), (tangents[0],))
+
+        def corrected(name, divisor, d_divisor):
+            return (getattr(d_tend, name)
+                    + (getattr(smooth, name) - getattr(tend, name))
+                    * d_divisor / divisor)
+
+        d_tend = d_tend._replace(
+            dtedt=corrected("dtedt", heat_mass, d_heat_mass),
+            **{name: corrected(name, mass, d_mass)
+               for name in _PER_UNIT_MASS_TENDENCIES})
+        return (tend, state), (d_tend, d_state)
+
+    return f
 
 
 def tiedtke_nordeng_convection(
@@ -1558,12 +1634,11 @@ def tiedtke_nordeng_convection(
 
     if (config.cloud_base_interpolation or config.deep_convergence_width > 0
             or config.lfs_interpolation):
-        from jcm.physics.surrogate_gradient import with_surrogate_gradient
 
         def surrogate(column, params):
             return _convection_surrogate(column, params, use_updraft_cover)
 
-        tend, state = with_surrogate_gradient(exact, surrogate)(inputs, config)
+        tend, state = _with_column_surrogate(exact, surrogate)(inputs, config)
     else:
         tend, state = exact(inputs, config)
 

@@ -15,6 +15,7 @@ from jcm.physics.convection.tiedtke_nordeng.tiedtke_nordeng import (
 from jcm.physics.convection.tiedtke_nordeng.types import (
     ConvectionParameters, SURROGATE_WIDTH_FIELDS,
 )
+from jcm.physics.thermodynamics import moist_isobaric_heat_capacity
 
 
 def _inputs():
@@ -53,7 +54,11 @@ def test_column_derivative_follows_complete_branch_interpolation(choice):
                            else tiedtke_nordeng_convection(**column, config=params))
             water = (jnp.sum((tend.dqdt + tend.dqc_dt + tend.dqi_dt) * mass)
                      + tend.precip_conv - tend.precip_floor_source)
-            heat = jnp.sum(tend.dtedt * mass)
+            # The heat ledger is ``cp·m·dtedt`` (W m⁻²); the interpolant
+            # defines its derivative, and the division by the humidity-
+            # dependent ``cp`` is differentiated exactly.
+            heat = jnp.sum(
+                tend.dtedt * moist_isobaric_heat_capacity(column["humidity"]) * mass)
             return jnp.stack([tend.precip_conv, heat, water, jnp.sum(state.mfu)])
 
         exact = jax.jit(output)
@@ -101,6 +106,70 @@ def test_column_derivative_follows_complete_branch_interpolation(choice):
             right = jnp.asarray([edge+1e-7, 1.])
             assert abs(float(exact(right)[0] - exact(left)[0])) > 3e-5
             assert abs(float(smooth(right)[0] - smooth(left)[0])) < 1e-8
+
+
+@pytest.mark.parametrize("mass_input", ["pressure_half", "layer_mass", "pressure"])
+def test_tangent_ledgers_close_when_layer_mass_changes(mass_input):
+    """A pressure perturbation changes every layer's mass ``Δp/g``.
+
+    The scheme's tendencies are per unit mass, so the column water budget
+    ``Σ m·(dq + dqc + dqi) + P − floor`` depends on the mass a tangent moves.
+    With the reference column's values and the interpolated column's
+    derivatives, that budget's tangent must still close, as must every other
+    ledger: the tangent of ``divisor·tendency`` is the interpolated column's
+    own. Each way the scheme obtains its interfaces is covered: the host's
+    ``pressure_half`` (the model's surface-pressure path), ``layer_mass``, and
+    the full-level pressures alone.
+    """
+    with jax.enable_x64(True):
+        inputs, _ = _inputs()
+        wind = jnp.linspace(-10., 10., inputs["temperature"].size)
+        inputs.update(u_wind=wind, v_wind=-.5 * wind)
+        config = ConvectionParameters.default()
+        assert config.cloud_base_interpolation and config.lfs_interpolation
+        q, p = inputs["humidity"], inputs["pressure"]
+        half = reconstruct_pressure_half(p)
+
+        def ledgers(x, surrogate=False):
+            # x[0] scales humidity to sit between two cloud bases, where the
+            # interpolated column differs from the reference; x[1] scales
+            # every pressure as a sigma column's surface pressure does.
+            column = dict(inputs, humidity=x[0] * q, pressure=x[1] * p)
+            if mass_input == "pressure_half":
+                column["pressure_half"] = x[1] * half
+            elif mass_input == "layer_mass":
+                column["layer_mass"] = x[1] * jnp.diff(half) / c.grav
+            interfaces = reconstruct_pressure_half(
+                column["pressure"], column.get("layer_mass")
+            ) if mass_input != "pressure_half" else column["pressure_half"]
+            mass = jnp.diff(interfaces) / c.grav
+            tend, _ = (_convection_surrogate(column, config) if surrogate
+                       else tiedtke_nordeng_convection(**column, config=config))
+            water = (jnp.sum((tend.dqdt + tend.dqc_dt + tend.dqi_dt) * mass)
+                     + tend.precip_conv - tend.precip_floor_source)
+            extensive = jnp.concatenate([
+                tend.dtedt * moist_isobaric_heat_capacity(column["humidity"]) * mass,
+                tend.dqdt * mass, tend.dqc_dt * mass, tend.dqi_dt * mass,
+                tend.dudt * mass, tend.dvdt * mass])
+            return water, extensive
+
+        x = jnp.asarray([.93, 1.0])
+        direction = jnp.asarray([0.0, 1.0])
+        (water, extensive), (d_water, d_extensive) = jax.jit(
+            lambda x: jax.jvp(ledgers, (x,), (direction,)))(x)
+        (_, smooth), (_, d_smooth) = jax.jit(
+            lambda x: jax.jvp(lambda y: ledgers(y, True), (x,), (direction,)))(x)
+        # The reference column's values differ from the interpolant's here,
+        # which is what would leave Σ δm·(X_ref − X_interp) in the budget.
+        assert float(jnp.max(jnp.abs(extensive - smooth))) > 1e-3 * float(
+            jnp.max(jnp.abs(smooth)))
+        assert abs(float(water)) < 1e-12
+        np.testing.assert_allclose(d_water, 0.0, atol=1e-12)
+        np.testing.assert_allclose(d_extensive, d_smooth, rtol=1e-9,
+                                   atol=1e-12 * float(jnp.max(jnp.abs(d_smooth))))
+        # Reverse mode transposes the same rule.
+        grad = jax.jit(jax.grad(lambda x: ledgers(x)[0]))(x)
+        np.testing.assert_allclose(grad[1], 0.0, atol=1e-12)
 
 
 def test_batched_float32_gradients_and_vertical_ordering():
