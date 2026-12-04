@@ -239,15 +239,17 @@ New capabilities
   are options. 3-D fields are interpolated to pressure levels (by default
   ``plev19`` monthly and ``plev8`` daily) with
   ``jcm.analysis.to_pressure_levels``; an input whose
-  cadence does not fit the table is refused. Sub-daily input is aggregated to
-  calendar days: with averaged input (``cell_methods: time: mean``) each
+  cadence does not fit the table is refused. Daily input that is not already
+  calendar-day means (sub-daily, or day-long intervals that do not run from
+  midnight to midnight) is aggregated to calendar days: with averaged input (``cell_methods: time: mean``) each
   interval is weighted by the time it spends in the day (so unequal intervals
   and intervals that cross midnight are apportioned correctly), with
   instantaneous input each sample counts in the day of its time stamp, days
   the input does not cover completely are left out, and ``tasmax``/``tasmin``
   are the extremes of the intervals or samples that touch the day.
   Instantaneous input already at the table's cadence is written with a
-  warning, one sample per period not being its mean. ``tas``, ``uas``, ``vas`` and ``clt`` are the surface,
+  warning, one sample per period not being its mean, and so are means for
+  ``Amon`` whose intervals are not calendar months. ``tas``, ``uas``, ``vas`` and ``clt`` are the surface,
   vertical-diffusion and cloud schemes' own fields whether or not the AeroCom
   diagnostics term ran, and a run that carried the MODIS simulator also gets
   ``cltmodis``, its time mean corrected for night with ``cosp_sunlit``. The

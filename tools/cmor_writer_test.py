@@ -255,7 +255,7 @@ class CadenceTest(_CmorTestCase):
             self.convert(self.ds, table="Amon")
 
     def test_subdaily_input_is_rejected_without_resampling(self):
-        with self.assertRaisesRegex(ValueError, "sub-daily cadence"):
+        with self.assertRaisesRegex(ValueError, "not calendar days"):
             self.convert(self.ds, table="day", resample_daily=False)
 
     def test_monthly_input_is_rejected_for_day(self):
@@ -394,6 +394,60 @@ class DailyAggregationTest(_CmorTestCase):
             as_means,
             [(1 + 2 + 3 + 280) / 4, (284 + 288 + 292 + 300) / 4, (281 + 282 + 283 + 500) / 4],
             rtol=1e-6)
+
+    def test_a_lone_sample_is_not_a_daily_mean(self):
+        # the midnight sample a year filter leaves from a 6-hourly snapshot run
+        ds = self._snapshots(range(6, 54, 6), 280.0 + np.arange(8))
+        with self.assertRaisesRegex(ValueError, "no complete calendar day"):
+            self.convert(ds.isel(time=[3]), table="day", variables=["tas"], fx_vars=())
+
+    def test_a_sampling_step_that_does_not_divide_the_day_loses_no_inner_day(self):
+        # 9-hourly samples put two or three stamps in a day; the last, at
+        # 03:00 on the 8th, is alone in its day
+        ds = self._snapshots(range(9, 180, 9), 280.0 + np.arange(19), hours=9)
+        self.convert(ds, table="day", variables=["tas"], fx_vars=())
+        out = self.read("tas")
+        np.testing.assert_array_equal(
+            out["time_bounds"].values[:, 0],
+            np.arange("1979-01-01", "1979-01-08", dtype="datetime64[D]").astype("datetime64[ns]"),
+        )
+        # the 3rd holds the stamps at 54 h and 63 h: the sixth and seventh samples
+        np.testing.assert_allclose(
+            out["tas"].sel(time="1979-01-03").mean().values, 280.0 + 5.5, rtol=1e-6)
+
+    def test_day_long_intervals_off_midnight_are_apportioned_to_calendar_days(self):
+        # a run started at noon with a one-day save interval, cut at the month edge
+        ds = self._intervals([12, 36, 60, 72, 96], [280.0, 290.0, 300.0, 310.0], start="1979-01-29")
+        written = self.convert(ds, table="day", variables=["tas"], fx_vars=())
+        self.assertEqual(written["tas"], "tas_day_JCM_amip_r1i1p1f1_gn_19790130-19790201.nc")
+        out = self.read("tas")
+        np.testing.assert_allclose(
+            out["tas"].mean(("lat", "lon")).values, [285.0, 295.0, 310.0], rtol=1e-6)
+        np.testing.assert_array_equal(
+            out["time_bounds"].values,
+            np.array([["1979-01-30", "1979-01-31"], ["1979-01-31", "1979-02-01"],
+                      ["1979-02-01", "1979-02-02"]], dtype="datetime64[ns]"))
+        with self.assertRaisesRegex(ValueError, "not calendar days"):
+            self.convert(ds, table="day", variables=["tas"], fx_vars=(), resample_daily=False)
+
+    def test_calendar_day_means_are_written_as_they_are(self):
+        ds = _stepped_dataset("1979-01-01", 3, hours=24)
+        with mock.patch.object(cmor_writer, "_resample_to_daily") as resample:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                self.convert(ds, table="day", variables=["tas"], fx_vars=())
+        resample.assert_not_called()
+
+    def test_means_over_intervals_that_are_not_months_warn_for_amon(self):
+        starts = np.datetime64("1979-01-01") + 30 * np.arange(3)
+        bounds = np.stack([starts, starts + 30], axis=-1).astype("datetime64[ns]")
+        ds = _make_synthetic_jcm_dataset(bounds[:, 0] + np.timedelta64(15, "D"), bounds)
+        with self.assertWarnsRegex(UserWarning, "not calendar months"):
+            self.convert(ds, table="Amon", variables=["tas"], fx_vars=())
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.convert(_monthly_dataset("1979-12", "1980-01", "1980-02"),
+                         table="Amon", variables=["tas"], fx_vars=())
 
     def test_one_marked_variable_makes_a_file_averaged(self):
         ds = self._intervals([0, 6, 12], [280.0, 290.0])

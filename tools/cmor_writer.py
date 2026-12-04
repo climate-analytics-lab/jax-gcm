@@ -12,10 +12,11 @@ Reads one or more JCM netCDF files, or a JCM run directory containing
 Three CMOR tables are written: ``Amon`` (monthly means), ``day`` (daily means,
 plus ``tasmax``/``tasmin``) and ``fx`` (fixed fields). 3-D fields are
 interpolated to pressure levels, by default the CMOR ``plev19`` coordinate for
-``Amon`` and ``plev8`` for ``day``. Sub-daily input is aggregated to calendar
-days: averaged output (``cell_methods: time: mean``) by the time each
-averaging interval spends in the day, instantaneous output by the day of each
-sample's time stamp.
+``Amon`` and ``plev8`` for ``day``. For ``day``, input that is not already
+calendar-day means is aggregated to calendar days: averaged output
+(``cell_methods: time: mean``) by the time each averaging interval spends in
+the day, sub-daily instantaneous output by the day of each sample's time
+stamp.
 
 The tool knows no experiment or intercomparison. Which variables and levels a
 project asks for, and how it arranges its directories, are passed in with
@@ -203,32 +204,42 @@ def _interval_contributions(bounds: np.ndarray):
     return origin, np.repeat(index, touched), day, weight, _DAY_S - 1.0
 
 
-def _sample_contributions(times: np.ndarray):
+def _sample_contributions(times: np.ndarray, bounds: np.ndarray | None):
     """Return what each instantaneous sample contributes to the day of its time stamp.
 
     The same ``(origin, sample, day, weight, full)`` as
     :func:`_interval_contributions`, with every sample counting once in the
     calendar day that holds its stamp. A day is complete when it holds as
-    many samples as the sampling step puts in a day.
+    many samples as the sampling step always puts in a day: the whole number
+    of steps in 24 h, so a step that does not divide the day (9 h: two or
+    three samples a day) loses no day inside the run. The step is the width
+    of the save intervals in ``bounds`` when the file has them, otherwise the
+    spacing of the stamps; a single sample without bounds has no step and
+    completes no day.
     """
     origin = _midnight(times.min())
     seconds = _seconds_since(times, origin)
     day = np.floor(seconds / _DAY_S).astype(np.int64)
-    steps = np.diff(np.sort(seconds))
+    if bounds is not None and bounds.shape[0] > 0:
+        steps = _seconds_since(bounds[:, 1], origin) - _seconds_since(bounds[:, 0], origin)
+    else:
+        steps = np.diff(np.sort(seconds))
     steps = steps[steps > 0.0]
-    per_day = max(1, int(round(_DAY_S / np.median(steps)))) if steps.size else 1
-    return origin, np.arange(seconds.size), day, np.ones(seconds.size), float(per_day)
+    # the tolerance keeps a step a rounding error over a divisor of the day
+    per_day = max(1.0, np.floor(_DAY_S / np.median(steps) + 1e-6)) if steps.size else np.inf
+    return origin, np.arange(seconds.size), day, np.ones(seconds.size), per_day
 
 
-def _resample_subdaily_to_daily(ds: xr.Dataset) -> xr.Dataset:
-    """Aggregate a sub-daily JCM Dataset to calendar-day means plus ``tasmax``/``tasmin``.
+def _resample_to_daily(ds: xr.Dataset) -> xr.Dataset:
+    """Aggregate a JCM Dataset to calendar-day means plus ``tasmax``/``tasmin``.
 
     **Interval means** (:func:`_is_interval_mean`, with ``time_bounds``):
     every interval contributes to each calendar day in proportion to the time
     it spends in that day. The intervals of a run need not be equal (a save
-    interval is cut short at a month edge) and need not end at midnight, so
-    neither an unweighted mean nor assigning an interval to the day of its
-    time stamp gives the daily mean. ``tasmax``/``tasmin`` are the extremes
+    interval is cut short at a month edge) and need not end at midnight (a
+    run that starts at noon with a one-day save interval), so neither an
+    unweighted mean nor assigning an interval to the day of its time stamp
+    gives the daily mean. ``tasmax``/``tasmin`` are the extremes
     of the intervals that touch the day, which bound the true extremes from
     inside because a mean hides the extreme within its interval.
 
@@ -245,21 +256,22 @@ def _resample_subdaily_to_daily(ds: xr.Dataset) -> xr.Dataset:
     """
     bounds = get_time_bounds(ds)
     ds_no_bounds = ds.drop_vars(time_bounds_names(ds))
-    # Raw sub-daily near-surface temperature, for the daily extremes.
+    # Near-surface temperature before aggregation, for the daily extremes.
     tas_raw = extract_tas(ds_no_bounds)
 
     if bounds is not None and bounds.shape[0] > 0 and _is_interval_mean(ds):
         origin, sample, day, weight, full = _interval_contributions(bounds.values)
         covered = "partly covered by the input"
     else:
-        origin, sample, day, weight, full = _sample_contributions(ds["time"].values)
+        origin, sample, day, weight, full = _sample_contributions(
+            ds["time"].values, None if bounds is None else bounds.values)
         covered = "holding fewer samples than a full day"
 
     complete = np.bincount(day, weights=weight) >= full
     if not complete.any():
         raise ValueError(
-            "The sub-daily input covers no complete calendar day, so no "
-            "daily mean can be formed from it."
+            "The input covers no complete calendar day, so no daily mean can "
+            "be formed from it."
         )
     if not complete.all():
         print(
@@ -377,16 +389,53 @@ def _warn_if_samples(ds: xr.Dataset, table: str) -> xr.Dataset:
     return ds
 
 
+def _are_calendar_days(bounds: np.ndarray) -> bool:
+    """Whether every interval of ``bounds`` runs from one midnight to the next."""
+    edges = _seconds_since(bounds, _midnight(bounds[:, 0].min()))
+    return bool(
+        np.all(edges[:, 0] % _DAY_S == 0.0) and np.all(edges[:, 1] - edges[:, 0] == _DAY_S)
+    )
+
+
+def _are_calendar_months(bounds: np.ndarray) -> bool:
+    """Whether every interval of ``bounds`` runs from the start of a month to the next."""
+    for start, end in bounds:
+        (y0, m0, d0), (y1, m1, d1) = date_ymd(start), date_ymd(end)
+        if not (d0 == d1 == 1 and _midnight(start) == start and _midnight(end) == end
+                and (y1 * 12 + m1) - (y0 * 12 + m0) == 1):
+            return False
+    return True
+
+
 def _match_table_cadence(ds: xr.Dataset, table: str, resample_daily: bool) -> xr.Dataset:
-    """Check the cadence of ``ds`` against ``table``, resampling sub-daily input to daily."""
-    step_days = median_step_days(ds, get_time_bounds(ds))
+    """Check the cadence of ``ds`` against ``table``, aggregating to calendar days for ``day``.
+
+    Interval means are aggregated unless their intervals already are calendar
+    days: sub-daily ones, and day-long ones that do not run from midnight to
+    midnight (a run started at noon, or the shorter interval a save schedule
+    inserts at a month edge). Monthly means are not formed here, so interval
+    means for ``Amon`` whose intervals are not calendar months (a fixed
+    30-day save interval) are written as they are, with a warning.
+    """
+    bounds = get_time_bounds(ds)
+    step_days = median_step_days(ds, bounds)
     if step_days is None:
         return ds
+    averaged = bounds is not None and _is_interval_mean(ds)
     if table == "Amon":
         if step_days < 25.0:
             raise ValueError(
                 f"Expected monthly data for table='Amon', but median time step is "
                 f"{step_days:.2f} days. Pass --freq day for daily/sub-daily inputs."
+            )
+        if averaged and not _are_calendar_months(bounds.values):
+            warnings.warn(
+                "The input's averaging intervals are not calendar months; table "
+                "'Amon' holds calendar-month means and the files will label each "
+                "interval as the month it starts in. Convert monthly-mean output "
+                "(run.monthly_means=true) instead.",
+                UserWarning,
+                stacklevel=2,
             )
         return _warn_if_samples(ds, table)
     if step_days > 1.5:
@@ -394,20 +443,23 @@ def _match_table_cadence(ds: xr.Dataset, table: str, resample_daily: bool) -> xr
             f"Expected daily or sub-daily data for table='day', but median "
             f"time step is {step_days:.2f} days."
         )
-    if step_days >= 0.9:
+    if step_days >= 0.9 and not averaged:
         return _warn_if_samples(ds, table)
+    if step_days >= 0.9 and _are_calendar_days(bounds.values):
+        return ds
     if not resample_daily:
         raise ValueError(
-            f"Input for table='day' has sub-daily cadence ({step_days * 24:.2f} h). "
+            f"Input for table='day' has intervals that are not calendar days "
+            f"({step_days * 24:.2f} h cadence). "
             "Enable daily resampling (--resample-daily) to aggregate to daily means "
             "and tasmax/tasmin."
         )
     print(
-        f"INFO tools/cmor_writer.py: resampling sub-daily input "
-        f"({step_days * 24:.2f} h cadence) to daily means (plus tasmax/tasmin).",
+        f"INFO tools/cmor_writer.py: resampling input ({step_days * 24:.2f} h "
+        "cadence) to calendar-day means (plus tasmax/tasmin).",
         file=sys.stderr,
     )
-    return _resample_subdaily_to_daily(ds)
+    return _resample_to_daily(ds)
 
 
 def _time_stamp(
@@ -654,7 +706,13 @@ def discover_inputs(
 
 def _open_inputs(files: Sequence[pathlib.Path]) -> xr.Dataset:
     if len(files) == 1:
-        return xr.open_dataset(files[0])
+        try:
+            # Lazy, so that the daily aggregation reads only the fields the
+            # requested variables are made from, not the whole file.
+            return xr.open_dataset(files[0], chunks={})
+        except (ImportError, ValueError):
+            # dask is not installed
+            return xr.open_dataset(files[0])
     try:
         return xr.open_mfdataset(
             [str(p) for p in files],
@@ -750,7 +808,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--resample-daily",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Resample sub-daily chunk files to daily means plus tasmax/tasmin (default: enabled)",
+        help="Aggregate input whose intervals are not calendar days (sub-daily, or day-long but "
+        "not midnight to midnight) to daily means plus tasmax/tasmin (default: enabled)",
     )
     ap.add_argument(
         "--no-fx",
