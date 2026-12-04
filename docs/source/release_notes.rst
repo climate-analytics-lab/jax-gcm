@@ -217,6 +217,19 @@ New capabilities
   deposition (``drydep.acc_scale``) and one on the gas-phase SO2 + OH rate
   (``sulfur_gas.so2_oh_scale``). Every default leaves the model unchanged.
 
+- **The M7 core's sulfate hygroscopicity and ageing coating are options.**
+  ``jam_microphysics_options.kappa_so4`` sets the sulfate kappa of the core's
+  water uptake (and of sulfate in the aerosol state a kappa-Koehler activation
+  reads) and ``n_so4_monolayers`` the number of sulfate layers an insoluble
+  particle needs to age into the soluble mode; for example
+  ``++physics.jam_microphysics_options.kappa_so4=0.45`` and
+  ``++physics.jam_microphysics_options.n_so4_monolayers=2.5`` on
+  ``echam-jam-m7``. Unset they are M7's own 0.6 and 1.0 and nothing changes,
+  bit for bit. The default ``ham_arg`` activation computes Koehler B from the
+  electrolyte parameters, not kappa, so it does not respond to ``kappa_so4``.
+  Needs an ``m7-jax`` whose ``step_all_soa`` takes ``sulfate_kappa`` and
+  ``so4_coating_threshold`` (construction says so when it does not).
+
 Bug fixes
 ^^^^^^^^^
 
