@@ -223,7 +223,43 @@ Attributes:
         Tendency of temperature.
     specific_humidity : jnp.ndarray
         Tendency of specific humidity [kg/kg/s].
+    tracers : dict
+        Tendencies of the additional tracers, keyed by tracer name.
+
+Two tendencies add (or subtract) as a union over their ``tracers`` keys, a
+missing key counting as zero: terms of one composition tend different tracer
+sets, and none need declare the tendencies of the others. ``tree_math``'s own
+arithmetic requires identical pytree structures, which would make every sum
+of such terms an error, so the operators below align the key sets first.
+Identical key sets take the unchanged ``tree_math`` path.
 """
+
+
+def _align_tracer_keys(a: PhysicsTendency, b: PhysicsTendency):
+    """Zero-fill each operand's missing tracer keys from the other's leaves."""
+    if a.tracers.keys() == b.tracers.keys():
+        return a, b
+    fill = lambda src, ref: {  # noqa: E731
+        k: src[k] if k in src else jnp.zeros_like(ref[k])
+        for k in sorted(src.keys() | ref.keys())}
+    return (a.copy(tracers=fill(a.tracers, b.tracers)),
+            b.copy(tracers=fill(b.tracers, a.tracers)))
+
+
+def _tendency_binary_op(vector_op):
+    """Wrap a ``tree_math`` binary operator with tracer-key alignment."""
+    def op(self, other):
+        if isinstance(other, PhysicsTendency):
+            self, other = _align_tracer_keys(self, other)
+        return vector_op(self, other)
+    op.__doc__ = vector_op.__doc__
+    return op
+
+
+# ``tree_math.struct`` puts its mixin first in the MRO, so the operators are
+# replaced on the finished class rather than defined in its body.
+PhysicsTendency.__add__ = _tendency_binary_op(PhysicsTendency.__add__)
+PhysicsTendency.__sub__ = _tendency_binary_op(PhysicsTendency.__sub__)
 
 
 class Physics:
@@ -469,25 +505,41 @@ _ICE_WATER_TRACERS = frozenset({"qi", "qs"})
 # in the retained water fields).
 
 
-def working_tracers(state: PhysicsState, diagnostics: dict, *, base=None) -> dict:
+def working_tracers(state: PhysicsState, diagnostics: dict, *, base=None, names=None) -> dict:
     """Reconstruct tracers after earlier processes in this physics step.
 
     Sequential processes return only their change relative to this view.
     ``base`` can overlay separately integrated carry tracers; those must not
-    also appear in the running tracer-tendency ledger. Absent/scalar leaves
-    in structural probes are skipped, matching the host's tracer contract.
+    also appear in the running tracer-tendency ledger. When ``names`` is
+    supplied, only those tracer entries are reconstructed so callers with a
+    known tracer subset do not emit dead tendency updates on unrelated tracers.
+    Absent/scalar leaves in structural probes are skipped, matching the host's
+    tracer contract.
     """
     view = state.tracers if base is None else base
     run = diagnostics.get("_tendency_run")
     if run is None:
         return view
     dt = diagnostics.get("_dt_seconds", 1800.0)
-    updated = dict(view)
-    for name, tendency in run.get("tracers", {}).items():
-        prev = updated.get(name)
-        if prev is None or jnp.ndim(tendency) != jnp.ndim(prev):
+    run_tracers = run.get("tracers", {})
+    if names is None:
+        updated = dict(view)
+        for name, tendency in run_tracers.items():
+            prev = updated.get(name)
+            if prev is None or jnp.ndim(tendency) != jnp.ndim(prev):
+                continue
+            updated[name] = prev + dt * tendency
+        return updated
+    updated = {}
+    for name in names:
+        prev = view.get(name)
+        if prev is None:
             continue
-        updated[name] = prev + dt * tendency
+        tendency = run_tracers.get(name)
+        if tendency is not None and jnp.ndim(tendency) == jnp.ndim(prev):
+            updated[name] = prev + dt * tendency
+        else:
+            updated[name] = prev
     return updated
 
 

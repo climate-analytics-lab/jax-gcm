@@ -4,7 +4,8 @@ Persists ``Model.dycore_state`` and ``Model.physics_carry``
 plus an elapsed sim-day count to a single file using flax's msgpack
 serialization. ``run_chunked`` (in :mod:`jcm.runners`) integrates with
 these primitives via ``cfg.run.checkpoint_path`` — when set, it writes a
-checkpoint after each chunk and restores from one at startup if the file
+checkpoint after each chunk (or every ``cfg.run.checkpoint_every``
+sim-days) and restores from one at startup if the file
 exists, so an integration interrupted by spot-instance preemption resumes
 without redoing completed chunks.
 

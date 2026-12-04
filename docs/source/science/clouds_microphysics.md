@@ -110,7 +110,11 @@
   condensation and supersaturation corrections → in-cloud water update +
   droplet activation / ICNC diagnosis → homogeneous freezing → mixed-phase
   freezing + WBF → precipitation geometry → warm-rain (KK2000) and cold
-  precipitation formation. Before the sweep the scheme evaluates the ECHAM
+  precipitation formation. The warm-rain rate ``ccraut·1350·Nc^e·qc^n``
+  (Khairoutdinov & Kogan 2000) holds both exponents as parameters:
+  ``ccraut_cdnc_expo`` (``e``, −1.79) and, for ``n`` = 2.47, the pair its
+  time-integrated sink needs, ``exm1_1 = n − 1`` and ``exp_1 = −1/(n − 1)``,
+  which the config key ``ccraut_lwp_expo`` sets together. Before the sweep the scheme evaluates the ECHAM
   section-1 fields the sweep needs: the crystal radius ``zrid``, the
   detrainment phase criterion ``lo2_2d``, the detrained crystal number
   ``znidetr``, and two droplet-number sources:
