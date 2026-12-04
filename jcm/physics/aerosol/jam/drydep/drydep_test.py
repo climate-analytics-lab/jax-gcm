@@ -1,5 +1,7 @@
 """Phase 3 tests: dry-deposition resistances, velocity, and the term."""
 
+import dataclasses
+import math
 import unittest
 
 import jax
@@ -181,6 +183,111 @@ class DryDepTermTest(unittest.TestCase):
 
         g = jax.grad(loss)(jnp.asarray(1.0e-4))
         self.assertTrue(np.isfinite(float(g)))
+
+class DryDepAccScaleTest(unittest.TestCase):
+    """``acc_scale`` on both populations."""
+
+    @staticmethod
+    def _run(spec, acc_scale=None, term_cls=SlinnDryDeposition):
+        from jcm.physics.aerosol.jam import mass_name, number_name
+        from jcm.physics.aerosol.jam.jam_state import JamAerosolState
+        from jcm.physics_interface import PhysicsState
+
+        nlev, ncols = 4, 2
+        shape = (spec.n_modes(), nlev, ncols)
+        aer = JamAerosolState(
+            r_dry=jnp.full(shape, 0.1e-6), r_wet=jnp.full(shape, 0.15e-6),
+            rho=jnp.full(shape, 1800.0), kappa=jnp.full(shape, 0.5),
+            mass=jnp.full(shape, 1e-9), number=jnp.full(shape, 1.0e8))
+        tracers = {}
+        for mode in spec.modes:
+            tracers[number_name(mode.short)] = jnp.full((nlev, ncols), 1.0e8)
+            for sp in mode.species:
+                tracers[mass_name(sp, mode.short)] = jnp.full((nlev, ncols), 1e-9)
+        state = PhysicsState.zeros((nlev, ncols)).copy(
+            temperature=jnp.full((nlev, ncols), 285.0), tracers=tracers)
+        diagnostics = {
+            "_jam_state": aer, "air_density": jnp.full((nlev, ncols), 1.2),
+            "layer_thickness": jnp.full((nlev, ncols), 100.0),
+            "pressure_full": jnp.full((nlev, ncols), 1.0e5)}
+        params = DryDepParameters.default()
+        if acc_scale is not None:
+            params = dataclasses.replace(params, acc_scale=jnp.asarray(acc_scale))
+        tend, out = term_cls(params=params, spec=spec)(state, diagnostics, None, None)
+        return tend.tracers, out
+
+    def test_default_is_one_and_changes_nothing(self):
+        from jcm.physics.aerosol.jam.microphysics.m7_data import M7_SPEC
+        self.assertEqual(float(DryDepParameters.default().acc_scale), 1.0)
+        a, _ = self._run(M7_SPEC)
+        b, _ = self._run(M7_SPEC, 1.0)
+        for k in a:
+            np.testing.assert_array_equal(np.asarray(a[k]), np.asarray(b[k]))
+
+    def test_scales_only_the_accumulation_modes(self):
+        from jcm.physics.aerosol.jam import mass_name, number_name
+        from jcm.physics.aerosol.jam.microphysics.m7_data import M7_SPEC
+
+        base, _ = self._run(M7_SPEC)
+        scaled, _ = self._run(M7_SPEC, 0.1)
+        acc = [m for m in M7_SPEC.modes if m.name.startswith("accum")]
+        self.assertEqual({m.short for m in acc}, {"as", "ai"})
+        for mode in M7_SPEC.modes:
+            names = [number_name(mode.short)] + [
+                mass_name(sp, mode.short) for sp in mode.species]
+            for nm in names:
+                if mode in acc:
+                    # Removed fraction 1 - exp(-s*v*dt/dz): s multiplies the
+                    # rate, so the base case's rate times s gives the scaled
+                    # tendency.
+                    q = 1.0e8 if nm == number_name(mode.short) else 1.0e-9
+                    frac_base = -float(base[nm][-1, 0]) * 1800.0 / q
+                    rate = -math.log1p(-frac_base) / 1800.0
+                    want = (1.0 - math.exp(-0.1 * rate * 1800.0)) * q / 1800.0
+                    np.testing.assert_allclose(
+                        -float(scaled[nm][-1, 0]), want, rtol=1e-4)
+                    self.assertTrue(bool(jnp.all(scaled[nm][-1] > base[nm][-1])))
+                else:
+                    np.testing.assert_array_equal(
+                        np.asarray(scaled[nm]), np.asarray(base[nm]))
+
+    def test_exact_scale_in_the_rate(self):
+        # tendency = -q (1 - exp(-s v dt/dz)) / dt: s multiplies the rate, so
+        # the exponent of the base case times s reproduces the scaled case.
+        from jcm.physics.aerosol.jam import mass_name
+        from jcm.physics.aerosol.jam.microphysics.m7_data import M7_SPEC
+
+        base, _ = self._run(M7_SPEC)
+        up, _ = self._run(M7_SPEC, 10.0)
+        nm = mass_name("so4", "as")
+        q, dt = 1e-9, 1800.0   # the test harness's tracer and default step
+        frac_base = -float(base[nm][-1, 0]) * dt / q
+        rate = -math.log1p(-frac_base) / dt
+        want = (1.0 - math.exp(-10.0 * rate * dt)) * q / dt
+        np.testing.assert_allclose(-float(up[nm][-1, 0]), want, rtol=1e-5)
+
+    def test_mam4_accum_mode_is_scaled(self):
+        from jcm.physics.aerosol.jam import MAM4_SPEC, mass_name
+        base, _ = self._run(MAM4_SPEC)
+        scaled, _ = self._run(MAM4_SPEC, 2.0)
+        acc = mass_name("so4", "acc")
+        ait = mass_name("so4", "ait")
+        self.assertTrue(bool(jnp.all(scaled[acc][-1] < base[acc][-1])))   # more negative
+        np.testing.assert_array_equal(np.asarray(scaled[ait]), np.asarray(base[ait]))
+
+    def test_cam_term_scaled_too(self):
+        from jcm.physics.aerosol.jam.drydep.drydep_term import CAMDryDeposition
+        from jcm.physics.aerosol.jam.microphysics.m7_data import M7_SPEC
+        from jcm.physics.aerosol.jam import mass_name
+        base, _ = self._run(M7_SPEC, term_cls=CAMDryDeposition)
+        scaled, _ = self._run(M7_SPEC, 0.1, term_cls=CAMDryDeposition)
+        nm = mass_name("so4", "as")
+        # Removed fraction 1 - exp(-s*v*dt/dz): s multiplies the rate.
+        q, dt = 1e-9, 1800.0
+        frac_base = -float(base[nm][-1, 0]) * dt / q
+        rate = -math.log1p(-frac_base) / dt
+        want = (1.0 - math.exp(-0.1 * rate * dt)) * q / dt
+        np.testing.assert_allclose(-float(scaled[nm][-1, 0]), want, rtol=1e-4)
 
 
 if __name__ == "__main__":

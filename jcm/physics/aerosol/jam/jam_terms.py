@@ -185,7 +185,8 @@ def _build_core(core_cls, spec, options, name):
     raises, naming the core and the keys its constructor actually accepts
     (every ``__init__`` parameter but ``self``/``spec``) — e.g.
     ``nucleation_scheme``/``organic_scheme``/``coagulation``/``condensation``/
-    ``enable_x64``/``core_dtype``/``kappa_table`` for ``"m7_jax"``. Every
+    ``enable_x64``/``core_dtype``/``kappa_table``/``kappa_so4``/
+    ``n_so4_monolayers`` for ``"m7_jax"``. Every
     other core (``placeholder``, ``m7_placeholder``, ``mam4_jax`` today) takes
     no options, so any key is unknown for them.
     """
@@ -312,7 +313,9 @@ def jam_aerosol_physics(
     optics: bool = True,
     optics_backend: str = "jcm",
     optics_diagnostics: bool = False,
+    split_deposition_fluxes: bool = False,
     ham_optics_tables_dir: str | os.PathLike | None = None,
+    optics_ni_550: Mapping[str, float] | None = None,
     seasalt: SeaSaltParameters | None = None,
     seasalt_scheme: str = "gong",
     dms: DmsParameters | None = None,
@@ -361,11 +364,20 @@ def jam_aerosol_physics(
             design — the implementation lives in this repository, so it
             gets a selector here rather than requiring an out-of-tree
             subclass and a manual ``physics.replace(...)``.
+        split_deposition_fluxes: also publish the per-species gravitational
+            settling flux ``sed_<species>`` and the surface-collection flux
+            ``turb_dry_<species>`` (species other than dust, which already
+            has ``sed_du`` / ``turb_dry_du``), the split of the combined
+            ``dry_<species>``. Off by default:
+            no extra key is published or computed.
         ham_optics_tables_dir: directory holding HAM's authentic Mie LUT
             NetCDF files for ``optics_backend="ham_lut"`` (see
             ``ham_mie_tables.load_ham_mie_tables``). ``None`` (default)
             reads the ``HAM_INPUT_DIR`` environment variable; ignored for
             ``optics_backend="jcm"``.
+        optics_ni_550: imaginary refractive index at 550 nm per species,
+            ``{"bc": 0.4}`` (``JamOpticsTerm``'s ``species_ni_550``). Both
+            backends read it. ``None`` (default) leaves the tabulated indices.
         wetdep_scheme: ``WetScavenging``'s stratiform below-cloud and
             in-cloud nucleation pathways (jax-gcm#1017). ``"jcm"`` (default)
             is CAM's Slinn-table below-cloud impaction with the implicit
@@ -587,7 +599,9 @@ def jam_aerosol_physics(
         # previous step, so they have to be zeroed once per step.
         from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
             ResetEmissionFluxes)
-        emissions = [ResetEmissionFluxes(), *emissions]
+        emissions = [
+            ResetEmissionFluxes(split_deposition=split_deposition_fluxes),
+            *emissions]
     chemistry = [
         # Sulfur chemistry: oxidants → gas-phase DMS/SO2 oxidation, producing
         # the H2SO4/SOAG gas the core condenses + nucleates this same step.
@@ -684,7 +698,8 @@ def jam_aerosol_physics(
             "'ham_lut'."
         )
     optics_terms = [
-        optics_cls(spec=spec, optics_diagnostics=optics_diagnostics, **optics_extra_kwargs)
+        optics_cls(spec=spec, optics_diagnostics=optics_diagnostics,
+                   species_ni_550=optics_ni_550, **optics_extra_kwargs)
     ] if optics else []
     post_core = [
         _activation_term(activation_scheme, activation, spec, arg_variant,
@@ -694,8 +709,10 @@ def jam_aerosol_physics(
         # contact + immersion freezing rates (#953). After ARG: HAM's
         # activated number per class is ARG's.
         IceNucleation(spec=spec, classes=freezing_classes),
-        StokesSedimentation(params=sedimentation, spec=spec),
-        CAMDryDeposition(params=drydep, spec=spec),
+        StokesSedimentation(params=sedimentation, spec=spec,
+                            split_fluxes=split_deposition_fluxes),
+        CAMDryDeposition(params=drydep, spec=spec,
+                         split_fluxes=split_deposition_fluxes),
         # Cloud-borne cycling (#602): activation transfer + resuspension
         # against the current step's cloud field, so it runs in the
         # post-cloud block, before the aqueous chemistry that splits its

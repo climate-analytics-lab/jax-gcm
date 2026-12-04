@@ -44,6 +44,7 @@ import dataclasses
 import math
 from typing import ClassVar, NamedTuple
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import tree_math
@@ -318,6 +319,14 @@ class SeaSaltParameters:
     wind_exponent: jnp.ndarray       # Gong's u10 exponent (default 3.41)
     wind_exponent_long: jnp.ndarray = dataclasses.field(
         default_factory=lambda: jnp.asarray(_PPWW_LONG))  # Long's u10 exponent
+    # ``accumulation_scale`` / ``coarse_scale``: extra scale on the accumulation
+    # / coarse class (HAM's AS / CS, by size) on top of ``scale``. Read by the
+    # Long path only (the Gong path has no fixed two-class split and refuses a
+    # non-unit value at construction); 1 reproduces the unscaled flux.
+    accumulation_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
+    coarse_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
 
     @classmethod
     def default(cls, scheme: str = "gong") -> "SeaSaltParameters":
@@ -360,6 +369,18 @@ class SeaSaltEmissions(PhysicsTerm):
         self.params = nnx.Param(params or SeaSaltParameters.default(scheme))
         self._spec = spec or MAM4_SPEC
         self._scheme = scheme
+        if scheme == "gong":
+            p0 = self.params.get_value()
+            try:
+                bad = [n for n in ("accumulation_scale", "coarse_scale")
+                       if float(getattr(p0, n)) != 1.0]
+            except (TypeError, jax.errors.ConcretizationTypeError):
+                bad = []   # traced at construction: cannot check
+            if bad:
+                raise ValueError(
+                    f"{bad} apply to scheme='long' only (HAM's fixed "
+                    "accumulation/coarse classes); the Gong path has no "
+                    "such split.")
         density = self._spec.species_props("ss").density
         if scheme == "gong":
             # Which classes carry sea salt — and their size ranges — come
@@ -476,10 +497,14 @@ class SeaSaltEmissions(PhysicsTerm):
             mass_as, mass_cs, number_as, number_cs = self._long_as_cs_fluxes(
                 u10, sst, seafrac)
             accum_short, coarse_short = (c.short for c in self._long_classes)
-            tracer_tends[mass_name("ss", accum_short)] = bottom(p.scale * mass_as)
-            tracer_tends[number_name(accum_short)] = bottom(p.scale * number_as)
-            tracer_tends[mass_name("ss", coarse_short)] = bottom(p.scale * mass_cs)
-            tracer_tends[number_name(coarse_short)] = bottom(p.scale * number_cs)
+            tracer_tends[mass_name("ss", accum_short)] = bottom(
+                p.scale * mass_as * p.accumulation_scale)
+            tracer_tends[number_name(accum_short)] = bottom(
+                p.scale * number_as * p.accumulation_scale)
+            tracer_tends[mass_name("ss", coarse_short)] = bottom(
+                p.scale * mass_cs * p.coarse_scale)
+            tracer_tends[number_name(coarse_short)] = bottom(
+                p.scale * number_cs * p.coarse_scale)
         tendency = PhysicsTendency(
             u_wind=jnp.zeros_like(state.u_wind),
             v_wind=jnp.zeros_like(state.v_wind),

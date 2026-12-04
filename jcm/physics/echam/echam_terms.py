@@ -234,6 +234,8 @@ def echam_physics(
         TracerDiffusionParameters | Mapping[str, Any] | None) = None,
     conv_transport: ConvTransportParameters | Mapping[str, Any] | None = None,
     gw_scheme: str = "hines",
+    hines_launch_level: int | None = None,
+    hines_launch_pressure_hpa: float | None = None,
     checkpoint_terms: bool = True,
     radiation_scheme: str | PhysicsTerm = "rrtmgp",
     emulator_weights_file: str | None = "auto",
@@ -252,6 +254,7 @@ def echam_physics(
     jam_optics: bool = True,
     jam_optics_backend: str = "jcm",
     jam_optics_tables_dir: str | os.PathLike | None = None,
+    jam_optics_ni_550: Mapping[str, float] | None = None,
     jam_seasalt_scheme: str = "gong",
     jam_wetdep_scheme: str = "jcm",
     jam_nucleation_activation: str | None = None,
@@ -269,11 +272,13 @@ def echam_physics(
     jam_prescribed_speciated: bool = False,
     jam_volcanic: bool = False,
     jam_convective_transport: bool = True,
+    jam_split_deposition_fluxes: bool = False,
     convective_updraft_precip_cover: bool | None = None,
     enable_cosp: bool = False,
     cosp_ncolumns: int = 40,
     cosp_calipso: bool = False,
     cosp_modis: bool = False,
+    cosp_modis_extra: bool = False,
     cosp_isccp: bool = False,
     aerosol_free_interval: int | None = None,
     radiation_use_host_effective_radii: bool = False,
@@ -333,6 +338,10 @@ def echam_physics(
             ``MicrophysicsParameters`` (used when ``cloud_scheme="1m"``).
         microphysics_2m: Override for 2-moment microphysics
             ``CloudParams2M`` (used when ``cloud_scheme="2m"``).
+            ``ccraut_cdnc_expo`` is the droplet-number exponent of the
+            autoconversion rate; ``ccraut_lwp_expo`` is a config-only spelling
+            of the liquid-water exponent that sets ``exm1_1`` and ``exp_1``
+            together.
         radiation: Override for ``RadiationParameters`` of the named
             radiation scheme. When omitted, :func:`default_radiation_parameters`
             supplies them (``aerosol_module="jam"`` takes ECHAM-HAM's 2M + ARG
@@ -397,15 +406,20 @@ def echam_physics(
             warns.
         sulfur_gas: Override for the gas-phase sulfur
             :class:`~jcm.physics.aerosol.jam.chemistry.sulfur_gas.SulfurGasParameters`
-            (``soag_production``). JAM only.
+            (``soag_production``; ``so2_oh_scale``, the scale on the SO2 + OH
+            rate). JAM only.
         aqueous: Override for the in-cloud aqueous sulfur
             :class:`~jcm.physics.aerosol.jam.chemistry.aqueous.AqueousSulfurParameters`
-            (``rate_scale``). JAM only.
+            (``rate_scale``, the multiplier on the sulfate produced in cloud
+            per step; it is not capped at the SO2 a cell holds). JAM only.
         activation: Override for the ARG activation
             :class:`~jcm.physics.aerosol.jam.activation.arg_term.ArgParameters`
             (the TKE updraft closure, ``tke_factor`` and ``w_min``; the
-            ``updraft_default`` fallback is never read here and warns). JAM
-            only.
+            ``updraft_default`` fallback is never read here and warns), or,
+            with ``jam_activation_scheme="ham_*"``, for HAM's
+            ``HamActivationParameters``. Both carry ``w_scale`` (the scale on
+            the activation vertical velocity) and ``aero_scale`` (the scale on
+            the activated number). JAM only.
         cloud_borne_exchange: Override for the interstitial/cloud-borne
             exchange
             :class:`~jcm.physics.aerosol.jam.cloud_borne.CloudBorneExchangeParameters`
@@ -418,7 +432,8 @@ def echam_physics(
         drydep: Override for the Slinn surface dry deposition
             :class:`~jcm.physics.aerosol.jam.drydep.drydep_term.DryDepParameters`
             (``z_ref`` and ``z0``; the ``u_star_default`` fallback is never
-            read here and warns). JAM only.
+            read here and warns; ``acc_scale``, the scale on the
+            accumulation-mode deposition velocity). JAM only.
         wetdep: Override for the JAM wet-scavenging
             :class:`~jcm.physics.aerosol.jam.wetdep.wetdep_term.WetDepParameters`
             (``incloud_scale``, the multiplier on the stratiform in-cloud
@@ -453,6 +468,16 @@ def echam_physics(
             (Hines background + frontal storm-track deposition; some
             double-counting near strong fronts — retune ``taubgnd`` and
             the Hines source strength jointly if it shows), or ``"none"``.
+        hines_launch_level: Hines launch level as a count of levels above
+            the surface (ECHAM ``emiss_lev``); ``None`` with
+            ``hines_launch_pressure_hpa`` also ``None`` gives 10. Static (it
+            selects an array slice), unlike the ``hines`` parameters.
+        hines_launch_pressure_hpa: Hines launch level as a pressure (hPa),
+            resolved to the nearest full level at the reference surface
+            pressure; the alternative to ``hines_launch_level`` (giving both
+            raises ``ValueError``) for vertical tables whose troposphere
+            differs from ECHAM's. Used by ``gw_scheme`` ``"hines"`` and
+            ``"both"``.
         checkpoint_terms: Whether to checkpoint each term's compute
             (memory-saving for long backward passes).
         radiation_scheme: ``"rrtmgp"`` (default; the RRTMGP correlated-k
@@ -543,9 +568,10 @@ def echam_physics(
         jam_microphysics_options: keyword arguments forwarded to the
             ``jam_microphysics`` core's constructor when it names a string
             core — e.g. ``{"nucleation_scheme": 2}`` selects ``"m7_jax"``'s
-            Kazil and Lovejoy (2007) ion-mediated nucleation (needs
-            ``HAM_INPUT_DIR`` and an m7-jax with Kazil support; construction
-            raises naming both if either is missing), or
+            Kazil and Lovejoy (2007) ion-mediated nucleation (its PARNUC
+            and O'Brien tables come from the data mirror, or from
+            ``HAM_INPUT_DIR`` when set; construction raises naming the
+            missing directory or file), or
             ``{"core_dtype": "float32"}`` selects its forward-only float32
             core. ``None`` (default) means today's call for every core —
             MAM4 and the placeholder cores take no options, so any key is
@@ -569,6 +595,11 @@ def echam_physics(
             M7.nc`` for ``jam_optics_backend="ham_lut"``. ``None`` (default)
             reads the ``HAM_INPUT_DIR`` environment variable instead;
             ignored for ``jam_optics_backend="jcm"``.
+        jam_optics_ni_550: imaginary refractive index at 550 nm per species,
+            e.g. ``{"bc": 0.4, "oc": 0.003}``. The species' whole shortwave
+            index is scaled by ``value / k(550 nm)`` (spectral shape kept),
+            for both optics backends (``JamOpticsTerm``'s
+            ``species_ni_550``). ``None`` (default): the tabulated indices.
         jam_seasalt_scheme: ``"gong"`` (default, unchanged) or ``"long"``
             (Long et al. 2011 + the Sofiev et al. 2011 SST correction, HAM
             ``nseasalt=7``; #1017) — passed through to
@@ -649,6 +680,12 @@ def echam_physics(
         jam_volcanic: include volcanic SO₂ (#1190), continuous degassing plus
             eruptions; inert (with a run-start warning) until
             ``forcing.volcanic_file`` supplies the sources.
+        jam_split_deposition_fluxes: also publish the per-species
+            gravitational-settling flux ``sed_<species>`` and surface-collection
+            flux ``turb_dry_<species>`` (sulfate, black carbon, organics, sea
+            salt; dust always has ``sed_du`` / ``turb_dry_du``), the two parts
+            whose sum is the combined ``dry_<species>``. Off by default: no
+            extra key is computed or published. ``aerosol_module="jam"`` only.
         convective_updraft_precip_cover: choose the fractional precipitation
             cover ECHAM ``cuflx`` uses for the sub-cloud rain evaporation
             (``mo_cufluxdts.f90:414-420``, jax-gcm#812). ``None`` (default)
@@ -727,8 +764,20 @@ def echam_physics(
             metrics). Diagnostic-only; adds no tendency. See
             ``jcm.physics.diagnostics.aerocom``.
         aerocom_groups: Which diagnostic groups to compute
-            (``cloud``/``column``/``plev``/``aerosol``); a run
-            pays only for the groups it selects.
+            (``cloud``/``column``/``plev``/``aerosol``/``nearsurface``/
+            ``aerosol_surface``/``cloud_base``/``aerosol_mmr``/
+            ``vertical_velocity``/``ccn``/``ccn3d``); a run pays only for the
+            groups it selects. ``aerosol_surface`` is 2-D aerosol fields
+            near the ground and in the column (fine-mode AOD, Angstrom
+            exponent, extinction at heights above ground, surface and
+            boundary-layer concentrations, surface PM, organic and
+            aerosol-water burdens); ``cloud_base`` is 2-D lower-tropospheric
+            stability, liquid cloud layer count and base height, and the
+            convective rain/snow split; ``aerosol_mmr`` is the 3-D aerosol
+            mass mixing ratios; ``vertical_velocity`` is the 3-D upward air
+            velocity. ``ccn`` is the 2-D CCN and size-binned number fields,
+            ``ccn3d`` the 3-D CCN fields. See
+            ``jcm.physics.diagnostics.aerocom.AerocomDiagnostics``.
         aerocom_optics: Add the AeroCom per-species / per-mode /
             spectral aerosol optics diagnostics (jax-gcm#584). Requires
             ``aerosol_module="jam"``; a second Mie sweep at the
@@ -754,6 +803,11 @@ def echam_physics(
             the all-sky liquid and ice water paths as ESA Cloud_cci
             retrieves them, with their daylight companion
             ``cosp_sunlit_cci``.
+        cosp_modis_extra: With ``cosp_modis``, also write ``tautmodis`` (the
+            MODIS total cloud optical thickness, weighted by ``cltmodis``)
+            and ``clmodisice`` (the optical-thickness / cloud-top-pressure
+            histogram of ice-topped clouds). Off by default: the histogram is
+            49 further output fields (see ``cosp_cloudsat``).
         cosp_isccp: Also run the ISCCP (ICARUS) simulator on that
             realization (``clisccp`` tau/CTP histogram and
             ``cltisccp``); see jax-gcm#597. Its products are daytime-only
@@ -1275,12 +1329,23 @@ def echam_physics(
     # plumes, no species) or with the aerosol module off would otherwise
     # produce an output file silently missing the very fields the run was
     # configured to get.
+    if jam_split_deposition_fluxes and aerosol_module != "jam":
+        raise ValueError(
+            "jam_split_deposition_fluxes=True needs aerosol_module='jam' — "
+            "the sed_/turb_dry_ split is taken from the JAM sedimentation and "
+            f"dry-deposition terms, which aerosol_module={aerosol_module!r} "
+            "does not compose.")
     if aerocom_optics and aerosol_module != "jam":
         raise ValueError(
             "aerocom_optics=True needs aerosol_module='jam' — the per-species "
             "and per-mode optics come from the JAM modal population, which "
             f"aerosol_module={aerosol_module!r} does not carry."
         )
+    if jam_optics_ni_550 and not (aerosol_module == "jam" and jam_optics):
+        raise ValueError(
+            "jam_optics_ni_550 sets a species' refractive index in the JAM "
+            "online optics, which needs aerosol_module='jam' and "
+            "jam_optics=True.")
     if aerosol_module == "macv2sp":
         aerosol_terms = [Macv2SpAerosol(params=aerosol_p)]
         if natural_aerosol:
@@ -1307,6 +1372,7 @@ def echam_physics(
             cloud_borne=jam_cloud_borne,
             optics=jam_optics, optics_backend=jam_optics_backend,
             ham_optics_tables_dir=jam_optics_tables_dir,
+            optics_ni_550=jam_optics_ni_550,
             seasalt_scheme=jam_seasalt_scheme,
             wetdep_scheme=jam_wetdep_scheme,
             nucleation_activation=jam_nucleation_activation,
@@ -1326,6 +1392,7 @@ def echam_physics(
             volcanic=jam_volcanic,
             convective_transport=jam_convective_transport,
             optics_diagnostics=aerocom_optics,
+            split_deposition_fluxes=jam_split_deposition_fluxes,
         )
         # The per-band Mie optics are only consumed by the interval-gated
         # radiation term, so the optics term skips recomputing them on the
@@ -1389,7 +1456,9 @@ def echam_physics(
     # nothing that convection/cloud read same-step, and moving it is an
     # independent change we keep out of this reordering.
     if gw_scheme == "hines":
-        nonoro_gw_terms: list[PhysicsTerm] = [HinesGwd(params=hines_p)]
+        nonoro_gw_terms: list[PhysicsTerm] = [
+            HinesGwd(params=hines_p, launch_level=hines_launch_level,
+                     launch_pressure_hpa=hines_launch_pressure_hpa)]
     elif gw_scheme == "frontal":
         from jcm.physics.gravity_waves.spectral.term import (
             FrontalGravityWaveDrag,
@@ -1407,7 +1476,8 @@ def echam_physics(
         from jcm.physics.gravity_waves.spectral.term import (
             FrontalGravityWaveDrag,
         )
-        nonoro_gw_terms = [HinesGwd(params=hines_p),
+        nonoro_gw_terms = [HinesGwd(params=hines_p, launch_level=hines_launch_level,
+                     launch_pressure_hpa=hines_launch_pressure_hpa),
                            FrontalGravityWaveDrag()]
     elif gw_scheme == "none":
         nonoro_gw_terms = []
@@ -1422,6 +1492,7 @@ def echam_physics(
         cosp_terms = [CloudsatCosp(ncolumns=cosp_ncolumns,
                                    enable_calipso=cosp_calipso,
                                    enable_modis=cosp_modis,
+                                   modis_extra=cosp_modis_extra,
                                    enable_isccp=cosp_isccp)]
 
     omega_terms: list[PhysicsTerm] = []

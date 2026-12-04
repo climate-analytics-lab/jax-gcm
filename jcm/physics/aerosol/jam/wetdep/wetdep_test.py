@@ -1219,11 +1219,98 @@ class FormationLedgerTest(unittest.TestCase):
         for arr in (f_wat, f_ice, pice):
             self.assertTrue(bool(jnp.all((arr >= 0.0) & (arr <= 1.0))))
         self.assertAlmostEqual(float(f_wat[0]), 1.0)   # clipped
-        self.assertAlmostEqual(float(f_wat[2]), 1.0)   # emptied-pool marker
+        self.assertAlmostEqual(float(f_wat[2]), 1.0)   # emptied pool, formation >= zmin
         self.assertAlmostEqual(float(f_ice[3]), 1.0)   # ice clip
         self.assertAlmostEqual(float(f_wat[4]), 0.0)   # sub-floor pool, no formation
         # Phase split falls back to the formation ledger in emptied cells.
         self.assertAlmostEqual(float(pice[2]), 0.0)
+
+    @staticmethod
+    def _emptied_and_live(pool_liquid, pool_ice, form_wat, form_ice, dt):
+        from types import SimpleNamespace
+        return SimpleNamespace(
+            incloud_liquid=pool_liquid, incloud_ice=pool_ice,
+            incloud_rain_formation=form_wat / dt,
+            incloud_riming=jnp.zeros_like(form_wat),
+            incloud_snow_formation=form_ice / dt,
+        )
+
+    def test_ledger_rounding_remainder_is_not_a_full_fraction(self):
+        # An emptied pool whose formation ledger is a rounding remainder
+        # (3e-26 kg/kg was measured, #1221) must not rain out the cell's whole
+        # cloud-borne store: its fraction is the remainder over zmin, and
+        # exactly 0 for a ledger of exactly 0. A ledger of at least zmin
+        # still removes everything (the #708 emptied-pool deviation), and in
+        # between the fraction ramps linearly.
+        from jcm.physics.aerosol.jam.wetdep.wetdep_term import (
+            _LEDGER_POOL_MIN, incloud_scavenged_fractions)
+
+        dt = 1800.0
+        form = jnp.array([0.0, 3e-26, 0.5 * _LEDGER_POOL_MIN,
+                          _LEDGER_POOL_MIN, 1e-7])
+        empty = jnp.zeros_like(form)
+        f_wat, f_ice, _ = incloud_scavenged_fractions(
+            self._emptied_and_live(empty, empty, form, form, dt), dt)
+        for f in (f_wat, f_ice):
+            self.assertEqual(float(f[0]), 0.0)
+            self.assertLess(float(f[1]), 1e-15)
+            np.testing.assert_allclose(np.asarray(f[2:]), [0.5, 1.0, 1.0],
+                                       rtol=1e-5)
+
+    def test_ledger_fractions_are_continuous_across_the_pool_floor(self):
+        # One formula with the pool floored at zmin: pools just below, at
+        # and just above zmin give neighbouring fractions, so no cell's fate
+        # turns on which side of the floor its pool sits.
+        from jcm.physics.aerosol.jam.wetdep.wetdep_term import (
+            _LEDGER_POOL_MIN, incloud_scavenged_fractions)
+
+        dt = 1800.0
+        pool = _LEDGER_POOL_MIN * jnp.array([1.0 - 1e-4, 1.0, 1.0 + 1e-4])
+        form = jnp.full_like(pool, 0.3 * _LEDGER_POOL_MIN)
+        f_wat, f_ice, _ = incloud_scavenged_fractions(
+            self._emptied_and_live(pool, pool, form, form, dt), dt)
+        for f in (f_wat, f_ice):
+            np.testing.assert_allclose(np.asarray(f), 0.3, rtol=2e-4)
+
+    def test_ledger_fraction_gradients(self):
+        # AD against a central difference in an emptied pool (fraction =
+        # formation / zmin) and in a live one (formation / pool), both inside
+        # the clip, so neither the floor nor the clip sits within a step.
+        from jcm.physics.aerosol.jam.wetdep.wetdep_term import (
+            incloud_scavenged_fractions)
+        from jcm.testing import check_gradients
+
+        dt = 1800.0
+
+        def fractions(form_emptied, pool_live, form_live):
+            empty = jnp.zeros_like(form_emptied)
+            pool = jnp.concatenate([empty, pool_live])
+            form = jnp.concatenate([form_emptied, form_live])
+            f_wat, f_ice, _ = incloud_scavenged_fractions(
+                self._emptied_and_live(pool, 2.0 * pool, form, form, dt), dt)
+            return f_wat, f_ice
+
+        args = (jnp.array([0.4e-10, 0.6e-10]), jnp.array([1e-6, 3e-6]),
+                jnp.array([3e-7, 6e-7]))
+        check_gradients(fractions, args, rtol=1e-3)
+
+    def test_crystal_number_rounding_remainder_reads_as_no_crystals(self):
+        # Where the 2M scheme removes all the ice, qni + dt*dqni leaves a
+        # remainder (1.5e-11 per kg was measured, #1221) that must read as
+        # no crystals. The floor is subtracted, not cut, so the number stays
+        # continuous through it and a real population moves by 1e-3 per kg.
+        from types import SimpleNamespace
+        from jcm.physics.aerosol.jam.wetdep.wetdep_term import (
+            _NUMBER_FLOOR, post_microphysics_icnc)
+
+        qni = jnp.array([1.46e-11, 0.0, 0.5 * _NUMBER_FLOOR,
+                         1.25 * _NUMBER_FLOOR, 4.6e3])
+        state = SimpleNamespace(tracers={"qni": qni},
+                                temperature=jnp.zeros_like(qni))
+        icnc = np.asarray(post_microphysics_icnc(state, {}, 1800.0))
+        np.testing.assert_array_equal(icnc[:3], 0.0)
+        np.testing.assert_allclose(icnc[3:], [0.25 * _NUMBER_FLOOR, 4.6e3 - 1e-3],
+                                   rtol=1e-5)
 
 
 class HamBelowCloudSchemeTest(unittest.TestCase):

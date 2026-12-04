@@ -508,6 +508,23 @@ whose condensate fully converted to precipitation reaches `cloud_subm_2` with
 a zero pool, `peffwat = 0`, and **no scavenging in exactly the step with the
 largest removal** — the reference has the dead zone itself. jcm keeps the
 faithful zeroing, because the marker is information — a zero pool with a
-positive formation rate identifies the fully-converting cell — but maps the
-marker to scavenged fraction **1**, not 0: the droplets became precipitation,
-and everything they carried went with them.
+formation ledger of at least `zmin` identifies the fully-converting cell — and
+divides the ledger by the pool floored at `zmin`, so that cell's scavenged
+fraction is **1**, not 0: the droplets became precipitation, and everything
+they carried went with them. A ledger below `zmin` gives `ledger / zmin`. The
+ledger of an emptied cell can be a rounding remainder (3e-26 kg/kg was
+measured, #1221), and the floored division gives it a fraction of order
+1e-16; a `ledger > 0` test would give it 1, so a remainder would decide
+whether the cell's whole cloud-borne store rains out or is released. The
+crystal number JAM reads has 1e-3 per kg subtracted for the same reason
+(`post_microphysics_icnc`): the two-moment scheme leaves ~1e-11 per kg where
+it removed all the ice.
+
+Measured with the emission-inversion twin harness (T63L47, float64, CPU,
+from a nudged January state, December 2026): with both zero tests in place,
+a 1e-12 start-temperature perturbation changed global sulfate burden by
+−7.6e-11 kg m⁻² after one hour, all of it cells flipping; with the floored
+forms it changes it by −5.3e-15. After six hours the change falls from
+−2.4e-9 to +1.6e-10, where weather divergence takes over. The floored forms
+move the unperturbed forward by +2.0e-4 (global sulfate) and +3.9e-4 (AOD)
+relative after one hour, +6.8e-4 and +1.6e-3 after six.

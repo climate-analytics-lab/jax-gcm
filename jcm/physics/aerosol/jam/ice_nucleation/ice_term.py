@@ -137,9 +137,14 @@ class IceNucleation(PhysicsTerm):
             wet_radius[mode.short] = aer.r_wet[i]
             # HAM's nact_strat: ARG's activated fraction of the class times the
             # number ARG activated it from (floored at 0 as ARG floors it), so
-            # the classes sum to ``activated_cdnc``.
+            # the classes sum to ``activated_cdnc``. ``number_scale`` is the
+            # ``aero_scale`` factor the activation term put on
+            # ``activated_cdnc``; applying it here keeps the classes summing
+            # to that CDNC, so the freezing fractions (class number over
+            # ``activated_cdnc``) do not depend on it.
             activated[mode.short] = (
-                act.number_frac[i] * jnp.maximum(aer.number[i], 0.0) * rho)
+                act.number_frac[i] * jnp.maximum(aer.number[i], 0.0) * rho
+                * act.number_scale)
             if mode.short in cirrus_modes:
                 # ham_cirrus_aerosol's pascs wants HAM's own post-step value
                 # (pxtm1 + pxtte*ztmst, mo_ham_freezing.f90:130) -- the SAME
