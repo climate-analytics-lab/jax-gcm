@@ -6,8 +6,10 @@ import pathlib
 import tempfile
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
+import pytest
 import xarray as xr
 
 import jcm.constants as c
@@ -19,8 +21,14 @@ def _make_synthetic_jcm_dataset(
     bounds: np.ndarray,
     *,
     descending_lat: bool = False,
+    averaged: bool = True,
 ) -> xr.Dataset:
-    """Create a realistic JCM output Dataset in JCM's native ``(..., lon, lat)`` order."""
+    """Create a realistic JCM output Dataset in JCM's native ``(..., lon, lat)`` order.
+
+    ``averaged`` marks the time-dependent variables ``cell_methods: time:
+    mean``, as JCM does on averaged output; instantaneous output has the same
+    ``time_bounds`` and no marker.
+    """
     x, _ = np.polynomial.legendre.leggauss(8)
     lat = np.degrees(np.arcsin(x))
     if descending_lat:
@@ -51,7 +59,7 @@ def _make_synthetic_jcm_dataset(
     land_2d = np.where(lat[None, :] > 0.0, 1.0, 0.0).astype(np.float32)
     land_frac = np.broadcast_to(land_2d[None, :, :], (nt, nlon, nlat)).copy()
 
-    return xr.Dataset(
+    ds = xr.Dataset(
         data_vars={
             "temperature": (("time", "level", "lon", "lat"), t_3d),
             "specific_humidity": (("time", "level", "lon", "lat"), q_3d),
@@ -95,6 +103,11 @@ def _make_synthetic_jcm_dataset(
             "lat": lat,
         },
     )
+    if averaged:
+        for name, var in ds.data_vars.items():
+            if name != "time_bounds" and "time" in var.dims:
+                var.attrs["cell_methods"] = "time: mean"
+    return ds
 
 
 def _monthly_dataset(*months: str, **kwargs) -> xr.Dataset:
@@ -105,11 +118,12 @@ def _monthly_dataset(*months: str, **kwargs) -> xr.Dataset:
     return _make_synthetic_jcm_dataset(times, bounds, **kwargs)
 
 
-def _stepped_dataset(start: str, n_steps: int, hours: int) -> xr.Dataset:
+def _stepped_dataset(start: str, n_steps: int, hours: int, **kwargs) -> xr.Dataset:
     """Synthetic Dataset of ``n_steps`` consecutive ``hours``-long intervals."""
     step = np.timedelta64(hours, "h")
     times = (np.datetime64(start, "h") + step * np.arange(n_steps)).astype("datetime64[ns]")
-    return _make_synthetic_jcm_dataset(times, np.stack([times, times + step], axis=-1))
+    return _make_synthetic_jcm_dataset(
+        times, np.stack([times, times + step], axis=-1), **kwargs)
 
 
 class _CmorTestCase(unittest.TestCase):
@@ -338,6 +352,118 @@ class DailyAggregationTest(_CmorTestCase):
         np.testing.assert_allclose(out["tasmax"].values, 310.0, rtol=1e-6)
         np.testing.assert_allclose(out["tasmin"].values, 280.0, rtol=1e-6)
 
+    @staticmethod
+    def _snapshots(stamp_hours, values, start="1979-01-01", hours=6) -> xr.Dataset:
+        """JCM instantaneous output: each sample stamped at the end of its save interval.
+
+        The file has the same positive-width ``time_bounds`` as averaged
+        output (the interval that ended at the sample) and no ``time: mean``.
+        """
+        t0 = np.datetime64(start, "h")
+        stamps = (t0 + np.asarray(stamp_hours) * np.timedelta64(1, "h")).astype("datetime64[ns]")
+        bounds = np.stack([stamps - np.timedelta64(hours, "h"), stamps], axis=-1)
+        ds = _make_synthetic_jcm_dataset(stamps, bounds, averaged=False)
+        ds["surface.temperature_2m"].values[:] = np.asarray(values, dtype=np.float32)[:, None, None]
+        return ds
+
+    def test_snapshots_with_bounds_are_grouped_by_stamp_not_by_interval(self):
+        # 6-hourly samples at 06:00 on the 1st ... 00:00 on the 4th
+        values = [1.0, 2.0, 3.0,                    # the 1st: 06, 12, 18
+                  280.0, 284.0, 288.0, 292.0,       # the 2nd: 00, 06, 12, 18
+                  300.0, 281.0, 282.0, 283.0,       # the 3rd: 00, 06, 12, 18
+                  500.0]                            # the 4th: 00
+        ds = self._snapshots(range(6, 78, 6), values)
+        self.assertFalse(cmor_writer._is_interval_mean(ds))
+        written = self.convert(ds, table="day", variables=["tas", "tasmax", "tasmin"], fx_vars=())
+        # the 1st lacks its opening midnight and the 4th has only that sample
+        self.assertEqual(written["tas"], "tas_day_JCM_amip_r1i1p1f1_gn_19790102-19790103.nc")
+        out = {v: self.read(v)[v].mean(("lat", "lon")).values for v in written}
+        # the sample at 00:00 on the 3rd (300) is the 3rd's, not the 2nd's
+        np.testing.assert_allclose(out["tas"], [286.0, 286.5], rtol=1e-6)
+        np.testing.assert_allclose(out["tasmax"], [292.0, 300.0], rtol=1e-6)
+        np.testing.assert_allclose(out["tasmin"], [280.0, 281.0], rtol=1e-6)
+        # the same file marked as interval means puts each value in the
+        # interval before its stamp, which is a different daily mean
+        for var in ds.data_vars.values():
+            if "time" in var.dims and var.name != "time_bounds":
+                var.attrs["cell_methods"] = "time: mean"
+        self.assertTrue(cmor_writer._is_interval_mean(ds))
+        self.convert(ds, table="day", variables=["tas"], fx_vars=())
+        as_means = self.read("tas")["tas"].mean(("lat", "lon")).values
+        np.testing.assert_allclose(
+            as_means,
+            [(1 + 2 + 3 + 280) / 4, (284 + 288 + 292 + 300) / 4, (281 + 282 + 283 + 500) / 4],
+            rtol=1e-6)
+
+    def test_one_marked_variable_makes_a_file_averaged(self):
+        ds = self._intervals([0, 6, 12], [280.0, 290.0])
+        ds["time_coverage"] = ("time", np.ones(ds.sizes["time"]))  # bookkeeping, unmarked
+        self.assertTrue(cmor_writer._is_interval_mean(ds))
+        for var in ds.data_vars.values():
+            var.attrs.pop("cell_methods", None)
+        self.assertFalse(cmor_writer._is_interval_mean(ds))
+
+    def test_a_long_run_is_aggregated_in_blocks_of_days(self):
+        # 18 h intervals over 150 days: most cross a midnight, and the run
+        # spans more than two blocks of days
+        n = 200
+        rng = np.random.default_rng(0)
+        values = 250.0 + 50.0 * rng.random(n)
+        ds = self._intervals(18 * np.arange(n + 1), values)
+        self.assertGreater(n * 18 // 24, 2 * cmor_writer._DAY_BLOCK)
+        out = self._daily(ds)
+        # reference: the dense day-by-interval overlap, in hours
+        edges = 18.0 * np.arange(n + 1)
+        lo = 24.0 * np.arange(n * 18 // 24)[:, None]
+        overlap = np.clip(np.minimum(edges[None, 1:], lo + 24.0)
+                          - np.maximum(edges[None, :-1], lo), 0.0, None)
+        np.testing.assert_allclose(
+            out["tas"].mean(("lat", "lon")).values, overlap @ values / 24.0, rtol=1e-6)
+        touched = np.where(overlap > 0.0, values[None, :], np.nan)
+        np.testing.assert_allclose(
+            out["tasmax"].mean(("lat", "lon")).values, np.nanmax(touched, axis=1), rtol=1e-6)
+        np.testing.assert_allclose(
+            out["tasmin"].mean(("lat", "lon")).values, np.nanmin(touched, axis=1), rtol=1e-6)
+        # the block size does not change the result
+        with mock.patch.object(cmor_writer, "_DAY_BLOCK", 3):
+            small = self._daily(ds)
+        for var in out:
+            np.testing.assert_array_equal(small[var].values, out[var].values)
+
+    def test_chunked_input_gives_the_same_daily_fields(self):
+        pytest.importorskip("dask")
+        n = 40
+        values = 250.0 + 50.0 * np.random.default_rng(1).random(n)
+        ds = self._intervals(18 * np.arange(n + 1), values)
+        ds["surface.temperature_2m"].values[3, 0, 0] = np.nan
+        eager = self._daily(ds)
+        with mock.patch.object(cmor_writer, "_DAY_BLOCK", 4):
+            lazy = self._daily(ds.chunk({"time": 7}))
+        for var in eager:
+            np.testing.assert_array_equal(lazy[var].values, eager[var].values)
+
+    def test_contributions_grow_with_the_run_not_with_its_square(self):
+        n = 4000  # 18 h intervals: 3000 days
+        t0 = np.datetime64("1979-01-01", "h")
+        edges = (t0 + 18 * np.arange(n + 1) * np.timedelta64(1, "h")).astype("datetime64[ns]")
+        _, sample, day, weight, full = cmor_writer._interval_contributions(
+            np.stack([edges[:-1], edges[1:]], axis=-1))
+        # every interval touches one or two days
+        self.assertLessEqual(sample.size, 2 * n)
+        self.assertEqual(sample.size, day.size)
+        np.testing.assert_allclose(np.bincount(sample, weights=weight), 18 * 3600.0)
+        np.testing.assert_allclose(np.bincount(day, weights=weight), 86400.0)
+        self.assertEqual(full, 86399.0)
+
+    def test_samples_at_the_table_cadence_are_written_with_a_warning(self):
+        for table, ds in (("Amon", _monthly_dataset(averaged=False)),
+                          ("day", _stepped_dataset("1979-01-01", 2, hours=24, averaged=False))):
+            with self.assertWarnsRegex(UserWarning, "instantaneous samples"):
+                self.convert(ds, table=table, variables=["tas"], fx_vars=())
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.convert(_monthly_dataset(), table="Amon", variables=["tas"], fx_vars=())
+
     def test_cftime_intervals(self):
         import cftime
 
@@ -370,10 +496,13 @@ class SourceFallbackTest(_CmorTestCase):
                 {"surface_type": surface_type, "units": "1"},
             )
 
+        mean = {"cell_methods": "time: mean"}
         ds = xr.Dataset(
             data_vars={
-                "condensation.precls": (("time", "lon", "lat"), np.full((1, 6, 5), 0.02, dtype=np.float32)),
-                "convection.precnv": (("time", "lon", "lat"), np.full((1, 6, 5), 0.01, dtype=np.float32)),
+                "condensation.precls": (
+                    ("time", "lon", "lat"), np.full((1, 6, 5), 0.02, dtype=np.float32), mean),
+                "convection.precnv": (
+                    ("time", "lon", "lat"), np.full((1, 6, 5), 0.01, dtype=np.float32), mean),
                 "surface_exchange.tile_fraction.0": tile(1.0 - land, "sea"),
                 "surface_exchange.tile_fraction.1": tile(land, "land"),
                 "time_bounds": (("time", "bounds"), bounds),

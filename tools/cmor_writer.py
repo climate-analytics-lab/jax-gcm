@@ -12,7 +12,10 @@ Reads one or more JCM netCDF files, or a JCM run directory containing
 Three CMOR tables are written: ``Amon`` (monthly means), ``day`` (daily means,
 plus ``tasmax``/``tasmin``) and ``fx`` (fixed fields). 3-D fields are
 interpolated to pressure levels, by default the CMOR ``plev19`` coordinate for
-``Amon`` and ``plev8`` for ``day``.
+``Amon`` and ``plev8`` for ``day``. Sub-daily input is aggregated to calendar
+days: averaged output (``cell_methods: time: mean``) by the time each
+averaging interval spends in the day, instantaneous output by the day of each
+sample's time stamp.
 
 The tool knows no experiment or intercomparison. Which variables and levels a
 project asks for, and how it arranges its directories, are passed in with
@@ -72,6 +75,7 @@ from jcm.cmor_converter import (
     validate_variant_label,
     write_cmor_variable,
 )
+from jcm.temporal_aggregation import time_cell_operations
 
 #: The CMOR ``plev19`` coordinate [hPa], which the ``Amon`` table puts its
 #: 3-D fields on: troposphere and stratosphere up to 1 hPa.
@@ -141,113 +145,236 @@ def _day_starts(origin, n_days: int) -> np.ndarray:
     return np.array([origin + datetime.timedelta(days=k) for k in range(n_days)])
 
 
+#: Seconds in a calendar day.
+_DAY_S = 86400.0
+
+#: Calendar days aggregated in one piece. The seconds each input sample spends
+#: in each day are a matrix with a handful of entries per row; it is laid out
+#: densely one block of days at a time, so its size grows with the length of
+#: the run and not with its square, while a variable still costs a few array
+#: operations per block and not per day.
+_DAY_BLOCK = 64
+
+
+def _is_interval_mean(ds: xr.Dataset) -> bool:
+    """Whether the time-dependent variables of ``ds`` are means over its ``time_bounds``.
+
+    JCM writes ``time_bounds`` on instantaneous output too (for a sample they
+    are the save interval that ended at it) and marks averaged output with
+    ``cell_methods: time: mean`` on every time-dependent variable
+    (:meth:`jcm.predictions.ModelPredictions.to_xarray`). The marker, not the
+    presence of bounds, therefore says whether the bounds are averaging
+    intervals. Bookkeeping variables without it (a monthly file's
+    ``time_coverage``) do not make a file instantaneous, so one marked
+    variable is enough.
+    """
+    bounds = set(time_bounds_names(ds))
+    return any(
+        "mean" in time_cell_operations(var.attrs.get("cell_methods", ""))
+        for name, var in ds.data_vars.items()
+        if name not in bounds and "time" in var.dims
+    )
+
+
+def _interval_contributions(bounds: np.ndarray):
+    """Return what each averaging interval contributes to each calendar day it touches.
+
+    ``(origin, sample, day, weight, full)``: ``sample[k]`` spends
+    ``weight[k]`` seconds in the day ``day[k]`` days after the midnight
+    ``origin``, and a day is complete when its weights sum to ``full`` (the
+    day's length, to within a second). An interval that crosses midnight has
+    one entry per day it touches, so the arrays are as long as the input, not
+    as the input times the number of days.
+    """
+    origin = _midnight(bounds[:, 0].min())
+    edges = _seconds_since(bounds, origin)
+    index = np.nonzero(edges[:, 1] > edges[:, 0])[0]
+    start, end = edges[index, 0], edges[index, 1]
+    first = np.floor(start / _DAY_S).astype(np.int64)
+    last = np.maximum(first, np.ceil(end / _DAY_S).astype(np.int64) - 1)
+    touched = last - first + 1
+    day = np.repeat(first, touched) + (
+        np.arange(touched.sum()) - np.repeat(np.cumsum(touched) - touched, touched)
+    )
+    weight = (
+        np.minimum(np.repeat(end, touched), (day + 1) * _DAY_S)
+        - np.maximum(np.repeat(start, touched), day * _DAY_S)
+    )
+    return origin, np.repeat(index, touched), day, weight, _DAY_S - 1.0
+
+
+def _sample_contributions(times: np.ndarray):
+    """Return what each instantaneous sample contributes to the day of its time stamp.
+
+    The same ``(origin, sample, day, weight, full)`` as
+    :func:`_interval_contributions`, with every sample counting once in the
+    calendar day that holds its stamp. A day is complete when it holds as
+    many samples as the sampling step puts in a day.
+    """
+    origin = _midnight(times.min())
+    seconds = _seconds_since(times, origin)
+    day = np.floor(seconds / _DAY_S).astype(np.int64)
+    steps = np.diff(np.sort(seconds))
+    steps = steps[steps > 0.0]
+    per_day = max(1, int(round(_DAY_S / np.median(steps)))) if steps.size else 1
+    return origin, np.arange(seconds.size), day, np.ones(seconds.size), float(per_day)
+
+
 def _resample_subdaily_to_daily(ds: xr.Dataset) -> xr.Dataset:
     """Aggregate a sub-daily JCM Dataset to calendar-day means plus ``tasmax``/``tasmin``.
 
-    With averaging intervals (``time_bounds``), every interval contributes to
-    each calendar day in proportion to the time it spends in that day. The
-    intervals of a run need not be equal (a save interval is cut short at a
-    month edge) and need not end at midnight, so neither an unweighted mean
-    nor assigning an interval to the day of its time stamp gives the daily
-    mean. A day the intervals do not cover completely is left out: a mean over
-    part of a day is not a daily mean. ``tasmax``/``tasmin`` are the extremes
+    **Interval means** (:func:`_is_interval_mean`, with ``time_bounds``):
+    every interval contributes to each calendar day in proportion to the time
+    it spends in that day. The intervals of a run need not be equal (a save
+    interval is cut short at a month edge) and need not end at midnight, so
+    neither an unweighted mean nor assigning an interval to the day of its
+    time stamp gives the daily mean. ``tasmax``/``tasmin`` are the extremes
     of the intervals that touch the day, which bound the true extremes from
     inside because a mean hides the extreme within its interval.
 
-    Without intervals (instantaneous samples) every sample belongs to the day
-    of its time stamp and counts equally.
+    **Instantaneous samples** (everything else, whether or not the file has
+    ``time_bounds``): every sample belongs to the calendar day of its time
+    stamp and counts equally. JCM stamps a sample at the end of its save
+    interval, so the one taken at midnight opens the new day.
+
+    Either way a day the input does not cover completely is left out: a mean
+    over part of a day is not a daily mean. For samples that is a day with
+    fewer of them than the sampling step puts in a day, which is the first
+    day of a run (its opening midnight is not saved) and the day its closing
+    midnight sample starts.
     """
     bounds = get_time_bounds(ds)
     ds_no_bounds = ds.drop_vars(time_bounds_names(ds))
     # Raw sub-daily near-surface temperature, for the daily extremes.
     tas_raw = extract_tas(ds_no_bounds)
 
-    widths = None
-    if bounds is not None and bounds.shape[0] > 0:
-        origin = _midnight(bounds.values[0, 0])
-        edges = _seconds_since(bounds.values, origin)
-        widths = edges[:, 1] - edges[:, 0]
-    if widths is None or not np.any(widths > 0.0):
-        daily = ds_no_bounds.resample(time="1D").mean(keep_attrs=True)
-        if tas_raw is not None:
-            if "tasmax" not in daily.data_vars:
-                daily["tasmax"] = tas_raw.resample(time="1D").max(keep_attrs=True)
-            if "tasmin" not in daily.data_vars:
-                daily["tasmin"] = tas_raw.resample(time="1D").min(keep_attrs=True)
-        day_values = daily.coords["time"].values
+    if bounds is not None and bounds.shape[0] > 0 and _is_interval_mean(ds):
+        origin, sample, day, weight, full = _interval_contributions(bounds.values)
+        covered = "partly covered by the input"
     else:
-        day_s = 86400.0
-        n_days = int(np.ceil(edges[:, 1].max() / day_s))
-        lo = np.arange(n_days)[:, None] * day_s
-        # seconds each interval (column) spends in each calendar day (row)
-        overlap = np.clip(
-            np.minimum(edges[None, :, 1], lo + day_s) - np.maximum(edges[None, :, 0], lo),
-            0.0, None,
+        origin, sample, day, weight, full = _sample_contributions(ds["time"].values)
+        covered = "holding fewer samples than a full day"
+
+    complete = np.bincount(day, weights=weight) >= full
+    if not complete.any():
+        raise ValueError(
+            "The sub-daily input covers no complete calendar day, so no "
+            "daily mean can be formed from it."
         )
-        # a day is complete when the intervals cover it to within a second
-        complete = overlap.sum(axis=1) >= day_s - 1.0
-        if not complete.any():
-            raise ValueError(
-                "The sub-daily input covers no complete calendar day, so no "
-                "daily mean can be formed from it."
-            )
-        if not complete.all():
-            print(
-                f"INFO tools/cmor_writer.py: {int((~complete).sum())} "
-                "calendar day(s) only partly covered by the input were left out.",
-                file=sys.stderr,
-            )
-        overlap = overlap[complete]
-        day_values = _day_starts(origin, n_days)[complete]
-        weights = xr.DataArray(overlap, dims=("day", "time"))
-
-        def _weighted_mean(da: xr.DataArray) -> xr.DataArray:
-            # weighted over the valid samples only, as a plain mean skips NaN
-            valid = da.notnull()
-            num = xr.dot(weights, da.fillna(0.0), dim="time")
-            den = xr.dot(weights, valid.astype(np.float64), dim="time")
-            out = (num / den.where(den > 0.0)).astype(da.dtype, copy=False)
-            out.attrs = dict(da.attrs)
-            return out
-
-        def _extreme(da: xr.DataArray, how: str) -> xr.DataArray:
-            parts = [
-                getattr(da.isel(time=np.nonzero(row > 0.0)[0]), how)("time", keep_attrs=True)
-                for row in overlap
-            ]
-            return xr.concat(parts, dim="day")
-
-        data_vars = {}
-        for name, da in ds_no_bounds.data_vars.items():
-            if "time" not in da.dims:
-                data_vars[name] = da
-            elif da.dtype.kind in "fiub":
-                data_vars[name] = _weighted_mean(
-                    da if da.dtype.kind == "f" else da.astype(np.float64)
-                )
-            # a non-numeric time series has no mean and is not exported
-        daily = xr.Dataset(data_vars, attrs=dict(ds.attrs))
-        if tas_raw is not None:
-            if "tasmax" not in daily.data_vars:
-                daily["tasmax"] = _extreme(tas_raw, "max")
-            if "tasmin" not in daily.data_vars:
-                daily["tasmin"] = _extreme(tas_raw, "min")
-        daily = daily.rename({"day": "time"}).assign_coords(time=("time", day_values))
-        daily["time"].attrs = {
-            k: v for k, v in ds["time"].attrs.items() if k != "bounds"
-        }
-        daily["time"].encoding = dict(ds["time"].encoding)
-
-    if len(day_values) > 0:
-        one_day = (
-            np.timedelta64(1, "D")
-            if isinstance(day_values[0], np.datetime64)
-            else datetime.timedelta(days=1)
+    if not complete.all():
+        print(
+            f"INFO tools/cmor_writer.py: {int((~complete).sum())} "
+            f"calendar day(s) {covered} were left out.",
+            file=sys.stderr,
         )
-        tb = np.stack([day_values, day_values + one_day], axis=-1)
-        daily["time_bounds"] = xr.DataArray(tb, dims=("time", "bounds"))
-        daily["time"].attrs["bounds"] = "time_bounds"
+    days = np.nonzero(complete)[0]
+    day_values = _day_starts(origin, complete.size)[days]
+
+    # The contributions sorted by day, and where each complete day's begin.
+    order = np.argsort(day, kind="stable")
+    sample, day, weight = sample[order], day[order], weight[order]
+    begin = np.searchsorted(day, days, side="left")
+    end = np.searchsorted(day, days, side="right")
+
+    # Per block of days: the samples that touch it (``columns``) with their
+    # weights as a (day, sample) matrix, and the same samples listed day by
+    # day (``listed``, a sample that touches two days twice) with the offset
+    # at which each day's begin (``starts``).
+    blocks = []
+    for lo in range(0, days.size, _DAY_BLOCK):
+        hi = min(lo + _DAY_BLOCK, days.size)
+        counts = end[lo:hi] - begin[lo:hi]
+        entries = np.concatenate([np.arange(begin[k], end[k]) for k in range(lo, hi)])
+        listed = sample[entries]
+        columns, column_of = np.unique(listed, return_inverse=True)
+        matrix = np.zeros((hi - lo, columns.size))
+        matrix[np.repeat(np.arange(hi - lo), counts), column_of] = weight[entries]
+        blocks.append((
+            columns, xr.DataArray(matrix, dims=("day", "time")),
+            listed, np.cumsum(counts) - counts,
+        ))
+
+    def _weighted_mean(da: xr.DataArray) -> xr.DataArray:
+        # weighted over the valid samples only, as a plain mean skips NaN
+        parts = []
+        for columns, weights, _, _ in blocks:
+            block = da.isel(time=columns)
+            num = xr.dot(weights, block.fillna(0.0), dim="time")
+            den = xr.dot(weights, block.notnull().astype(np.float64), dim="time")
+            parts.append(num / den.where(den > 0.0))
+        out = xr.concat(parts, dim="day").astype(da.dtype, copy=False)
+        out.attrs = dict(da.attrs)
+        return out
+
+    def _extreme(da: xr.DataArray, ufunc: np.ufunc) -> xr.DataArray:
+        # ``fmax``/``fmin`` skip NaN as a plain extreme does; ``reduceat``
+        # reduces each day's run of the listed samples in one call
+        parts = []
+        for _, _, listed, starts in blocks:
+            block = da.isel(time=listed)
+            if block.chunks is not None:
+                block = block.chunk({"time": -1})
+            parts.append(xr.apply_ufunc(
+                lambda values, starts=starts: ufunc.reduceat(values, starts, axis=-1),
+                block,
+                input_core_dims=[["time"]],
+                output_core_dims=[["day"]],
+                dask="parallelized",
+                output_dtypes=[da.dtype],
+                dask_gufunc_kwargs={"output_sizes": {"day": starts.size}},
+                keep_attrs=True,
+            ))
+        return xr.concat(parts, dim="day").transpose("day", ...)
+
+    data_vars = {}
+    for name, da in ds_no_bounds.data_vars.items():
+        if "time" not in da.dims:
+            data_vars[name] = da
+        elif da.dtype.kind in "fiub":
+            data_vars[name] = _weighted_mean(
+                da if da.dtype.kind == "f" else da.astype(np.float64)
+            )
+        # a non-numeric time series has no mean and is not exported
+    daily = xr.Dataset(data_vars, attrs=dict(ds.attrs))
+    if tas_raw is not None:
+        if "tasmax" not in daily.data_vars:
+            daily["tasmax"] = _extreme(tas_raw, np.fmax)
+        if "tasmin" not in daily.data_vars:
+            daily["tasmin"] = _extreme(tas_raw, np.fmin)
+    daily = daily.rename({"day": "time"}).assign_coords(time=("time", day_values))
+    daily["time"].attrs = {k: v for k, v in ds["time"].attrs.items() if k != "bounds"}
+    daily["time"].encoding = dict(ds["time"].encoding)
+
+    one_day = (
+        np.timedelta64(1, "D")
+        if isinstance(day_values[0], np.datetime64)
+        else datetime.timedelta(days=1)
+    )
+    tb = np.stack([day_values, day_values + one_day], axis=-1)
+    daily["time_bounds"] = xr.DataArray(tb, dims=("time", "bounds"))
+    daily["time"].attrs["bounds"] = "time_bounds"
     return daily
+
+
+def _warn_if_samples(ds: xr.Dataset, table: str) -> xr.Dataset:
+    """Warn when input already at the table's cadence holds samples, not means.
+
+    The ``Amon`` and ``day`` tables hold time means and the files say so in
+    ``cell_methods``. One instantaneous sample per month or day is not a mean
+    of it, and there is nothing to aggregate it from, so the fields are
+    written as they are and the user is told.
+    """
+    if not _is_interval_mean(ds):
+        warnings.warn(
+            f"The input's variables do not declare 'cell_methods: time: mean' "
+            f"(JCM marks averaged output with it), so they are instantaneous "
+            f"samples; table {table!r} holds time means and the files will "
+            "label one sample per period as its mean. Convert averaged output "
+            "(run.output_averages=true) instead.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return ds
 
 
 def _match_table_cadence(ds: xr.Dataset, table: str, resample_daily: bool) -> xr.Dataset:
@@ -261,14 +388,14 @@ def _match_table_cadence(ds: xr.Dataset, table: str, resample_daily: bool) -> xr
                 f"Expected monthly data for table='Amon', but median time step is "
                 f"{step_days:.2f} days. Pass --freq day for daily/sub-daily inputs."
             )
-        return ds
+        return _warn_if_samples(ds, table)
     if step_days > 1.5:
         raise ValueError(
             f"Expected daily or sub-daily data for table='day', but median "
             f"time step is {step_days:.2f} days."
         )
     if step_days >= 0.9:
-        return ds
+        return _warn_if_samples(ds, table)
     if not resample_daily:
         raise ValueError(
             f"Input for table='day' has sub-daily cadence ({step_days * 24:.2f} h). "
