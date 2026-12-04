@@ -230,6 +230,45 @@ New capabilities
   Needs an ``m7-jax`` whose ``step_all_soa`` takes ``sulfate_kappa`` and
   ``so4_coating_threshold`` (construction says so when it does not).
 
+- **A CMOR writer, and one source table for both CMOR tools.**
+  ``tools/cmor_writer.py`` converts JCM output files or a run directory into
+  one CMOR variable per file (the ``Amon`` and ``day`` tables and the ``fx``
+  fields ``sftlf`` and ``areacella``), named
+  ``<var>_<table>_<model>_<experiment>_<member>_<grid>_<dates>.nc``. It knows
+  no experiment: the variables, the pressure levels and the output directory
+  are options. 3-D fields are interpolated to pressure levels (by default
+  ``plev19`` monthly and ``plev8`` daily) with
+  ``jcm.analysis.to_pressure_levels``; an input whose
+  cadence does not fit the table is refused. Daily input that is not already
+  calendar-day means (sub-daily, or day-long intervals that do not run from
+  midnight to midnight) is aggregated to calendar days: with averaged input (``cell_methods: time: mean``) each
+  interval is weighted by the time it spends in the day (so unequal intervals
+  and intervals that cross midnight are apportioned correctly), with
+  instantaneous input each sample counts in the day of its time stamp, days
+  the input does not cover completely are left out, and ``tasmax``/``tasmin``
+  are the extremes of the intervals or samples that touch the day. The
+  column water vapour formed from the humidity profile is integrated at the
+  input cadence and then averaged, and ``--start-year``/``--end-year`` select
+  the days written, so a mean that crosses New Year still completes the days
+  on either side of it.
+  Instantaneous input already at the table's cadence is written with a
+  warning, one sample per period not being its mean, and so are means for
+  ``Amon`` whose intervals are not calendar months. ``tas``, ``uas``, ``vas`` and ``clt`` are the surface,
+  vertical-diffusion and cloud schemes' own fields whether or not the AeroCom
+  diagnostics term ran, and a run that carried the MODIS simulator also gets
+  ``cltmodis``, its time mean corrected for night with ``cosp_sunlit``. The
+  JCM-to-CMOR
+  source table, CF standard names, file-name token check and the atomic
+  NetCDF writer are in ``jcm/cmor_converter.py``, and ``tools/aerocom_cmor.py``
+  takes them from there: the two tools resolve the 25 names they share from
+  the same sources in the same order (the AeroCom converter alone puts the
+  AeroCom diagnostics term's own 2 m temperature, 10 m wind and thresholded
+  cloud cover ahead of them for its ``tas``, ``uas``, ``vas`` and ``clt``),
+  the AeroCom converter can now also fill
+  those names from the fallback fields a run without the usual ones carries,
+  it converts ``geopotential`` to ``zg`` with the model's own ``c.grav``, and
+  it no longer leaves a partly written file behind.
+
 Bug fixes
 ^^^^^^^^^
 
