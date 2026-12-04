@@ -214,9 +214,9 @@ class WetDepParameters:
         )
 
 
-#: HAMMOZ ``prep_wetdep_hydro``'s pool floor (``zmin = 1e-10``): below it a
-#: ledger pool counts as absent and the scavenged fraction comes from the
-#: formation-ledger marker instead of the division.
+#: HAMMOZ ``prep_wetdep_hydro``'s pool floor (``zmin = 1e-10``). The
+#: scavenged fractions divide by the pool floored at it, and the ice share
+#: ``pice`` switches to the formation-ledger split below it.
 _LEDGER_POOL_MIN = 1.0e-10
 #: Cap on a per-step scavenged fraction before converting it to an
 #: equivalent decay rate via -log1p(-f)/dt: keeps the rate finite (~14/dt)
@@ -247,13 +247,31 @@ def incloud_scavenged_fractions(
     floor to be "accidentally correct" in near-empty cells.
 
     One documented deviation from HAMMOZ (#708): where the pool is below
-    HAMMOZ's ``zmin`` but the formation ledger is positive, HAMMOZ maps
-    the fraction to 0 — missing the removal in exactly the cells the
-    step fully converted to precipitation (the assembly zeroes
-    zmlwc/zmiwc where the post-write-back cover fell below ``clc_min``).
-    Here that marker maps to fraction 1: the droplets became rain, so
-    everything they carried went with them. ``pice`` falls back to the
-    formation-ledger split in the same cells.
+    HAMMOZ's ``zmin``, HAMMOZ maps the fraction to 0 — missing the removal
+    in exactly the cells the step fully converted to precipitation (the
+    assembly zeroes zmlwc/zmiwc where the post-write-back cover fell below
+    ``clc_min``). Here the pool is floored at ``zmin`` in the division
+    instead, so an emptied pool's fraction is ``clip(formation / zmin, 0,
+    1)``: a formation ledger of at least ``zmin`` means the droplets became
+    rain, and everything they carried goes with them.
+
+    The floor, rather than a test of the ledger against zero, keeps both
+    fractions continuous in the pool and in the ledger. The ledger can be a
+    rounding remainder (3e-26 kg/kg in an emptied cell). A ``formation > 0``
+    test would make that remainder a fraction of 1, so whether a cell's
+    whole cloud-borne store rains out or is released would turn on whether
+    a remainder is exactly zero: a 1e-12 start perturbation flips such
+    cells, and the flips dominate a 1-hour twin pair's global sulfate
+    difference (#1221). Under the floor a remainder gives a fraction of
+    order 1e-16.
+
+    ``pice`` keeps HAMMOZ's ``zmin`` switches: it falls back to the
+    formation-ledger split where the pool is below ``zmin`` and the
+    formation above it (and ``phase_split`` to the grid-mean condensate
+    split where neither is). So the removal a phase-agnostic tracer sees,
+    which ``pice`` weights between ``f_wat`` and ``f_ice``, can still
+    switch where an emptied pool's formation crosses ``zmin``. That
+    threshold sits at 1e-10, which a rounding remainder does not reach.
     """
     il = jnp.maximum(clouds.incloud_liquid, 0.0)
     ii = jnp.maximum(clouds.incloud_ice, 0.0)
@@ -261,18 +279,8 @@ def incloud_scavenged_fractions(
         clouds.incloud_rain_formation + clouds.incloud_riming, 0.0) * dt
     form_ice = jnp.maximum(clouds.incloud_snow_formation, 0.0) * dt
 
-    live_w = il > _LEDGER_POOL_MIN
-    f_wat = jnp.where(
-        live_w,
-        jnp.clip(form_wat / jnp.maximum(il, _LEDGER_POOL_MIN), 0.0, 1.0),
-        jnp.where(form_wat > 0.0, 1.0, 0.0),
-    )
-    live_i = ii > _LEDGER_POOL_MIN
-    f_ice = jnp.where(
-        live_i,
-        jnp.clip(form_ice / jnp.maximum(ii, _LEDGER_POOL_MIN), 0.0, 1.0),
-        jnp.where(form_ice > 0.0, 1.0, 0.0),
-    )
+    f_wat = jnp.clip(form_wat / jnp.maximum(il, _LEDGER_POOL_MIN), 0.0, 1.0)
+    f_ice = jnp.clip(form_ice / jnp.maximum(ii, _LEDGER_POOL_MIN), 0.0, 1.0)
 
     pool = il + ii
     form = form_wat + form_ice
@@ -297,7 +305,8 @@ _ICE_SHARE_EDGE_HI = 1.0e-6
 
 #: Number mixing ratio [1/kg] below which a mode holds no particles to put in
 #: the ice (a physical floor, far below any real population, for the f32 VJP of
-#: the division).
+#: the division). ``post_microphysics_icnc`` subtracts the same amount from the
+#: crystal number to clear rounding remainders.
 _NUMBER_FLOOR = 1.0e-3
 
 
@@ -362,6 +371,17 @@ def post_microphysics_icnc(state, diagnostics, dt):
     them, so a host without ``qni`` is refused rather than read as
     crystal-free (the ECHAM factory already requires ``cloud_scheme='2m'``
     for JAM). A structural probe with no tracers seeded returns zeros.
+
+    The number is reduced by ``_NUMBER_FLOOR`` (1e-3 per kg) and clipped at
+    zero. Where the two-moment scheme removes all the ice, ``qni + dt·dqni``
+    leaves a rounding remainder (1.5e-11 per kg was measured) rather than 0,
+    and in a cell with almost no in-cloud aerosol partition the remainder
+    alone decides which phase's scavenged fraction applies to the whole
+    reservoir (#1221). Subtracting the floor maps any remainder to exactly
+    zero while staying continuous; zeroing below the floor instead would
+    move the jump to 1e-3 per kg rather than remove it. A real crystal
+    population is many orders of magnitude larger, so the shift is
+    negligible there.
     """
     qni = state.tracers.get("qni")
     if qni is None and not state.tracers:
@@ -378,7 +398,7 @@ def post_microphysics_icnc(state, diagnostics, dt):
     dqni = None if run is None else run.get("tracers", {}).get("qni")
     if dqni is not None:
         qni = qni + dt * dqni
-    return jnp.maximum(qni, 0.0)
+    return jnp.maximum(qni - _NUMBER_FLOOR, 0.0)
 
 
 def incloud_effective_radii(state, diagnostics):

@@ -66,6 +66,7 @@ host/device casts or 4-D transposes.
 
 from __future__ import annotations
 
+import inspect
 import os
 from pathlib import Path
 from typing import ClassVar
@@ -213,8 +214,27 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         core_dtype: str | None = None,
         chunk_size: int | None = None,
         kappa_table: str | os.PathLike | None = None,
+        kappa_so4: float | None = None,
+        n_so4_monolayers: float | None = None,
     ):
-        """Validate the population, switches, precision, and chunking; load lookup tables."""
+        """Validate the population, switches, precision, and chunking; load lookup tables.
+
+        ``kappa_so4`` is the hygroscopicity κ of sulfate (absolute; ``None``
+        keeps M7's 0.6). It sets the sulfate κ of the core's kappa-table water
+        uptake (``m7_kappa``, hence the wet radius the optics and the
+        condensation sink use) and, in the same step, the κ of sulfate in
+        ``_jam_state`` (what a κ-Köhler activation reads). The default
+        ``ham_arg`` activation does not read κ: it computes Köhler B from the
+        electrolyte parameters (``nion``, osmotic coefficient) and is NOT
+        changed by this option.
+
+        ``n_so4_monolayers`` is the number of monomolecular sulfate layers an
+        insoluble particle needs to age into the soluble mode (``m7_coat``'s
+        ``so4_coating_threshold``; ``None`` keeps M7's 1.0). Both options need
+        an ``m7-jax`` whose ``step_all_soa`` takes ``sulfate_kappa`` and
+        ``so4_coating_threshold``; with neither set nothing new is passed, so
+        any pinned ``m7-jax`` runs unchanged.
+        """
         if spec is not None:
             self.spec = spec
         missing = [(sp, cl) for sp, cl in M7_COMPONENTS
@@ -228,6 +248,21 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
             raise ValueError("M7 has no explicit cloud-borne phase; use cloud_borne=False.")
         if nucleation_scheme not in (0, 1, 2) or organic_scheme not in (0, 1, 2):
             raise ValueError("nucleation_scheme must be 0/1/2 and organic_scheme 0/1/2.")
+
+        for name, value in (("kappa_so4", kappa_so4), ("n_so4_monolayers", n_so4_monolayers)):
+            if value is not None and not float(value) >= 0.0:
+                raise ValueError(f"{name} must be >= 0, got {value}.")
+        self._sulfate_kwargs = {}
+        if kappa_so4 is not None:
+            self._sulfate_kwargs["sulfate_kappa"] = float(kappa_so4)
+        if n_so4_monolayers is not None:
+            self._sulfate_kwargs["so4_coating_threshold"] = float(n_so4_monolayers)
+        missing = sorted(set(self._sulfate_kwargs)
+                         - set(inspect.signature(step_all_soa).parameters))
+        if missing:
+            raise ValueError(
+                f"The installed m7-jax's step_all_soa has no {missing} argument(s), "
+                "needed for kappa_so4 / n_so4_monolayers; install an m7-jax that has them.")
 
         self.configure_core_execution(
             enable_x64=enable_x64,
@@ -298,7 +333,8 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         # Per-class (component index, density, κ) for _jam_state's κ and mass.
         self._class_components = tuple(
             tuple((i, self.spec.species_props(sp).density,
-                   self.spec.species_props(sp).hygroscopicity)
+                   kappa_so4 if (sp == "so4" and kappa_so4 is not None)
+                   else self.spec.species_props(sp).hygroscopicity)
                   for i, (sp, cl) in enumerate(M7_COMPONENTS) if cl == cls)
             for cls in M7_CLASSES)
         self._coriolis = nnx.data(None)
@@ -398,7 +434,7 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
                   if forest is not None else zeros)
         in_pbl = self._in_pbl(state, diagnostics, terrain, temperature, q, shape, cdt)
 
-        step_kwargs = dict(self._options)
+        step_kwargs = dict(self._options, **self._sulfate_kwargs)
         if self._options["nucleation_scheme"] == 2:
             step_kwargs["kazil_lovejoy_table"] = self._prepared_kazil_table(cdt)
             step_kwargs["ion_pair_rate"] = self._gcr_ion_pair_rate(

@@ -217,6 +217,19 @@ New capabilities
   deposition (``drydep.acc_scale``) and one on the gas-phase SO2 + OH rate
   (``sulfur_gas.so2_oh_scale``). Every default leaves the model unchanged.
 
+- **The M7 core's sulfate hygroscopicity and ageing coating are options.**
+  ``jam_microphysics_options.kappa_so4`` sets the sulfate kappa of the core's
+  water uptake (and of sulfate in the aerosol state a kappa-Koehler activation
+  reads) and ``n_so4_monolayers`` the number of sulfate layers an insoluble
+  particle needs to age into the soluble mode; for example
+  ``++physics.jam_microphysics_options.kappa_so4=0.45`` and
+  ``++physics.jam_microphysics_options.n_so4_monolayers=2.5`` on
+  ``echam-jam-m7``. Unset they are M7's own 0.6 and 1.0 and nothing changes,
+  bit for bit. The default ``ham_arg`` activation computes Koehler B from the
+  electrolyte parameters, not kappa, so it does not respond to ``kappa_so4``.
+  Needs an ``m7-jax`` whose ``step_all_soa`` takes ``sulfate_kappa`` and
+  ``so4_coating_threshold`` (construction says so when it does not).
+
 Bug fixes
 ^^^^^^^^^
 
@@ -244,6 +257,20 @@ Bug fixes
   surface-pressure perturbation. Cloud-base and type-interpolation tests
   check state and parameter derivatives and the water ledger without
   external data.
+- **JAM wet deposition ignores rounding remainders** (#1221). An emptied
+  in-cloud pool whose formation ledger was a rounding remainder
+  (3e-26 kg/kg) got a scavenged fraction of 1, and a crystal-number
+  remainder (1e-11 per kg) where the two-moment scheme removed all the ice
+  gave modes an in-ice share, so whether a cell's whole cloud-borne store
+  rained out or was released turned on whether a remainder was exactly
+  zero. The fractions now divide by the pool floored at ``zmin = 1e-10``,
+  so in an emptied pool a formation of at least ``zmin`` still removes
+  everything and a remainder removes nothing. The crystal number has 1e-3
+  per kg subtracted. Both are continuous. In a float64 T63L47 run from a January
+  state, the 1-hour change in global sulfate burden from a 1e-12 start
+  perturbation falls from 7.6e-11 to 5e-15 kg m⁻². The forward changes
+  slightly: global sulfate +2e-4 and AOD +4e-4 relative after one hour,
+  +7e-4 and +1.6e-3 after six.
 - **Saved omega belongs to the saved state** (#1237). ``omega`` in the output
   was diagnosed from the state the last step started from, one time step
   behind the ``u``, ``v`` and ``T`` saved beside it. Snapshot frames are now
