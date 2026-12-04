@@ -119,10 +119,11 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     # meteorology, cloud cover, water vapour path ---
     # ``shared_source_entries`` lists each name's sources best first; this
     # table is read last-wins, so the rows go in reversed.  ``clt`` is written
-    # as a fraction and ``hus`` in kg kg-1 here; the ``aerocom_clt`` row
-    # further down takes precedence over the shared ``clt`` rows.  The ``geopotential`` row's
-    # 1/g is taken from the model constants when the data is converted
-    # (``source_scale`` in ``_plan``), not from this table.
+    # as a fraction and ``hus`` in kg kg-1 here.  The ``aerocom_tas``,
+    # ``aerocom_uas``, ``aerocom_vas`` and ``aerocom_clt`` rows further down
+    # take precedence over the shared rows of those names.  The
+    # ``geopotential`` row's 1/g is taken from the model constants when the
+    # data is converted (``source_scale`` in ``_plan``), not from this table.
     **dict(reversed(shared_source_entries(
         _SHARED_VERT, units_overrides={"clt": "1", "hus": "kg kg-1"}).items())),
     # --- model-level state without a shared CMOR name ---
@@ -234,6 +235,14 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     "radiation.toa_sw_up_clear_noa": ("rsutcsnoa", "W m-2", "TOA", 1.0, 0.0),
     "radiation.toa_lw_up_clear_noa": ("rlutcsnoa", "W m-2", "TOA", 1.0, 0.0),
     # --- near-surface / column meteorology (jax-gcm#581 residuals) ---
+    # The AerocomDiagnostics term's own 2 m temperature and 10 m wind (its
+    # reduction applied to the post-physics lowest-level state).  They come
+    # after the shared ``tas``/``uas``/``vas`` rows, so they are what a run
+    # with the term writes, and the surface and vertical-diffusion schemes'
+    # fields are the fallback.
+    "aerocom_tas": ("tas", "K", "Surface", 1.0, 0.0),
+    "aerocom_uas": ("uas", "m s-1", "Surface", 1.0, 0.0),
+    "aerocom_vas": ("vas", "m s-1", "Surface", 1.0, 0.0),
     "aerocom_dew2": ("dew2", "K", "Surface", 1.0, 0.0),
     "aerocom_prsn": ("prsn", "kg m-2 s-1", "Surface", 1.0, 0.0),
     "aerocom_prcr": ("prcr", "kg m-2 s-1", "Surface", 1.0, 0.0),

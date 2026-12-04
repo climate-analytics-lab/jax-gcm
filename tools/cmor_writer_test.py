@@ -499,6 +499,39 @@ class ConvertOptionsTest(_CmorTestCase):
         np.testing.assert_allclose(self.read("clt")["clt"].values, 72.0, rtol=1e-5)
         np.testing.assert_allclose(self._aerocom_value(ds, "clt").values, 0.72, rtol=1e-5)
 
+    def test_near_surface_fields_are_the_host_schemes_whether_or_not_the_term_ran(self):
+        ds = _monthly_dataset()
+        host = {"tas": ("surface.temperature_2m", 288.0),
+                "uas": ("vertical_diffusion.wind_10m_u", 3.0),
+                "vas": ("vertical_diffusion.wind_10m_v", -2.0)}
+        for src, value in host.values():
+            ds = self._with_field(ds, src, value)
+        self.convert(ds, table="Amon", variables=list(host))
+        for cmor, (_, value) in host.items():
+            np.testing.assert_allclose(self.read(cmor)[cmor].values, value, rtol=1e-5)
+            np.testing.assert_allclose(self._aerocom_value(ds, cmor).values, value, rtol=1e-5)
+        # the term's own diagnoses change the AeroCom converter's fields only
+        term = {"tas": 287.5, "uas": 2.5, "vas": -1.5}
+        for cmor, value in term.items():
+            ds = self._with_field(ds, f"aerocom_{cmor}", value)
+        self.convert(ds, table="Amon", variables=list(host))
+        for cmor, (_, value) in host.items():
+            np.testing.assert_allclose(self.read(cmor)[cmor].values, value, rtol=1e-5)
+            np.testing.assert_allclose(
+                self._aerocom_value(ds, cmor).values, term[cmor], rtol=1e-5)
+
+    def test_the_term_alone_does_not_supply_the_near_surface_fields(self):
+        ds = _monthly_dataset().drop_vars("surface.temperature_2m")
+        for cmor, value in {"tas": 287.5, "uas": 2.5, "vas": -1.5}.items():
+            ds = self._with_field(ds, f"aerocom_{cmor}", value)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.convert(ds, table="Amon", variables=["tas", "uas", "vas"])
+        # tas is the lowest-level temperature, not the term's 287.5
+        self.assertTrue(any("lowest-model-level" in str(w.message) for w in caught))
+        np.testing.assert_allclose(self.read("tas")["tas"].values, 290.0, rtol=1e-5)
+        self.assertEqual(sorted(self.missing), ["uas", "vas"])
+
     def test_cltmodis_is_its_own_variable_corrected_for_night(self):
         ds = self._with_field(_monthly_dataset(), "cltmodis", 0.3)
         ds = self._with_field(ds, "cosp_sunlit", 0.5)
@@ -538,18 +571,20 @@ class ConvertOptionsTest(_CmorTestCase):
     def test_aerocom_name_table_takes_the_shared_names_from_the_shared_sources(self):
         """Every AeroCom row for a shared name is a row of the shared table, best last.
 
-        ``clt`` has one row more: the AeroCom diagnostics term's cover, last and
-        so preferred, which is not a shared source.
+        ``tas``, ``uas``, ``vas`` and ``clt`` have one row more: the AeroCom
+        diagnostics term's field, last and so preferred, which is not a shared
+        source.
         """
         from jcm import cmor_converter
         from tools import aerocom_cmor
 
-        own = {"clt": ["aerocom_clt"]}
+        own = {name: [f"aerocom_{name}"] for name in ("tas", "uas", "vas", "clt")}
         for cmor in aerocom_cmor._SHARED_VERT:
             rows = [src for src, row in aerocom_cmor.NAME_MAP.items() if row[0] == cmor]
             expected = list(reversed(cmor_converter.SOURCES[cmor])) + own.get(cmor, [])
             self.assertEqual(rows, expected, cmor)
-        self.assertNotIn("aerocom_clt", cmor_converter.SOURCES["clt"])
+        for name, (src,) in own.items():
+            self.assertNotIn(src, cmor_converter.SOURCES[name])
 
 
 class CliTest(_CmorTestCase):

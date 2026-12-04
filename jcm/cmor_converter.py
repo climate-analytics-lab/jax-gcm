@@ -15,10 +15,14 @@ Design choices
   total cloud cover (:data:`SOURCES` ``["clt"]``). ``cltmodis`` is the
   MODIS-simulator cover, which is what to compare with a satellite retrieval;
   :func:`extract_cltmodis` corrects its time mean for night, as the AeroCom
-  converter does. The AeroCom diagnostics term's ``aerocom_clt`` (cloud seen
-  from above with an optical-depth threshold) is a third definition and is
-  not a source of ``clt`` here; ``tools/aerocom_cmor.py`` prefers it for its
-  own ``clt`` with a row of its own.
+  converter does.
+* **The host schemes' fields, not the AeroCom term's:** where the AeroCom
+  diagnostics term diagnoses a quantity a host scheme also publishes
+  (``aerocom_tas``, ``aerocom_uas``, ``aerocom_vas``, ``aerocom_clt``), the
+  term's field is a different definition and is not a shared source, so a
+  CMOR variable means the same whether or not the term ran.
+  ``tools/aerocom_cmor.py`` prefers the term's fields for its own output,
+  with rows of its own.
 * **Live physical constants:** Earth radius (``c.rearth``) and gravity
   (``c.grav``) are read from :mod:`jcm.constants` on attribute access so
   ``areacella``, ``prw``, and ``zg`` stay consistent with the model's sphere
@@ -203,21 +207,25 @@ _FLUX_POSITIVE: dict[str, str] = {
 #: JCM source field(s) for each CMOR variable, highest priority first (first
 #: present wins). Unit conversions are not tabled here: see :func:`to_cmor_units`.
 #:
-#: Where the AeroCom diagnostics term publishes a near-surface field
-#: (``tas``, ``uas``, ``vas``) it comes first, so a run that enabled the term
-#: converts to the same values whichever host scheme also published one. The
-#: alternatives are not interchangeable: in the January 2010 mean of a nudged
-#: T63L47 JAM run the surface scheme's 2 m temperature and ``aerocom_tas``
-#: differ by 0.45 K rms (0.24 K in the global mean).
+#: ``tas``, ``uas``, ``vas`` and ``clt`` list the host schemes' fields only,
+#: not the AeroCom diagnostics term's field of the same name, so that each
+#: means the same whether or not the term ran. The two are not
+#: interchangeable. In the January 2010 mean of a nudged T63L47 JAM run the
+#: surface scheme's 2 m temperature and ``aerocom_tas`` differ by 0.45 K rms
+#: (0.24 K in the global mean), and each 10 m wind component differs from the
+#: term's by 0.13 m s-1 rms (the term reduces the post-physics lowest-level
+#: wind). The cloud covers are 0.64 (``clouds.total_cloud_cover``) and 0.69
+#: (``radiation.total_cloud_cover``), against 0.52 for the term's
+#: ``aerocom_clt``, which counts only cloud above an optical-depth threshold
+#: as seen from above.
 #:
-#: ``clt`` is the exception: its sources are the cloud scheme's and the
-#: radiation's cover only, so that it means the same whether or not the term
-#: ran. In the same January mean the covers are 0.64
-#: (``clouds.total_cloud_cover``) and 0.69 (``radiation.total_cloud_cover``),
-#: against 0.52 for the term's ``aerocom_clt``, which counts only cloud above
-#: an optical-depth threshold as seen from above.
+#: ``prw`` and ``psl`` do list the term's fields, which are not a second
+#: definition: ``aerocom_psl`` is the only sea-level pressure the model
+#: diagnoses, and ``aerocom_prw`` is the same column integral
+#: :func:`extract_prw` otherwise forms from the saved humidity (0.03 % apart
+#: in the global mean of that January).
 SOURCES: dict[str, tuple[str, ...]] = {
-    "tas": ("aerocom_tas", "surface.temperature_2m"),
+    "tas": ("surface.temperature_2m",),
     "ts": ("surface.surface_temperature", "surface.skin_temperature"),
     "evspsbl": (
         "surface.evaporation",
@@ -243,8 +251,8 @@ SOURCES: dict[str, tuple[str, ...]] = {
     "ps": ("surface_pressure", "surface_exchange.surface_pressure"),
     "psl": ("aerocom_psl",),
     "huss": ("surface.humidity_2m",),
-    "uas": ("aerocom_uas", "vertical_diffusion.wind_10m_u"),
-    "vas": ("aerocom_vas", "vertical_diffusion.wind_10m_v"),
+    "uas": ("vertical_diffusion.wind_10m_u",),
+    "vas": ("vertical_diffusion.wind_10m_v",),
     "tasmax": ("tasmax",),
     "tasmin": ("tasmin",),
     "clt": (
@@ -400,8 +408,8 @@ def extract_tas(ds: xr.Dataset) -> xr.DataArray | None:
         sfc_idx = 0
     warnings.warn(
         "Falling back to lowest-model-level 'temperature' for CMOR 'tas' "
-        "because neither 'surface.temperature_2m' nor 'aerocom_tas' is present; "
-        "this approximates 2 m air temperature.",
+        "because 'surface.temperature_2m' is not present; this approximates "
+        "2 m air temperature.",
         UserWarning,
         stacklevel=2,
     )

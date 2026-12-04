@@ -231,14 +231,17 @@ New capabilities
   spends in the day (so unequal intervals and intervals that cross midnight
   are apportioned correctly), days the input does not cover completely are
   left out, and ``tasmax``/``tasmin`` are the extremes of the intervals that
-  touch the day. ``clt`` is the cloud scheme's total cloud cover, and a run that
-  carried the MODIS simulator also gets ``cltmodis``, its time mean corrected
-  for night with ``cosp_sunlit``. The JCM-to-CMOR
+  touch the day. ``tas``, ``uas``, ``vas`` and ``clt`` are the surface,
+  vertical-diffusion and cloud schemes' own fields whether or not the AeroCom
+  diagnostics term ran, and a run that carried the MODIS simulator also gets
+  ``cltmodis``, its time mean corrected for night with ``cosp_sunlit``. The
+  JCM-to-CMOR
   source table, CF standard names, file-name token check and the atomic
   NetCDF writer are in ``jcm/cmor_converter.py``, and ``tools/aerocom_cmor.py``
   takes them from there: the two tools resolve the 25 names they share from
   the same sources in the same order (the AeroCom converter alone puts the
-  AeroCom diagnostics term's thresholded cover ahead of them for its ``clt``),
+  AeroCom diagnostics term's own 2 m temperature, 10 m wind and thresholded
+  cloud cover ahead of them for its ``tas``, ``uas``, ``vas`` and ``clt``),
   the AeroCom converter can now also fill
   those names from the fallback fields a run without the usual ones carries,
   it converts ``geopotential`` to ``zg`` with the model's own ``c.grav``, and
