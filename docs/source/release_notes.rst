@@ -246,7 +246,11 @@ New capabilities
   and intervals that cross midnight are apportioned correctly), with
   instantaneous input each sample counts in the day of its time stamp, days
   the input does not cover completely are left out, and ``tasmax``/``tasmin``
-  are the extremes of the intervals or samples that touch the day.
+  are the extremes of the intervals or samples that touch the day. The
+  column water vapour formed from the humidity profile is integrated at the
+  input cadence and then averaged, and ``--start-year``/``--end-year`` select
+  the days written, so a mean that crosses New Year still completes the days
+  on either side of it.
   Instantaneous input already at the table's cadence is written with a
   warning, one sample per period not being its mean, and so are means for
   ``Amon`` whose intervals are not calendar months. ``tas``, ``uas``, ``vas`` and ``clt`` are the surface,

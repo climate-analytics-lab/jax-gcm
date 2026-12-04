@@ -490,9 +490,11 @@ class DailyAggregationTest(_CmorTestCase):
         values = 250.0 + 50.0 * np.random.default_rng(1).random(n)
         ds = self._intervals(18 * np.arange(n + 1), values)
         ds["surface.temperature_2m"].values[3, 0, 0] = np.nan
-        eager = self._daily(ds)
+        ds["specific_humidity"].values[:] *= (values / 250.0).astype(np.float32)[:, None, None, None]
+        variables = ("tas", "tasmax", "tasmin", "prw")
+        eager = self._daily(ds, variables)
         with mock.patch.object(cmor_writer, "_DAY_BLOCK", 4):
-            lazy = self._daily(ds.chunk({"time": 7}))
+            lazy = self._daily(ds.chunk({"time": 7}), variables)
         for var in eager:
             np.testing.assert_array_equal(lazy[var].values, eager[var].values)
 
@@ -531,6 +533,151 @@ class DailyAggregationTest(_CmorTestCase):
         ds["time_bounds"] = (("time", "bounds"), bounds)
         out = self._daily(ds, variables=("tas",))
         np.testing.assert_allclose(out["tas"].mean(("lat", "lon")).values, [298.0, 300.0], rtol=1e-6)
+
+    @staticmethod
+    def _to_noleap(ds: xr.Dataset) -> xr.Dataset:
+        """``ds`` with its time stamps and bounds as ``cftime.DatetimeNoLeap``."""
+        import cftime
+
+        def convert(values):
+            out = np.empty(values.shape, dtype=object)
+            for idx, stamp in np.ndenumerate(values):
+                year, month, day, hour = (
+                    int(x) for x in str(stamp)[:13].replace("T", "-").split("-"))
+                out[idx] = cftime.DatetimeNoLeap(year, month, day, hour)
+            return out
+
+        bounds = convert(ds["time_bounds"].values)
+        stamps = convert(ds["time"].values)
+        ds = ds.drop_vars("time_bounds").assign_coords(
+            time=("time", stamps, {"bounds": "time_bounds"}))
+        ds["time_bounds"] = (("time", "bounds"), bounds)
+        return ds
+
+    def _year_crossing_means(self) -> xr.Dataset:
+        """6 h means from 23:00 on 29 December 1978, stamped mid-interval.
+
+        Every fourth interval crosses a midnight; the one from 23:00 on the
+        31st to 05:00 on 1 January is stamped in 1979.
+        """
+        values = 280.0 + np.arange(17)
+        ds = self._intervals(-1 + 6 * np.arange(18), values, start="1978-12-30")
+        return ds.assign_coords(time=("time", (
+            ds["time"].values + np.timedelta64(3, "h")), dict(ds["time"].attrs)))
+
+    def test_the_year_filter_keeps_the_days_at_the_edge_of_the_year_whole(self):
+        ds = self._year_crossing_means()
+        # hours of each interval in a day: 5 of the one that opens it, three
+        # whole intervals, and 1 of the one that closes it
+        def day_mean(first):  # index of the interval that opens the day
+            v = 280.0 + np.arange(first, first + 5)
+            return (5 * v[0] + 6 * v[1:4].sum() + v[4]) / 24.0
+        for to_calendar in (lambda x: x, self._to_noleap):
+            for kwargs, name, expected in (
+                ({"end_year": 1978}, "19781230-19781231", [day_mean(0), day_mean(4)]),
+                ({"start_year": 1979}, "19790101-19790102", [day_mean(8), day_mean(12)]),
+                ({}, "19781230-19790102", [day_mean(k) for k in (0, 4, 8, 12)]),
+            ):
+                written = self.convert(
+                    to_calendar(ds), table="day", variables=["tas"], fx_vars=(), **kwargs)
+                self.assertEqual(written["tas"], f"tas_day_JCM_amip_r1i1p1f1_gn_{name}.nc")
+                np.testing.assert_allclose(
+                    self.read("tas")["tas"].mean(("lat", "lon")).values, expected, rtol=1e-6)
+
+    def test_days_outside_the_requested_years_are_not_reported_as_left_out(self):
+        import contextlib
+        import io
+
+        # 23:00 on 29 December to 23:00 on 1 January: the 29th and the 1st
+        # are partly covered, and only the 29th is in 1978
+        ds = self._intervals(-1 + 6 * np.arange(13), 280.0 + np.arange(12), start="1978-12-30")
+        ds = ds.assign_coords(time=("time", (
+            ds["time"].values + np.timedelta64(3, "h")), dict(ds["time"].attrs)))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            written = self.convert(
+                ds, table="day", variables=["tas"], fx_vars=(), start_year=1978, end_year=1978)
+        self.assertEqual(written["tas"], "tas_day_JCM_amip_r1i1p1f1_gn_19781230-19781231.nc")
+        self.assertIn("1 calendar day(s) partly covered", err.getvalue())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.convert(ds, table="day", variables=["tas"], fx_vars=())
+        self.assertIn("2 calendar day(s) partly covered", err.getvalue())
+
+    def test_a_year_with_no_complete_day_is_refused_by_name(self):
+        # 1979 is reached only by the five hours after the last midnight
+        ds = self._year_crossing_means().isel(time=slice(0, 9))
+        with self.assertRaisesRegex(ValueError, r"no complete calendar day of the years \[1979, None\]"):
+            self.convert(ds, table="day", variables=["tas"], fx_vars=(), start_year=1979)
+
+    def test_a_mean_that_ends_as_the_year_begins_does_not_reach_into_it(self):
+        # 6 h means that stop at 00:00 on 1 January 1979
+        ds = self._intervals(6 * np.arange(9), 280.0 + np.arange(8), start="1978-12-30")
+        ds = ds.assign_coords(time=("time", (
+            ds["time"].values + np.timedelta64(3, "h")), dict(ds["time"].attrs)))
+        for to_calendar in (lambda x: x, self._to_noleap):
+            with self.assertRaisesRegex(ValueError, "left zero timesteps"):
+                self.convert(to_calendar(ds), table="day", variables=["tas"], fx_vars=(),
+                             start_year=1979)
+        with self.assertRaisesRegex(ValueError, r"year filter \[1979, 1978\] is empty"):
+            self.convert(ds, table="day", variables=["tas"], fx_vars=(),
+                         start_year=1979, end_year=1978)
+
+    def test_only_the_requested_variables_are_formed_at_the_input_cadence(self):
+        ds = self._intervals([0, 12, 24], [280.0, 290.0])
+        with mock.patch.object(cmor_writer, "extract_prw") as prw, \
+                mock.patch.object(cmor_writer, "extract_tas", wraps=cmor_writer.extract_tas) as tas:
+            daily = cmor_writer._resample_to_daily(ds, form=())
+            prw.assert_not_called()
+            tas.assert_not_called()
+            self.assertFalse({"tasmax", "tasmin", "prw"} & set(daily.data_vars))
+            daily = cmor_writer._resample_to_daily(ds, form=("tasmin",))
+            self.assertIn("tasmin", daily.data_vars)
+            self.assertNotIn("tasmax", daily.data_vars)
+            prw.assert_not_called()
+            self.convert(ds, table="day", variables=["tas", "rlut"], fx_vars=())
+            prw.assert_not_called()
+
+    def test_day_long_means_from_noon_keep_the_last_day_of_the_year(self):
+        # noon to noon: the mean that closes 31 December is stamped at midnight on 1 January
+        ds = self._intervals(12 + 24 * np.arange(5), [280.0, 290.0, 300.0, 310.0], start="1978-12-28")
+        ds = ds.assign_coords(time=("time", (
+            ds["time"].values + np.timedelta64(12, "h")), dict(ds["time"].attrs)))
+        written = self.convert(ds, table="day", variables=["tas"], fx_vars=(), end_year=1978)
+        self.assertEqual(written["tas"], "tas_day_JCM_amip_r1i1p1f1_gn_19781229-19781231.nc")
+        np.testing.assert_allclose(
+            self.read("tas")["tas"].mean(("lat", "lon")).values, [285.0, 295.0, 305.0], rtol=1e-6)
+
+    def test_snapshots_are_filtered_by_the_year_of_their_stamp(self):
+        # 6-hourly samples from 06:00 on 30 December to 00:00 on 2 January
+        ds = self._snapshots(range(6, 78, 6), 280.0 + np.arange(12), start="1978-12-30")
+        written = self.convert(ds, table="day", variables=["tas"], fx_vars=(), end_year=1978)
+        # the 31st: 00, 06, 12, 18; the midnight sample of 1 January opens 1979
+        self.assertEqual(written["tas"], "tas_day_JCM_amip_r1i1p1f1_gn_19781231-19781231.nc")
+        np.testing.assert_allclose(self.read("tas")["tas"].values, 280.0 + 4.5, rtol=1e-6)
+        written = self.convert(ds, table="day", variables=["tas"], fx_vars=(), start_year=1979)
+        self.assertEqual(written["tas"], "tas_day_JCM_amip_r1i1p1f1_gn_19790101-19790101.nc")
+        np.testing.assert_allclose(self.read("tas")["tas"].values, 280.0 + 8.5, rtol=1e-6)
+
+    def test_column_water_vapour_is_integrated_before_it_is_averaged(self):
+        # two 12 h means: dry and thin layers, then moist and thick ones
+        ds = self._intervals([0, 12, 24], [280.0, 290.0])
+        for k, (q, thickness) in enumerate(((0.001, 0.5), (0.009, 1.5))):
+            ds["specific_humidity"].values[k] = q
+            ds["pressure_thickness"].values[k] *= thickness
+        column = 100000.0 / c.grav
+        out = self._daily(ds, variables=("prw",))
+        # the mean of the two column integrals, not the integral of the mean
+        # humidity over the mean thickness (0.005 * column)
+        np.testing.assert_allclose(
+            out["prw"].values, 0.5 * (0.001 * 0.5 + 0.009 * 1.5) * column, rtol=1e-5)
+        self.assertEqual(out["prw"].attrs["units"], "kg m-2")
+        # a saved column integral is averaged as it is
+        ds["aerocom_prw"] = ds["surface.temperature_2m"].copy(
+            data=np.broadcast_to(np.array([10.0, 30.0], dtype=np.float32)[:, None, None],
+                                 ds["surface.temperature_2m"].shape))
+        np.testing.assert_allclose(
+            self._daily(ds, variables=("prw",))["prw"].values, 20.0, rtol=1e-6)
 
 
 class SourceFallbackTest(_CmorTestCase):

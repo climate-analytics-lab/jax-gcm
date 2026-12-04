@@ -16,7 +16,8 @@ interpolated to pressure levels, by default the CMOR ``plev19`` coordinate for
 calendar-day means is aggregated to calendar days: averaged output
 (``cell_methods: time: mean``) by the time each averaging interval spends in
 the day, sub-daily instantaneous output by the day of each sample's time
-stamp.
+stamp. ``--start-year``/``--end-year`` select what is written: an averaging
+interval that crosses New Year still contributes to the days on either side.
 
 The tool knows no experiment or intercomparison. Which variables and levels a
 project asks for, and how it arranges its directories, are passed in with
@@ -67,6 +68,7 @@ from jcm.cmor_converter import (
     date_ymd,
     extract_direct_variable,
     extract_plev_variable,
+    extract_prw,
     extract_tas,
     get_time_bounds,
     median_step_days,
@@ -156,6 +158,25 @@ _DAY_S = 86400.0
 #: operations per block and not per day.
 _DAY_BLOCK = 64
 
+#: CMOR variables the daily aggregation forms itself from the input at its own
+#: cadence, because they cannot be formed from the daily means of the source
+#: fields: the daily extremes, and a product of saved fields (the column
+#: water vapour, humidity times layer mass), whose mean is not the product of
+#: the means. They are stored under their CMOR names, and a field of one of
+#: these names is written as that variable, as an input's own ``tasmax`` is.
+_FORMED_AT_INPUT_CADENCE = ("tasmax", "tasmin", "prw")
+
+
+def _in_years(times: xr.DataArray, start_year: int | None, end_year: int | None) -> np.ndarray:
+    """Whether each of ``times`` is in the calendar years ``start_year`` to ``end_year``."""
+    years = times.dt.year.values
+    keep = np.ones(years.shape, dtype=bool)
+    if start_year is not None:
+        keep &= years >= start_year
+    if end_year is not None:
+        keep &= years <= end_year
+    return keep
+
 
 def _is_interval_mean(ds: xr.Dataset) -> bool:
     """Whether the time-dependent variables of ``ds`` are means over its ``time_bounds``.
@@ -230,8 +251,19 @@ def _sample_contributions(times: np.ndarray, bounds: np.ndarray | None):
     return origin, np.arange(seconds.size), day, np.ones(seconds.size), per_day
 
 
-def _resample_to_daily(ds: xr.Dataset) -> xr.Dataset:
+def _resample_to_daily(
+    ds: xr.Dataset,
+    start_year: int | None = None,
+    end_year: int | None = None,
+    form: Collection[str] = _FORMED_AT_INPUT_CADENCE,
+) -> xr.Dataset:
     """Aggregate a JCM Dataset to calendar-day means plus ``tasmax``/``tasmin``.
+
+    Only the days of the calendar years ``start_year`` to ``end_year`` are
+    formed; ``ds`` should hold every interval that reaches into them
+    (:func:`_slice_years` with ``reaching``). ``form`` names the variables of
+    :data:`_FORMED_AT_INPUT_CADENCE` that are wanted: each reads its source
+    fields at the input cadence, which the others are spared.
 
     **Interval means** (:func:`_is_interval_mean`, with ``time_bounds``):
     every interval contributes to each calendar day in proportion to the time
@@ -253,11 +285,23 @@ def _resample_to_daily(ds: xr.Dataset) -> xr.Dataset:
     fewer of them than the sampling step puts in a day, which is the first
     day of a run (its opening midnight is not saved) and the day its closing
     midnight sample starts.
+
+    The source fields are averaged, and the CMOR variables are then made from
+    their daily means, except those of :data:`_FORMED_AT_INPUT_CADENCE`.
+    Pressure-level fields are therefore interpolated from the daily-mean
+    profile at the daily-mean pressure, as the monthly table's are from
+    monthly means. Against interpolating each 6-hourly sample first, that
+    moves ``ta`` by 0.001 K rms (0.015 K at most) and ``zg`` by 0.007 m rms
+    (0.12 m at most) on the 850, 500 and 250 hPa levels in ten days of
+    developed weather in a T31 SPEEDY run.
     """
     bounds = get_time_bounds(ds)
     ds_no_bounds = ds.drop_vars(time_bounds_names(ds))
-    # Near-surface temperature before aggregation, for the daily extremes.
-    tas_raw = extract_tas(ds_no_bounds)
+    # Before aggregation (see _FORMED_AT_INPUT_CADENCE): near-surface
+    # temperature for the daily extremes, and the column water vapour.
+    extremes = [name for name in ("tasmax", "tasmin") if name in form]
+    tas_raw = extract_tas(ds_no_bounds) if extremes else None
+    prw_raw = extract_prw(ds_no_bounds) if "prw" in form else None
 
     if bounds is not None and bounds.shape[0] > 0 and _is_interval_mean(ds):
         origin, sample, day, weight, full = _interval_contributions(bounds.values)
@@ -267,20 +311,24 @@ def _resample_to_daily(ds: xr.Dataset) -> xr.Dataset:
             ds["time"].values, None if bounds is None else bounds.values)
         covered = "holding fewer samples than a full day"
 
-    complete = np.bincount(day, weights=weight) >= full
+    whole = np.bincount(day, weights=weight) >= full
+    all_days = _day_starts(origin, whole.size)
+    wanted = _in_years(xr.DataArray(all_days, dims="day"), start_year, end_year)
+    complete = whole & wanted
     if not complete.any():
         raise ValueError(
-            "The input covers no complete calendar day, so no daily mean can "
-            "be formed from it."
+            "The input covers no complete calendar day"
+            + ("" if wanted.all() else f" of the years [{start_year}, {end_year}]")
+            + ", so no daily mean can be formed from it."
         )
-    if not complete.all():
+    if not whole[wanted].all():
         print(
-            f"INFO tools/cmor_writer.py: {int((~complete).sum())} "
+            f"INFO tools/cmor_writer.py: {int((wanted & ~whole).sum())} "
             f"calendar day(s) {covered} were left out.",
             file=sys.stderr,
         )
     days = np.nonzero(complete)[0]
-    day_values = _day_starts(origin, complete.size)[days]
+    day_values = all_days[days]
 
     # The contributions sorted by day, and where each complete day's begin.
     order = np.argsort(day, kind="stable")
@@ -348,11 +396,12 @@ def _resample_to_daily(ds: xr.Dataset) -> xr.Dataset:
             )
         # a non-numeric time series has no mean and is not exported
     daily = xr.Dataset(data_vars, attrs=dict(ds.attrs))
+    if prw_raw is not None:
+        daily["prw"] = _weighted_mean(prw_raw)
     if tas_raw is not None:
-        if "tasmax" not in daily.data_vars:
-            daily["tasmax"] = _extreme(tas_raw, np.fmax)
-        if "tasmin" not in daily.data_vars:
-            daily["tasmin"] = _extreme(tas_raw, np.fmin)
+        for name, ufunc in (("tasmax", np.fmax), ("tasmin", np.fmin)):
+            if name in extremes and name not in daily.data_vars:
+                daily[name] = _extreme(tas_raw, ufunc)
     daily = daily.rename({"day": "time"}).assign_coords(time=("time", day_values))
     daily["time"].attrs = {k: v for k, v in ds["time"].attrs.items() if k != "bounds"}
     daily["time"].encoding = dict(ds["time"].encoding)
@@ -407,8 +456,19 @@ def _are_calendar_months(bounds: np.ndarray) -> bool:
     return True
 
 
-def _match_table_cadence(ds: xr.Dataset, table: str, resample_daily: bool) -> xr.Dataset:
+def _match_table_cadence(
+    ds: xr.Dataset,
+    table: str,
+    resample_daily: bool,
+    start_year: int | None = None,
+    end_year: int | None = None,
+    form: Collection[str] = _FORMED_AT_INPUT_CADENCE,
+) -> xr.Dataset:
     """Check the cadence of ``ds`` against ``table``, aggregating to calendar days for ``day``.
+
+    ``start_year`` and ``end_year`` limit the days an aggregation forms, and
+    ``form`` the variables it forms at the input cadence
+    (:func:`_resample_to_daily`).
 
     Interval means are aggregated unless their intervals already are calendar
     days: sub-daily ones, and day-long ones that do not run from midnight to
@@ -459,7 +519,7 @@ def _match_table_cadence(ds: xr.Dataset, table: str, resample_daily: bool) -> xr
         "cadence) to calendar-day means (plus tasmax/tasmin).",
         file=sys.stderr,
     )
-    return _resample_to_daily(ds)
+    return _resample_to_daily(ds, start_year, end_year, form)
 
 
 def _time_stamp(
@@ -500,18 +560,41 @@ def _slice_years(
     ds: xr.Dataset,
     start_year: int | None,
     end_year: int | None,
+    *,
+    reaching: bool = False,
 ) -> xr.Dataset:
+    """Keep the times of ``ds`` in the calendar years ``start_year`` to ``end_year``.
+
+    A time is in the year of its stamp, which for a mean is the middle of its
+    averaging interval. With ``reaching``, a mean is kept whenever its
+    interval reaches into the years at all (it ends after the first begins
+    and starts in or before the last). That is the input the daily aggregation
+    needs: an interval from 23:00 on 31 December to 05:00 on 1 January is
+    stamped in the new year and still holds the last hour of the old one.
+    """
     if start_year is None and end_year is None:
         return ds
+    if start_year is not None and end_year is not None and start_year > end_year:
+        raise ValueError(f"The year filter [{start_year}, {end_year}] is empty.")
     if "time" not in ds.coords:
         raise ValueError("Cannot apply --start-year/--end-year: dataset has no 'time' coordinate.")
-    years = ds["time"].dt.year
-    mask = xr.ones_like(years, dtype=bool)
-    if start_year is not None:
-        mask = mask & (years >= start_year)
-    if end_year is not None:
-        mask = mask & (years <= end_year)
-    sliced = ds.isel(time=np.nonzero(np.asarray(mask.values))[0])
+    bounds = get_time_bounds(ds)
+    if reaching and bounds is not None and _is_interval_mean(ds):
+        # an interval that ends as a year begins spends no time in it
+        ends = bounds.values[:, 1]
+        tick = (
+            np.timedelta64(1, "us")
+            if np.issubdtype(ends.dtype, np.datetime64)
+            else datetime.timedelta(microseconds=1)
+        )
+        last_instant = bounds[:, 1].copy(data=ends - tick)
+        keep = (
+            _in_years(last_instant, start_year, None)
+            & _in_years(bounds[:, 0], None, end_year)
+        )
+    else:
+        keep = _in_years(ds["time"], start_year, end_year)
+    sliced = ds.isel(time=np.nonzero(keep)[0])
     if sliced.sizes.get("time", 0) == 0:
         raise ValueError(
             f"Year filter [{start_year}, {end_year}] left zero timesteps."
@@ -572,8 +655,15 @@ def convert_dataset(
     if fx_vars is None:
         fx_vars = FX_VARS if variables is None else target_vars
 
+    # The year filter applies to what is written. An aggregation to days is
+    # first given every mean that reaches into the years, so that the first
+    # and last day of the selection are complete.
+    ds = _slice_years(ds, start_year, end_year, reaching=True)
+    ds = _match_table_cadence(
+        ds, table, resample_daily, start_year, end_year,
+        form=[name for name in _FORMED_AT_INPUT_CADENCE if name in target_vars],
+    )
     ds = _slice_years(ds, start_year, end_year)
-    ds = _match_table_cadence(ds, table, resample_daily)
     time_bounds = get_time_bounds(ds)
 
     if not dry_run:
@@ -592,6 +682,8 @@ def convert_dataset(
     for cmor, tbl, frequency, stamp, bounds in jobs:
         if cmor in PLEV_VARS:
             da = extract_plev_variable(ds, cmor, plevs, subset_preinterp=explicit_plevs)
+        elif cmor in _FORMED_AT_INPUT_CADENCE and cmor in ds.data_vars:
+            da = ds[cmor]
         else:
             da = extract_direct_variable(ds, cmor)
         if da is None:
@@ -797,12 +889,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--start-year",
         type=int,
-        help="Optional first calendar year (inclusive) to include",
+        help="Optional first calendar year (inclusive) to write",
     )
     ap.add_argument(
         "--end-year",
         type=int,
-        help="Optional last calendar year (inclusive) to include",
+        help="Optional last calendar year (inclusive) to write",
     )
     ap.add_argument(
         "--resample-daily",
