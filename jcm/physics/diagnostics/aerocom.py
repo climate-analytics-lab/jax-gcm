@@ -51,7 +51,6 @@ import numpy as np
 
 import jcm.constants as c
 from jcm.forcing import ForcingData
-from jcm.physics.aerosol.jam.activation.arg_term import UPDRAFT_MEAN_KEY
 from jcm.physics.diagnostics.aerocom_aerosol import (
     OUTPUT_ATTRS as _AEROSOL_OUTPUT_ATTRS,
     PROVIDES as _AEROSOL_PROVIDES,
@@ -520,6 +519,14 @@ def _sample_at_height_agl(field, z_agl, height_m):
     return f_lo + w * (f_up - f_lo)
 
 
+# Step-local key under which the JAM activation term hands on the updraft it
+# used this step (``jcm.physics.aerosol.jam.activation.arg_term
+# .UPDRAFT_MEAN_KEY``). Spelled out here, as ``ComposablePhysics
+# ._STEP_LOCAL_KEYS`` does, so that this module keeps importing the JAM
+# package only inside the functions that need it.
+_UPDRAFT_MEAN_KEY = "_activation_updraft_mean"
+
+
 class AerocomDiagnostics(PhysicsTerm):
     """AeroCom phase-4 derived diagnostics (diagnostic-only, no tendency).
 
@@ -665,7 +672,8 @@ class AerocomDiagnostics(PhysicsTerm):
     # failing to build (jax-gcm#673).
     optional_requires: ClassVar[tuple[str, ...]] = (
         "thermo_run", "height_full", "height_half", "radiation", "surface",
-        "convection", "vertical_diffusion", "_jam_state", UPDRAFT_MEAN_KEY,
+        "convection", "vertical_diffusion", "_jam_state",
+        _UPDRAFT_MEAN_KEY,
     )
 
     def __init__(
@@ -1097,18 +1105,19 @@ class AerocomDiagnostics(PhysicsTerm):
         or the single characteristic updraft where the activation uses one
         (see ``HamActivation.updraft_mean``), as the activation term itself
         computed it from the TKE, omega and density it used this step and
-        handed on under ``UPDRAFT_MEAN_KEY`` (the TKE the vertical diffusion
+        handed on under ``_UPDRAFT_MEAN_KEY`` (the TKE the vertical diffusion
         has updated since is not used). Sampled at the lowest cloudy
         level with the same cloud mask as ``wbase``; zero where there is no
         cloud, where no bin is positive, and throughout when no activation
         term was given or it publishes no updraft. It is not ``wbase``
-        (``0.7 sqrt(2 TKE)``), and for a PDF it is not the PDF centre ``-omega/(g rho) * w_scale`` either:
-        the bins are positive and the centre is signed.
+        (``0.7 sqrt(2 TKE)``), and for a PDF it is not the PDF centre
+        ``-omega/(g rho) * w_scale`` either: the bins are positive and the
+        centre is signed.
         """
         zero = jnp.zeros(ncols_shape, dtype=dtype)
         if self._activation is None:
             return zero
-        w_mean = diagnostics.get(UPDRAFT_MEAN_KEY)
+        w_mean = diagnostics.get(_UPDRAFT_MEAN_KEY)
         if w_mean is None:
             return zero
         w_mean = w_mean.reshape(nlev, -1)

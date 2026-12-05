@@ -207,6 +207,13 @@ class WbActivTest(unittest.TestCase):
         out, _ = _run(act, omega, rho, tke, cloud_levels=())
         np.testing.assert_array_equal(np.asarray(out["aerocom_wb_activ"]), 0.0)
 
+    def test_key_is_spelled_the_same_in_all_three_places(self):
+        from jcm.physics.composable_physics import ComposablePhysics
+        from jcm.physics.diagnostics import aerocom
+        self.assertEqual(aerocom._UPDRAFT_MEAN_KEY, UPDRAFT_MEAN_KEY)
+        self.assertIn(UPDRAFT_MEAN_KEY, ComposablePhysics._STEP_LOCAL_KEYS)
+        self.assertIn(UPDRAFT_MEAN_KEY, AerocomDiagnostics.optional_requires)
+
     def test_zero_without_activation_term_or_published_updraft(self):
         omega, rho, tke = _fields()
         out, _ = _run(None, omega, rho, tke)
