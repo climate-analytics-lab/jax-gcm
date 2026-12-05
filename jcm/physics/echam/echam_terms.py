@@ -1508,9 +1508,15 @@ def echam_physics(
         # seven, MAM4 four), so the diagnostic takes the JAM core's spec.
         jam_core = next((t for t in (jam_terms if aerosol_module == "jam" else ())
                          if isinstance(t, ModalMicrophysicsTerm)), None)
+        # The ``wb_activ`` diagnostic asks the run's own activation term for
+        # the mean updraft over the bins it integrates.
+        activation_term = next(
+            (t for t in (jam_terms if aerosol_module == "jam" else ())
+             if hasattr(t, "updraft_mean")), None)
         aerocom_terms = [AerocomDiagnostics(
             groups=tuple(aerocom_groups), overlap=aerocom_overlap,
-            aerosol_spec=jam_core.spec if jam_core is not None else None)]
+            aerosol_spec=jam_core.spec if jam_core is not None else None,
+            activation=activation_term)]
 
     # Forced surface mode (#301): the vdiff implicit solve runs
     # interior-only (its surface Robin BC off) and the prescribed fluxes
