@@ -37,6 +37,7 @@ The frame is the physics-internal one: TOA-first, vertical on axis 0
 import jax.numpy as jnp
 
 import jcm.constants as c
+from jcm.physics.convection import record as convection_record
 
 # The helpers of ``aerocom`` are imported inside the functions: that module
 # imports this one at class-definition time for ``PROVIDES``/``OUTPUT_ATTRS``.
@@ -188,13 +189,14 @@ def convective_precipitation_split(
         dtype: dtype of the zero fill.
 
     """
-    prc = getattr(convection, "precip_conv", None)
-    snow = getattr(convection, "precip_conv_snow", None)
-    if prc is None:
+    if convection is None:
         zero = jnp.zeros(shape, dtype)
         return zero, zero
-    prc = jnp.reshape(prc, shape)
-    snow = jnp.zeros(shape, dtype) if snow is None else jnp.reshape(snow, shape)
+    convection_record.require_fields(
+        convection, convection_record.REQUIRED_FIELDS,
+        consumer="AeroCom's convective rain/snow split (prcr/prcs)")
+    prc = jnp.reshape(convection.precip_conv, shape)
+    snow = jnp.reshape(convection.precip_conv_snow, shape)
     return prc - snow, snow
 
 

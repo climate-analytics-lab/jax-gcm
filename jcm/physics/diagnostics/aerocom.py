@@ -68,6 +68,7 @@ from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics.radiation.cloud_optics import post_physics_effective_radii
 from jcm.physics_interface import PhysicsState, PhysicsTendency
 from jcm.terrain import TerrainData
+from jcm.physics.convection import record as convection_record
 
 # Cloud-top sampling thresholds, from the AeroCom phase-2 Indirect3 Fortran
 # reproduced in the phase-4 aci-baseline protocol. A layer contributes only
@@ -1221,9 +1222,13 @@ class AerocomDiagnostics(PhysicsTerm):
         # Precipitation split: large-scale rain/snow come straight from the
         # cloud scheme; convective is split by the lowest-level temperature.
         conv = diagnostics.get("convection")
-        prc = getattr(conv, "precip_conv", None)
-        prc = (prc.reshape(ncols_shape) if prc is not None
-               else jnp.zeros(ncols_shape))
+        if conv is None:
+            prc = jnp.zeros(ncols_shape)
+        else:
+            convection_record.require_fields(
+                conv, ("precip_conv",),
+                consumer="AerocomDiagnostics' precipitation split")
+            prc = conv.precip_conv.reshape(ncols_shape)
         frozen = t_low < c.tmelt
         prcs = jnp.where(frozen, prc, 0.0)
         out["aerocom_prcr"] = prc - prcs

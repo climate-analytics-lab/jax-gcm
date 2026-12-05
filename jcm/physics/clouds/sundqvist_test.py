@@ -542,6 +542,31 @@ class TestTerm:
         level = np.asarray(out["inversion_level"])
         assert list(level) == [42, -1, -1, -1, 42]
 
+    def test_a_record_without_ktype_reads_as_no_convection(self, caplog):
+        """A scheme that does not classify columns publishes no ``ktype``.
+
+        The guard then allows the enhancement wherever the surface does, as on
+        ECHAM's cold start, and says so once instead of raising
+        ``AttributeError`` (``docs/source/design/convection_record.md``).
+        """
+        import logging
+        from types import SimpleNamespace
+        from jcm.physics.convection import record
+
+        record._warned.clear()
+        state, diags = _term_inputs(5)
+        fmask = jnp.array([0.0, 1.0, 0.0, 0.0, 0.0])
+        sice = jnp.array([0.0, 0.0, 0.2, 0.0, 1e-13])
+        conv = SimpleNamespace(precip_conv=jnp.zeros(5),
+                               precip_conv_snow=jnp.zeros(5))
+        with caplog.at_level(logging.WARNING, logger=record.__name__):
+            _, out = _cached_term()(state, {**diags, "convection": conv},
+                                    _Forcing(sice), _Terrain(fmask))
+        cf = np.asarray(out["clouds"].cloud_fraction)
+        assert list(cf[42] > cf[42, 1]) == [True, False, False, True, True]
+        assert "SundqvistCloudFraction" in caplog.text
+        record._warned.clear()
+
     def test_cloud_fraction_prev_is_the_carrys_cover_not_this_steps(self):
         """#955: ``"cloud_fraction_prev"`` is ECHAM's ``zaclc_tm1``.
 

@@ -484,6 +484,7 @@ class TestHeat2mReduction:
         coeff = jnp.ones_like(state.u)
         result = compute_turbulence_diagnostics(
             state, params, coeff, coeff, coeff, jnp.full((1,), 500.),
+            jnp.full((1,), state.u.shape[1] - 2),
             jnp.zeros((1, state.u.shape[1] - 1)),
             jnp.ones((1, state.u.shape[1] - 1)))
         wind = jnp.array([[5. - current, 5. - current, 5.]])

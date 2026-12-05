@@ -171,6 +171,7 @@ from flax import nnx
 import jcm.constants as c
 from jcm.forcing import ForcingData
 from jcm.physics.clouds.cloud_data import condensate_masked_cover
+from jcm.physics.convection import record as convection_record
 from jcm.physics.diagnostics.aerocom import _post_physics_tracer
 from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics.radiation.cloud_optics import post_physics_effective_radii
@@ -397,6 +398,11 @@ class CloudsatCosp(PhysicsTerm):
         # before any consumer, so the radar and imager cannot diverge.
         qc_pm, qi_pm = _post_micro_condensate(clouds, diagnostics)
         conv = diagnostics["convection"]
+        # The simulated radar sees convective condensate and precipitation;
+        # without them it would report convecting columns as clear.
+        convection_record.require_fields(
+            conv, ("qc_conv", "qi_conv", "precip_conv"),
+            consumer="CloudsatCosp (convective condensate and precipitation)")
         # Use the running thermodynamic state (advanced by radiation, vdiff
         # and convection — the state the cloud microphysics actually saw) so
         # the simulated radar is thermodynamically consistent with the cloud

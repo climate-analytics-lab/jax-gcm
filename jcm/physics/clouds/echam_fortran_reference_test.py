@@ -80,6 +80,7 @@ never loosened to make a case pass.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 from pathlib import Path
 from types import SimpleNamespace
@@ -272,9 +273,18 @@ def run_jcm_cover(inp: dict, nn: int = 63) -> dict:
     return {"paclc": np.asarray(out["clouds"].cloud_fraction, np.float64)}
 
 
-class _Convection(SimpleNamespace):
-    def replace(self, **kw):
-        return _Convection(**{**vars(self), **kw})
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class _Convection:
+    """The two fields of the convection record the 1M re-typing reads.
+
+    A dataclass pytree, as every ``"convection"`` record is
+    (``docs/source/design/convection_record.md``): the 1M scheme amends its
+    ``ktype`` with ``dataclasses.replace``.
+    """
+
+    ktype: jnp.ndarray
+    cloud_top: jnp.ndarray
 
 
 def run_jcm_cloud(inp: dict, nn: int = 63) -> dict:

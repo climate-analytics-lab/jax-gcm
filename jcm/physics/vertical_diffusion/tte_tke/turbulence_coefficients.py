@@ -280,6 +280,7 @@ def compute_turbulence_diagnostics(
     exchange_coeff_heat: jnp.ndarray,
     exchange_coeff_moisture: jnp.ndarray,
     boundary_layer_height: jnp.ndarray,
+    boundary_layer_level: jnp.ndarray,
     richardson_number: jnp.ndarray,
     mixing_length: jnp.ndarray,
 ) -> VDiffDiagnostics:
@@ -297,6 +298,8 @@ def compute_turbulence_diagnostics(
         exchange_coeff_heat: Heat exchange coefficient [m²/s] (ncol, nlev)
         exchange_coeff_moisture: Moisture exchange coefficient [m²/s] (ncol, nlev)
         boundary_layer_height: Height of the PBL extension [m] (ncol,)
+        boundary_layer_level: The PBL extension level ``ihpbl``, a full-level
+            index on the top-first physics axis (ncol,). Published as int32.
         richardson_number: ``zri`` of the interior interfaces (ncol, nlev - 1)
         mixing_length: ``zmix`` of the interior interfaces [m] (ncol, nlev - 1)
 
@@ -465,6 +468,11 @@ def compute_turbulence_diagnostics(
         surface_exchange_moisture=surface_exchange_moisture,
         surface_exchange_momentum=surface_exchange_momentum,
         boundary_layer_height=pbl_height,
+        # int32 explicitly: ``ihpbl`` is an argmax-style reduction, which JAX
+        # widens to int64 under ``jax_enable_x64``, and this index is carried
+        # in the physics state beside float32 fields
+        # (``echam_terms_test.TestSixtyFourBitMode``).
+        boundary_layer_level=jnp.asarray(boundary_layer_level, jnp.int32),
         friction_velocity=friction_velocity,
         convective_velocity=convective_velocity,
         surface_friction_velocity_tile=surface_friction_velocity_tile,

@@ -546,6 +546,17 @@ class VDiffDiagnostics(NamedTuple):
 
     # Boundary layer diagnostics
     boundary_layer_height: jnp.ndarray    # PBL extension zghabl/g [m] (ncol,)
+    # ECHAM's ``ihpbl``, the full level the height above was taken at, as an
+    # int32 index on the top-first physics axis (0 = model top, nlev-1 =
+    # lowest level). Carried beside the height because the height cannot be
+    # turned back into a level by a consumer: it is a geopotential above the
+    # SURFACE, while ``height_full`` is above sea level. And it is NOT the
+    # level the height resolves to whenever the cap binds: ``zghabl`` is
+    # ``MIN(50000, pgeom1(ihpbl))`` (``closure.PBL_GEOPOTENTIAL_CAP``, ECHAM
+    # ``vdiff.f90`` l.761) because that geopotential only feeds the
+    # convective velocity scale, while ``ihpbl`` itself is unclipped -- ECHAM
+    # clips the length scale, not its own diagnosis of where the layer ends.
+    boundary_layer_level: jnp.ndarray     # ihpbl, top-first, int32 (ncol,)
     friction_velocity: jnp.ndarray        # u* [m/s] (ncol,), grid-mean
                                            # (fraction-weighted across tiles)
     convective_velocity: jnp.ndarray      # w* [m/s] (ncol,)
@@ -693,6 +704,13 @@ class VerticalDiffusionData:
 
     # Boundary layer diagnostics
     pbl_height: jnp.ndarray          # PBL extension zghabl/g [m] (ncols,)
+    # The level ``pbl_height`` was diagnosed at (ECHAM ``ihpbl``), an int32
+    # index on the top-first physics axis -- see
+    # VDiffDiagnostics.boundary_layer_level for why it is published beside
+    # the height. Consumers that pick a source layer from the boundary layer
+    # (a convection scheme's parcel) read this, not a level recomputed from
+    # the capped height. (ncols,)
+    pbl_level: jnp.ndarray
     surface_friction_velocity: jnp.ndarray  # u* [m/s] (ncols,), grid-mean
     monin_obukhov_length: jnp.ndarray       # L [m] (ncols,)
     # Per-tile friction velocity [m/s] (ncols, nsfc_type) — see
@@ -758,6 +776,12 @@ class VerticalDiffusionData:
             thv_sigma=jnp.zeros(nodal_shape),
             qv_tendency=jnp.zeros((nlev,) + nodal_shape),
             pbl_height=jnp.zeros(nodal_shape),
+            # The lowest level, not 0: 0 is the model TOP on this axis, so a
+            # zero seed would read as a boundary layer filling the column to
+            # anything that consumes the carry before the first vdiff step.
+            # The lowest level is the degenerate-but-safe reading, a layer of
+            # no depth, and matches the zero ``pbl_height`` beside it.
+            pbl_level=jnp.full(nodal_shape, nlev - 1, dtype=jnp.int32),
             surface_friction_velocity=jnp.zeros(nodal_shape),
             monin_obukhov_length=jnp.zeros(nodal_shape),
             surface_friction_velocity_tile=jnp.zeros(nodal_shape + (nsfc_type,)),
@@ -791,6 +815,7 @@ class VerticalDiffusionData:
             'thv_sigma': self.thv_sigma,
             'qv_tendency': self.qv_tendency,
             'pbl_height': self.pbl_height,
+            'pbl_level': self.pbl_level,
             'surface_friction_velocity': self.surface_friction_velocity,
             'monin_obukhov_length': self.monin_obukhov_length,
             'surface_friction_velocity_tile': self.surface_friction_velocity_tile,
