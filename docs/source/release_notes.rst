@@ -7,6 +7,15 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
+- **TTE-TKE publishes its boundary-layer level,**
+  ``vertical_diffusion.pbl_level``: ECHAM's ``ihpbl`` as an int32 index
+  counted from the model top, beside ``pbl_height``. Unlike the height it is
+  not capped at 50000 m2 s-2 of geopotential, so a convection scheme that
+  picks its source parcel from the boundary layer reads this rather than a
+  level recovered from the height. It is a new carry field, so an older
+  checkpoint resumes with the cold-start seed (the lowest level) until the
+  first step. Integer level indices are left out of interval-mean output,
+  as ``convection.cloud_base`` is.
 - **Four new AeroCom diagnostic groups: ``aerosol_surface``, ``cloud_base``,
   ``aerosol_mmr`` and ``vertical_velocity``.** ``physics.aerocom_groups``
   accepts them; none is in a preset's list, and nothing is computed or
