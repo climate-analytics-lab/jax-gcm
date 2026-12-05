@@ -61,6 +61,14 @@ class JamActivationData:
     number_scale: jnp.ndarray | float = 1.0
 
 
+#: Step-local diagnostics key under which an activation term hands the
+#: updraft it used this step (the mean over the bins it integrates) to the
+#: AeroCom ``wb_activ`` diagnostic. Listed in
+#: ``ComposablePhysics._STEP_LOCAL_KEYS``: rebuilt every step, never carried,
+#: checkpointed or output.
+UPDRAFT_MEAN_KEY = "_activation_updraft_mean"
+
+
 @tree_math.struct
 class ArgParameters:
     """Tunable knobs for ARG activation (differentiable)."""
@@ -104,7 +112,7 @@ class ArgActivation(PhysicsTerm):
     )
     provides: ClassVar[tuple[str, ...]] = (
         "activated_cdnc", "activation_potential", "activated_fraction",
-        "_jam_activation",
+        "_jam_activation", UPDRAFT_MEAN_KEY,
     )
     # Both read in ``_updraft`` (module docstring): ``updraft_velocity`` is
     # a deliberately-empty hook (no in-tree term provides it yet);
@@ -165,7 +173,8 @@ class ArgActivation(PhysicsTerm):
         ARG here uses one updraft, so its mean is that value, from
         :meth:`_updraft` (``updraft_velocity`` if published, else the given
         ``tke``). ``omega`` and ``air_density`` are unused. Used by the
-        AeroCom ``wb`` diagnostic.
+        AeroCom ``wb_activ`` diagnostic through :data:`UPDRAFT_MEAN_KEY`
+        (``__call__`` publishes the updraft it used directly).
         """
         params = self.params.get_value()
         if "updraft_velocity" not in diagnostics:
@@ -219,4 +228,8 @@ class ArgActivation(PhysicsTerm):
                 number_frac=number_frac, mass_frac=mass_frac,
                 number_scale=scale,
             ),
+            # The updraft this call just used (a copy for the AeroCom
+            # diagnostic, which runs after the TKE has been updated).
+            UPDRAFT_MEAN_KEY: jnp.broadcast_to(
+                updraft, state.temperature.shape),
         }

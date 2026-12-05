@@ -51,6 +51,7 @@ import numpy as np
 
 import jcm.constants as c
 from jcm.forcing import ForcingData
+from jcm.physics.aerosol.jam.activation.arg_term import UPDRAFT_MEAN_KEY
 from jcm.physics.diagnostics.aerocom_aerosol import (
     OUTPUT_ATTRS as _AEROSOL_OUTPUT_ATTRS,
     PROVIDES as _AEROSOL_PROVIDES,
@@ -664,7 +665,7 @@ class AerocomDiagnostics(PhysicsTerm):
     # failing to build (jax-gcm#673).
     optional_requires: ClassVar[tuple[str, ...]] = (
         "thermo_run", "height_full", "height_half", "radiation", "surface",
-        "convection", "vertical_diffusion", "_jam_state",
+        "convection", "vertical_diffusion", "_jam_state", UPDRAFT_MEAN_KEY,
     )
 
     def __init__(
@@ -1087,40 +1088,31 @@ class AerocomDiagnostics(PhysicsTerm):
         except Exception:  # pragma: no cover - defensive; coords vary
             self._ref_level_pressures = None
 
-    def _wb_activ(self, state, diagnostics, vdiff, clouds, nlev, ncols_shape,
-                  dtype):
+    def _wb_activ(self, state, diagnostics, clouds, nlev, ncols_shape, dtype):
         """Updraft the droplet activation uses, ``wb_activ`` [m/s].
 
         The probability-weighted mean updraft over the bins the activation
         integrates (the positive-updraft bins, with the activation's own
         weights and ``w_scale``, normalised by the sum of those weights),
         or the single characteristic updraft where the activation uses one
-        (see ``HamActivation.updraft_mean``). Sampled at the lowest cloudy
+        (see ``HamActivation.updraft_mean``), as the activation term itself
+        computed it from the TKE, omega and density it used this step and
+        handed on under ``UPDRAFT_MEAN_KEY`` (the TKE the vertical diffusion
+        has updated since is not used). Sampled at the lowest cloudy
         level with the same cloud mask as ``wbase``; zero where there is no
         cloud, where no bin is positive, and throughout when no activation
-        term was given. It is not ``wbase`` (``0.7 sqrt(2 TKE)``), and for
-        a PDF it is not the PDF centre ``-omega/(g rho) * w_scale`` either:
+        term was given or it publishes no updraft. It is not ``wbase``
+        (``0.7 sqrt(2 TKE)``), and for a PDF it is not the PDF centre ``-omega/(g rho) * w_scale`` either:
         the bins are positive and the centre is signed.
         """
-        act = self._activation
         zero = jnp.zeros(ncols_shape, dtype=dtype)
-        if act is None:
+        if self._activation is None:
             return zero
-        omega = (diagnostics.get("_dycore_fields") or {}).get("omega")
-        rho = diagnostics.get("air_density")
-        if omega is None or rho is None:
+        w_mean = diagnostics.get(UPDRAFT_MEAN_KEY)
+        if w_mean is None:
             return zero
-        tke = getattr(vdiff, "tke", None)
-        if tke is None:
-            tke = jnp.zeros((nlev, 1), dtype=dtype)
-        elif tke.shape[0] != nlev:
-            tke = tke.reshape(-1, nlev).T
-        else:
-            tke = tke.reshape(nlev, -1)
+        w_mean = w_mean.reshape(nlev, -1)
         cloudy = clouds.cloud_fraction > THRES_CLD
-        omega = jnp.broadcast_to(omega.reshape(nlev, -1), tke.shape)
-        rho = jnp.broadcast_to(rho.reshape(nlev, -1), tke.shape)
-        w_mean = act.updraft_mean(diagnostics, tke, omega, rho)
         k_base = nlev - 1 - jnp.argmax(cloudy[::-1], axis=0)
         take = jnp.take_along_axis(
             w_mean, k_base.reshape(1, -1), axis=0)[0].reshape(k_base.shape)
@@ -1252,7 +1244,7 @@ class AerocomDiagnostics(PhysicsTerm):
                 out["aerocom_wbase"] = jnp.where(has_cloud, take, 0.0)
 
             out["aerocom_wb_activ"] = self._wb_activ(
-                state, diagnostics, vdiff, clouds, temperature.shape[0],
+                state, diagnostics, clouds, temperature.shape[0],
                 ncols_shape, temperature.dtype)
 
         # Sea-level pressure, WMO reduction (T_star at the surface from the

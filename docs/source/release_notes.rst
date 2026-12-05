@@ -170,7 +170,9 @@ New capabilities
   group now also writes ``aerocom_wb_activ`` [m/s], the protocol's ``wb``: the
   PDF-weighted mean updraft over the positive bins the droplet activation
   integrates (its own weights, ``w_scale`` included, normalised by their sum),
-  or the single characteristic updraft where the activation uses one, at the
+  or the single characteristic updraft where the activation uses one, taken
+  from the activation's own call of the step (the TKE it used, not the one
+  the vertical diffusion has updated since), at the
   lowest cloudy level (zero without cloud), sampled like ``aerocom_wbase``.
   It is not ``aerocom_wbase`` (``0.7 sqrt(2 TKE)``, unchanged), and with HAM's
   updraft PDF (the ``echam-jam-m7`` preset) it is not the PDF centre
