@@ -120,6 +120,15 @@ class CloudsatCospTest(unittest.TestCase):
         self.assertTrue((rainy[np.arange(2, NCOLS, 2)] > 0).all(), rainy)
         self.assertTrue((rainy[1::2] == 0).all(), rainy)
 
+    def test_refuses_a_convection_record_without_its_condensate(self):
+        """Without convective condensate the radar would see convection as clear."""
+        from types import SimpleNamespace
+        state, diagnostics, forcing, terrain = self.setup
+        diagnostics = {**diagnostics, "convection": SimpleNamespace(
+            precip_conv=jnp.zeros(NCOLS), precip_conv_snow=jnp.zeros(NCOLS))}
+        with self.assertRaisesRegex(ValueError, "qc_conv"):
+            self.term(state, diagnostics, forcing, terrain)
+
     def test_jit(self):
         state, diagnostics, forcing, terrain = self.setup
 

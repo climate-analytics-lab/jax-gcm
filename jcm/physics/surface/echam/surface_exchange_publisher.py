@@ -27,6 +27,7 @@ from jcm.physics.surface.surface_exchange import (
 )
 from jcm.physics_interface import PhysicsState, PhysicsTendency
 from jcm.terrain import TerrainData
+from jcm.physics.convection import record as convection_record
 
 
 def surface_rain_and_snow(clouds, convection, ncols):
@@ -35,7 +36,10 @@ def surface_rain_and_snow(clouds, convection, ncols):
     Stratiform ``clouds.precip_rain``/``precip_snow`` plus the convective
     ``precip_conv`` split by its snow part ``precip_conv_snow`` (``cuflx``'s
     ``prsfc``/``pssfc``). Either producer may be absent from a trimmed
-    composition; it then contributes nothing.
+    composition; it then contributes nothing. A convection record that is
+    present must carry both convective fields
+    (:data:`~jcm.physics.convection.record.REQUIRED_FIELDS`): the surface
+    water budget is closed from them.
     """
     rain = jnp.zeros(ncols)
     snow = jnp.zeros(ncols)
@@ -43,6 +47,9 @@ def surface_rain_and_snow(clouds, convection, ncols):
         rain = rain + clouds.precip_rain.reshape(ncols)
         snow = snow + clouds.precip_snow.reshape(ncols)
     if convection is not None:
+        convection_record.require_fields(
+            convection, convection_record.REQUIRED_FIELDS,
+            consumer="The surface rain/snow split (surface_rain_and_snow)")
         conv = convection.precip_conv.reshape(ncols)
         conv_snow = convection.precip_conv_snow.reshape(ncols)
         rain = rain + conv - conv_snow

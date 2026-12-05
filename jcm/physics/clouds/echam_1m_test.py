@@ -1879,6 +1879,33 @@ class TestShallowLiquidConvectionType:
         _, out = term(state, diagnostics, SimpleNamespace(glacier_fraction=None), None)
         np.testing.assert_array_equal(np.asarray(out["convection"].ktype),
                                       [4, 2, 4, 1, 0, 2])
+        # A scheme that does not classify its columns publishes no ktype:
+        # there is nothing to re-type, so its record passes through untouched.
+        unclassified = SimpleNamespace(precip_conv=jnp.zeros(ncols),
+                                       precip_conv_snow=jnp.zeros(ncols))
+        diagnostics["convection"] = unclassified
+        _, out = term(state, diagnostics, SimpleNamespace(glacier_fraction=None), None)
+        assert out["convection"] is unclassified
+        # Another package's record is its own dataclass; the re-typing must
+        # not depend on a ``.replace`` method only some struct decorators add.
+        import dataclasses
+        import jax
+
+        @jax.tree_util.register_dataclass
+        @dataclasses.dataclass(frozen=True)
+        class PlainRecord:
+            precip_conv: jnp.ndarray
+            precip_conv_snow: jnp.ndarray
+            ktype: jnp.ndarray
+            cloud_top: jnp.ndarray
+
+        assert not hasattr(PlainRecord, "replace")
+        diagnostics["convection"] = PlainRecord(
+            jnp.zeros(ncols), jnp.zeros(ncols), ktype, top)
+        _, out = term(state, diagnostics, SimpleNamespace(glacier_fraction=None), None)
+        assert isinstance(out["convection"], PlainRecord)
+        np.testing.assert_array_equal(np.asarray(out["convection"].ktype),
+                                      [4, 2, 4, 1, 0, 2])
 
 
 class TestLargeScaleVerticalVelocityWiring:

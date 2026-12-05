@@ -250,6 +250,12 @@ physics = speedy_physics() + RayleighDamping()
 
 The same drop-in works because the term contract is package-agnostic.
 
+Replacing a term also replaces what it publishes, and the terms downstream
+read that by name. For convection the published record has a written
+contract -- two required fields, optional groups, and what each consumer does
+without them -- in {doc}`convection_record`; a convection scheme from another
+package should publish against it.
+
 ## Where the term lives in the tree
 
 The repo organises files by *physical process*, named after the

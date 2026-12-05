@@ -616,6 +616,22 @@ class ConvectiveTracerTransportTermTest(unittest.TestCase):
         gross = float(np.sum(np.abs(dq)) * 400.0)
         self.assertLessEqual(abs(net), 1e-6 * gross)
 
+    def test_refuses_a_convection_record_without_mass_fluxes(self):
+        """The mass fluxes are the transport; their absence is not zero flux.
+
+        A scheme publishing only the required surface fields
+        (``docs/source/design/convection_record.md``) is refused rather than
+        read as a column that does not convect.
+        """
+        from types import SimpleNamespace
+        state, diagnostics = self._setup(with_conv=False)
+        ncols = state.temperature.shape[1]
+        diagnostics["convection"] = SimpleNamespace(
+            precip_conv=jnp.zeros(ncols), precip_conv_snow=jnp.zeros(ncols))
+        term = ConvectiveTracerTransport(("m_so4_acc",))
+        with self.assertRaisesRegex(ValueError, "mass_flux_up"):
+            term(state, diagnostics, None, None)
+
     def test_noop_without_convection_diagnostic(self):
         state, diagnostics = self._setup(with_conv=False)
         term = ConvectiveTracerTransport(("m_so4_acc",))

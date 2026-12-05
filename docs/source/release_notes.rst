@@ -7,6 +7,22 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
+- **A convection scheme from another package can replace Tiedtke-Nordeng.**
+  ``echam_physics().replace("convection", OtherConvection())`` composes a
+  term that publishes its own record under ``"convection"``. That record
+  now has a written contract (design page *The convection record*,
+  ``jcm.physics.convection.record``): the record is a dataclass pytree,
+  ``precip_conv`` and ``precip_conv_snow`` are required, everything else is
+  optional (a field set to ``None`` counts as absent), and level indices
+  count from the model top. Consumers that previously assumed
+  Tiedtke's ``ConvectionData`` now check for the fields they read. The
+  Sundqvist stratocumulus guard, radiation's cloud-inhomogeneity choice and
+  the 1M shallow re-typing read a record without ``ktype`` as
+  non-convecting and log one warning. Lohmann 2M microphysics, JAM wet
+  deposition, convective tracer transport and the CloudSat simulator raise
+  a ``ValueError`` naming the missing fields, rather than an
+  ``AttributeError`` or a silent no-convection reading. Nothing changes
+  with ``TiedtkeConvection``, which publishes every field.
 - **TTE-TKE publishes its boundary-layer level,**
   ``vertical_diffusion.pbl_level``: ECHAM's ``ihpbl`` as an int32 index
   counted from the model top, beside ``pbl_height``. Unlike the height it is
