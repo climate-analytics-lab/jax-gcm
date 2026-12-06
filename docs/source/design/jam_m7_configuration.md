@@ -191,7 +191,14 @@ direct port of `m7`, and keeping its units keeps every threshold (`cmin_aernl`,
 
 Static options (compile-time): `nwater`, `nsnucl`, `nonucl`, `lscond`,
 `lscoag`, selected from the factory via
-`jam_microphysics_options` (e.g. `{nucleation_scheme: 2}`). Tables passed
+`jam_microphysics_options` (e.g. `{nucleation_scheme: 2}`). Two M7 parameters are options
+there too: `kappa_so4` (sulfate κ, M7 default 0.6: the core's κ-table water
+uptake and the sulfate κ in `_jam_state`) and `n_so4_monolayers` (sulfate
+layers needed to age an insoluble particle, `m7_coat`'s
+`so4_coating_threshold`, default 1.0), e.g.
+`++physics.jam_microphysics_options.kappa_so4=0.45`. The `ham_arg` activation
+does not read κ (it uses the electrolyte `nion` and osmotic coefficient), so
+`kappa_so4` leaves it unchanged. Tables passed
 in, never read inside a traced function: the κ lookup (`lut_kappa.nc`,
 shipped with `m7-jax`) and, for `nsnucl = 2` (the preset's default), the
 Kazil–Lovejoy table and the GCR ion-pair tables — see the Data table below.
