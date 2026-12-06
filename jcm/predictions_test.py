@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from flax import nnx
 import jax
@@ -156,6 +157,74 @@ class WaterPositivityOutputTest(unittest.TestCase):
             source.attrs["description"],
             "column artificial water source from positivity correction",
         )
+
+
+class OnHostTest(unittest.TestCase):
+    """``on_host`` fetches the trajectory once; the Dataset is the same."""
+
+    def test_one_fetch_gives_the_same_dataset_on_numpy_and_leaves_the_source(self):
+        coords = get_speedy_coords(layers=2, spectral_truncation=21)
+        physics = ComposablePhysics(terms=[], vectorize_columns=True)
+        physics.cache_coords(coords)
+        nlev, nlon, nlat = coords.nodal_shape
+        ntime, ncols = 2, nlon * nlat
+        state_shape = (ntime, nlev, nlon, nlat)
+        column_source = jnp.arange(
+            ntime * ncols, dtype=jnp.float32).reshape(ntime, ncols)
+        predictions = Predictions(
+            dynamics=PhysicsState(
+                u_wind=jnp.zeros(state_shape),
+                v_wind=jnp.zeros(state_shape),
+                temperature=jnp.full(state_shape, 280.0),
+                specific_humidity=jnp.full(state_shape, 1.0e-3),
+                geopotential=jnp.zeros(state_shape),
+                normalized_surface_pressure=jnp.ones((ntime, nlon, nlat)),
+                tracers={},
+            ),
+            physics={"water_positivity_correction": {
+                "total_water_tendency": jnp.zeros((ntime, nlev, ncols)),
+                "column_water_source": column_source,
+            }},
+            times=jax.tree.map(
+                lambda *values: jnp.stack(values),
+                jdt.Datetime.from_isoformat("2000-01-01T00:00:00"),
+                jdt.Datetime.from_isoformat("2000-01-02T00:00:00"),
+            ),
+        )
+        wrapped = ModelPredictions(predictions, coords, physics)
+
+        fetched_trajectories = []
+        device_get = jax.device_get
+
+        def recording_device_get(tree):
+            if isinstance(tree, Predictions):
+                fetched_trajectories.append(tree)
+            return device_get(tree)
+
+        with mock.patch.object(jax, "device_get", recording_device_get):
+            host = wrapped.on_host()
+            ds = host.to_xarray()
+
+        self.assertEqual(len(fetched_trajectories), 1)
+        self.assertEqual(
+            [name for name, var in ds.variables.items()
+             if not isinstance(var.data, np.ndarray)], [])
+        # Same file either way: names, values, attributes and dtypes.
+        from_device = wrapped.to_xarray()
+        xr.testing.assert_identical(ds, from_device)
+        self.assertEqual({name: var.dtype for name, var in ds.variables.items()},
+                         {name: var.dtype
+                          for name, var in from_device.variables.items()})
+        np.testing.assert_array_equal(
+            ds["water_positivity_correction.column_water_source"].values,
+            np.asarray(column_source).reshape(ntime, nlon, nlat))
+        # The fetch is a copy: the trajectory itself keeps its device arrays,
+        # so it stays usable in further JAX computation.
+        self.assertIsNot(host, wrapped)
+        self.assertIs(wrapped._predictions, predictions)
+        self.assertIsInstance(wrapped.dynamics.temperature, jax.Array)
+        self.assertIsInstance(host.dynamics.temperature, np.ndarray)
+        self.assertEqual(host._params, wrapped._params)
 
 
 class PhysicsOutputFieldsTest(unittest.TestCase):

@@ -171,10 +171,18 @@ class StokesSedimentation(PhysicsTerm):
         params: SedParameters | None = None,
         *,
         spec: ModalAerosolSpec | None = None,
+        split_fluxes: bool = False,
     ):
-        """Hold params and the population."""
+        """Hold params and the population.
+
+        ``split_fluxes`` also publishes the per-species settling flux
+        ``sed_<species>``, the settling part of ``dry_<species>``
+        (``echam_physics(jam_split_deposition_fluxes=...)``); off, nothing
+        extra is computed or published.
+        """
         self.params = nnx.Param(params or SedParameters.default())
         self._spec = spec or MAM4_SPEC
+        self._split_fluxes = bool(split_fluxes)
 
     def __call__(self, state, diagnostics, forcing, terrain):
         params = self.params.get_value()
@@ -261,6 +269,11 @@ class StokesSedimentation(PhysicsTerm):
             diagnostics, tracer_tends,
             diagnostics["air_density"], diagnostics["layer_thickness"],
             kind="dry")
+        if self._split_fluxes:
+            diagnostics = accumulate_deposition_fluxes(
+                diagnostics, tracer_tends,
+                diagnostics["air_density"], diagnostics["layer_thickness"],
+                kind="sed")
         # Separate the dust dry sinks so lifetime changes can be attributed
         # to settling versus surface collection rather than to their sum.
         diagnostics = {**diagnostics, "sed_du": -sum([

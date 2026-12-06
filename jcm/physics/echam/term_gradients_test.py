@@ -362,9 +362,8 @@ _NATURAL_AEROSOL_GEOMETRY = tuple(
         "wavenumber_upper_lw", "layer_bottom", "layer_top"))
 _NATURAL_AEROSOL_PASS_THROUGH = tuple(
     f"aerosol/{name}" for name in (
-        "aod_profile", "ssa_profile", "asy_profile", "aod_total",
-        "aod_anthropogenic", "aod_background", "cdnc_factor", "Nccn",
-        "angstrom"))
+        "aod_profile", "ssa_profile", "asy_profile", "aod_anthropogenic",
+        "aod_background", "cdnc_factor", "Nccn", "angstrom"))
 
 # Cells that are not the default. Keyed by (term, operating point); a term name
 # alone applies to both points.
@@ -468,10 +467,11 @@ _CHECKS: dict = {
     # ``add_to_aerosol`` itself (``macv2_natural_test.py``). The band limits
     # select which climatology band a radiation band reads, and the layer
     # bounds are the climatology's vertical grid: geometry, as
-    # ``_FIXED_GEOMETRY`` is for the model's own column. The 550 nm plume
-    # diagnostics and the Twomey fields pass through the term untouched and
-    # would only add an identity to the projection
-    # (``_NATURAL_AEROSOL_PASS_THROUGH``).
+    # ``_FIXED_GEOMETRY`` is for the model's own column. The anthropogenic
+    # column, the layer profiles and the Twomey fields pass through the term
+    # untouched and would only add an identity to the projection
+    # (``_NATURAL_AEROSOL_PASS_THROUGH``); the total column is not among
+    # them, because the term adds the background's 550 nm columns to it.
     "macv2_natural_aerosol": _Check(
         fixed_inputs=_NATURAL_AEROSOL_SELECTORS + _NATURAL_AEROSOL_GEOMETRY,
         skip_outputs=_NATURAL_AEROSOL_PASS_THROUGH),

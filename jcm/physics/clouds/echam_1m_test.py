@@ -1373,7 +1373,29 @@ class TestSweepGradients:
                 assert np.all(np.isfinite(np.asarray(g))), fields
 
     def test_float32_derivative_under_a_residual_precipitation_flux(self):
-        """Drive the discarded tiny-flux branch without a rounding-tuned column."""
+        """A float32 level whose ``zpresum`` is a residual flux keeps a finite gradient.
+
+        ECHAM discards the precipitating fraction where ``zpresum <= cqtmin``
+        (F:1148, F:1196), and the division that forms it is guarded by the
+        same condition: between the float32 tiny and ``cqtmin`` its
+        reverse-mode rule ``-(0·x)·zpresum**-2`` overflows to ``0·inf``, so
+        without the guard the gradient is not finite. The incoming rain flux
+        is supplied directly, at 1e-25 and 1e-20 kg/m²/s, so the level sits
+        in that window by construction on every jax version.
+
+        A 47-level column used to reach the window through snow that
+        sublimated to a round-off remainder. That remainder was +7.5e-20 on
+        jaxlib 0.10.2 and 0.12.0.1 but -9.9e-20 on 0.12.1, so on 0.12.1 no
+        level was in the window and the test's own precondition failed
+        (#1226). The cause is jaxlib 0.12.1's vectorized float32 CPU ``log``,
+        one ulp different at 2 of the column's 47 temperatures. ``_ln_es``
+        adds ``a5·log T`` to Sonntag terms of magnitude ~25 that cancel to
+        ``ln es`` ~ 3.8, so that ulp moved the float32 sum by an ulp at
+        magnitude 25 and ``exp`` made it 21 ulp of ``es``; humidity moved by
+        one ulp at 7 levels, which was enough to flip the remainder's sign.
+        The physics is the same on every version: the column tested a
+        round-off accident, which is why the flux is now an input.
+        """
         with jax.enable_x64(False):
             dtype = jnp.float32
             cfg = jax.tree.map(

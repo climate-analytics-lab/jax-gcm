@@ -1,10 +1,17 @@
-from jcm.model import Model, ModelPredictions, RunState
-from jcm.prescribed_state_model import (
+# First, before anything can create a jax backend: on jaxlib [0.10, 0.12.1)
+# XLA:CPU's YNNPACK fusion returns wrong results without an error, and the
+# flag that turns it off is read only when the first backend is created.
+from jcm._xla_cpu_ynn import disable_faulty_ynn_fusion
+
+disable_faulty_ynn_fusion()
+
+from jcm.model import Model, ModelPredictions, RunState  # noqa: E402
+from jcm.prescribed_state_model import (  # noqa: E402
     PrescribedStateModel,
     PrescribedStatePredictions,
 )
-from jcm.single_column_model import SCMPredictions, SingleColumnModel
-from jcm.utils import (
+from jcm.single_column_model import SCMPredictions, SingleColumnModel  # noqa: E402
+from jcm.utils import (  # noqa: E402
     create_initial_tracers,
     create_single_column_state,
     load_states_from_xarray,

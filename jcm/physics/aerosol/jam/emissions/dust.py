@@ -449,6 +449,12 @@ class DustParameters:
     #: (``mo_ham_dust.f90:711-740``) — see :meth:`DustEmissions._soil_weights`.
     #: False (the Fortran skips this block entirely) for every other preset.
     use_msg_source: bool = struct.field(pytree_node=False, default=False)
+    #: ``flux_scale``: a linear scale on the whole emitted dust mass
+    #: and number flux, applied after every threshold and gate. 1 reproduces
+    #: the unscaled flux bit for bit. (The saltation-threshold scale
+    #: ``nduscale_reg`` is nonlinear; this one is not.)
+    flux_scale: jnp.ndarray = struct.field(
+        default_factory=lambda: jnp.asarray(1.0))
 
     @classmethod
     def preset(cls, ndust: int = 4, truncation: int | None = 63,
@@ -1015,7 +1021,7 @@ class DustEmissions(PhysicsTerm):
         # and the potential-source multiplier are both unconditional, and a
         # saturated soil emits nothing in every preset.
         dry_scale = jnp.where(mask, 10.0 * (1.0 - snow) * pot, 0.0)
-        scale = jnp.where(wetness <= p.w0, dry_scale, 0.0)
+        scale = jnp.where(wetness <= p.w0, dry_scale, 0.0) * p.flux_scale
         mass_acc = moments[0] * scale
         mass_cor = moments[2] * scale
         mass_all = moments[4] * scale

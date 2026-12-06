@@ -4,24 +4,287 @@ Release Notes
 dev (unreleased)
 ----------------
 
+New capabilities
+^^^^^^^^^^^^^^^^
+
+- **Four new AeroCom diagnostic groups: ``aerosol_surface``, ``cloud_base``,
+  ``aerosol_mmr`` and ``vertical_velocity``.** ``physics.aerocom_groups``
+  accepts them; none is in a preset's list, and nothing is computed or
+  published without them. All keys carry the ``aerocom_`` prefix.
+  ``aerosol_surface`` (2-D) adds ``od550aer_fine`` (nucleation, Aitken and
+  accumulation modes), ``ang440670aer``, ``ec355aer_<h>m`` (the 355 nm
+  extinction coefficient at 20, 200, 500, 1000, 2000, 3500, 6000 and 10000 m
+  above ground, linear in height, ready for ``run.snapshot_variables``),
+  ``so4sf``, ``so4bl`` (1 km above ground), ``bcsf``, ``pm1sf``, ``pm2p5sf``,
+  ``pm10sf`` (dry mass, aerodynamic cuts, the same treatment as the
+  model-level ``aerocom_PM1``/``aerocom_PM10``), ``loadoa`` and
+  ``loadaerh2o``. ``cloud_base`` (2-D) adds ``lts1000`` (theta(700 hPa) -
+  theta(1000 hPa); ``aerocom_lts`` is unchanged), ``n_liq_layer`` and ``cbh``
+  (liquid cloud layer count and base height above ground, on the cloud-top
+  code's detection thresholds) and ``prc_rain``/``prc_snow`` (convective
+  precipitation split by the convection scheme's own phase).
+  ``aerosol_mmr`` (3-D) adds the model-level mass mixing ratios ``mmrso4``,
+  ``mmrbc``, ``mmroa``, ``mmrdust``, ``mmrss`` and ``mmraerh2o`` (aerosol
+  water, by the optics term's own growth-factor rule). ``vertical_velocity``
+  (3-D) adds the upward air velocity ``wa`` and switches the dycore omega
+  provider on. Two switches select further output, independent of the
+  groups. ``physics.jam_split_deposition_fluxes=true`` (JAM only) publishes
+  the settling flux ``sed_<species>`` and the surface-collection flux
+  ``turb_dry_<species>`` separately for sulfate, black carbon, organics and
+  sea salt; their sum is the existing ``dry_<species>``, which is unchanged
+  (dust already had ``sed_du`` and ``turb_dry_du``).
+  ``physics.cosp_modis_extra=true`` (with ``cosp_modis``) adds the MODIS total
+  optical thickness ``tautmodis`` and the ice-topped CTP-tau histogram
+  ``clmodisice``. The optics-derived aerosol fields need
+  ``aerocom_optics=true`` and update at the radiation cadence. No existing
+  output changes. jcm has no SO2 dry or wet deposition process, so ``dryso2``
+  and ``wetso2`` are not produced, and the activation updraft at cloud base
+  is not written because the M7 activation draws its updraft from a PDF and
+  does not publish it.
+
+- Added new hooks that downstream models had to patch ``jcm`` internals for
+  (#1237); each is now a config key or a public argument, and every default
+  leaves existing behaviour unchanged.
+
+  - **A tracer can opt out of the semi-Lagrangian mass fixers.**
+    ``TracerSpec(conserved=False)`` declares a tracer whose physics imposes a
+    value (an age-of-air clock, a tracer relaxed to a profile). It is
+    transported and limited like any other, but neither the local
+    Bermejo-Conde fixer nor the global proportional one restores its
+    pre-transport mass. Two terms declaring the same tracer must agree on the
+    flag (:doc:`design/tracer_mass_conservation`).
+  - **Choose which variables a run writes.** ``run.output_keep`` and
+    ``run.output_drop`` (``output_keep=`` / ``output_drop=`` on ``Model.run``
+    and ``Model.resume``) select the written variables. Unselected diagnostics
+    and prognostics are pruned before the output accumulation, so they cost no
+    device time or memory; the chunked health gate still computes the fields it
+    reads. An unknown name raises before the integration starts. A selected run
+    agrees with an unselected one to round-off, not bit for bit
+    (:doc:`design/output_selection`).
+  - **User-supplied hybrid level tables.** A hybrid grid can name its own
+    half-level table with ``grid.level_table``: inline ``a``/``b`` coefficients
+    or a netCDF file carrying ``vct_a``/``vct_b``. ECHAM's level-dependent
+    hyperdiffusion orders are mapped onto it by reference pressure. A user
+    table with 47 or 95 levels does not pull the built-in table's ozone or
+    oxidant bundle: ``auto`` raises and says what to supply.
+  - **A nudging top that follows latitude.** ``nudging.lat_top`` sets a
+    tropical and a polar top pressure with a smooth blend between and a
+    vertical taper, so one run can keep nudging the tropical upper troposphere
+    while leaving the extratropical lowermost stratosphere free. ``null`` keeps
+    the single ``min_pressure_hpa`` step (:doc:`design/era5_nudging`).
+  - **Hines launch level as a pressure.** ``launch_pressure_hpa`` on
+    ``HinesGwd`` (``hines_launch_pressure_hpa`` on ``echam_physics``) is
+    resolved once to the nearest full level, for vertical tables where ECHAM's
+    count of ten levels above the surface lands somewhere else. The count is
+    now settable too (``launch_level``); the default is unchanged.
+  - **Held-Suarez on the column-vectorized path.** ``HeldSuarez`` is
+    broadcasting-native, so ``held_suarez_physics(vectorize_columns=True)``
+    composes it with column-only terms. Whole-grid results are bit-identical.
+  - **Small keys.** ``dycore.sl_departure_iterations`` sets the
+    semi-Lagrangian departure-point iteration count (default 1), and
+    ``run.health.max_q_gkg`` makes the health gate's humidity ceiling
+    configurable (default 100 g/kg, ``null`` disables it).
+  - **Drive JCM from a host process.** ``jcm.configurations.from_config``
+    builds the model, forcing and ``run_kwargs`` from any composed config, a
+    downstream overlay's included; ``load`` is now compose-then-``from_config``
+    and takes an ``extra_config_dir``. ``jcm.nudging.window_forcing`` puts one
+    segment's window of a host-resident nudging target on the device, the same
+    call the chunked runner makes, so a caller alternating ``Model.run`` and
+    ``Model.resume`` no longer carries the whole target there.
+    ``runners.apply_log_level`` is public. A co-simulation host needs no
+    ``runners._*`` call (:doc:`design/packaged_config_tree`).
+  - **The ERA5 prefetch regrids in time chunks.** ``python -m jcm.data.era5``
+    streams each chunk into the cache file, so its peak host memory follows the
+    chunk (a 4 GiB working set by default, ``--time-chunk`` to change it) and
+    not the window. Cache files and keys are unchanged.
+
+- **ERA5 nudging targets after January 2023.** ``nudging=era5`` and
+  ``init=era5`` read WeatherBench2, which stops on 10 January 2023. A run
+  whose window ends later now takes the target from Google's public
+  ARCO-ERA5 store (anonymous read) automatically, on the same 13 pressure
+  levels and through the same regridding, so a date that both stores hold
+  gives the same T63L47 target to interpolation rounding. Windows that end
+  before that date still use WeatherBench2 and their cache files are
+  unchanged. ``jcm.data.era5.dataset_on_model_grid`` and ``nudging_target``
+  take ``source="auto"|"wb2"|"arco"``, and the prefetch command
+  ``python -m jcm.data.era5`` takes ``--source``.
+
+- **The COSP satellite diagnostics have gradients.** Every simulated cloud
+  cover, histogram and occurrence frequency the COSP term publishes
+  (``cltmodis``, ``clmodis``, ``cltisccp``, ``cltcalipso``, the CloudSat
+  warm-rain frequencies, ...) is a count of subcolumns passing hard tests, so
+  its derivative in the model state was exactly zero and a gradient-based
+  calibration against a satellite cloud product had nothing to follow.
+  ``jax-cosp`` now gives each of them the reference value with a surrogate
+  derivative, including one in the model cloud fraction through the SCOPS
+  subcolumn sampler, and the CALIPSO path of the term passes the sampler's
+  weight on so the layered lidar covers and the scattering-ratio CFAD respond
+  as the MODIS, ISCCP and radar diagnostics do. No output value changes. The
+  gradient estimates the derivative of the expected diagnostic over SCOPS
+  draws, so it differs from a finite difference of one run by design and
+  carries sampling noise that averages down over gridpoints and time steps.
+  Needs a ``jax-cosp`` with ``jcosp.surrogate``. See
+  :doc:`design/surrogate_gradients`.
+
+- **The AeroCom CMOR tool converts a whole run, and takes conventions from
+  files.** ``tools/aerocom_cmor.py --run-prefix <run output prefix> --stream
+  monthly|snapshots --year Y`` writes one compressed file per variable per
+  year (time concatenated, ``time_bounds`` on the monthly stream), reading the
+  3-hourly snapshot stream in memory-bounded passes; ``--every-hours N`` keeps
+  the samples taken at hours divisible by N. ``--convention-file`` loads a
+  YAML file (``load_convention``) that gives a protocol's file-name template
+  (with ``--simulation`` and ``--member``), the names it uses for the default
+  names, the quantities it forms from several model fields, the list of names
+  it asks for (optionally restricting the output to them, and reporting the
+  ones the stream does not provide), and notes for the report; the tool itself
+  carries no protocol's tables. The snapshot files' underscored names
+  (``radiation_toa_sw_up``) now convert, ``ang550865aer`` is mapped, 55 more
+  model fields have default names (CCN, aerosol and cloud diagnostics, number
+  mixing ratios, interface heights and pressures, per-species sedimentation),
+  and every field of a stream is either converted or reported with a reason.
+  ``albedo`` is no longer written under the default names: the model's field is
+  zero at night, so its time mean is not an albedo (a convention can derive it
+  from the mean fluxes).
+
+- **Per-species emission scales and emitted sizes are settable from the command line.**
+  Per-species scales for anthropogenic and biomass-burning SO2, BC and OC
+  (``anthropogenic_{so2,bc,oc}_scale``, ``biomass_burning_{so2,bc,oc}_scale``),
+  separate accumulation and coarse sea-salt scales (``accumulation_scale``,
+  ``coarse_scale``, Long scheme), a linear dust flux scale (``flux_scale``) and
+  the emitted BC/OC count median radius in nm for fossil and biomass burning
+  (``fossil_fuel_cmr_nm``, ``biomass_burning_cmr_nm``, M7), set as
+  ``++physics.anthropogenic_params.biomass_burning_oc_scale=2.0`` and so on. Each defaults to
+  the current behaviour exactly: no output changes unless one is set. See
+  :doc:`design/jam`.
+
+- **Daily biomass-burning emissions beside monthly anthropogenic ones.** A
+  second ``forcing.emissions_file`` product carrying
+  ``emis_biomass_burning_{so2,bc,oc}`` on a daily time axis, read ``by_date``,
+  is held per day while the anthropogenic product stays monthly. A chunked run
+  now hands each chunk only the samples that bracket it for any emission stream
+  sampled more often than weekly, through the same ``jcm.nudging.window_forcing``
+  call as the nudging target, so a host stepping ``Model.run``/``Model.resume``
+  gets both windowed by one call; monthly streams are unchanged. See :doc:`design/jam`.
+  
+- **AeroCom CCN and size-binned aerosol number diagnostics.** Two new
+  ``physics.aerocom_groups`` entries, both off unless listed and computing
+  nothing when absent. ``ccn3d`` gives the 3-D CCN number at supersaturation
+  0.1, 0.3 and 0.5 % (``aerocom_ccn01``, ``aerocom_ccn03``, ``aerocom_ccn05``,
+  m-3). ``ccn`` gives the same at the lowest level (``ccn01sf``,
+  ``ccn03sf``, ``ccn05sf``), 1 km above the surface (``ccn01bl``,
+  ``ccn03bl``), column-integrated (``ccn01vi``, ``ccn03vi``, m-2), and the
+  dry-diameter-binned
+  number at the lowest level (``conccn30_50sf``, ``conccn50_100sf``,
+  ``conccn100_500sf``, ``conccn250_500sf``, ``conccn500_800sf``) and
+  ``conccn150vi`` (D > 150 nm). CCN counts the interstitial particles of the
+  activating modes above the Kohler critical dry size, using the HAM
+  activation's own Kelvin and hygroscopicity coefficients at the local
+  temperature. All keys carry the ``aerocom_`` prefix, work in monthly means
+  and ``run.snapshot_variables`` (2-D ones), and are mapped by
+  ``tools/aerocom_cmor.py``. Written for the M7 population; the MAM4 species
+  have no HAM electrolyte entry beyond sulfate and sea salt.
+
+- **``run.checkpoint_every``: checkpoint a chunked run less often than every
+  chunk.** A number of sim-days; 0, the default, keeps a checkpoint after
+  every healthy chunk. With a larger value the checkpoint and the pending
+  month's state are written after a fresh start's first healthy chunk, at
+  the first healthy chunk boundary past each multiple of it on the model
+  clock, and always after the run's last chunk.
+  Short chunks bound device memory, but with many output variables the
+  restart state is the largest write of each chunk (20–25 s of the 32–36 s of
+  host work per 1-day chunk in the T63L47 JAM-M7 AeroCom configuration), and
+  on a busy host it alone can exceed the chunk's integration. A resume
+  re-integrates from the last checkpoint, up to ``run.checkpoint_every``
+  sim-days back, and (with the same configuration) writes the chunk,
+  snapshot and monthly files of those days again with the same fields; a run
+  that stops on an unhealthy chunk restarts from the last checkpoint, not
+  the last healthy chunk. ``run.archive_ckpt_every`` copies are made
+  at the first checkpoint past each multiple, so they follow the cadence.
+  One difference without the option: an archive multiple crossed by an
+  unhealthy chunk (``run.bail_on_unhealthy=false``) is now archived at the
+  next checkpoint, where it used to be skipped. See
+  :doc:`running_at_scale` and :doc:`design/checkpoint_compatibility`.
+
+- **More JAM aerosol and warm-rain parameters are settable.** The imaginary
+  refractive index of an aerosol species at 550 nm
+  (``physics.jam_optics_ni_550.<species>``, both optics backends; the
+  species' shortwave spectrum is scaled as a whole), a scale on the activated
+  droplet number (``activation.aero_scale``) and on the activation vertical
+  velocity (``activation.w_scale``, ARG and HAM's updraft PDF), the two
+  exponents of the Khairoutdinov-Kogan autoconversion rate
+  (``microphysics_2m.ccraut_cdnc_expo``, and ``ccraut_lwp_expo``, which sets
+  ``exm1_1`` and ``exp_1`` together), a scale on accumulation-mode dry
+  deposition (``drydep.acc_scale``) and one on the gas-phase SO2 + OH rate
+  (``sulfur_gas.so2_oh_scale``). Every default leaves the model unchanged.
+
+- **The M7 core's sulfate hygroscopicity and ageing coating are options.**
+  ``jam_microphysics_options.kappa_so4`` sets the sulfate kappa of the core's
+  water uptake (and of sulfate in the aerosol state a kappa-Koehler activation
+  reads) and ``n_so4_monolayers`` the number of sulfate layers an insoluble
+  particle needs to age into the soluble mode; for example
+  ``++physics.jam_microphysics_options.kappa_so4=0.45`` and
+  ``++physics.jam_microphysics_options.n_so4_monolayers=2.5`` on
+  ``echam-jam-m7``. Unset they are M7's own 0.6 and 1.0 and nothing changes,
+  bit for bit. The default ``ham_arg`` activation computes Koehler B from the
+  electrolyte parameters, not kappa, so it does not respond to ``kappa_so4``.
+  Needs an ``m7-jax`` whose ``step_all_soa`` takes ``sulfate_kappa`` and
+  ``so4_coating_threshold`` (construction says so when it does not).
+
 Bug fixes
 ^^^^^^^^^
 
-- **JAX 0.12.1 is no longer excluded** (#1226). Gradient failure controls
-  explicitly use the historical inverse-square division rule, so improved
-  JAX derivatives cannot invalidate them. Smooth-function tests include
-  larger finite-difference steps without relaxing their tolerances. The
-  tiny-precipitation regression supplies the flux directly, and the cloud
-  layout comparison allows an absolute rounding residue only for the liquid
-  correction diagnostic. Physics formulas and guards are unchanged.
-  The affected test modules pass locally on JAX 0.10.2 and 0.12.1;
-  0.10.2 remains the climate-validation baseline.
-
+- **JAM wet deposition ignores rounding remainders** (#1221). An emptied
+  in-cloud pool whose formation ledger was a rounding remainder
+  (3e-26 kg/kg) got a scavenged fraction of 1, and a crystal-number
+  remainder (1e-11 per kg) where the two-moment scheme removed all the ice
+  gave modes an in-ice share, so whether a cell's whole cloud-borne store
+  rained out or was released turned on whether a remainder was exactly
+  zero. The fractions now divide by the pool floored at ``zmin = 1e-10``,
+  so in an emptied pool a formation of at least ``zmin`` still removes
+  everything and a remainder removes nothing. The crystal number has 1e-3
+  per kg subtracted. Both are continuous. In a float64 T63L47 run from a January
+  state, the 1-hour change in global sulfate burden from a 1e-12 start
+  perturbation falls from 7.6e-11 to 5e-15 kg m⁻². The forward changes
+  slightly: global sulfate +2e-4 and AOD +4e-4 relative after one hour,
+  +7e-4 and +1.6e-3 after six.
+- **Saved omega belongs to the saved state** (#1237). ``omega`` in the output
+  was diagnosed from the state the last step started from, one time step
+  behind the ``u``, ``v`` and ``T`` saved beside it. Snapshot frames are now
+  re-diagnosed on the saved state and interval means are aligned to the same
+  post-step states as the dynamics fields. The omega the physics reads is
+  unchanged.
+- **Tracer tendencies accumulate on the whole-grid physics path** (#1237).
+  With ``vectorize_columns=False``, a term returning a tracer tendency raised
+  a tree-structure error. ``PhysicsTendency`` now adds as a union over tracer
+  keys, as the column-vectorized path already did.
+- **Run provenance cannot stop a run** (#1237). A modified tracked binary or
+  non-UTF-8 file crashed the git probe with ``UnicodeDecodeError``. The
+  dirty-tree fingerprint is now hashed over git's raw bytes, and every probe
+  that cannot produce its value records a ``<probe failed: ...>`` marker
+  instead of raising. The fingerprint of a dirty tree, and so its
+  ``run_hash``, differs from the one earlier versions recorded for the same
+  tree (:doc:`design/run_provenance`).
+- **Provenance keeps what a Python-built model recorded** (#1236). In a
+  process that never called ``start_run()``, the first ``collect()`` emptied
+  the input and fact registries, so they were missing from the output
+  attributes, the sidecar and ``run_hash``. ``start_run()`` is now the only
+  call that clears them.
+- **Terrain SSO statistics on another grid are ignored, not loaded raw**
+  (#1237). ``terrain.kind=from_file`` with a file coarser than the model grid
+  interpolated the orography but kept the file's subgrid-orography fields at
+  their own shape, which crashed Lott-Miller at the first step and was
+  silently zeroed by the dust scheme. They are now dropped with a warning
+  and derived from the interpolated orography, as ``TerrainData.from_file``
+  does. A run with Lott-Miller drag still needs a terrain file built for its
+  grid.
+- **Hines warns where its default launch level does not exist** (#1237). On
+  a grid with ten levels or fewer the default launch level falls off the top
+  of the column and the scheme applies no drag. It now says so; results are
+  unchanged.
 - **McICA sub-columns are the same with ``jax_enable_x64`` on or off.** The
   rank draws are float32 in every precision mode. They were the session's
   default float, so a run with x64 enabled (importing ``mam4_jax`` enables it)
   sampled a different cloud stream from the same run without.
-  
 - **The global mean reduces only the horizontal axes** (#1233).
   ``jcm.analysis.global_mean`` used to reduce every dimension not on a list
   of known non-horizontal ones. That list missed the SLIM ``soil_layer`` and
@@ -40,6 +303,20 @@ Bug fixes
 Performance
 ^^^^^^^^^^^
 
+- **The JAM microphysics cores share one execution layer, with optional cell
+  chunking.** ``M7JaxMicrophysics`` and ``Mam4JaxMicrophysics`` now run
+  through ``ModalMicrophysicsTerm``'s shared precision scope, tracer fetch
+  and ``_jam_state`` assembly. A new ``chunk_size`` option
+  (``physics.jam_microphysics_options.chunk_size``, or the
+  ``M7_JAX_CHUNK_SIZE``/``MAM4_JAX_CHUNK_SIZE``/``JAM_MICROPHYSICS_CHUNK_SIZE``
+  environment variable) integrates the cells in fixed blocks under
+  ``jax.lax.scan`` with ``jax.checkpoint``. That cuts a gradient's temporary
+  device memory by roughly an order of magnitude, for a slower forward step,
+  so it is off by default. The M7 core calls m7-jax's structure-of-arrays
+  ``step_all_soa`` on separate per-component fields, and the MAM4 core builds
+  its state in one stack instead of 45 full-grid scatters. Results change only
+  by floating-point reassociation (:doc:`design/jam`, "Core execution").
+  
 - **The RRTMGP term solves all columns at once, column-minor.** With the
   default placement it hands jax-rrtmgp every column in the model's own
   ``(nlev, ncols)`` layout through ``RRTMGP.compute_heating_rate_zc``, with
@@ -58,14 +335,77 @@ Performance
   A column axis sharded over several GPUs or TPU chips is solved per device,
   with no collectives. See :doc:`design/rrtmgp_gpu_performance`.
 
+- **A chunked run with many output variables is no longer host-bound.**
+  The chunk loop fetches each chunk from the device once, as a whole
+  (the new ``ModelPredictions.on_host``), before converting it; it used to
+  convert device arrays, at one device operation per variable and one
+  device-to-host transfer per later read, each queued behind the next
+  chunk's integration. The monthly-mean stream's input conversion no longer
+  rebuilds the Dataset once per variable, which was quadratic in the variable
+  count. With the 1,472 variables of a T63L47 JAM-M7 run with the AeroCom
+  diagnostics and COSP in 1-day chunks, a chunk's host work falls from
+  91–99 s to 32–36 s on one A100, below the 45 s the chunk takes to
+  integrate, so the run goes from 38 to 78 simulated days per hour. Output
+  and restart files are unchanged, and so is ``to_xarray``. See
+  :doc:`design/chunked_run_io_overlap`.
+
 Dependencies
 ^^^^^^^^^^^^
 
+- **The m7 extra installs from PyPI.** ``jcm[m7]`` pins ``m7-jax==0.2.0``, so
+  ``pip install jcm[m7]`` is the whole install for the default JAM
+  configuration (``t63-echam-jam``), and ``tools/ci/extras_preinstall.txt``
+  no longer carries a GitHub commit for it.
+  
 - **The radiation term calls jax-rrtmgp's column-minor entry point,**
   ``RRTMGP.compute_heating_rate_zc``, which 0.8.0 (already the floor since
   3.1.0) provides, and refuses to start on an older checkout with a message
   that names the release.
 
+- **jax 0.12.1 is allowed again** (``jax>=0.10``, #1226). The nine fast
+  tests it failed were fragile tests, not model changes. Five controls relied
+  on division's reverse pass overflowing in float32, which 0.12.1 made
+  overflow-safe; they now build that overflow explicitly
+  (``jcm.testing.inverse_square_quotient``), and the guards they check are
+  unchanged. The other four turned on float32 rounding: one ulp of 0.12.1's
+  vectorized CPU ``log`` flipped the sign of a round-off remainder an
+  ``echam_1m`` test column was tuned to land on, the column and block layouts
+  differ by a ~1e-23 residue in ``zdxlcor``, and two finite-difference
+  secants in the ``check_gradients`` self-test coincided (the checker rule
+  behind that is #1264). From the same initial state, SPEEDY T31 runs and
+  gradients on 0.12.1 match 0.12.0.1 to the level of a noise twin. 0.10.2
+  remains the validated line.
+
+- **On jaxlib 0.10 to 0.12.0.x, importing jcm turns off XLA:CPU's YNNPACK
+  fusion.** On those releases a jitted ``dot`` against a broadcast operand,
+  followed by a reduction, returns wrong values without an error once the
+  output has 4096 elements (jax-ml/jax#41414, fixed in jaxlib 0.12.1): the
+  upstream reproducer gives 4096 for 32768 on 0.10.2, 0.11.1 and 0.12.0.1.
+  ``import jcm`` appends ``--xla_cpu_experimental_ynn_fusion_type=`` to
+  ``XLA_FLAGS`` before any backend exists, so every ``dot`` takes XLA's
+  ordinary CPU path. A value the caller already set is left alone, which is
+  also the way to opt out, and a warning says when a backend existed first
+  and the flag came too late. GPU programs never take this path. Python 3.11
+  installs, CI among them, resolve jaxlib 0.10.2, so they now run CPU code
+  with the fusion off (``jcm/_xla_cpu_ynn.py``).
+
+
+Changed behaviour
+^^^^^^^^^^^^^^^^^
+
+- **The MACv2-SP total-column AOD output includes the natural background.**
+  Where the MACv2 natural aerosol background is composed with the MACv2-SP
+  plumes (by default in the ``echam`` 1M, ``echam-rrtmgp-2m`` and
+  ``echam-rrtmgp-2m-cosp`` packages, and in ``echam_physics()`` with the
+  simple plumes on RRTMGP), ``macsp.od550aer`` is the 550 nm optical depth
+  of the column the radiation sees, plumes plus background: 0.128 in the
+  global annual mean, where it was the plumes' 0.038 alone in 3.1. The
+  plumes' own column stays available as ``macsp.aod_anthropogenic``, and the
+  background's two modes as ``natural_od550_coarse`` and
+  ``natural_od550_fine``. The release health gate reads ``macsp.od550aer``,
+  so it now gates the total. No radiative flux changes: the field is
+  diagnostic. The four non-JAM ECHAM release-matrix bands are redrawn for
+  it. See the aerosol section of the model description.
 
 v3.1.0 (2026-11-24)
 -------------------
@@ -1136,7 +1476,7 @@ Dependencies
 - **The jax upper bound is gone.** ``requirements.txt`` required
   ``jax<0.11`` because flax 0.12.9 imports a ``jax.experimental.hijax``
   symbol that no jax ≥ 0.11 provides (#853); flax 0.12.10 fixed that, so
-  the bound for this release is ``jax>=0.10`` (less 0.12.1, next entry) with
+  the bound is now ``jax>=0.10`` (less 0.12.1, next entry) with
   ``flax!=0.12.9``, the one pair that cannot import. jcm passes the fast and
   slow suites on jax 0.12.0.1 with flax 0.12.12, and ``t63-echam-rrtmgp``
   runs 20 days clean on an A100, diverging from jax 0.10.2 no faster than a
@@ -1146,14 +1486,13 @@ Dependencies
   Python 3.11, cannot resolve anything newer either way, and the GPU Docker
   image installs the 0.10 line.
 
-- **jax 0.12.1 was excluded, as a stopgap** (``jax>=0.10,!=0.12.1.*``, which
+- **jax 0.12.1 is excluded, as a stopgap** (``jax>=0.10,!=0.12.1.*``, which
   also excludes its ``0.12.1.x`` hotfixes). It fails nine fast tests that
   0.12.0 and 0.10.2 pass. Five are controls
   asserting that an unguarded division's reverse pass overflows in float32,
   which 0.12.1's rewritten division derivative no longer does; the guarded
   helpers they check still pass. The other four are float32 tolerances not
-  yet diagnosed at release time. The exclusion is lifted in the dev entry
-  above after resolving #1226.
+  yet diagnosed. The exclusion stays until #1226 resolves them.
 
 - ``requirements.txt`` carries one reason-and-pointer line per pin; the
   history behind each pin lives in these notes and the design docs.

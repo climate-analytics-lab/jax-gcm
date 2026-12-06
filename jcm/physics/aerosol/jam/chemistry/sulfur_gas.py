@@ -26,6 +26,7 @@ not through the historical uniform boundary-layer production stub.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from typing import ClassVar
 
@@ -142,6 +143,13 @@ class SulfurGasParameters:
     """Tunable knobs for the gas-phase sulfur chemistry (differentiable)."""
 
     soag_production: jnp.ndarray   # prescribed SOAG source [kg/kg/s], BL-weighted
+    # Multiplies the SO2 + OH rate constant (SO2 -> H2SO4, the gas-phase
+    # SO2 -> sulfate path). The in-cloud path has its own scale,
+    # ``AqueousSulfurParameters.rate_scale``; scaling all SO2 oxidation means
+    # setting both. 1 is the published rate. The DMS oxidation rates are not
+    # scaled.
+    so2_oh_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
 
     @classmethod
     def default(cls) -> "SulfurGasParameters":
@@ -154,7 +162,8 @@ class SulfurGasParameters:
         # in turn distorted sulfate removal (jax-gcm#654). Until real
         # biogenic emissions land, JAM carries zero SOA unless a run
         # opts in explicitly.
-        return cls(soag_production=jnp.asarray(0.0))
+        return cls(soag_production=jnp.asarray(0.0),
+                   so2_oh_scale=jnp.asarray(1.0))
 
 
 def sulfur_gas_tendencies(
@@ -166,6 +175,7 @@ def sulfur_gas_tendencies(
     no3: jnp.ndarray,
     dt: jnp.ndarray,
     soag_production: jnp.ndarray,
+    so2_oh_scale: jnp.ndarray | float = 1.0,
 ) -> dict[str, jnp.ndarray]:
     """Per-tracer gas-phase tendencies [kg/kg/s] for the sulfur chain.
 
@@ -205,7 +215,7 @@ def sulfur_gas_tendencies(
     h2so4_from_dms = dms_lost_oh * (1.0 - f_so2) * _CONV_DMS_H2SO4
 
     # SO2 + OH → H2SO4 (acts on SO2 plus the fresh DMS-derived SO2).
-    k_so2 = _k_so2_oh(temperature, n_air) * oh
+    k_so2 = _k_so2_oh(temperature, n_air) * oh * so2_oh_scale
     so2_avail = so2 + so2_from_dms
     so2_lost = so2_avail * (1.0 - jnp.exp(-k_so2 * dt))
     h2so4_from_so2 = so2_lost * _CONV_SO2_H2SO4
@@ -255,6 +265,7 @@ class SulfurGasChemistry(PhysicsTerm):
             no3=ox.no3,
             dt=dt,
             soag_production=params.soag_production,
+            so2_oh_scale=params.so2_oh_scale.astype(state.temperature.dtype),
         )
 
         tendency = PhysicsTendency(

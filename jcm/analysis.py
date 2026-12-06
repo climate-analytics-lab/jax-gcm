@@ -522,9 +522,11 @@ def to_pressure_levels(ds: xr.Dataset, levels_hpa) -> xr.Dataset:
     #   with ``xr.open_mfdataset(...)`` must stay lazy through this
     #   conversion the same way it does through ``total_cloud_cover``.
     # - A live **JAX** array -- the call this option makes right before
-    #   ``ds.to_netcdf(...)`` (``run.pressure_levels``) sees exactly that,
-    #   ``predictions.to_xarray()`` not having gone through a save/load
-    #   round trip -- is different: with the process-wide
+    #   ``ds.to_netcdf(...)`` (``run.pressure_levels``) sees exactly that
+    #   in a single-shot run, ``predictions.to_xarray()`` not having gone
+    #   through a save/load round trip (a chunked run fetches each chunk
+    #   to the host first, and takes the NumPy branch above) -- is
+    #   different: with the process-wide
     #   ``jax_enable_x64`` default (off throughout jcm), JAX's own
     #   ``astype`` silently keeps it float32, so the precision is lost
     #   regardless. ``.values`` forces a host NumPy copy first (unlike

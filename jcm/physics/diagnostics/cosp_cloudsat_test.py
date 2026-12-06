@@ -214,6 +214,47 @@ class CalipsoModisTest(unittest.TestCase):
         diag = self._run(enable_calipso=True)
         self.assertGreater(float(np.asarray(diag["cltcalipso"]).max()), 0.0)
 
+    def test_covers_respond_to_the_cloud_fraction(self):
+        """The simulated covers have a derivative in the model cloud fraction.
+
+        A cover is a count of subcolumns, so it is piecewise constant in the
+        cloud fraction SCOPS sampled them from; its derivative comes from
+        jcosp's subcolumn weight alone. The joint driver applies that weight
+        to MODIS itself. The CALIPSO path runs the column stage here, and
+        has to pass it on: without it ``cltcalipso`` keeps its value and its
+        derivative is exactly zero.
+
+        The fixture makes the derivative known. Its cloud decks are thick
+        enough for both instruments to detect every cloudy subcolumn, so
+        the expected cover is the deck's cloud fraction, and its derivative
+        in a scaling of that fraction is the cover itself.
+        """
+        from jcm.physics.diagnostics.cosp_cloudsat import CloudsatCosp
+        term = CloudsatCosp(ncolumns=20, seed=1, enable_calipso=True,
+                            enable_modis=True)
+        state, diagnostics, forcing, terrain = self.setup
+        clouds = diagnostics["clouds"]
+        keys = ("cltcalipso", "cllcalipso", "cltmodis")
+
+        def covers(scale):
+            scaled = clouds.copy(cloud_fraction=clouds.cloud_fraction * scale)
+            out = term(state, {**diagnostics, "clouds": scaled},
+                       forcing, terrain)[1]
+            return {k: jnp.mean(out[k]) for k in keys}
+
+        value, tangent = jax.jvp(covers, (1.0,), (1.0,))
+        for key in keys:
+            cover = float(value[key])
+            self.assertGreater(cover, 0.3, key)
+            # Sampling noise of 20 subcolumns in each of 512 cloudy columns
+            # is about 1 % of the derivative.
+            self.assertAlmostEqual(float(tangent[key]), cover,
+                                   delta=0.05 * cover, msg=key)
+            # Reverse mode is the adjoint of forward mode.
+            grad = jax.grad(lambda s, k=key: covers(s)[k])(1.0)
+            np.testing.assert_allclose(float(grad), float(tangent[key]),
+                                       rtol=1e-4, err_msg=key)
+
     def test_radii_follow_the_condensate_not_the_radiation(self):
         """The simulators form radii from the condensate they read.
 
@@ -420,6 +461,65 @@ class JointHistogramTest(unittest.TestCase):
         for key in ("clmodis", "cfadLidarsr532", "clisccp", "cltisccp",
                     "jpdftaureliqmodis", "lwpreffmodis"):
             self.assertNotIn(key, diag)
+
+
+class ModisExtraTest(unittest.TestCase):
+    """``tautmodis`` and ``clmodisice`` (``modis_extra``): the MODIS total
+    optical thickness and the ice-topped CTP-tau histogram.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.setup = _setup()
+
+    def _run(self, **kw):
+        from jcm.physics.diagnostics.cosp_cloudsat import CloudsatCosp
+        term = CloudsatCosp(ncolumns=20, seed=1, **kw)
+        state, diagnostics, forcing, terrain = self.setup
+        return term(state, diagnostics, forcing, terrain)[1]
+
+    def test_off_unless_requested(self):
+        diag = self._run(enable_modis=True)
+        self.assertNotIn("tautmodis", diag)
+        self.assertNotIn("clmodisice", diag)
+        # The flag is moot without the MODIS simulator.
+        diag = self._run(modis_extra=True)
+        self.assertNotIn("tautmodis", diag)
+
+    def test_ice_histogram_sums_to_the_ice_cloud_fraction(self):
+        """Both count the same ice-topped retrievals; the histogram bins them."""
+        from jcosp import config as jc
+        diag = self._run(enable_modis=True, modis_extra=True)
+        hist = np.asarray(diag["clmodisice"])
+        self.assertEqual(
+            hist.shape[-1], jc.NUM_MODIS_TAU_BINS * jc.NUM_MODIS_PRES_BINS)
+        self.assertTrue((hist >= 0.0).all() and (hist <= 1.0 + 1e-6).all())
+        np.testing.assert_allclose(
+            hist.sum(axis=-1), np.asarray(diag["climodis"]), atol=1e-5)
+        # Ice-topped cloud is a subset of all cloud.
+        self.assertTrue((hist.sum(axis=-1)
+                         <= np.asarray(diag["cltmodis"]) + 1e-5).all())
+
+    def test_total_optical_thickness_is_cloud_fraction_weighted(self):
+        diag = self._run(enable_modis=True, modis_extra=True)
+        taut = np.asarray(diag["tautmodis"])
+        clt = np.asarray(diag["cltmodis"])
+        self.assertTrue(np.isfinite(taut).all())
+        self.assertGreaterEqual(taut.min(), 0.0)
+        np.testing.assert_array_equal(taut[clt == 0.0], 0.0)
+        self.assertGreater(taut.max(), 0.0)
+        # An in-cloud mean (taut / clt) of a cloud detected only above tau 0.3
+        # cannot be below that floor.
+        incloud = taut[clt > 0.0] / clt[clt > 0.0]
+        self.assertGreaterEqual(incloud.min(), 0.3 - 1e-4)
+
+    def test_factory_passes_the_flag(self):
+        from jcm.physics.diagnostics.cosp_cloudsat import CloudsatCosp
+        from jcm.physics.echam.echam_terms import echam_physics
+        physics = echam_physics(enable_cosp=True, cosp_modis=True,
+                                cosp_modis_extra=True, checkpoint_terms=False)
+        (term,) = [t for t in physics.terms if isinstance(t, CloudsatCosp)]
+        self.assertTrue(term.modis_extra)
 
 
 class HistogramCmorTest(unittest.TestCase):

@@ -233,6 +233,16 @@ via `jam_aerosol_physics(optics_backend="ham_lut")` /
 the seam's "no registry" design, see
 {doc}`../design/jam_optics_mode_seam`.
 
+A species' imaginary refractive index at 550 nm can be set
+(``species_ni_550``; ``physics.jam_optics_ni_550.<species>`` in a config). The
+species' shortwave index, at every band and diagnostic wavelength, is
+multiplied by ``target / k(550 nm)``, so the 550 nm value is exact and the
+spectral shape is kept; the longwave index and the real part are unchanged. It
+acts on the per-species table both backends volume-mix before their Mie step.
+Under ``HamLutOpticsTerm`` the nearest-neighbour read steps by about 11 % in
+the mode's mixed imaginary index, so the response is a staircase. Unset by
+default.
+
 The default optics preserve the mass response on a mode whose ``dg`` sits on
 a size bound: at fixed geometry and composition, doubling mass doubles
 optical depth before the existing layer cap, via the volume normalization
@@ -265,6 +275,16 @@ underflows and the closed form returns NaN. Two shape-coefficient variants are s
 ``echam-jam-m7`` uses HAM's own activation (``ham_arg``; see *HAM activation*
 below).
 (``jcm/physics/aerosol/jam/activation/arg.py``, ``arg_term.py``.)
+
+Both activation terms, this one and ``HamActivation``, carry two multipliers
+that default to 1. ``w_scale`` scales the activation vertical velocity before
+the ``w_min`` floor; for HAM's updraft PDF it scales the centre and the width,
+the width's floor included, so the PDF is that of the scaled velocity.
+``aero_scale`` scales the activated droplet number where the term forms it.
+The per-mode activated fractions the scavenging reads stay fractions of each
+mode's own number; the freezing classes of the ice-nucleation term carry the
+same factor as the droplet number, so the freezing fractions do not depend on
+it.
 
 **What ECHAM/CAM does.** This is CAM's ``ndrop.F90`` structure
 (``activate_modal`` / ``maxsat``, f1/f2 shape factors, volume-weighted κ-mixing,
@@ -514,6 +534,27 @@ no aerosol is held in ice cloud at all.
   is not scavenged there. It loads the tropical tropopause and lower
   stratosphere (sea salt reaching 60 hPa within days of a January start). See
   {doc}`../design/jam_cloud_borne_ice_phase`.
+- `science` / `differentiability` — the conversions ``c_wat`` / ``c_ice``
+  divide the step's formation ledger by the process-time pool floored at
+  HAMMOZ's ``zmin = 1e-10`` (``incloud_scavenged_fractions``). Where the
+  microphysics emptied the pool in the step, HAMMOZ's own conversion is 0;
+  here a formation of at least ``zmin`` gives 1, because the condensate
+  became precipitation and took its aerosol with it (see
+  {doc}`../design/lohmann_2m_column_processes`). Below ``zmin`` the
+  conversion falls linearly to 0, so a rounding remainder in the ledger
+  (3e-26 kg/kg was measured) removes nothing. The in-cloud crystal number
+  (``post_microphysics_icnc``) has 1e-3 per kg subtracted and is clipped at
+  zero, so the remainder the microphysics leaves where it removed all the
+  ice reads as no crystals. Its three readers (the ice share above,
+  in-cloud crystal impaction, and HAM's ``ic_scav_nuc`` ice phase under
+  ``scheme="ham"``) all see the shifted number, a negligible departure from
+  HAM's unshifted ``pxtp1c(idt_icnc)``. Both conversions and the crystal
+  number are continuous: no cell's whole cloud-borne store turns on whether
+  a remainder is exactly zero. The ice share ``p_ice`` that weights the two
+  conversions keeps HAMMOZ's switches at ``zmin``, which a remainder does
+  not reach. The alternative, testing the remainders against zero, lets a
+  1e-12 start perturbation flip such cells, and those flips were measured
+  to set the noise floor of a 1-hour finite difference of global sulfate.
 
 **Status & known limitations.** HAM's in-cloud scavenged fraction is nucleation
 *plus* impaction. This reservoir carries the nucleation half; the impaction of
@@ -898,7 +939,9 @@ over, and the ``echam-jam-m7`` preset sets its own (below). Anthropogenic emissi
 super-sectors with in-model differentiable speciation or CAM6/MAM4-faithful
 already-speciated per-tracer fields. Dry deposition
 (``jcm/physics/aerosol/jam/drydep/``) is a resistance-in-series scheme over CAM's eleven land-cover classes with
-the Zhang et al. (2001) surface-collection law; sedimentation
+the Zhang et al. (2001) surface-collection law, with a multiplier on the
+surface-collection velocity of the accumulation modes
+(``DryDepParameters.acc_scale``, 1 by default; settling is not scaled); sedimentation
 (``sedimentation/``) is per-moment Stokes settling with Cunningham slip; wet
 scavenging (``jcm/physics/aerosol/jam/wetdep/``) is in-cloud nucleation + in-cloud impaction +
 below-cloud impaction + a **re-evaporation re-injection ledger** that returns carried aerosol to the
@@ -1720,8 +1763,8 @@ scavenges interstitial aerosol by its activated fraction rather than
 carrying an explicit cloud-borne phase. The microphysics is the complete
 native ``m7`` call, through an adapter (``M7JaxMicrophysics``,
 ``jcm/physics/aerosol/jam/microphysics/m7_jax.py``) over the upstream
-``m7-jax`` package (BSD-3, the ``jcm[m7]`` extra, at a validated upstream
-commit until ``m7-jax`` 0.2.0 is released) — ``calcsize``-equivalent
+``m7-jax`` package (the ``jcm[m7]`` extra, ``m7-jax`` 0.2.0) —
+``calcsize``-equivalent
 sizing, κ-Köhler hydration against
 the authentic ``lut_kappa.nc`` table, binary/ion-mediated nucleation,
 coagulation and the cloud-free modal redistribution, all in M7's own units
@@ -1761,9 +1804,8 @@ see below), selected through ``jam_microphysics_options:
 {nucleation_scheme: 2}`` and validated against compiled reference Fortran at
 float64 round-off. This is the *shipped default*: its PARNUC and O'Brien
 tables come from the data mirror (its Tier A ``ham_input`` product) or, when set,
-``HAM_INPUT_DIR``, and it needs an ``m7-jax`` build with Kazil/Lovejoy
-support; construction raises, naming whichever is missing, rather than
-silently falling back. ``physics.jam_microphysics_options.nucleation_scheme=1``
+``HAM_INPUT_DIR``; construction raises, naming the missing directory or
+file, rather than silently falling back. ``physics.jam_microphysics_options.nucleation_scheme=1``
 opts into binary nucleation explicitly where that data is unavailable.
 
 **Code pointers.**
@@ -2044,8 +2086,9 @@ column. ``Macv2NaturalAerosol`` adds what the plumes sit on: the coarse mode
 (dust, sea salt) and the pre-industrial fine mode of the MACv2 climatology
 (Kinne 2019), the climatology the plumes were fitted to. Its global annual-mean
 optical depth at 550 nm is 0.090 (coarse 0.058, fine 0.032), against the
-plumes' 0.03. It is composed directly after ``Macv2SpAerosol`` in the ``echam``
-(1M), ``echam-rrtmgp-2m`` and ``echam-rrtmgp-2m-cosp`` packages and by
+plumes' 0.038, for a total of 0.128. It is composed directly after
+``Macv2SpAerosol`` in the ``echam`` (1M), ``echam-rrtmgp-2m`` and
+``echam-rrtmgp-2m-cosp`` packages and by
 ``echam_physics()`` with the simple plumes on RRTMGP, and reads the per-grid
 ``macv2_natural_aerosol`` bundle through ``forcing.natural_aerosol_file``
 (``auto`` by default; see {doc}`boundary_conditions`).
@@ -2072,8 +2115,9 @@ plumes' 0.03. It is composed directly after ``Macv2SpAerosol`` in the ``echam``
 - **Twomey factor.** Unchanged: MACv2-SP normalises it with its own background
   optical depth (Stevens et al. 2017), and the climatology does not enter it.
 - **Diagnostics.** ``natural_od550_coarse`` and ``natural_od550_fine`` are the
-  two modes' column optical depths at 550 nm. ``macsp.od550aer`` stays the
-  plumes' own, so the total column is the sum of the three.
+  two modes' column optical depths at 550 nm, and ``macsp.od550aer`` is the
+  total column the radiation sees: the plumes' plus the two modes'.
+  ``macsp.aod_anthropogenic`` is the plumes' alone.
 
 **What ECHAM/CAM does.** ECHAM6 reads the Kinne climatology as its standard
 tropospheric aerosol (``iaero = 3``, ``mo_aero_kinne.f90``: MAC-v1, Kinne et
