@@ -182,11 +182,16 @@ is Betts & Miller (1986) as simplified by Frierson, D.M.W. (2007), *J. Atmos. Sc
 
 **Why we differ.**
 - `differentiability` — the decisions are ECHAM's in the value and, where
-  enabled, carry derivatives of logistic surrogates (above). **The level choices stay
-  discrete**: the ``cubase`` cloud base, the mid-level seed level and its
-  trigger conditions, the cloud-top bound and the 200 hPa demotion are level
-  indices or trigger identities and carry no derivative, so gradients do not
-  flow across the onset of a cloud base or of a mid-level plume.
+  enabled, carry derivatives of logistic surrogates (above). By default the
+  ``cubase`` cloud base and the downdraft's level of free sinking carry the
+  derivative of the interpolation between complete neighbouring-level columns
+  (above). Neither is extrapolated past a column with no cloud base or no
+  eligible downdraft start. **Other level choices stay discrete**, among them
+  the mid-level seed level and its trigger conditions, the cloud-top bound and
+  the 200 hPa demotion: they are level indices or trigger identities and carry
+  no derivative.
+  Gradients therefore do not flow across the onset of a cloud base or of a
+  mid-level plume.
 - `science` — jcm's physical constants are unified across its schemes. Its
   vapour gas constant is ECHAM's (``rv = 461.51`` J/(kg K)); its ``grav``
   (9.81 against 9.80665 m/s²) and latent heats (2.501e6 and 2.834e6 against
