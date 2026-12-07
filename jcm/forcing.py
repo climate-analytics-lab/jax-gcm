@@ -1637,11 +1637,18 @@ def open_yearly_files(paths, **kwargs):
     :func:`xarray.open_mfdataset`.
     """
     import xarray as xr
+    if kwargs.get("parallel"):
+        raise ValueError("open_yearly_files needs parallel=False: the first "
+                         "file preprocessed sets the reference grid.")
     paths = [str(p) for p in paths]
-    with xr.open_dataset(paths[0]) as first:
-        ref = {d: c.load() for d, c in _grid_coords(first).items()}
+    ref = {}
 
     def _snap(ds):
+        # Serial open_mfdataset preprocesses in path order, so the first
+        # call sees paths[0]; its grid is the reference for the rest.
+        if not ref:
+            ref.update({d: c.load() for d, c in _grid_coords(ds).items()})
+            return ds
         return snap_to_grid(ds, ref, ds.encoding.get("source", "?"), paths[0])
 
     return xr.open_mfdataset(paths, combine="by_coords", preprocess=_snap,
