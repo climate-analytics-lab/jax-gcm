@@ -30,6 +30,13 @@ def _inputs():
         qte_dynamics=zeros.at[10:16].set(3e-5 / jnp.sum(mass[10:16]))), mass
 
 
+# Each check below compiles the derivative of the complete column scheme,
+# whose interpolant runs every candidate column, and takes one to two minutes
+# on four cores, so they run in the slow suite. Compilation, not the column,
+# sets the cost: the 20-level column is the one whose cloud-base and
+# downdraft-start transitions these checks cross, and a smaller check would no
+# longer differentiate the scheme the model runs.
+@pytest.mark.slow
 @pytest.mark.parametrize("choice", ["cloud_base", "deep_shallow", "lfs"])
 def test_column_derivative_follows_complete_branch_interpolation(choice):
     with jax.enable_x64(True):
@@ -108,6 +115,7 @@ def test_column_derivative_follows_complete_branch_interpolation(choice):
             assert abs(float(smooth(right)[0] - smooth(left)[0])) < 1e-8
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("mass_input", ["pressure_half", "layer_mass", "pressure"])
 def test_tangent_ledgers_close_when_layer_mass_changes(mass_input):
     """A pressure perturbation changes every layer's mass ``Δp/g``.
@@ -172,6 +180,7 @@ def test_tangent_ledgers_close_when_layer_mass_changes(mass_input):
         np.testing.assert_allclose(grad[1], 0.0, atol=1e-12)
 
 
+@pytest.mark.slow
 def test_batched_float32_gradients_and_vertical_ordering():
     inputs, _ = _inputs()
     inputs = jax.tree.map(lambda x: jnp.asarray(x, jnp.float32), inputs)
@@ -197,6 +206,7 @@ def test_batched_float32_gradients_and_vertical_ordering():
     np.testing.assert_array_equal(tangent[0], 0.)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("choice,momentum", [
     ("all", True), ("all", False), ("cloud_base", True),
     ("lfs", True), ("deep_shallow", True),
