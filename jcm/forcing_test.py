@@ -1556,6 +1556,121 @@ class TestYearlyForcingFiles(unittest.TestCase):
         self.assertEqual(int(sst_ts.align_mode), BY_DATE_INTERP)
 
 
+class TestOneRecordClosingYear(unittest.TestCase):
+    """``forcing_era5``'s 2025 file holds only 1 January (#1262).
+
+    It is joined to the full years by ``open_mfdataset(combine="by_coords")``
+    and is what lets a ``by_date_interp`` run reach 31 December 2024.
+    """
+
+    VALID_SHAPE = (96, 48)  # T31
+
+    def _ds(self, year, n_months, sst_value):
+        import pandas as pd
+        import xarray as xr
+        times = pd.date_range(f"{year}-01-01", periods=n_months, freq="MS")
+        shape = (*self.VALID_SHAPE, n_months)
+        return xr.Dataset(
+            data_vars={
+                'stl': (['lon', 'lat', 'time'], np.full(shape, 280.0)),
+                'icec': (['lon', 'lat', 'time'], np.zeros(shape)),
+                'sst': (['lon', 'lat', 'time'],
+                        np.full(shape, float(sst_value))),
+                'alb': (['lon', 'lat'], np.full(self.VALID_SHAPE, 0.2)),
+                'soilw_am': (['lon', 'lat', 'time'], np.full(shape, 0.5)),
+                'snowc': (['lon', 'lat', 'time'], np.zeros(shape)),
+                'co2': (['time'], np.full(n_months, 420.0)),
+            },
+            coords={'time': times},
+        )
+
+    def _load(self, d, years=((2024, 12, 290.0), (2025, 1, 300.0))):
+        import os
+
+        from jcm.forcing import ForcingData
+        paths = []
+        for year, n, sst in years:
+            p = os.path.join(d, f"{year}.nc")
+            self._ds(year, n, sst).to_netcdf(p)
+            paths.append(p)
+        return ForcingData.from_file(paths, align_mode="by_date_interp")
+
+    def test_closing_record_joins_and_brackets_december(self):
+        import tempfile
+
+        import jax_datetime as jdt
+
+        from jcm.date import DateData
+        with tempfile.TemporaryDirectory() as d:
+            forcing = self._load(d)
+        sst = forcing.sea_surface_temperature
+        self.assertEqual(sst.values.shape, (13, *self.VALID_SHAPE))
+        self.assertEqual(forcing.co2_vmr.values.shape, (13,))
+        # Halfway from 1 December 2024 (290) to 1 January 2025 (300).
+        date = DateData.set_date(model_time=jdt.Datetime.from_pydatetime(
+            jdt.to_datetime('2024-12-16T12:00')))
+        np.testing.assert_allclose(
+            forcing.select(date).sea_surface_temperature, 295.0, atol=1e-3)
+        # Without the closing record December holds its 1 December value.
+        with tempfile.TemporaryDirectory() as d:
+            held = self._load(d, years=((2024, 12, 290.0),))
+        np.testing.assert_allclose(
+            held.select(date).sea_surface_temperature, 290.0, atol=1e-3)
+
+    def test_strict_coverage_takes_the_run_to_the_end_of_2024(self):
+        import tempfile
+
+        from jcm.forcing import check_forcing_coverage
+        with tempfile.TemporaryDirectory() as d:
+            forcing = self._load(d)
+        check_forcing_coverage(forcing, (_iso_seconds("2024-01-01"),
+                                         _iso_seconds("2025-01-01")))
+        # The closing record stands for January only, as any end sample does.
+        with self.assertRaisesRegex(ValueError, "forcing.persist=hold"):
+            check_forcing_coverage(forcing, (_iso_seconds("2024-01-01"),
+                                             _iso_seconds("2025-03-01")))
+
+
+class TestOpenYearlyFiles(unittest.TestCase):
+    """Yearly files built apart share a grid up to last-bit coordinate noise."""
+
+    def _write(self, d, year, lat):
+        import os
+
+        import pandas as pd
+        import xarray as xr
+        times = pd.date_range(f"{year}-01-01", periods=2, freq="MS")
+        path = os.path.join(d, f"{year}.nc")
+        xr.Dataset({"sst": (("time", "lat", "lon"), np.ones((2, 3, 4)))},
+                   coords={"time": times, "lat": lat,
+                           "lon": np.arange(4.0) * 90.0}).to_netcdf(path)
+        return path
+
+    def test_last_bit_latitude_noise_joins_without_nan_padding(self):
+        import tempfile
+
+        from jcm.forcing import open_yearly_files
+        lat = np.array([-60.0, 0.1, 60.0])
+        with tempfile.TemporaryDirectory() as d:
+            paths = [self._write(d, 2024, lat),
+                     self._write(d, 2025, lat + 1.4e-14)]
+            with open_yearly_files(paths) as ds:
+                self.assertEqual(ds.sst.shape, (4, 3, 4))
+                self.assertFalse(np.isnan(ds.sst.values).any())
+                np.testing.assert_array_equal(ds.lat.values, lat)
+
+    def test_a_different_grid_still_raises(self):
+        import tempfile
+
+        from jcm.forcing import open_yearly_files
+        lat = np.array([-60.0, 0.1, 60.0])
+        with tempfile.TemporaryDirectory() as d:
+            paths = [self._write(d, 2024, lat),
+                     self._write(d, 2025, lat + 0.5)]
+            with self.assertRaisesRegex(ValueError, "must share a grid"):
+                open_yearly_files(paths)
+
+
 class TestExpandYearlyFiles(unittest.TestCase):
     """{year} pattern expansion for yearly forcing bundles (#610)."""
 

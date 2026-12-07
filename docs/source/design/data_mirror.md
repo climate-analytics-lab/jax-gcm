@@ -63,9 +63,14 @@ construction is stamped in the file attrs). Land monthly means are
 blended `0.5·(prev+cur)` onto the same month-start axis; the `snowc`
 ice-sheet mask and background albedo stay climatological so ice sheets
 cannot flicker year-to-year. Built with `--stage era5-transient
---years 1979,2024` (buildable from 1941; land monthly means are reduced
+--years 1978,2025` (buildable from 1941; land monthly means are reduced
 from 6-hourly analyses outside the 1979–2022 pre-computed range; GHGs
-are trend-extrapolated past 2022, stamped in the attrs).
+are trend-extrapolated past 2022, stamped in the attrs). The span is the
+AIMIP amip run's: 1978 so a run can start on 1 October 1978, and a 2025
+file holding only the 1 January record (`era5_yearly.PARTIAL_YEARS`), the
+closing sample `by_date_interp` needs to reach 31 December 2024. A partial
+year's Tier A intermediates are rebuilt if their length no longer matches
+`PARTIAL_YEARS`, so extending 2025 later is a constant change and a rerun.
 Supported grids: `t63`, `t106`, `t127`, `t255` (Gaussian) and `ne30pg3`
 (native columns, `terrain.nc` only — the pySES path interpolates the Gaussian
 forcing files and uses the native CESM CEDS emissions product). `t127` and
@@ -429,7 +434,7 @@ published ranges differ:
 M="python -m jcm.data.mirror.build_mirror"
 $M --products forcing --stage bundles
 $M --products forcing --stage amip --years 1950,2022
-$M --stage era5-transient --years 1979,2024
+$M --stage era5-transient --years 1978,2025
 $M --stage manifest,registry,upload
 ```
 

@@ -3009,6 +3009,16 @@ class TestUserLevelTableGrid(unittest.TestCase):
             build_model(cfg)
 
 
+class TestPysesRejectsLandClimatology(unittest.TestCase):
+    def test_land_climatology_file_is_refused_not_dropped(self):
+        from omegaconf import OmegaConf
+
+        from jcm.runners import _build_pyses_forcing
+        cfg = OmegaConf.create({"land_climatology_file": "clim.nc"})
+        with self.assertRaisesRegex(ValueError, "pySES"):
+            _build_pyses_forcing(cfg, None, None)
+
+
 class TestRunDispatchErrorPaths(unittest.TestCase):
     def test_run_unknown_mode_raises(self):
         cfg = _compose(["physics=held_suarez", "grid=held_suarez_t31_l8"])

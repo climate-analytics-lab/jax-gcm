@@ -817,9 +817,9 @@ class ForcingData:
         align_mode = resolve_align(align_mode, paths=filename,
                                    config_key="forcing.align")
         if isinstance(filename, (list, tuple)):
-            ds = xr.open_mfdataset(
-                [str(f) for f in filename], combine="by_coords",
-                data_vars="minimal", coords="minimal", compat="override",
+            ds = open_yearly_files(
+                filename, data_vars="minimal", coords="minimal",
+                compat="override",
             ).sortby("time").load()
         else:
             ds = xr.open_dataset(filename)
@@ -831,6 +831,7 @@ class ForcingData:
     def from_bundles(cls, coords, *, aerosol=None, surface="pd", years=None,
                      fetch=None, persist="strict", monthly_anchors="mid_month",
                      land_skin_temperature_file=None,
+                     land_climatology_file=None,
                      volcanic_eruption_year=None, natural_aerosol=True):
         """Build the canonical mirror-bundle forcing set for a composition.
 
@@ -864,6 +865,11 @@ class ForcingData:
         (default): ``years`` outside a transient product's coverage raise, and
         ``Model.run`` refuses a window its dated inputs do not cover;
         ``"hold"`` declares holding the endpoint values intended.
+
+        ``land_climatology_file`` is the CLI's ``forcing.land_climatology_file``:
+        a 12-month surface climatology whose land state replaces the surface
+        bundle's (the AMIP use of ``surface="era5"`` with a SPEEDY or
+        prescribed land).
 
         ``volcanic_eruption_year`` is the CLI's ``forcing.volcanic_eruption_year``:
         ``None`` emits the eruptions of the years the model calendar passes
@@ -934,6 +940,7 @@ class ForcingData:
             "volcanic_eruption_year": volcanic_eruption_year,
             "macv2_file": macv2_file,
             "land_skin_temperature_file": land_skin_temperature_file,
+            "land_climatology_file": land_climatology_file,
             "years": years, "available_years": None,
             "ozone_available_years": None, "emissions_available_years": None,
             "oxidants_available_years": None,
@@ -1581,6 +1588,48 @@ def _times_for_mode(ds, mode: int) -> jdt.Datetime:
 #: The explicit time-alignment modes a config/API may name, and their codes.
 ALIGN_MODES = {"wrap_year": WRAP_YEAR, "by_date": BY_DATE,
                "by_date_interp": BY_DATE_INTERP}
+
+
+#: Coordinate tolerance for joining yearly files: far above the last-bit
+#: differences between builds, far below any grid spacing.
+_YEARLY_COORD_TOL = 1e-9
+
+
+def open_yearly_files(paths, **kwargs):
+    """Open a set of yearly files as one dataset along ``time``.
+
+    Files of one product built at different times can carry the same grid
+    with last-bit different coordinates (e.g. a Gaussian-latitude solver
+    from a newer library). ``combine="by_coords"`` would outer-join them,
+    NaN-padding every field. So each file's non-time dimension coordinates
+    must match the first file's to :data:`_YEARLY_COORD_TOL` and are then
+    replaced by them; a genuinely different grid still raises. ``kwargs``
+    go to :func:`xarray.open_mfdataset`.
+    """
+    import xarray as xr
+    paths = [str(p) for p in paths]
+    with xr.open_dataset(paths[0]) as first:
+        ref = {d: first[d].values for d in first.dims
+               if d != "time" and d in first.coords}
+
+    def _snap(ds):
+        source = ds.encoding.get("source", "?")
+        for dim, values in ref.items():
+            if dim not in ds.coords:
+                continue
+            got = ds[dim].values
+            if got.shape != values.shape or not np.allclose(
+                    got, values, rtol=_YEARLY_COORD_TOL,
+                    atol=_YEARLY_COORD_TOL):
+                raise ValueError(
+                    f"{source}: its {dim!r} coordinate differs from "
+                    f"{paths[0]}'s; yearly files of one product must share "
+                    "a grid.")
+            ds = ds.assign_coords({dim: values})
+        return ds
+
+    return xr.open_mfdataset(paths, combine="by_coords", preprocess=_snap,
+                             **kwargs)
 
 
 def resolve_align(align_mode, *, paths=None, config_key: str = "forcing.align",

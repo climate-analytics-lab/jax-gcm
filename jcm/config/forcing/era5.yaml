@@ -12,6 +12,24 @@
 #   forcing=era5 forcing.years=[2000,2004] run.start_time=2000-01-01 \
 #       grid=echam_t63_l47_hybrid
 #
+# The files run from 1978 to a one-record 2025 (1 January only, the closing
+# sample by_date_interp needs), so they cover the AIMIP amip run, 1 October
+# 1978 to 31 December 2024: ``forcing.years=[1978,2024]
+# run.start_time=1978-10-01``. SST and sea ice are built as AIMIP builds them.
+#
+# The files also carry each year's ERA5 land state (stl, soilw_am, soilw_rel,
+# snowc). Only a land that reads it every step uses it: the SPEEDY slab, and
+# ECHAM's ``physics.land_model=prescribed``. The ECHAM presets' default SLIM
+# land reads it only to seed a cold start and is prognostic after that, so an
+# ECHAM run with SLIM on this preset is an AMIP run as it stands. For the
+# other two, an AMIP experiment (prescribed SST and ice, land free of the
+# observed year) takes the land from the climatology instead:
+#
+#   forcing.land_climatology_file=hf://bundles/t63/forcing_pd.nc
+#
+# Its land is ERA5's 2005-2014 climatology on the same mask, the source of
+# this bundle's ice-sheet mask and background albedo.
+#
 # The grid token in the paths below follows the horizontal resolution
 # (t63 or t106) and, for ozone, the vertical (l47/l95) — override the
 # defaults for T106 or L95 runs.
@@ -24,16 +42,16 @@ file: hf://bundles/t63/forcing_era5/{year}.nc
 # interpolation between them is the intended reconstruction.
 align: by_date_interp
 years: ???
-available_years: [1979, 2024]
+available_years: [1978, 2025]
 ozone_file: hf://bundles/t63_l47/ozone_amip/{year}.nc
 # The FZJ ozone amip bundles are staged 1950-2022, within this preset's
-# 1979-2024 forcing coverage: their own expansion window stops at 2022 so
+# 1978-2025 forcing coverage: their own expansion window stops at 2022 so
 # runs near or past the boundary do not request files that were never
 # built.
 ozone_available_years: [1950, 2022]
 # ...and this preset DECLARES what 2023-24 run dates get: the last (2022)
 # ozone held, reasonable for slowly-evolving ozone and the only way the
-# preset reaches its full 1979-2024 surface span. Declared rather than
+# preset reaches its full surface span to 2024. Declared rather than
 # silent (#900): jcm warns once, naming the held interval, and records it in
 # the output provenance. Set ``forcing.ozone_persist=strict`` to refuse such
 # runs instead, or override ozone_file with a non-pattern climatology (e.g.

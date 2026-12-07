@@ -212,7 +212,7 @@ _MANIFEST_PRODUCTS: tuple[dict, ...] = (
     # NOT the wider raw-source span: the resolver pads a requested range against
     # it and must only name year files that exist. Verified 2026-09-07 against
     # HfApi().list_repo_files — forcing/emissions/ozone AMIP all hold 1950-2022
-    # (contiguous), era5 1979-2024. A partial ``--stage amip --years`` build
+    # (contiguous), era5 1978-2025 (2025 holds 1 January only). A partial ``--stage amip --years`` build
     # narrows this further via the staging sidecar (see ``build_manifest`` /
     # ``_record_staged_coverage``); ``--stage manifest --verify-remote`` re-checks
     # it against the live mirror.
@@ -229,7 +229,7 @@ _MANIFEST_PRODUCTS: tuple[dict, ...] = (
      "alignment": "transient", "key": "ozone_file", "auto": False,
      "staged": True},
     {"name": "forcing_era5", "path": "bundles/{grid}/forcing_era5/{year}.nc",
-     "grids": "transient", "levels": False, "coverage": [1979, 2024],
+     "grids": "transient", "levels": False, "coverage": [1978, 2025],
      "alignment": "transient", "key": "file", "auto": False, "staged": True},
     # Packaged products (``source: "packaged"``): boundary files shipped in the
     # wheel under ``jcm/data/bc`` (path relative to the ``jcm`` package), NOT on
@@ -953,6 +953,18 @@ def stage_amip() -> None:
               if _want(p)), first, last)
 
 
+def _cached_months(path: Path, tier: str) -> int:
+    """Month starts a cached ERA5 intermediate yields (land holds one more mean).
+
+    Lets a :data:`~jcm.data.mirror.era5_yearly.PARTIAL_YEARS` change rebuild
+    the year instead of reusing an intermediate of the wrong length.
+    """
+    import xarray as xr
+    with xr.open_dataset(path) as ds:
+        n = ds.sizes["time"]
+    return n - 1 if tier == "era5_land_transient" else n
+
+
 def stage_era5_transient() -> None:
     """Yearly all-ERA5 transient bundles (issue #629).
 
@@ -963,14 +975,17 @@ def stage_era5_transient() -> None:
     ``bundles/<grid>/forcing_era5/<year>.nc``. Intermediates are
     written atomically and reused, so a killed job resumes where it
     stopped. Not part of ``--stage all``; run explicitly, e.g.
-    ``--stage era5-transient --years 1979,2024``. Needs the ``era5``
-    stage climatology in ``build/``.
+    ``--stage era5-transient --years 1978,2025``. A year in
+    ``era5_yearly.PARTIAL_YEARS`` (2025: 1 January only, the closing
+    sample of the AIMIP run) is built with that many month starts.
+    Needs the ``era5`` stage climatology in ``build/``.
     """
     import xarray as xr
 
     from jcm.data.mirror.era5_yearly import (build_forcing_year,
                                              build_land_year,
-                                             build_sstice_year)
+                                             build_sstice_year,
+                                             months_in_year)
     from jcm.data.regridding import gaussian_latlon
 
     first, last = _AMIP_YEARS
@@ -982,11 +997,12 @@ def stage_era5_transient() -> None:
     for name, builder in tiers.items():
         (BUILD / name).mkdir(parents=True, exist_ok=True)
     for year in range(first, last + 1):
+        n_months = months_in_year(year)
         for name, builder in tiers.items():
             path = BUILD / name / f"{year}.nc"
-            if path.exists():
+            if path.exists() and _cached_months(path, name) == n_months:
                 continue
-            ds = builder(year)
+            ds = builder(year, n_months)
             enc = {v: {"zlib": True, "complevel": 4} for v in ds.data_vars}
             tmp = path.with_suffix(".tmp.nc")
             ds.to_netcdf(tmp, encoding=enc)

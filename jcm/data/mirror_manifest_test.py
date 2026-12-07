@@ -72,7 +72,7 @@ class TestManifestLoads(unittest.TestCase):
         self.assertEqual(
             mm.coverage(self.manifest, "emissions_amip"), [1950, 2022])
         self.assertEqual(
-            mm.coverage(self.manifest, "forcing_era5"), [1979, 2024])
+            mm.coverage(self.manifest, "forcing_era5"), [1978, 2025])
         # Climatologies carry no coverage.
         self.assertIsNone(mm.coverage(self.manifest, "emissions_pd"))
 
