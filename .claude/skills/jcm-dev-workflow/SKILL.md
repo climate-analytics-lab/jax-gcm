@@ -124,8 +124,9 @@ it down before it lands, not after:
 
 **CI thresholds**: ruff gates the run, then the fast tests at **90%**
 coverage and the slow tests at **80%** (pull requests only) run in parallel
-behind it — the slow suite as two path shards (`slow-tests-radiation`,
-`slow-tests-rest`, defined in `tools/ci/slow_shards.py`) whose coverage the
+behind it — the slow suite as three path shards (`slow-tests-radiation`,
+`slow-tests-physics`, `slow-tests-rest`, defined in `tools/ci/slow_shards.py`)
+whose coverage the
 `slow-coverage` job combines before enforcing the floor. A separate
 `extras-tests` job installs every optional extra and runs the tests they gate
 (`JCM_REQUIRE_EXTRAS=1 pytest -m requires_extra`, no coverage floor), on
