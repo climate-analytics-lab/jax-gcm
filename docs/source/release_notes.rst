@@ -441,6 +441,33 @@ Dependencies
   3.1.0) provides, and refuses to start on an older checkout with a message
   that names the release.
 
+- **jax 0.12.1 is allowed again** (``jax>=0.10``, #1226). The nine fast
+  tests it failed were fragile tests, not model changes. Five controls relied
+  on division's reverse pass overflowing in float32, which 0.12.1 made
+  overflow-safe; they now build that overflow explicitly
+  (``jcm.testing.inverse_square_quotient``), and the guards they check are
+  unchanged. The other four turned on float32 rounding: one ulp of 0.12.1's
+  vectorized CPU ``log`` flipped the sign of a round-off remainder an
+  ``echam_1m`` test column was tuned to land on, the column and block layouts
+  differ by a ~1e-23 residue in ``zdxlcor``, and two finite-difference
+  secants in the ``check_gradients`` self-test coincided (the checker rule
+  behind that is #1264). From the same initial state, SPEEDY T31 runs and
+  gradients on 0.12.1 match 0.12.0.1 to the level of a noise twin. 0.10.2
+  remains the validated line.
+
+- **On jaxlib 0.10 to 0.12.0.x, importing jcm turns off XLA:CPU's YNNPACK
+  fusion.** On those releases a jitted ``dot`` against a broadcast operand,
+  followed by a reduction, returns wrong values without an error once the
+  output has 4096 elements (jax-ml/jax#41414, fixed in jaxlib 0.12.1): the
+  upstream reproducer gives 4096 for 32768 on 0.10.2, 0.11.1 and 0.12.0.1.
+  ``import jcm`` appends ``--xla_cpu_experimental_ynn_fusion_type=`` to
+  ``XLA_FLAGS`` before any backend exists, so every ``dot`` takes XLA's
+  ordinary CPU path. A value the caller already set is left alone, which is
+  also the way to opt out, and a warning says when a backend existed first
+  and the flag came too late. GPU programs never take this path. Python 3.11
+  installs, CI among them, resolve jaxlib 0.10.2, so they now run CPU code
+  with the fusion off (``jcm/_xla_cpu_ynn.py``).
+
 
 Changed behaviour
 ^^^^^^^^^^^^^^^^^
