@@ -27,7 +27,10 @@ import jax.numpy as jnp
 import tree_math
 from flax import nnx
 
-from jcm.physics.aerosol.jam.activation.arg_term import JamActivationData
+from jcm.physics.aerosol.jam.activation.arg_term import (
+    UPDRAFT_MEAN_KEY,
+    JamActivationData,
+)
 from jcm.physics.aerosol.jam.activation.ham_activation import (
     LL_CRCUT_STRAT,
     PDF_DEFAULT_BINS,
@@ -35,6 +38,7 @@ from jcm.physics.aerosol.jam.activation.ham_activation import (
     ham_arg,
     ham_logtail,
     ham_updraft,
+    ham_updraft_mean,
     koehler_ab,
     lin_leaitch,
     mode_col,
@@ -103,7 +107,7 @@ class HamActivation(PhysicsTerm):
     )
     provides: ClassVar[tuple[str, ...]] = (
         "activated_cdnc", "activation_potential", "activated_fraction",
-        "_jam_activation",
+        "_jam_activation", UPDRAFT_MEAN_KEY,
     )
     # The large-scale omega the updraft needs (mo_activ.f90's
     # ``pvervel``) -- a genuine dycore requirement, unconditional (unlike
@@ -180,6 +184,30 @@ class HamActivation(PhysicsTerm):
             return diagnostics["vertical_diffusion"].tke
         return jnp.zeros(shape)
 
+    def updraft_mean(self, diagnostics, tke, omega, air_density):
+        """Mean updraft [m/s] over the bins this term's activation integrates.
+
+        The same call and arguments as ``__call__`` makes to
+        :func:`~ham_activation.ham_updraft`, reduced by
+        :func:`~ham_activation.ham_updraft_mean`: the PDF-weighted mean of
+        the positive bins for ``nactivpdf != 0``, the single updraft
+        otherwise and for Lin & Leaitch. ``__call__`` evaluates it on the
+        very inputs it gives ``ham_updraft`` and publishes it under
+        :data:`UPDRAFT_MEAN_KEY` for the AeroCom ``wb_activ`` diagnostic;
+        ``diagnostics`` is unused here (it keeps the signature common with
+        ``ArgActivation``).
+        """
+        params = self.params.get_value()
+        if self._scheme == "lin_leaitch":
+            return ham_updraft_mean(
+                tke, omega, air_density, params.w_min,
+                params.fact_tke_lin_leaitch, n_pdf_bins=None,
+                w_scale=params.w_scale)
+        return ham_updraft_mean(
+            tke, omega, air_density, params.w_min, params.fact_tke,
+            n_pdf_bins=self._n_pdf_bins(), w_sigma_min=params.w_sigma_min,
+            w_scale=params.w_scale)
+
     def _mass_view(self, state, diagnostics):
         """Per-(species, mode) mass mixing ratios from the operator-split
         tracer view (``split_view``).
@@ -222,6 +250,12 @@ class HamActivation(PhysicsTerm):
         tke = self._tke(diagnostics, state.temperature.shape)
         omega = diagnostics.get("_dycore_fields", {}).get(
             "omega", jnp.zeros_like(state.temperature))
+        # The mean updraft of exactly these inputs, for the AeroCom
+        # ``wb_activ`` diagnostic (which runs after the TKE is updated).
+        # Not read here: the activation's own outputs do not depend on it.
+        updraft_mean = jnp.broadcast_to(
+            self.updraft_mean(diagnostics, tke, omega, air_density),
+            state.temperature.shape)
 
         # Broadcasting-native: never assume a fixed horizontal/level rank.
         # ``_jam_state`` fields are (n_modes, *cell); read the cell rank off
@@ -323,4 +357,5 @@ class HamActivation(PhysicsTerm):
                 number_frac=number_frac, mass_frac=mass_frac,
                 number_scale=scale,
             ),
+            UPDRAFT_MEAN_KEY: updraft_mean,
         }

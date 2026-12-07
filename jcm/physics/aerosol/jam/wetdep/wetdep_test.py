@@ -302,6 +302,22 @@ class WetDepTermTest(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(np.asarray(dq))), nm)
             self.assertTrue(bool(jnp.all(dq <= 0.0)), nm)  # still a sink, not a source
 
+    def test_refuses_a_convection_record_without_the_plume(self):
+        """Only the surface flux published: convective scavenging is refused.
+
+        Reading such a record as "no convection" would switch the convective
+        removal off in convecting columns without a word
+        (``docs/source/design/convection_record.md``).
+        """
+        from types import SimpleNamespace
+        state, diagnostics, spec, mass_name = self._setup()
+        diagnostics = dict(diagnostics)
+        diagnostics["convection"] = SimpleNamespace(
+            precip_conv=jnp.full((2,), 1.0e-4),
+            precip_conv_snow=jnp.zeros((2,)))
+        with self.assertRaisesRegex(ValueError, "mass_flux_up"):
+            WetScavenging()(state, diagnostics, None, None)
+
     def test_no_precip_no_removal(self):
         state, diagnostics, spec, mass_name = self._setup(precip=0.0)
         term = WetScavenging()

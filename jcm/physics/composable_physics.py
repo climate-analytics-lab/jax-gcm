@@ -1122,6 +1122,10 @@ class ComposablePhysics(nnx.Module, Physics):
         # exchange for the wet deposition and aqueous chemistry that follow
         # (``jcm.physics.aerosol.jam.cloud_borne_store.LIQUID_SHARE_KEY``).
         "_jam_cloud_borne_liquid_share",
+        # The updraft the JAM activation used this step, for the AeroCom
+        # ``wb_activ`` diagnostic, which runs after the TKE has been updated
+        # (``jcm.physics.aerosol.jam.activation.arg_term.UPDRAFT_MEAN_KEY``).
+        "_activation_updraft_mean",
     })
 
     @classmethod

@@ -43,6 +43,7 @@ from flax import struct
 import jcm.constants as c
 from jcm.physics import thermodynamics
 from jcm.physics.clouds import echam_saturation as es
+from jcm.physics.convection import record as convection_record
 from jcm.physics.clouds.echam_cloud_defaults import (
     CTHOMI_BELOW_TMELT,
     echam_cloud_defaults,
@@ -815,10 +816,18 @@ class SundqvistCloudFraction(PhysicsTerm):
         # no carry and allows the enhancement, as ECHAM's initial rtype = 0
         # does. Deliberately not in ``requires`` (that would force this term
         # after convection); it is a cross-step read.
+        #
+        # A convection scheme that does not classify its columns publishes
+        # no ``ktype``; this then reads every column as non-convecting, as
+        # step 0 does, and says so once (``convection_record.has_fields``).
         conv = diagnostics.get("convection")
         no_convection = (
             jnp.reshape(conv.ktype, horiz) == 0
-            if conv is not None and hasattr(conv, "ktype")
+            if convection_record.has_fields(
+                conv, ("ktype",),
+                consumer="SundqvistCloudFraction's stratocumulus guard",
+                fallback="the enhancement is allowed in every column, as on "
+                         "ECHAM's cold start")
             else jnp.ones(horiz, dtype=bool))
         enhance_allowed = (frw > 0.5) & (fri < 1.0e-12) & no_convection
 

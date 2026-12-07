@@ -134,6 +134,7 @@ from jcm.physics.aerosol.jam.wetdep.stratiform_fractions import (
     strat_mix,
     strat_wat,
 )
+from jcm.physics.convection import record as convection_record
 from jcm.physics.convection.tracer_transport import release_scavenged
 from jcm.physics.physics_term import PhysicsTendency, PhysicsTerm
 
@@ -985,6 +986,15 @@ class WetScavenging(PhysicsTerm):
             rate_conv_incloud = jnp.zeros_like(state.temperature)
             conv_evap_fraction = jnp.zeros_like(state.temperature)
         else:
+            # Convective scavenging needs the plume's precipitation, cover
+            # and condensate; a scheme that publishes only the surface flux
+            # would have it silently switched off, so this refuses instead.
+            convection_record.require_fields(
+                conv,
+                ("precip_evap_fraction", "precip_flux", "mass_flux_up",
+                 "ktype", "qc_conv", "qi_conv")
+                + (() if self._in_plume_convective else ("precip_formation",)),
+                consumer="JAM wet deposition (convective scavenging)")
             # HAMMOZ ``prevap`` of the convective precipitation: the
             # convectively scavenged aerosol it carries returns to the
             # environment where it evaporates (below).

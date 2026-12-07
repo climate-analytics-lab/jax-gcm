@@ -34,6 +34,7 @@ intermediate, with the Fortran routine run on the same columns: its code is
 unmodified and its saturation tables are evaluated analytically.
 """
 
+import dataclasses
 import math
 
 import jax
@@ -52,6 +53,7 @@ from jcm.physics.clouds.cloud_utils import (
 # rule of the ECHAM cloud schemes: one module, shared with the cover. Every
 # saturation value and slope in the sweep comes from it.
 from jcm.physics.clouds import echam_saturation as _saturation
+from jcm.physics.convection import record as convection_record
 from jcm.physics.clouds.echam_saturation import lo2_ice_phase
 from jcm.physics.surrogate_gradient import with_surrogate_gradient
 
@@ -1830,8 +1832,15 @@ class Echam1MMicrophysics(PhysicsTerm):
         # re-types; its 2M ``cloud_micro_interface`` does not. The liquid is
         # the anchor's ``pxlm1``, as in ECHAM.
         conv = diagnostics.get("convection")
-        if conv is not None and hasattr(conv, "cloud_top"):
-            diagnostics = {**diagnostics, "convection": conv.replace(
+        if convection_record.has_fields(
+                conv, ("ktype", "cloud_top"),
+                consumer="Echam1MMicrophysics' shallow-liquid re-typing",
+                fallback="no column is re-typed"):
+            # ``dataclasses.replace``, not ``conv.replace``: the record is any
+            # scheme's dataclass, and only some struct decorators add the
+            # method (``docs/source/design/convection_record.md``).
+            diagnostics = {**diagnostics, "convection": dataclasses.replace(
+                conv,
                 ktype=shallow_liquid_convection_type(
                     conv.ktype, conv.cloud_top, pressure_full, anchor_qc,
                     pressure_thickness,

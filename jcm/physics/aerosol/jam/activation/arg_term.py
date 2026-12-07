@@ -26,6 +26,7 @@ constant. It is therefore *not* a hard ``requires`` (no term provides it yet).
 from __future__ import annotations
 
 import dataclasses
+from types import SimpleNamespace
 from typing import ClassVar
 
 import jax.numpy as jnp
@@ -58,6 +59,14 @@ class JamActivationData:
     # classes, which divide it by ``activated_cdnc``) multiplies by this to
     # stay on the same footing as that CDNC. 1 when no scale is applied.
     number_scale: jnp.ndarray | float = 1.0
+
+
+#: Step-local diagnostics key under which an activation term hands the
+#: updraft it used this step (the mean over the bins it integrates) to the
+#: AeroCom ``wb_activ`` diagnostic. Listed in
+#: ``ComposablePhysics._STEP_LOCAL_KEYS``: rebuilt every step, never carried,
+#: checkpointed or output.
+UPDRAFT_MEAN_KEY = "_activation_updraft_mean"
 
 
 @tree_math.struct
@@ -103,7 +112,7 @@ class ArgActivation(PhysicsTerm):
     )
     provides: ClassVar[tuple[str, ...]] = (
         "activated_cdnc", "activation_potential", "activated_fraction",
-        "_jam_activation",
+        "_jam_activation", UPDRAFT_MEAN_KEY,
     )
     # Both read in ``_updraft`` (module docstring): ``updraft_velocity`` is
     # a deliberately-empty hook (no in-tree term provides it yet);
@@ -158,6 +167,20 @@ class ArgActivation(PhysicsTerm):
         w = jnp.asarray(w)
         return jnp.maximum(w * params.w_scale.astype(w.dtype), params.w_min)
 
+    def updraft_mean(self, diagnostics, tke, omega, air_density):
+        """Return the characteristic activation updraft [m/s] (single updraft).
+
+        ARG here uses one updraft, so its mean is that value, from
+        :meth:`_updraft` (``updraft_velocity`` if published, else the given
+        ``tke``). ``omega`` and ``air_density`` are unused. Used by the
+        AeroCom ``wb_activ`` diagnostic through :data:`UPDRAFT_MEAN_KEY`
+        (``__call__`` publishes the updraft it used directly).
+        """
+        params = self.params.get_value()
+        if "updraft_velocity" not in diagnostics:
+            diagnostics = {"vertical_diffusion": SimpleNamespace(tke=tke)}
+        return self._updraft(diagnostics, tke.shape, params)
+
     def __call__(self, state, diagnostics, forcing, terrain):
         params = self.params.get_value()
         aer = diagnostics["_jam_state"]
@@ -205,4 +228,8 @@ class ArgActivation(PhysicsTerm):
                 number_frac=number_frac, mass_frac=mass_frac,
                 number_scale=scale,
             ),
+            # The updraft this call just used (a copy for the AeroCom
+            # diagnostic, which runs after the TKE has been updated).
+            UPDRAFT_MEAN_KEY: jnp.broadcast_to(
+                updraft, state.temperature.shape),
         }

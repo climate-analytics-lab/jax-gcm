@@ -68,6 +68,7 @@ from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics.radiation.cloud_optics import post_physics_effective_radii
 from jcm.physics_interface import PhysicsState, PhysicsTendency
 from jcm.terrain import TerrainData
+from jcm.physics.convection import record as convection_record
 
 # Cloud-top sampling thresholds, from the AeroCom phase-2 Indirect3 Fortran
 # reproduced in the phase-4 aci-baseline protocol. A layer contributes only
@@ -519,6 +520,14 @@ def _sample_at_height_agl(field, z_agl, height_m):
     return f_lo + w * (f_up - f_lo)
 
 
+# Step-local key under which the JAM activation term hands on the updraft it
+# used this step (``jcm.physics.aerosol.jam.activation.arg_term
+# .UPDRAFT_MEAN_KEY``). Spelled out here, as ``ComposablePhysics
+# ._STEP_LOCAL_KEYS`` does, so that this module keeps importing the JAM
+# package only inside the functions that need it.
+_UPDRAFT_MEAN_KEY = "_activation_updraft_mean"
+
+
 class AerocomDiagnostics(PhysicsTerm):
     """AeroCom phase-4 derived diagnostics (diagnostic-only, no tendency).
 
@@ -546,7 +555,8 @@ class AerocomDiagnostics(PhysicsTerm):
         :meth:`_nearsurface_group`), sea-level
         pressure, the convective/stratiform x rain/snow precipitation
         split (``prcr``/``prcs``/``prsn``) and the activation cloud-base
-        updraft ``wbase``.
+        updraft ``wbase`` and ``wb_activ``, the PDF-weighted mean updraft
+        over the bins the droplet activation integrates (same sampling).
 
     ``aerosol_surface``
         Near-surface and column aerosol quantities that the ``aerosol`` group
@@ -630,7 +640,7 @@ class AerocomDiagnostics(PhysicsTerm):
         # nearsurface
         "aerocom_tas", "aerocom_uas", "aerocom_vas", "aerocom_dew2",
         "aerocom_psl", "aerocom_prsn", "aerocom_prcr", "aerocom_prcs",
-        "aerocom_wbase",
+        "aerocom_wbase", "aerocom_wb_activ",
         # aerosol (per-tracer burdens are named from the active tracer set)
         "aerocom_N70", "aerocom_N100", "aerocom_PM1", "aerocom_PM10",
         *(f"aerocom_burden_{sp}" for sp in _BURDEN_SPECIES),
@@ -664,6 +674,7 @@ class AerocomDiagnostics(PhysicsTerm):
     optional_requires: ClassVar[tuple[str, ...]] = (
         "thermo_run", "height_full", "height_half", "radiation", "surface",
         "convection", "vertical_diffusion", "_jam_state",
+        _UPDRAFT_MEAN_KEY,
     )
 
     def __init__(
@@ -673,6 +684,7 @@ class AerocomDiagnostics(PhysicsTerm):
         plev_pa: tuple[float, ...] = (20000.0, 70000.0),
         mode_sigma_g: tuple[float, ...] | None = None,
         aerosol_spec=None,
+        activation=None,
     ):
         """Configure which diagnostic groups to compute.
 
@@ -685,7 +697,9 @@ class AerocomDiagnostics(PhysicsTerm):
         spec's modes; ``None`` takes each mode's ``geom_std_dev`` from the
         aerosol spec itself. ``aerosol_spec`` is the JAM population whose
         modes the number and PM diagnostics integrate (``echam_physics``
-        passes the run's own); ``None`` assumes MAM4.
+        passes the run's own); ``None`` assumes MAM4. ``activation`` is the
+        run's JAM activation term (anything with ``updraft_mean``); the
+        ``wb_activ`` field is zero without it.
         """
         unknown = set(groups) - set(self.ALL_GROUPS)
         if unknown:
@@ -703,6 +717,7 @@ class AerocomDiagnostics(PhysicsTerm):
         self.mode_sigma_g = (tuple(float(s) for s in mode_sigma_g)
                              if mode_sigma_g is not None else None)
         self._jam_spec = aerosol_spec
+        self._activation = activation
         # sigma_g = 1 is a monodisperse delta: ln(sigma) = 0 divides both
         # lognormal integrals by zero, and sigma < 1 is not a width at all.
         # The per-mode COUNT is checked against the live modal state in
@@ -1082,6 +1097,37 @@ class AerocomDiagnostics(PhysicsTerm):
         except Exception:  # pragma: no cover - defensive; coords vary
             self._ref_level_pressures = None
 
+    def _wb_activ(self, state, diagnostics, clouds, nlev, ncols_shape, dtype):
+        """Updraft the droplet activation uses, ``wb_activ`` [m/s].
+
+        The probability-weighted mean updraft over the bins the activation
+        integrates (the positive-updraft bins, with the activation's own
+        weights and ``w_scale``, normalised by the sum of those weights),
+        or the single characteristic updraft where the activation uses one
+        (see ``HamActivation.updraft_mean``), as the activation term itself
+        computed it from the TKE, omega and density it used this step and
+        handed on under ``_UPDRAFT_MEAN_KEY`` (the TKE the vertical diffusion
+        has updated since is not used). Sampled at the lowest cloudy
+        level with the same cloud mask as ``wbase``; zero where there is no
+        cloud, where no bin is positive, and throughout when no activation
+        term was given or it publishes no updraft. It is not ``wbase``
+        (``0.7 sqrt(2 TKE)``), and for a PDF it is not the PDF centre
+        ``-omega/(g rho) * w_scale`` either: the bins are positive and the
+        centre is signed.
+        """
+        zero = jnp.zeros(ncols_shape, dtype=dtype)
+        if self._activation is None:
+            return zero
+        w_mean = diagnostics.get(_UPDRAFT_MEAN_KEY)
+        if w_mean is None:
+            return zero
+        w_mean = w_mean.reshape(nlev, -1)
+        cloudy = clouds.cloud_fraction > THRES_CLD
+        k_base = nlev - 1 - jnp.argmax(cloudy[::-1], axis=0)
+        take = jnp.take_along_axis(
+            w_mean, k_base.reshape(1, -1), axis=0)[0].reshape(k_base.shape)
+        return jnp.where(jnp.any(cloudy, axis=0), take, 0.0)
+
     def _nearsurface_group(self, state, diagnostics, terrain,
                            temperature, p_full) -> dict:
         """2 m / 10 m diagnostics, sea-level pressure, precipitation split.
@@ -1145,7 +1191,7 @@ class AerocomDiagnostics(PhysicsTerm):
         z0m = getattr(sfc, "roughness_length", None)
         if t_skin is None or z0m is None or z_full is None or z_half is None:
             zero = jnp.zeros(ncols_shape, dtype=temperature.dtype)
-            for k in ("tas", "dew2", "wbase"):
+            for k in ("tas", "dew2", "wbase", "wb_activ"):
                 out[f"aerocom_{k}"] = zero
         else:
             z_agl = jnp.maximum(z_full[-1] - z_half[-1], 10.0)
@@ -1207,6 +1253,10 @@ class AerocomDiagnostics(PhysicsTerm):
                 has_cloud = jnp.any(cloudy, axis=0)
                 out["aerocom_wbase"] = jnp.where(has_cloud, take, 0.0)
 
+            out["aerocom_wb_activ"] = self._wb_activ(
+                state, diagnostics, clouds, temperature.shape[0],
+                ncols_shape, temperature.dtype)
+
         # Sea-level pressure, WMO reduction (T_star at the surface from the
         # lowest level with the standard 6.5 K/km lapse; mean of T_star and
         # T at msl in the exponent denominator).
@@ -1221,9 +1271,13 @@ class AerocomDiagnostics(PhysicsTerm):
         # Precipitation split: large-scale rain/snow come straight from the
         # cloud scheme; convective is split by the lowest-level temperature.
         conv = diagnostics.get("convection")
-        prc = getattr(conv, "precip_conv", None)
-        prc = (prc.reshape(ncols_shape) if prc is not None
-               else jnp.zeros(ncols_shape))
+        if conv is None:
+            prc = jnp.zeros(ncols_shape)
+        else:
+            convection_record.require_fields(
+                conv, ("precip_conv",),
+                consumer="AerocomDiagnostics' precipitation split")
+            prc = conv.precip_conv.reshape(ncols_shape)
         frozen = t_low < c.tmelt
         prcs = jnp.where(frozen, prc, 0.0)
         out["aerocom_prcr"] = prc - prcs

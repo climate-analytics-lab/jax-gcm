@@ -85,45 +85,49 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from jcm.cmor_converter import (
+    CF_STANDARD_NAMES,
+    safe_ratio,
+    shared_source_entries,
+    source_scale,
+    validate_token,
+    write_netcdf_atomic,
+)
+
+# The CMOR variables whose JCM sources, fallback order and units are tabled
+# once in ``jcm.cmor_converter.SOURCES`` (shared with ``tools/cmor_writer.py``),
+# with the vertical-coordinate word each takes here.
+_SHARED_VERT: dict[str, str] = {
+    "rlut": "TOA", "rlutcs": "TOA", "rsut": "TOA", "rsutcs": "TOA", "rsdt": "TOA",
+    "rsds": "Surface", "rlds": "Surface", "rsus": "Surface", "rlus": "Surface",
+    "hfls": "Surface", "hfss": "Surface",
+    "ps": "Surface", "ts": "Surface", "tas": "Surface", "uas": "Surface",
+    "vas": "Surface", "psl": "Surface",
+    "ta": "ModelLevel", "hus": "ModelLevel", "hur": "ModelLevel",
+    "ua": "ModelLevel", "va": "ModelLevel", "zg": "ModelLevel",
+    "clt": "Column", "prw": "Column",
+}
+
 # jcm name -> (CMOR name, units, vertical coordinate type, scale, offset)
 #
 # ``scale``/``offset`` convert jcm units to the units AeroCom requests.
 # Only variables JCM actually writes are listed; the remaining requested
-# fields need model-side work (see jax-gcm#581).
+# fields need model-side work (see jax-gcm#581).  Where several rows give the
+# same name, the last one present in a run wins.
 NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
-    # --- radiative fluxes (TOA / surface) ---
-    "radiation.toa_lw_up": ("rlut", "W m-2", "TOA", 1.0, 0.0),
-    "radiation.toa_lw_up_clear": ("rlutcs", "W m-2", "TOA", 1.0, 0.0),
-    "radiation.toa_sw_up": ("rsut", "W m-2", "TOA", 1.0, 0.0),
-    "radiation.toa_sw_up_clear": ("rsutcs", "W m-2", "TOA", 1.0, 0.0),
-    "radiation.toa_sw_down": ("rsdt", "W m-2", "TOA", 1.0, 0.0),
-    "radiation.surface_sw_down": ("rsds", "W m-2", "Surface", 1.0, 0.0),
-    "radiation.surface_lw_down": ("rlds", "W m-2", "Surface", 1.0, 0.0),
-    "radiation.surface_sw_up": ("rsus", "W m-2", "Surface", 1.0, 0.0),
-    "radiation.surface_lw_up": ("rlus", "W m-2", "Surface", 1.0, 0.0),
-    # --- turbulent fluxes ---
-    "surface.latent_heat_flux": ("hfls", "W m-2", "Surface", 1.0, 0.0),
-    "surface.sensible_heat_flux": ("hfss", "W m-2", "Surface", 1.0, 0.0),
-    # CMIP's hfss is the dry-cp sensible heat; ECHAM's own ``ahfs`` above
-    # carries the evaporated vapour's enthalpy. Later entries win, so the
-    # dry flux replaces it when the run saved it.
-    "surface.sensible_heat_flux_dry": ("hfss", "W m-2", "Surface", 1.0, 0.0),
-    # --- basic state ---
-    "surface_pressure": ("ps", "Pa", "Surface", 1.0, 0.0),
-    "surface.surface_temperature": ("ts", "K", "Surface", 1.0, 0.0),
-    "temperature": ("ta", "K", "ModelLevel", 1.0, 0.0),
-    "specific_humidity": ("hus", "kg kg-1", "ModelLevel", 1.0, 0.0),
-    "relative_humidity": ("hur", "%", "ModelLevel", 100.0, 0.0),
-    "u_wind": ("ua", "m s-1", "ModelLevel", 1.0, 0.0),
-    "v_wind": ("va", "m s-1", "ModelLevel", 1.0, 0.0),
+    # --- radiative and turbulent fluxes, basic state, near-surface
+    # meteorology, cloud cover, water vapour path ---
+    # ``shared_source_entries`` lists each name's sources best first; this
+    # table is read last-wins, so the rows go in reversed.  ``clt`` is written
+    # as a fraction and ``hus`` in kg kg-1 here.  The ``aerocom_tas``,
+    # ``aerocom_uas``, ``aerocom_vas`` and ``aerocom_clt`` rows further down
+    # take precedence over the shared rows of those names.  The
+    # ``geopotential`` row's 1/g is taken from the model constants when the
+    # data is converted (``source_scale`` in ``_plan``), not from this table.
+    **dict(reversed(shared_source_entries(
+        _SHARED_VERT, units_overrides={"clt": "1", "hus": "kg kg-1"}).items())),
+    # --- model-level state without a shared CMOR name ---
     "pressure_full": ("pfull", "Pa", "ModelLevel", 1.0, 0.0),
-    # ``height_full`` is already geopotential HEIGHT in metres. jcm also
-    # writes ``geopotential`` in m2/s2 (see the dynamics units table); it
-    # is mapped with the explicit 1/g conversion so a run that only saved
-    # the potential still produces a correct ``zg``. When both are
-    # present the height wins (dict order below, resolved in convert()).
-    "geopotential": ("zg", "m", "ModelLevel", 1.0 / 9.80665, 0.0),
-    "height_full": ("zg", "m", "ModelLevel", 1.0, 0.0),
     "air_density": ("rho", "kg m-3", "ModelLevel", 1.0, 0.0),
     "layer_thickness": ("dzhalf", "m", "ModelLevel", 1.0, 0.0),
     # Interface (half-level) height and pressure; the vertical dimension is
@@ -131,7 +135,6 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     "height_half": ("zhalf", "m", "ModelLevel", 1.0, 0.0),
     "pressure_half": ("phalf", "Pa", "ModelLevel", 1.0, 0.0),
     # --- clouds ---
-    "radiation.total_cloud_cover": ("clt", "1", "Column", 1.0, 0.0),
     "clouds.cloud_fraction": ("cl", "1", "ModelLevel", 1.0, 0.0),
     "qc": ("clw", "kg kg-1", "ModelLevel", 1.0, 0.0),
     "qi": ("cli", "kg kg-1", "ModelLevel", 1.0, 0.0),
@@ -232,11 +235,15 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     "radiation.toa_sw_up_clear_noa": ("rsutcsnoa", "W m-2", "TOA", 1.0, 0.0),
     "radiation.toa_lw_up_clear_noa": ("rlutcsnoa", "W m-2", "TOA", 1.0, 0.0),
     # --- near-surface / column meteorology (jax-gcm#581 residuals) ---
+    # The AerocomDiagnostics term's own 2 m temperature and 10 m wind (its
+    # reduction applied to the post-physics lowest-level state).  They come
+    # after the shared ``tas``/``uas``/``vas`` rows, so they are what a run
+    # with the term writes, and the surface and vertical-diffusion schemes'
+    # fields are the fallback.
     "aerocom_tas": ("tas", "K", "Surface", 1.0, 0.0),
     "aerocom_uas": ("uas", "m s-1", "Surface", 1.0, 0.0),
     "aerocom_vas": ("vas", "m s-1", "Surface", 1.0, 0.0),
     "aerocom_dew2": ("dew2", "K", "Surface", 1.0, 0.0),
-    "aerocom_psl": ("psl", "Pa", "Surface", 1.0, 0.0),
     "aerocom_prsn": ("prsn", "kg m-2 s-1", "Surface", 1.0, 0.0),
     "aerocom_prcr": ("prcr", "kg m-2 s-1", "Surface", 1.0, 0.0),
     "aerocom_prcs": ("prcs", "kg m-2 s-1", "Surface", 1.0, 0.0),
@@ -249,6 +256,10 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     # --- boundary layer ---
     "vertical_diffusion.pbl_height": ("hdtcbl", "m", "Surface", 1.0, 0.0),
     # --- AerocomDiagnostics term output ---
+    # the cover seen from above with the cloud-top fields' optical-depth
+    # threshold, which goes with ``ttop``/``cdr``/``cod`` below; it comes
+    # after the shared ``clt`` rows, so it is the ``clt`` a run with the term
+    # writes, and the cloud scheme's cover is the fallback
     "aerocom_clt": ("clt", "1", "Column", 1.0, 0.0),
     "aerocom_ttop": ("ttop", "K", "Column", 1.0, 0.0),
     "aerocom_cdr": ("cdr", "m", "Column", 1.0, 0.0),
@@ -263,7 +274,6 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     "aerocom_iwp": ("iwp", "kg m-2", "Column", 1.0, 0.0),
     "aerocom_cllvi": ("cllvi", "kg m-2", "Column", 1.0, 0.0),
     "aerocom_clivi": ("clivi", "kg m-2", "Column", 1.0, 0.0),
-    "aerocom_prw": ("prw", "kg m-2", "Column", 1.0, 0.0),
     "aerocom_cdnum": ("cdnum", "m-2", "Column", 1.0, 0.0),
     "aerocom_icnum": ("icnum", "m-2", "Column", 1.0, 0.0),
     # ``aerocom_albedo`` is deliberately NOT mapped: the model's field is 0 at
@@ -378,89 +388,12 @@ BURDEN_SPECIES = ("so4", "bc", "oc", "poa", "soa", "ss", "du", "moa",
                   "dms", "so2", "h2so4", "soag")
 
 
-# CF standard names for the subset where the mapping is unambiguous. The
-# short CMOR id is NOT a CF standard name, so anything absent here simply
-# gets no ``standard_name`` attribute (which is optional) rather than a
-# guessed one that a CF checker would reject.
-CF_STANDARD_NAMES = {
-    "wap": "lagrangian_tendency_of_air_pressure",
-    "w500": "lagrangian_tendency_of_air_pressure",
-    "w700": "lagrangian_tendency_of_air_pressure",
-    "ta": "air_temperature",
-    "ps": "surface_air_pressure",
-    "ts": "surface_temperature",
-    "hus": "specific_humidity",
-    "hur": "relative_humidity",
-    "ua": "eastward_wind",
-    "va": "northward_wind",
-    "zg": "geopotential_height",
-    "rho": "air_density",
-    "clt": "cloud_area_fraction",
-    "cl": "cloud_area_fraction_in_atmosphere_layer",
-    "clw": "mass_fraction_of_cloud_liquid_water_in_air",
-    "cli": "mass_fraction_of_cloud_ice_in_air",
-    "lwp": "atmosphere_mass_content_of_cloud_liquid_water",
-    "iwp": "atmosphere_mass_content_of_cloud_ice",
-    "prw": "atmosphere_mass_content_of_water_vapor",
-    "rlut": "toa_outgoing_longwave_flux",
-    "rlutcs": "toa_outgoing_longwave_flux_assuming_clear_sky",
-    "rsut": "toa_outgoing_shortwave_flux",
-    "rsutcs": "toa_outgoing_shortwave_flux_assuming_clear_sky",
-    "rsdt": "toa_incoming_shortwave_flux",
-    "rsds": "surface_downwelling_shortwave_flux_in_air",
-    "rsus": "surface_upwelling_shortwave_flux_in_air",
-    "rlds": "surface_downwelling_longwave_flux_in_air",
-    "rlus": "surface_upwelling_longwave_flux_in_air",
-    "hfls": "surface_upward_latent_heat_flux",
-    "hfss": "surface_upward_sensible_heat_flux",
-    "cltcalipso": "cloud_area_fraction",
-    "cllcalipso": "cloud_area_fraction_in_atmosphere_layer",
-    "clmcalipso": "cloud_area_fraction_in_atmosphere_layer",
-    "clhcalipso": "cloud_area_fraction_in_atmosphere_layer",
-    "cltmodis": "cloud_area_fraction",
-    "cltisccp": "cloud_area_fraction",
-    "tas": "air_temperature",
-    "uas": "eastward_wind",
-    "vas": "northward_wind",
-    "dew2": "dew_point_temperature",
-    "psl": "air_pressure_at_mean_sea_level",
-    "prsn": "snowfall_flux",
-    "ptp": "tropopause_air_pressure",
-    "rsutnoa": "toa_outgoing_shortwave_flux",
-    "rlutnoa": "toa_outgoing_longwave_flux",
-    "clwmodis": "liquid_water_cloud_area_fraction",
-    "climodis": "ice_cloud_area_fraction",
-    "tauwmodis": "atmosphere_optical_thickness_due_to_cloud",
-    "tauimodis": "atmosphere_optical_thickness_due_to_cloud",
-    "reffclwmodis": "effective_radius_of_cloud_liquid_water_particles",
-    "reffclimodis": "effective_radius_of_cloud_ice_particles",
-    "lwpmodis": "atmosphere_mass_content_of_cloud_liquid_water",
-    "iwpmodis": "atmosphere_mass_content_of_cloud_ice",
-    "od550aer": "atmosphere_optical_thickness_due_to_ambient_aerosol_particles",
-    "abs550aer": "atmosphere_absorption_optical_thickness_due_to_ambient_aerosol_particles",
-    "od550so4": "atmosphere_optical_thickness_due_to_sulfate_ambient_aerosol_particles",
-    "od550bc": "atmosphere_optical_thickness_due_to_black_carbon_ambient_aerosol_particles",
-    "od550oa": "atmosphere_optical_thickness_due_to_particulate_organic_matter_ambient_aerosol_particles",
-    "od550ss": "atmosphere_optical_thickness_due_to_sea_salt_ambient_aerosol_particles",
-    "od550dust": "atmosphere_optical_thickness_due_to_dust_ambient_aerosol_particles",
-    "od550aerh2o": "atmosphere_optical_thickness_due_to_water_in_ambient_aerosol_particles",
-    "ec355aer": "volume_extinction_coefficient_in_air_due_to_ambient_aerosol_particles",
-    "ang4487aer": "angstrom_exponent_of_ambient_aerosol_in_air",
-}
-
 VALID_VERT = ("Surface", "TOA", "Column", "ModelLevel", "CustomLevel")
 
 
 def _check_model_name(name: str) -> str:
-    if "_" in name:
-        raise SystemExit(
-            f"--model {name!r}: underscores are not allowed in <ModelName> "
-            "(AeroCom convention); use '-' instead.")
-    if len(name) > 20:
-        raise SystemExit(
-            f"--model {name!r}: <ModelName> is capped at 20 characters "
-            f"(got {len(name)}).")
-    return name
+    # <ModelName> is capped at 20 characters (AeroCom convention).
+    return _check_name("--model", name, max_len=20)
 
 
 def _collect_burdens(ds: xr.Dataset) -> dict[str, xr.DataArray]:
@@ -668,16 +601,6 @@ _INCLOUD_WEIGHT = {
     "tautmodis": "cltmodis",
 }
 
-# Below this, a companion's time mean is treated as "never valid/sunlit/
-# cloudy" rather than divided into (0/~0 would otherwise blow up to noise).
-_COMPANION_EPS = 1e-9
-
-
-def _safe_ratio(num: xr.DataArray, den: xr.DataArray) -> xr.DataArray:
-    """``num / den``, NaN (genuinely undefined) wherever ``den`` is ~0."""
-    return num / den.where(den > _COMPANION_EPS)
-
-
 _QUIET_COMPANION_WARNINGS = False
 
 
@@ -715,7 +638,7 @@ def _apply_time_mean_safety(ds: xr.Dataset) -> xr.Dataset:
         if companion not in ds.data_vars:
             _warn_missing_companion(name, companion)
             continue
-        out[name] = _safe_ratio(ds[name], ds[companion])
+        out[name] = safe_ratio(ds[name], ds[companion])
 
     sunlit = ds.get("cosp_sunlit")
     sunlit_needed = [n for n in _SUNLIT_SCALARS if n in ds.data_vars]
@@ -727,12 +650,12 @@ def _apply_time_mean_safety(ds: xr.Dataset) -> xr.Dataset:
     else:
         for name in _SUNLIT_SCALARS:
             if name in ds.data_vars:
-                out[name] = _safe_ratio(ds[name], sunlit)
+                out[name] = safe_ratio(ds[name], sunlit)
         for hist_name in _SUNLIT_HISTOGRAMS:
             i = 0
             while f"{hist_name}.{i}" in ds.data_vars:
                 ch = f"{hist_name}.{i}"
-                out[ch] = _safe_ratio(ds[ch], sunlit)
+                out[ch] = safe_ratio(ds[ch], sunlit)
                 i += 1
 
     for name, weight in _INCLOUD_WEIGHT.items():
@@ -756,7 +679,7 @@ def _apply_time_mean_safety(ds: xr.Dataset) -> xr.Dataset:
         # Deliberately divides by the UNCORRECTED ``clwmodis``/``climodis``
         # (``ds[weight]``, not the sunlit-corrected ``out[weight]``) -- see
         # the module docstring note above.
-        out[name] = _safe_ratio(ds[name], ds[weight])
+        out[name] = safe_ratio(ds[name], ds[weight])
 
     return out
 
@@ -1302,10 +1225,13 @@ def _plan(ds: xr.Dataset, convention="aerocom", na_aliases: bool = False,
     for src, (cmor, units, vert, scale, offset) in NAME_MAP.items():
         if src not in ds.data_vars:
             continue
-        # Later entries win (see the NAME_MAP note on height_full / zg).
+        # Later entries win.  ``source_scale`` is the table's factor except
+        # for a source converted with a model constant (geopotential / g),
+        # which is read when the data is converted.
         prev = cands.get(cmor)
         cands[cmor] = Output(
-            cmor, lambda d, s=src, sc=scale, o=offset: d[s] * sc + o,
+            cmor,
+            lambda d, s=src, sc=scale, o=offset: d[s] * source_scale(s, sc) + o,
             units, vert, (src,),
             superseded=prev.srcs + prev.superseded if prev else ())
     burden = _memo(_collect_burdens)
@@ -1549,7 +1475,8 @@ def convert(
     conv = _resolve_convention(convention)
     member = _resolve_member(conv, member)
     _require_fields(conv, simulation, member)
-    outdir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        outdir.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
 
     ds = _restore_dotted(ds)
@@ -1582,7 +1509,7 @@ def convert(
                 vertical_coordinate_type=o.vert,
                 level_order=("TOA-first" if flip_levels else "surface-first"),
             )
-            out.to_netcdf(outdir / fname)
+            write_netcdf_atomic(out, outdir / fname)
         written.append(fname)
 
     # Joint histograms are whole Datasets (variable + bin bounds), written
@@ -1596,7 +1523,7 @@ def convert(
                 model_id=model, experiment_id=experiment, frequency=freq,
                 vertical_coordinate_type="Column",
             )
-            hds.to_netcdf(outdir / fname)
+            write_netcdf_atomic(hds, outdir / fname)
         written.append(fname)
 
     mapped_srcs = {s for s in NAME_MAP if s in ds.data_vars}
@@ -1934,14 +1861,16 @@ def _finish_and_write(out, name, vert, stream, freq, model, experiment, year,
         enc["time_bounds"] = {**tenc, "zlib": False}
     fname = _filename(conv, model, experiment, name, vert, str(year),
                       freq, simulation, member)
-    out.to_netcdf(outdir / fname, encoding=enc, unlimited_dims=["time"])
+    write_netcdf_atomic(out, outdir / fname, encoding=enc,
+                        unlimited_dims=["time"])
 
 
-def _check_name(label: str, value: str) -> str:
-    if "_" in value:
-        raise SystemExit(f"{label} {value!r}: underscores are not allowed "
-                         "(they separate the filename fields); use '-'.")
-    return value
+def _check_name(label: str, value: str, max_len: int | None = None) -> str:
+    """Check one file-name field ('_' separates the fields, so it cannot hold one)."""
+    try:
+        return validate_token(label, value, max_len=max_len)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def main(argv=None) -> int:

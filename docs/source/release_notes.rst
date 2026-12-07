@@ -7,6 +7,31 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
+- **A convection scheme from another package can replace Tiedtke-Nordeng.**
+  ``echam_physics().replace("convection", OtherConvection())`` composes a
+  term that publishes its own record under ``"convection"``. That record
+  now has a written contract (design page *The convection record*,
+  ``jcm.physics.convection.record``): the record is a dataclass pytree,
+  ``precip_conv`` and ``precip_conv_snow`` are required, everything else is
+  optional (a field set to ``None`` counts as absent), and level indices
+  count from the model top. Consumers that previously assumed
+  Tiedtke's ``ConvectionData`` now check for the fields they read. The
+  Sundqvist stratocumulus guard, radiation's cloud-inhomogeneity choice and
+  the 1M shallow re-typing read a record without ``ktype`` as
+  non-convecting and log one warning. Lohmann 2M microphysics, JAM wet
+  deposition, convective tracer transport and the CloudSat simulator raise
+  a ``ValueError`` naming the missing fields, rather than an
+  ``AttributeError`` or a silent no-convection reading. Nothing changes
+  with ``TiedtkeConvection``, which publishes every field.
+- **TTE-TKE publishes its boundary-layer level,**
+  ``vertical_diffusion.pbl_level``: ECHAM's ``ihpbl`` as an int32 index
+  counted from the model top, beside ``pbl_height``. Unlike the height it is
+  not capped at 50000 m2 s-2 of geopotential, so a convection scheme that
+  picks its source parcel from the boundary layer reads this rather than a
+  level recovered from the height. It is a new carry field, so an older
+  checkpoint resumes with the cold-start seed (the lowest level) until the
+  first step. Integer level indices are left out of interval-mean output,
+  as ``convection.cloud_base`` is.
 - **Four new AeroCom diagnostic groups: ``aerosol_surface``, ``cloud_base``,
   ``aerosol_mmr`` and ``vertical_velocity``.** ``physics.aerocom_groups``
   accepts them; none is in a preset's list, and nothing is computed or
@@ -165,6 +190,21 @@ New capabilities
   sampled more often than weekly, through the same ``jcm.nudging.window_forcing``
   call as the nudging target, so a host stepping ``Model.run``/``Model.resume``
   gets both windowed by one call; monthly streams are unchanged. See :doc:`design/jam`.
+
+- **A new AeroCom field for the activation updraft.** The ``nearsurface``
+  group now also writes ``aerocom_wb_activ`` [m/s], the protocol's ``wb``: the
+  PDF-weighted mean updraft over the positive bins the droplet activation
+  integrates (its own weights, ``w_scale`` included, normalised by their sum),
+  or the single characteristic updraft where the activation uses one, taken
+  from the activation's own call of the step (the TKE it used, not the one
+  the vertical diffusion has updated since), at the
+  lowest cloudy level (zero without cloud), sampled like ``aerocom_wbase``.
+  It is not ``aerocom_wbase`` (``0.7 sqrt(2 TKE)``, unchanged), and with HAM's
+  updraft PDF (the ``echam-jam-m7`` preset) it is not the PDF centre
+  ``-omega/(g rho) * w_scale`` either, which is signed. It is zero when no JAM
+  activation term is composed and adds nothing when the AeroCom diagnostics
+  are off. It can be listed in ``run.snapshot_variables`` like the other 2-D
+  AeroCom fields.
   
 - **AeroCom CCN and size-binned aerosol number diagnostics.** Two new
   ``physics.aerocom_groups`` entries, both off unless listed and computing
@@ -229,6 +269,45 @@ New capabilities
   electrolyte parameters, not kappa, so it does not respond to ``kappa_so4``.
   Needs an ``m7-jax`` whose ``step_all_soa`` takes ``sulfate_kappa`` and
   ``so4_coating_threshold`` (construction says so when it does not).
+
+- **A CMOR writer, and one source table for both CMOR tools.**
+  ``tools/cmor_writer.py`` converts JCM output files or a run directory into
+  one CMOR variable per file (the ``Amon`` and ``day`` tables and the ``fx``
+  fields ``sftlf`` and ``areacella``), named
+  ``<var>_<table>_<model>_<experiment>_<member>_<grid>_<dates>.nc``. It knows
+  no experiment: the variables, the pressure levels and the output directory
+  are options. 3-D fields are interpolated to pressure levels (by default
+  ``plev19`` monthly and ``plev8`` daily) with
+  ``jcm.analysis.to_pressure_levels``; an input whose
+  cadence does not fit the table is refused. Daily input that is not already
+  calendar-day means (sub-daily, or day-long intervals that do not run from
+  midnight to midnight) is aggregated to calendar days: with averaged input (``cell_methods: time: mean``) each
+  interval is weighted by the time it spends in the day (so unequal intervals
+  and intervals that cross midnight are apportioned correctly), with
+  instantaneous input each sample counts in the day of its time stamp, days
+  the input does not cover completely are left out, and ``tasmax``/``tasmin``
+  are the extremes of the intervals or samples that touch the day. The
+  column water vapour formed from the humidity profile is integrated at the
+  input cadence and then averaged, and ``--start-year``/``--end-year`` select
+  the days written, so a mean that crosses New Year still completes the days
+  on either side of it.
+  Instantaneous input already at the table's cadence is written with a
+  warning, one sample per period not being its mean, and so are means for
+  ``Amon`` whose intervals are not calendar months. ``tas``, ``uas``, ``vas`` and ``clt`` are the surface,
+  vertical-diffusion and cloud schemes' own fields whether or not the AeroCom
+  diagnostics term ran, and a run that carried the MODIS simulator also gets
+  ``cltmodis``, its time mean corrected for night with ``cosp_sunlit``. The
+  JCM-to-CMOR
+  source table, CF standard names, file-name token check and the atomic
+  NetCDF writer are in ``jcm/cmor_converter.py``, and ``tools/aerocom_cmor.py``
+  takes them from there: the two tools resolve the 25 names they share from
+  the same sources in the same order (the AeroCom converter alone puts the
+  AeroCom diagnostics term's own 2 m temperature, 10 m wind and thresholded
+  cloud cover ahead of them for its ``tas``, ``uas``, ``vas`` and ``clt``),
+  the AeroCom converter can now also fill
+  those names from the fallback fields a run without the usual ones carries,
+  it converts ``geopotential`` to ``zg`` with the model's own ``c.grav``, and
+  it no longer leaves a partly written file behind.
 
 Bug fixes
 ^^^^^^^^^
@@ -385,6 +464,33 @@ Dependencies
   ``RRTMGP.compute_heating_rate_zc``, which 0.8.0 (already the floor since
   3.1.0) provides, and refuses to start on an older checkout with a message
   that names the release.
+
+- **jax 0.12.1 is allowed again** (``jax>=0.10``, #1226). The nine fast
+  tests it failed were fragile tests, not model changes. Five controls relied
+  on division's reverse pass overflowing in float32, which 0.12.1 made
+  overflow-safe; they now build that overflow explicitly
+  (``jcm.testing.inverse_square_quotient``), and the guards they check are
+  unchanged. The other four turned on float32 rounding: one ulp of 0.12.1's
+  vectorized CPU ``log`` flipped the sign of a round-off remainder an
+  ``echam_1m`` test column was tuned to land on, the column and block layouts
+  differ by a ~1e-23 residue in ``zdxlcor``, and two finite-difference
+  secants in the ``check_gradients`` self-test coincided (the checker rule
+  behind that is #1264). From the same initial state, SPEEDY T31 runs and
+  gradients on 0.12.1 match 0.12.0.1 to the level of a noise twin. 0.10.2
+  remains the validated line.
+
+- **On jaxlib 0.10 to 0.12.0.x, importing jcm turns off XLA:CPU's YNNPACK
+  fusion.** On those releases a jitted ``dot`` against a broadcast operand,
+  followed by a reduction, returns wrong values without an error once the
+  output has 4096 elements (jax-ml/jax#41414, fixed in jaxlib 0.12.1): the
+  upstream reproducer gives 4096 for 32768 on 0.10.2, 0.11.1 and 0.12.0.1.
+  ``import jcm`` appends ``--xla_cpu_experimental_ynn_fusion_type=`` to
+  ``XLA_FLAGS`` before any backend exists, so every ``dot`` takes XLA's
+  ordinary CPU path. A value the caller already set is left alone, which is
+  also the way to opt out, and a warning says when a backend existed first
+  and the flag came too late. GPU programs never take this path. Python 3.11
+  installs, CI among them, resolve jaxlib 0.10.2, so they now run CPU code
+  with the fusion off (``jcm/_xla_cpu_ynn.py``).
 
 
 Changed behaviour

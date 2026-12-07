@@ -9,7 +9,8 @@ import numpy as np
 import tree_math
 
 from jcm.testing import (DEFAULT_STEPS, _check_unique, _freeze, _leaf_names,
-                         _tangent, check_gradients, random_direction)
+                         _tangent, check_gradients, inverse_square_quotient,
+                         random_direction)
 
 
 @tree_math.struct
@@ -149,6 +150,17 @@ def _smooth(x, y):
     return jnp.sum(jnp.sin(x) * y**2), jnp.cos(x) @ y
 
 
+class TestInverseSquareQuotient(unittest.TestCase):
+
+    def test_control_matches_division_in_the_ordinary_range(self):
+        n, d = jnp.asarray(0.37), jnp.asarray(1.9)
+        value, grads = jax.value_and_grad(
+            inverse_square_quotient, argnums=(0, 1))(n, d)
+        np.testing.assert_array_equal(value, n / d)
+        np.testing.assert_allclose(grads, [1.0 / 1.9, -0.37 / 1.9**2],
+                                   rtol=1e-6)
+
+
 class TestCheckGradients(unittest.TestCase):
 
     # Tolerance for the positive smooth-function checks, which compare AD
@@ -166,15 +178,30 @@ class TestCheckGradients(unittest.TestCase):
     # callers keep rtol=1e-3: their leaves are >= O(1), where the relative step
     # scales the displacement UP and the secant is correspondingly cleaner.
     SMOOTH_RTOL = 5e-3
+    # Steps for the same checks. By the estimate above, every rung of
+    # ``DEFAULT_STEPS`` is already round-off dominated for this function, and
+    # below ~1e-5 a float32 secant is quantised to a few tens of ulps. On jax
+    # 0.12.1 the secants at 7.8e-6 and 3.9e-6 are bit-identical (-0.149980,
+    # 2.4 % from AD), their neighbour spread is exactly 0, and the walk accepts
+    # that rung as converged; on 0.12.0.1 they differ and the walk falls back
+    # to 5e-4 (error 1.2e-3). Starting the ladder at 8e-3, the walk stops at
+    # 4e-3 on both versions, where the slope rather than round-off sets the
+    # secant (error 1.8e-4). The rule that let a coincidence through
+    # is the checker's, tracked in #1264; this only keeps the self-test off it.
+    # The wrong-gradient test uses the same steps, so it shows they still
+    # reject an O(1) error.
+    SMOOTH_STEPS = (8e-3, 4e-3, 2e-3, *DEFAULT_STEPS)
 
     def setUp(self):
         self.args = (jnp.linspace(0.1, 1.0, 6), jnp.linspace(-1.0, 2.0, 6))
 
     def test_smooth_function_passes(self):
-        check_gradients(_smooth, self.args, rtol=self.SMOOTH_RTOL)
+        check_gradients(_smooth, self.args, rtol=self.SMOOTH_RTOL,
+                        steps=self.SMOOTH_STEPS)
 
     def test_a_second_direction_also_passes(self):
-        check_gradients(_smooth, self.args, rtol=self.SMOOTH_RTOL, seed=11)
+        check_gradients(_smooth, self.args, rtol=self.SMOOTH_RTOL, seed=11,
+                        steps=self.SMOOTH_STEPS)
 
     def test_a_wrong_gradient_is_caught(self):
         @jax.custom_jvp
@@ -187,8 +214,8 @@ class TestCheckGradients(unittest.TestCase):
             dx, _ = tangents
             return f(x, y), 3.0 * jnp.sum(jnp.cos(x) * dx)
 
-        with self.assertRaises(AssertionError):
-            check_gradients(f, self.args, rtol=1e-3)
+        with self.assertRaisesRegex(AssertionError, "disagrees with the central difference"):
+            check_gradients(f, self.args, rtol=1e-3, steps=self.SMOOTH_STEPS)
 
     def test_a_gradient_lost_on_a_small_output_is_caught(self):
         """Contracting onto one unscaled cotangent lets an O(1e4) output mask a
@@ -313,7 +340,7 @@ class TestCheckGradients(unittest.TestCase):
 
     def test_a_live_named_input_passes(self):
         check_gradients(_smooth, self.args, rtol=self.SMOOTH_RTOL,
-                        live_inputs=["[0]", "[1]"])
+                        live_inputs=["[0]", "[1]"], steps=self.SMOOTH_STEPS)
 
     def test_a_named_input_that_does_not_exist_is_rejected(self):
         """A renamed field must fail loudly, not silently check nothing."""
