@@ -3984,9 +3984,10 @@ class TestYearExpansionAndStartDate(unittest.TestCase):
         self.assertEqual(cfg.forcing.align, "by_date_interp")
         self.assertIn("forcing_era5", cfg.forcing.file)
         self.assertEqual(list(cfg.forcing.ozone_available_years)[-1], 2022)
-        # Surface files run to 2024 but the emissions_amip bundle ends 2022,
-        # so the preset ships a per-product emissions clamp (Codex round 8).
-        self.assertEqual(list(cfg.forcing.available_years)[-1], 2024)
+        # Surface files run 1978 to the one-record 2025 (#1262) but the
+        # emissions_amip bundle ends 2022, so the preset ships a per-product
+        # emissions clamp (Codex round 8).
+        self.assertEqual(list(cfg.forcing.available_years), [1978, 2025])
         self.assertEqual(list(cfg.forcing.emissions_available_years)[-1], 2022)
         # Ozone past 2022 is a DECLARED hold in the preset (#900); the
         # surface and emissions stay strict.
