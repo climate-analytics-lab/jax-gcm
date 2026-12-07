@@ -9,6 +9,8 @@ import jax.numpy as jnp
 from typing import NamedTuple, Optional
 import tree_math
 
+from jcm.physics.convection import record as convection_record
+
 from .constants import (
     LW_BAND_LIMITS,
 )
@@ -291,10 +293,16 @@ def lagged_convection_type(diagnostics: dict, ncols: int) -> jnp.ndarray:
     reads 0, "no convection", which is also ECHAM's cold-start ``rtype``. It is
     deliberately not a declared ``requires`` (that would reject radiation's
     placement ahead of convection), the same lagged-read pattern as the
-    Sundqvist stratocumulus guard.
+    Sundqvist stratocumulus guard. A convection scheme that does not classify
+    its columns publishes no ``ktype`` and reads the same way, with one
+    warning (``docs/source/design/convection_record.md``).
     """
     conv = diagnostics.get("convection")
-    if conv is None or not hasattr(conv, "ktype"):
+    if not convection_record.has_fields(
+            conv, ("ktype",),
+            consumer="Radiation's cloud-inhomogeneity choice",
+            fallback="every column is treated as non-convecting (ktype 0, "
+                     "ECHAM's cold-start rtype)"):
         return jnp.zeros((ncols,), dtype=jnp.int32)
     return jnp.reshape(conv.ktype, (ncols,)).astype(jnp.int32)
 

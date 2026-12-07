@@ -104,6 +104,7 @@ import jax.numpy as jnp
 import tree_math
 from flax import nnx
 
+from jcm.physics.convection import record as convection_record
 from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics_interface import PhysicsTendency, working_tracers
 
@@ -514,6 +515,17 @@ class ConvectiveTracerTransport(PhysicsTerm):
                 dtype=state.temperature.dtype,
             )
         else:
+            # The plume's mass fluxes are the transport itself: a scheme that
+            # convects without publishing them would have its tracers left
+            # in place, so this refuses rather than read them as zero.
+            convection_record.require_fields(
+                conv,
+                ("mass_flux_up", "entrain_up", "mass_flux_down",
+                 "entrain_down")
+                + (("precip_efficiency", "qc_conv", "qi_conv",
+                    "precip_evap_fraction")
+                   if self._csr_conv is not None else ()),
+                consumer="Convective tracer transport")
             dt = diagnostics.get("_dt_seconds", 1800.0)
             # Convection follows surface emissions and turbulent mixing;
             # entrain the population they left, returning only plume changes.
