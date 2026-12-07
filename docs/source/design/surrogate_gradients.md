@@ -261,8 +261,19 @@ Only differentiation evaluates the extra candidates. With both level
 interpolations enabled, two cloud-base ascents each feed two downdraft/closure
 candidates. Enabling deep/shallow blending doubles these combinations.
 The first ascent is shared by the two downdraft candidates. Ordinary forward runs evaluate only the
-reference column. Column tests check the transition, both derivative modes,
-state and parameter sensitivities, and water conservation. The reference
+reference column. The cloud-base candidates, and the downdraft-start
+candidates inside each, are scans over rematerialised calculations
+(`lax.map` of `jax.checkpoint`), so reverse mode keeps only their inputs and
+recomputes one candidate at a time. Evaluated as one batch, every
+candidate's residuals are live at once: the compiled two-step ECHAM gradient
+of `gradient_finiteness_test` then needs 9.3 GiB of XLA temporaries and
+peaks at 16.9 GiB, more than a 16 GB CI runner holds. As scans it needs
+2.5 GiB and peaks at 11.7 GiB, about what it needs with neither
+interpolation. Rematerialising the calls as straight-line code does not help
+the program XLA:CPU compiles, which keeps every recomputation's buffers. The
+opt-in deep/shallow pair inside each candidate stays one batch of two.
+Column tests check the transition, both derivative modes, state and
+parameter sensitivities, and water conservation. The reference
 column tests check unchanged forward values in both precisions.
 
 The separate `calculate_cape_cin` diagnostic interpolates neighboring parcel

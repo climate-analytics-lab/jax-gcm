@@ -1340,7 +1340,14 @@ def _tiedtke_convection_toa_first(
                 mass_flux_base=mass_flux_base, _interpolate=True)
             # Closure, final ascent and the rain/heat/water ledgers must see
             # each candidate descent before the complete outputs are blended.
-            columns = jax.vmap(lambda k: finish(updraft_state, actual_ktop, k))(candidates)
+            # As for the cloud-base candidates (``_convection_surrogate``), a
+            # scan over a rematerialised finish keeps one candidate's
+            # residuals live at a time in reverse mode. This runs only inside
+            # that surrogate's batch of one, so the conditionals are already
+            # selects.
+            columns = lax.map(
+                jax.checkpoint(lambda k: finish(updraft_state, actual_ktop, k)),
+                candidates)
             return _blend_columns(columns, weight)
         return finish(updraft_state, actual_ktop)
 
@@ -1467,16 +1474,33 @@ def _convection_surrogate(inputs, config, use_updraft_cover=False):
             return column()
         return _blend_columns(jax.vmap(column)(jnp.asarray([0.0, 1.0], t.dtype)), deep)
 
-    if not config.cloud_base_interpolation:
-        # Lower plume conditionals before the JVP even for a single base.
-        columns = jax.vmap(at_base)(jnp.expand_dims(base, 0))
+    def candidate(k):
+        # A batch of one lowers the plume's conditionals to selects before
+        # the JVP. Left as conditionals, their tangent path carries a
+        # ``stop_gradient`` that reverse mode cannot transpose.
+        columns = jax.vmap(at_base)(jnp.expand_dims(k, 0))
         return jax.tree.map(lambda x: x[0], columns)
 
-    # Batch candidates before the JVP so batched conditionals stay transposable.
+    if not config.cloud_base_interpolation:
+        return candidate(base)
+
     # Only bracket a reachable surface LCL; no extrapolation into a dry or
     # inhibited column, or past the lowest interface cubase tests.
     lower, weight = _cloud_base_bracket(env, base, found)
-    columns = jax.vmap(at_base)(jnp.stack([base, lower]))
+    # The two candidates are a scan over a rematerialised column, not one
+    # batch: reverse mode then keeps only each candidate's inputs and
+    # recomputes one candidate column at a time in the backward loop. The
+    # downdraft-start candidates inside each column are evaluated the same
+    # way. Evaluated as one batch, every candidate's residuals are live
+    # together: the compiled two-step ECHAM gradient
+    # (``gradient_finiteness_test``) then needs 9.3 GiB of XLA temporaries
+    # and peaks at 16.9 GiB, past the memory of a 16 GB CI runner. As scans
+    # it needs 2.5 GiB and peaks at 11.7 GiB, about what it needs with
+    # neither interpolation. Rematerialising the calls as straight-line code
+    # does not help the program XLA:CPU compiles: it keeps every
+    # recomputation's buffers (9.3 GiB of temporaries again). The opt-in
+    # deep/shallow pair inside each candidate stays one batch of two.
+    columns = lax.map(jax.checkpoint(candidate), jnp.stack([base, lower]))
     return _blend_columns(columns, weight)
 
 
