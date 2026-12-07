@@ -329,10 +329,10 @@ Bug fixes
 - **Yearly forcing files built apart join without NaN padding.** Files of
   one product whose grid coordinates differ in the last bit (a newer
   library's Gaussian latitudes) were outer-joined by
-  ``open_mfdataset(combine="by_coords")``, NaN-padding every field. All
-  yearly multi-file opens now go through ``jcm.forcing.open_yearly_files``,
-  which checks the grids agree to 1e-9 and joins them on the first file's
-  coordinates; a different grid still raises.
+  ``open_mfdataset(combine="by_coords")``, NaN-padding every field. Every
+  yearly multi-file read (surface, emissions, oxidants and ozone) now puts
+  each file on the first file's grid (``jcm.forcing.snap_to_grid``) when the
+  coordinates agree to 1e-9; a different grid still raises.
 - **JAM wet deposition ignores rounding remainders** (#1221). An emptied
   in-cloud pool whose formation ledger was a rounding remainder
   (3e-26 kg/kg) got a scavenged fraction of 1, and a crystal-number

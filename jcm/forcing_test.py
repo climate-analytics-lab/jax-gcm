@@ -1659,6 +1659,30 @@ class TestOpenYearlyFiles(unittest.TestCase):
                 self.assertFalse(np.isnan(ds.sst.values).any())
                 np.testing.assert_array_equal(ds.lat.values, lat)
 
+    def test_coordinate_attributes_survive_the_snap(self):
+        import xarray as xr
+
+        from jcm.forcing import _grid_coords, snap_to_grid
+        lat = xr.DataArray([-60.0, 0.1, 60.0], dims="lat",
+                           attrs={"units": "degrees_north"})
+        a = xr.Dataset(coords={"lat": lat})
+        b = xr.Dataset(coords={"lat": lat + 1e-14})
+        out = snap_to_grid(b, _grid_coords(a), "b", "a")
+        np.testing.assert_array_equal(out.lat.values, lat.values)
+        self.assertEqual(out.lat.attrs["units"], "degrees_north")
+
+    def test_non_numeric_coordinates_must_be_equal(self):
+        import xarray as xr
+
+        from jcm.forcing import _grid_coords, snap_to_grid
+        a = xr.Dataset(coords={"sector": ["ene", "ind"]})
+        same = snap_to_grid(xr.Dataset(coords={"sector": ["ene", "ind"]}),
+                            _grid_coords(a), "b", "a")
+        self.assertEqual(list(same.sector.values), ["ene", "ind"])
+        with self.assertRaisesRegex(ValueError, "must share"):
+            snap_to_grid(xr.Dataset(coords={"sector": ["ene", "tra"]}),
+                         _grid_coords(a), "b", "a")
+
     def test_a_different_grid_still_raises(self):
         import tempfile
 

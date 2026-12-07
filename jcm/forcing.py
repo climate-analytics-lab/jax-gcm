@@ -1595,38 +1595,54 @@ ALIGN_MODES = {"wrap_year": WRAP_YEAR, "by_date": BY_DATE,
 _YEARLY_COORD_TOL = 1e-9
 
 
+def _grid_coords(ds) -> dict:
+    """``{dim: coordinate}`` of ``ds``'s non-time dimension coordinates."""
+    return {d: ds[d] for d in ds.dims if d != "time" and d in ds.coords}
+
+
+def snap_to_grid(ds, ref: dict, source: str, ref_source: str):
+    """Put ``ds`` on the reference grid ``ref`` (from :func:`_grid_coords`).
+
+    Yearly files of one product built at different times can carry the same
+    grid with last-bit different coordinates (e.g. a Gaussian-latitude solver
+    from a newer library), which xarray's outer join turns into NaN-padded
+    fields. A numeric coordinate within :data:`_YEARLY_COORD_TOL` of the
+    reference takes the reference values (attributes kept); a non-numeric one
+    must be equal. Anything else is a different grid and raises.
+    """
+    for dim, want in ref.items():
+        if dim not in ds.coords:
+            continue
+        got, ref_values = ds[dim].values, want.values
+        numeric = (np.issubdtype(got.dtype, np.number)
+                   and np.issubdtype(ref_values.dtype, np.number))
+        same = got.shape == ref_values.shape and (
+            np.allclose(got, ref_values, rtol=_YEARLY_COORD_TOL,
+                        atol=_YEARLY_COORD_TOL) if numeric
+            else np.array_equal(got, ref_values))
+        if not same:
+            raise ValueError(
+                f"{source}: its {dim!r} coordinate differs from "
+                f"{ref_source}'s; yearly files of one product must share a "
+                "grid.")
+        ds = ds.assign_coords({dim: ds[dim].copy(data=ref_values)})
+    return ds
+
+
 def open_yearly_files(paths, **kwargs):
     """Open a set of yearly files as one dataset along ``time``.
 
-    Files of one product built at different times can carry the same grid
-    with last-bit different coordinates (e.g. a Gaussian-latitude solver
-    from a newer library). ``combine="by_coords"`` would outer-join them,
-    NaN-padding every field. So each file's non-time dimension coordinates
-    must match the first file's to :data:`_YEARLY_COORD_TOL` and are then
-    replaced by them; a genuinely different grid still raises. ``kwargs``
-    go to :func:`xarray.open_mfdataset`.
+    Each file is put on the first file's grid (:func:`snap_to_grid`) before
+    ``combine="by_coords"`` joins them. ``kwargs`` go to
+    :func:`xarray.open_mfdataset`.
     """
     import xarray as xr
     paths = [str(p) for p in paths]
     with xr.open_dataset(paths[0]) as first:
-        ref = {d: first[d].values for d in first.dims
-               if d != "time" and d in first.coords}
+        ref = {d: c.load() for d, c in _grid_coords(first).items()}
 
     def _snap(ds):
-        source = ds.encoding.get("source", "?")
-        for dim, values in ref.items():
-            if dim not in ds.coords:
-                continue
-            got = ds[dim].values
-            if got.shape != values.shape or not np.allclose(
-                    got, values, rtol=_YEARLY_COORD_TOL,
-                    atol=_YEARLY_COORD_TOL):
-                raise ValueError(
-                    f"{source}: its {dim!r} coordinate differs from "
-                    f"{paths[0]}'s; yearly files of one product must share "
-                    "a grid.")
-            ds = ds.assign_coords({dim: values})
-        return ds
+        return snap_to_grid(ds, ref, ds.encoding.get("source", "?"), paths[0])
 
     return xr.open_mfdataset(paths, combine="by_coords", preprocess=_snap,
                              **kwargs)
