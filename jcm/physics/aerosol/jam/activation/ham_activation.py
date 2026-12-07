@@ -340,6 +340,43 @@ def ham_logtail(count_median_radius, cutoff_radius, sigmaln, mass_factor=1.0):
     return jnp.where(normal_branch, tail, jnp.where(has_class, 1.0, 0.0))
 
 
+def ham_updraft_mean(tke, omega, air_density, w_min, fact_tke, n_pdf_bins=None,
+                     w_sigma_min=W_SIGMA_MIN, w_scale=1.0):
+    """Mean updraft [m/s] over the bins :func:`ham_arg` integrates.
+
+    Calls :func:`ham_updraft` exactly as the activation does and reduces it
+    to ``sum(w pwpdf) / sum(pwpdf)`` over the bins with ``w > ZEPS`` (the
+    bins :func:`ham_arg` lets contribute to the activated fraction), with
+    ``w_scale`` already applied in ``w`` and ``pwpdf``.
+
+    * ``n_pdf_bins=None`` (single characteristic updraft): that updraft,
+      ``max(w_min, w_large + w_turb)``.
+    * ``n_pdf_bins`` set: the PDF-weighted mean of the positive bin
+      centres. The bins span ``[0, 4 sigma_w]``, so they are positive unless
+      ``w_scale`` is not positive; the weights are Gaussian about the signed
+      large-scale ``w_large``, so the result is not ``w_large``. It is zero
+      where no bin is positive or the weights vanish.
+    """
+    if n_pdf_bins is None:
+        w, _ = ham_updraft(tke, omega, air_density, w_min, fact_tke,
+                           n_pdf_bins=None, w_sigma_min=w_sigma_min,
+                           w_scale=w_scale)
+        return w[0]
+    # A non-positive ``w_scale`` leaves no positive bin (and a zero one makes
+    # the PDF's width zero): evaluate at a safe scale and return zero there,
+    # so no NaN reaches the value or its gradient.
+    w_scale = jnp.asarray(w_scale, dtype=jnp.asarray(tke).dtype)
+    scale_ok = w_scale > 0.0
+    w, pwpdf = ham_updraft(tke, omega, air_density, w_min, fact_tke,
+                           n_pdf_bins=n_pdf_bins, w_sigma_min=w_sigma_min,
+                           w_scale=jnp.where(scale_ok, w_scale, 1.0))
+    weight = jnp.where(w > ZEPS, pwpdf, 0.0)
+    total = jnp.sum(weight, axis=0)
+    ok = scale_ok & (total > 0.0)
+    return jnp.where(
+        ok, jnp.sum(w * weight, axis=0) / jnp.where(ok, total, 1.0), 0.0)
+
+
 def ham_updraft(tke, omega, air_density, w_min, fact_tke, n_pdf_bins=None,
                 w_sigma_min=W_SIGMA_MIN, w_scale=1.0):
     """Stratiform activation updraft velocity bins and their PDF weights.
