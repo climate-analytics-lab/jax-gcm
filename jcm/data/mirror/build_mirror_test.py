@@ -247,3 +247,51 @@ def test_stage_amip_writes_emis_biogenic_oc(monkeypatch):
             upload_dir / "bundles" / _TEST_GRID / "emissions_amip" / f"{year}.nc")
         assert "emis_biogenic_oc" in out.data_vars
         assert np.all(np.isfinite(out["emis_biogenic_oc"].values))
+
+
+def test_stage_era5_transient_builds_partial_years_and_rebuilds_stale_cache(
+        monkeypatch):
+    """A ``PARTIAL_YEARS`` year reaches the builders with its record count, and
+    a cached intermediate of the wrong length is rebuilt rather than reused.
+    """
+    from jcm.data.mirror import era5_yearly
+
+    calls = []
+
+    def fake_builder(tier):
+        def build(year, n_months):
+            calls.append((tier, year, n_months))
+            n = n_months + (tier == "land")
+            return xr.Dataset({"v": ("time", np.zeros(n))})
+        return build
+
+    with tempfile.TemporaryDirectory() as tmp:
+        build_dir = Path(tmp) / "build"
+        (build_dir / "era5_sstice").mkdir(parents=True)
+        # A full-year 2025 left from an earlier recipe: must not be reused.
+        xr.Dataset({"v": ("time", np.zeros(12))}).to_netcdf(
+            build_dir / "era5_sstice" / "2025.nc")
+        monkeypatch.setattr(build_mirror, "BUILD", build_dir)
+        monkeypatch.setattr(build_mirror, "UPLOAD", Path(tmp) / "upload")
+        monkeypatch.setattr(build_mirror, "_grids",
+                            lambda transient=False: {_TEST_GRID: 8})
+        monkeypatch.setattr(build_mirror, "_AMIP_YEARS", (2025, 2025))
+        monkeypatch.setattr(build_mirror, "_STAGED_COVERAGE_PATH",
+                            build_dir / "staged_coverage.json")
+        monkeypatch.setattr(era5_yearly, "build_sstice_year",
+                            fake_builder("sst"))
+        monkeypatch.setattr(era5_yearly, "build_land_year",
+                            fake_builder("land"))
+        monkeypatch.setattr(era5_yearly, "build_forcing_year",
+                            lambda *a, **k: calls.append(("forcing", a[2])))
+
+        build_mirror.stage_era5_transient()
+        assert calls == [("sst", 2025, 1), ("land", 2025, 1),
+                         ("forcing", 2025)]
+        assert build_mirror._cached_months(
+            build_dir / "era5_land_transient" / "2025.nc",
+            "era5_land_transient") == 1
+
+        calls.clear()        # a second run reuses both, now the right length
+        build_mirror.stage_era5_transient()
+        assert calls == [("forcing", 2025)]

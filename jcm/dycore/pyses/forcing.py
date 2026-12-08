@@ -25,7 +25,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from jcm.dycore.pyses.interp import interp_grid_to_points
-from jcm.forcing import ForcingData, TimeSeries, WRAP_YEAR, make_time_series
+from jcm.forcing import (ForcingData, TimeSeries, WRAP_YEAR, make_time_series,
+                         open_yearly_files)
 
 
 # Time-varying monthly fields expected in the jcm-canonical forcing file,
@@ -388,7 +389,7 @@ def attach_jam_forcing(forcing, col_lon, col_lat, *, nlev,
         paths = ([str(p) for p in emissions_file]
                  if isinstance(emissions_file, (list, tuple))
                  else [str(emissions_file)])
-        ds = (xr.open_mfdataset(paths, combine="by_coords")
+        ds = (open_yearly_files(paths)
               if len(paths) > 1 else xr.open_dataset(paths[0]))
         with ds:
             # The emissions readers keep horizontal axes in file order; the
@@ -508,7 +509,7 @@ def attach_jam_forcing(forcing, col_lon, col_lat, *, nlev,
         # no time axis and must stay 1-D (the default ``data_vars="all"`` would
         # stack them to a spurious ``(nfiles, mlev)`` that breaks
         # ``read_oxidant_vmr``'s level checks).
-        ds = (xr.open_mfdataset(paths, combine="by_coords", data_vars="minimal")
+        ds = (open_yearly_files(paths, data_vars="minimal")
               if len(paths) > 1 else xr.open_dataset(paths[0]))
         with ds:
             lon, lat = _reader_grid(ds)

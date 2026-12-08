@@ -82,9 +82,44 @@ class SstIceConstructionTest(unittest.TestCase):
         self.assertTrue(np.isnan(ds.sstk.values[:, 0, 0]).all())
         self.assertTrue(np.isfinite(ds.sstk.values[:, 1:, :]).all())
 
+    @mock.patch.object(era5_yearly, "_open_an_month", _fake_an_month)
+    def test_partial_year_is_the_leading_months_of_a_full_build(self):
+        # 2025 holds only 1 January: the window [mid-Dec 2024, mid-Jan 2025),
+        # identical to the first record a full-year build would stamp.
+        full = era5_yearly.build_sstice_year(1995)
+        one = era5_yearly.build_sstice_year(1995, n_months=1)
+        self.assertEqual(one.sizes["time"], 1)
+        np.testing.assert_array_equal(one.time.values,
+                                      [np.datetime64("1995-01-01")])
+        xr.testing.assert_identical(one.sstk, full.sstk.isel(time=[0]))
+        with self.assertRaises(ValueError):
+            era5_yearly.build_sstice_year(1995, n_months=0)
+
     def test_pre_1941_rejected(self):
         with self.assertRaises(ValueError):
             era5_yearly.build_sstice_year(1940)
+
+
+class PartialYearsTest(unittest.TestCase):
+    def test_2025_is_the_single_closing_record(self):
+        self.assertEqual(era5_yearly.months_in_year(2025), 1)
+        self.assertEqual(era5_yearly.months_in_year(1978), 12)
+        self.assertEqual(era5_yearly.months_in_year(2024), 12)
+
+    def test_land_holds_one_more_mean_than_month_starts(self):
+        def fake(code, year, month):
+            return xr.DataArray(
+                np.full((1, 2), 100.0 * year + month), dims=("time", "x"),
+                coords={"time": [np.datetime64(f"{year:04d}-{month:02d}-01")]})
+
+        with mock.patch.object(era5_yearly, "_land_month_mean", fake):
+            land = era5_yearly.build_land_year(2025, n_months=1)
+        self.assertEqual(land.sizes["time"], 2)
+        out = era5_yearly._blend_to_month_starts(
+            land.stl1, era5_yearly._month_starts(2025, 1))
+        # 1 January = mean of the December 2024 and January 2025 means.
+        np.testing.assert_allclose(out.values,
+                                   [[0.5 * (202412 + 202501)] * 2])
 
 
 class BlendTest(unittest.TestCase):

@@ -214,6 +214,10 @@ class OzoneClimatology:
                 raise ValueError(
                     f"Yearly ozone files disagree on time units {units}; "
                     "rebuild them with a common epoch.")
+            from jcm.forcing import _grid_coords, snap_to_grid
+            ref = _grid_coords(dsets[0])
+            dsets = [snap_to_grid(d, ref, str(p), str(paths[0]))
+                     for d, p in zip(dsets, paths)]
             ds = xr.concat(dsets, dim="time")
             path = paths[0]
             level_sources = list(zip(dsets, paths))

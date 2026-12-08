@@ -511,3 +511,91 @@ class TestUserHybridTableGuard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLandClimatologyFile(unittest.TestCase):
+    """``forcing.land_climatology_file`` swaps in a climatological land state.
+
+    The AMIP use (#1262): SST and ice stay the transient file's, every field a
+    land reads every step comes from the 12-month climatology, wrap_year.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.coords = get_speedy_coords(layers=8, spectral_truncation=31)
+        cls.shape = tuple(cls.coords.horizontal.nodal_shape)
+        cls.tmp = tempfile.TemporaryDirectory()
+        d = Path(cls.tmp.name)
+        cls.transient = d / "2000.nc"
+        cls._surface(np.arange("2000-01", "2001-01", dtype="datetime64[M]"),
+                     stl=300.0, soil=0.9).to_netcdf(cls.transient)
+        cls.clim = d / "clim.nc"
+        cls._surface(np.arange("2005-01", "2006-01", dtype="datetime64[M]"),
+                     stl=270.0, soil=0.2).to_netcdf(cls.clim)
+        cls.no_rel = d / "clim_no_rel.nc"
+        cls._surface(np.arange("2005-01", "2006-01", dtype="datetime64[M]"),
+                     stl=270.0, soil=0.2).drop_vars("soilw_rel").to_netcdf(
+                         cls.no_rel)
+        cls.short = d / "clim_short.nc"
+        cls._surface(np.arange("2005-01", "2005-07", dtype="datetime64[M]"),
+                     stl=270.0, soil=0.2).to_netcdf(cls.short)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    @classmethod
+    def _surface(cls, months, *, stl, soil):
+        times = months.astype("datetime64[ns]")
+        shape = (*cls.shape, len(times))
+
+        def full(v):
+            return (("lon", "lat", "time"), np.full(shape, v))
+        return xr.Dataset(
+            {"stl": full(stl), "sst": full(290.0), "icec": full(0.1),
+             "soilw_am": full(soil), "soilw_rel": full(soil),
+             "snowc": full(soil),
+             "alb": (("lon", "lat"), np.full(cls.shape, 0.2))},
+            coords={"time": times})
+
+    def _build(self, clim, kind="from_file"):
+        cfg = OmegaConf.create({
+            "kind": kind, "file": str(self.transient), "align": "by_date_interp",
+            "ozone_file": None, "land_climatology_file": clim})
+        return fa.assemble_spectral_forcing(cfg, self.coords)
+
+    def test_land_state_from_climatology_ocean_from_file(self):
+        forcing = self._build(str(self.clim))
+        for name, value in (("stl_am", 270.0), ("soilw_am", 0.2),
+                            ("soilw_rel", 0.2), ("snowc_am", 0.2)):
+            leaf = getattr(forcing, name)
+            self.assertEqual(int(leaf.align_mode), WRAP_YEAR, name)
+            np.testing.assert_allclose(leaf.values, value, rtol=1e-6)
+        sst = forcing.sea_surface_temperature
+        self.assertNotEqual(int(sst.align_mode), WRAP_YEAR)
+        np.testing.assert_allclose(forcing.sice_am.values, 0.1, rtol=1e-6)
+        # The replayed land covers a date outside the transient file's year.
+        date = DateData.set_date(model_time=jdt.Datetime.from_pydatetime(
+            jdt.to_datetime("2000-07-01")))
+        np.testing.assert_allclose(forcing.select(date).stl_am, 270.0,
+                                   rtol=1e-6)
+
+    def test_unset_keeps_the_files_land(self):
+        forcing = self._build(None)
+        np.testing.assert_allclose(forcing.stl_am.values, 300.0, rtol=1e-6)
+
+    def test_refuses_a_file_that_is_not_a_12_month_climatology(self):
+        with self.assertRaisesRegex(ValueError, "12-month climatology"):
+            self._build(str(self.short))
+
+    def test_refuses_a_climatology_without_soilw_rel(self):
+        with self.assertRaisesRegex(ValueError, "no soilw_rel"):
+            self._build(str(self.no_rel))
+
+    def test_refuses_the_aquaplanet_default(self):
+        with self.assertRaisesRegex(ValueError, "forcing.kind=from_file"):
+            self._build(str(self.clim), kind="default")
+
+    def test_refuses_a_year_pattern(self):
+        with self.assertRaisesRegex(ValueError, "pattern"):
+            self._build(str(self.clim).replace("clim", "{year}"))

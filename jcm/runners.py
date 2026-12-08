@@ -1545,6 +1545,13 @@ def _build_pyses_forcing(_forcing_cfg, dycore, coords):
         raise ValueError(
             "forcing.land_skin_temperature_file requires a matching spectral "
             "lat/lon grid; pySES column archives are not supported by this reader.")
+    if (_forcing_cfg is not None
+            and _forcing_cfg.get("land_climatology_file", None)
+            not in (None, "", "null")):
+        raise ValueError(
+            "forcing.land_climatology_file is wired through the spectral "
+            "(dinosaur) forcing path only; the pySES column-forcing builder "
+            "would ignore it. Drop it for a pySES run.")
     if _forcing_cfg is not None and _forcing_cfg.get(
             "prescribed_surface_flux", None) not in (None, "", "null"):
         raise ValueError(

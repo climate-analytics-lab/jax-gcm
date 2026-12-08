@@ -29,6 +29,7 @@ from jcm.data import input_resolution as ir
 from jcm.data import mirror_manifest as mm
 from jcm.forcing import PRESCRIBED_FLUX_FILE_VARS
 from jcm.forcing import expand_yearly_files as _expand_years
+from jcm.forcing import open_yearly_files
 
 logger = logging.getLogger(__name__)
 
@@ -289,7 +290,7 @@ def _open_forcing_dataset(path):
     import xarray as xr
     if isinstance(path, (list, tuple)):
         paths = [str(p) for p in path]
-        return (xr.open_mfdataset(paths, combine="by_coords") if len(paths) > 1
+        return (open_yearly_files(paths) if len(paths) > 1
                 else xr.open_dataset(paths[0]))
     return xr.open_dataset(str(path))
 
@@ -780,6 +781,7 @@ def assemble_spectral_forcing(forcing_cfg, coords):
             persist=persist, monthly_anchors=_monthly_anchors(forcing_cfg))
     else:
         raise ValueError(f"Unknown forcing.kind={forcing_cfg.kind!r}")
+    forcing = _attach_land_climatology(forcing, forcing_cfg, coords)
     forcing = _attach_ozone(forcing, forcing_cfg, coords)
     forcing = _attach_emissions(forcing, forcing_cfg, coords)
     forcing = _attach_dms(forcing, forcing_cfg, coords)
@@ -793,6 +795,64 @@ def assemble_spectral_forcing(forcing_cfg, coords):
     forcing = _attach_ocean_current(forcing, forcing_cfg, coords)
     forcing = _attach_slim_properties(forcing, forcing_cfg, coords)
     return forcing
+
+
+# ---------------------------------------------------------------------------
+# land-state climatology
+# ---------------------------------------------------------------------------
+
+#: The prescribed land state ``land_climatology_file`` replaces: what the
+#: SPEEDY slab and the ECHAM prescribed land read every step.
+LAND_STATE_FIELDS = ("stl_am", "soilw_am", "soilw_rel", "snowc_am")
+
+
+def _attach_land_climatology(forcing, forcing_cfg, coords):
+    """Replace the surface file's land state with a 12-month climatology.
+
+    ``forcing.land_climatology_file`` names a surface bundle (e.g.
+    ``hf://bundles/t63/forcing_pd.nc``) whose ``stl``/``soilw_am``/
+    ``soilw_rel``/``snowc`` replace those of ``forcing.file``, replayed
+    ``wrap_year``. An AMIP experiment prescribes SST and sea ice only, so a
+    land model that reads the land state every step (SPEEDY's slab, ECHAM's
+    ``land_model=prescribed``) must not be handed a transient bundle's
+    observed land; SLIM ignores it after its cold start. The key declares a
+    climatology, so a file without exactly 12 records is refused rather than
+    replayed. No-op when unset.
+    """
+    if forcing_cfg is None:
+        return forcing
+    spec = forcing_cfg.get("land_climatology_file", None)
+    if spec in (None, "", "null"):
+        return forcing
+    if forcing is None:
+        raise ValueError(
+            "forcing.land_climatology_file replaces the land state of a "
+            "surface file, so it needs forcing.kind=from_file (forcing=era5, "
+            "amip or from_file); the default aquaplanet has none.")
+    import xarray as xr
+
+    from jcm.forcing import ForcingData, _is_monthly_climatology
+
+    path = str(_resolve_data_path(_reject_year_pattern(
+        spec, "land_climatology_file")))
+    with xr.open_dataset(path) as ds:
+        if not _is_monthly_climatology(ds):
+            raise ValueError(
+                f"forcing.land_climatology_file={spec!r} has "
+                f"{ds.sizes.get('time', 0)} time records; it must be a "
+                "12-month climatology (it is replayed wrap_year).")
+    clim = ForcingData.from_file(path, coords=coords, align_mode="wrap_year",
+                                 monthly_anchors=_monthly_anchors(forcing_cfg))
+    if forcing.soilw_rel is not None and clim.soilw_rel is None:
+        # Keeping the surface file's soilw_rel would pair one year's observed
+        # wetness with a climatological soilw_am/stl/snowc.
+        raise ValueError(
+            f"forcing.land_climatology_file={spec!r} carries no soilw_rel but "
+            "forcing.file does; rebuild the climatology with the relative "
+            "soil wetness (#787) so the whole land state comes from one file.")
+    provenance.record_input(path)
+    provenance.record_fact("land_state_source", f"climatology:{path}")
+    return forcing.copy(**{f: getattr(clim, f) for f in LAND_STATE_FIELDS})
 
 
 # ---------------------------------------------------------------------------
@@ -1458,7 +1518,7 @@ def _attach_oxidants(forcing, forcing_cfg, coords):
     # coefficients carry no time axis and must stay 1-D (the default
     # ``data_vars="all"`` would stack them to a spurious ``(nfiles, mlev)`` that
     # breaks ``read_oxidant_vmr`` / ``validate_oxidant_levels``).
-    ds = (xr.open_mfdataset(paths, combine="by_coords", data_vars="minimal")
+    ds = (open_yearly_files(paths, data_vars="minimal")
           if len(paths) > 1 else xr.open_dataset(paths[0]))
     ref = paths if len(paths) > 1 else paths[0]
     try:

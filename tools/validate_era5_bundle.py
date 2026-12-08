@@ -74,17 +74,19 @@ def check_aimip_regression(aimip_path: Path, years: list[int]) -> None:
     ice_ref = _pick_var(ref, "sea_ice_cover", "siconc", "sic")
     for year in years:
         ours = xr.open_dataset(ROOT / "build" / "era5_sstice" / f"{year}.nc")
-        span = slice(f"{year}-01-01", f"{year}-12-31")
+        # Compare the month starts both hold: AIMIP's file begins October 1978
+        # and ours may be a partial year (``era5_yearly.PARTIAL_YEARS``).
+        common = np.intersect1d(ref.time.values, ours.time.values)
+        ours = ours.sel(time=common)
         # Measured on 1982: max|d| = 2e-4 K — the published file uses this
         # exact construction, so the tolerances are float32-rounding slack,
         # not physics slack.
         for name, ref_da, our_da, tol_mean, tol_max in (
                 ("sst", sst_ref, ours.sstk, 0.005, 0.05),
                 ("ice", ice_ref, ours.ci, 0.001, 0.01)):
-            r = ref_da.sel(time=span)
-            if r.sizes.get("time") != 12:
-                check(False, f"AIMIP file has {r.sizes.get('time')} steps "
-                             f"for {year}")
+            r = ref_da.sel(time=common)
+            if len(common) == 0:
+                check(False, f"AIMIP file shares no month start with {year}")
                 continue
             # Compare on the common ocean mask; align latitudes by value
             # (the two products may store opposite orientations).
@@ -102,7 +104,8 @@ def check_aimip_regression(aimip_path: Path, years: list[int]) -> None:
             diff = np.abs(rv - ov)[both]
             check(diff.mean() < tol_mean and diff.max() < tol_max,
                   f"AIMIP {name} {year}: mean|d|={diff.mean():.4f} "
-                  f"max|d|={diff.max():.3f} over {both.sum()} pts "
+                  f"max|d|={diff.max():.3f} over {len(common)} months, "
+                  f"{both.sum()} pts "
                   f"(tol {tol_mean}/{tol_max})")
 
 

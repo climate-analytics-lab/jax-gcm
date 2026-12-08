@@ -7,6 +7,20 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
+- **``forcing=era5`` covers the AIMIP amip run, 1 October 1978 to
+  31 December 2024.** The ``forcing_era5`` bundles now start in 1978 and
+  end with a 2025 file holding only the 1 January record, so December 2024
+  is interpolated towards January instead of held:
+  ``forcing=era5 forcing.years=[1978,2024] run.start_time=1978-10-01``.
+  Their SST and sea ice match the AIMIP Phase 1 forcing (Zenodo
+  doi:10.5281/zenodo.17065758, version 2) to float precision at T63 and T106.
+- **``forcing.land_climatology_file``** takes the land state (``stl``,
+  ``soilw_am``, ``soilw_rel``, ``snowc``) from a 12-month climatology such as
+  ``hf://bundles/t63/forcing_pd.nc`` and leaves SST and sea ice transient.
+  A SPEEDY or ``land_model=prescribed`` run on ``forcing=era5`` reads the
+  land state every step, so it needs this to be an AMIP experiment; the
+  ECHAM presets' SLIM land does not. Also
+  ``ForcingData.from_bundles(land_climatology_file=...)``.
 - **A convection scheme from another package can replace Tiedtke-Nordeng.**
   ``echam_physics().replace("convection", OtherConvection())`` composes a
   term that publishes its own record under ``"convection"``. That record
@@ -312,6 +326,13 @@ New capabilities
 Bug fixes
 ^^^^^^^^^
 
+- **Yearly forcing files built apart join without NaN padding.** Files of
+  one product whose grid coordinates differ in the last bit (a newer
+  library's Gaussian latitudes) were outer-joined by
+  ``open_mfdataset(combine="by_coords")``, NaN-padding every field. Every
+  yearly multi-file read (surface, emissions, oxidants and ozone) now puts
+  each file on the first file's grid (``jcm.forcing.snap_to_grid``) when the
+  coordinates agree to 1e-9; a different grid still raises.
 - **Tiedtke column transitions use complete plume calculations** (#665, #1223).
   Cloud-base derivatives interpolate neighboring plume outputs at the dry
   parcel's saturation crossing. This includes each candidate's moisture

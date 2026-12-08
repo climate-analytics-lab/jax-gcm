@@ -301,7 +301,8 @@ def _write_yearly_ozone(path: Path, year: int, nlon: int, nlat: int,
                         nlev: int, value: float,
                         units: str = "days since 1850-01-01",
                         calendar: str = "standard",
-                        level_coefficients=None) -> None:
+                        level_coefficients=None,
+                        lat_offset: float = 0.0) -> None:
     """Write a 12-step transient ozone year with an explicit raw time axis.
 
     ``level_coefficients`` is an optional ``(a_pa, b)`` pair of mid-level
@@ -309,7 +310,7 @@ def _write_yearly_ozone(path: Path, year: int, nlon: int, nlat: int,
     data variables the published bundles carry.
     """
     import pandas as pd
-    lat = np.linspace(-88.0, 88.0, nlat).astype(np.float64)
+    lat = np.linspace(-88.0, 88.0, nlat).astype(np.float64) + lat_offset
     lon = np.linspace(0.0, 360.0, nlon, endpoint=False).astype(np.float64)
     o3 = np.full((12, nlev, nlat, nlon), value, dtype=np.float32)
     mid = (pd.date_range(f"{year}-01-01", periods=12, freq="MS")
@@ -389,6 +390,18 @@ class TestYearlyOzoneFiles(unittest.TestCase):
         self.assertAlmostEqual(float(ts.values[12:].max()), 8.0, delta=0.1)
         # Time axis is strictly increasing across the file boundary.
         self.assertTrue(np.all(np.diff(np.asarray(ts.times.delta.days)) >= 0))
+
+    def test_yearly_files_built_apart_join_on_one_grid(self):
+        # Last-bit latitude noise between builds must not double ``lat``.
+        with tempfile.TemporaryDirectory() as tmp:
+            p79 = Path(tmp) / "1979.nc"
+            p80 = Path(tmp) / "1980.nc"
+            _write_yearly_ozone(p79, 1979, 8, 4, 16, 4.0e-6)
+            _write_yearly_ozone(p80, 1980, 8, 4, 16, 8.0e-6, lat_offset=1e-13)
+            clim = OzoneClimatology.from_file([p79, p80], nlon=8, nlat=4,
+                                              nlev=16, align_mode="by_date_interp")
+        self.assertEqual(clim.o3_ppmv.values.shape, (24, 16, 32))
+        self.assertFalse(np.isnan(np.asarray(clim.o3_ppmv.values)).any())
 
     def test_yearly_list_is_checked_against_the_model_levels_per_file(self):
         """Each year's own level coefficients are compared with the model's.

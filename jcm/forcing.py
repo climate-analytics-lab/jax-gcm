@@ -817,9 +817,9 @@ class ForcingData:
         align_mode = resolve_align(align_mode, paths=filename,
                                    config_key="forcing.align")
         if isinstance(filename, (list, tuple)):
-            ds = xr.open_mfdataset(
-                [str(f) for f in filename], combine="by_coords",
-                data_vars="minimal", coords="minimal", compat="override",
+            ds = open_yearly_files(
+                filename, data_vars="minimal", coords="minimal",
+                compat="override",
             ).sortby("time").load()
         else:
             ds = xr.open_dataset(filename)
@@ -831,6 +831,7 @@ class ForcingData:
     def from_bundles(cls, coords, *, aerosol=None, surface="pd", years=None,
                      fetch=None, persist="strict", monthly_anchors="mid_month",
                      land_skin_temperature_file=None,
+                     land_climatology_file=None,
                      volcanic_eruption_year=None, natural_aerosol=True):
         """Build the canonical mirror-bundle forcing set for a composition.
 
@@ -864,6 +865,11 @@ class ForcingData:
         (default): ``years`` outside a transient product's coverage raise, and
         ``Model.run`` refuses a window its dated inputs do not cover;
         ``"hold"`` declares holding the endpoint values intended.
+
+        ``land_climatology_file`` is the CLI's ``forcing.land_climatology_file``:
+        a 12-month surface climatology whose land state replaces the surface
+        bundle's (the AMIP use of ``surface="era5"`` with a SPEEDY or
+        prescribed land).
 
         ``volcanic_eruption_year`` is the CLI's ``forcing.volcanic_eruption_year``:
         ``None`` emits the eruptions of the years the model calendar passes
@@ -934,6 +940,7 @@ class ForcingData:
             "volcanic_eruption_year": volcanic_eruption_year,
             "macv2_file": macv2_file,
             "land_skin_temperature_file": land_skin_temperature_file,
+            "land_climatology_file": land_climatology_file,
             "years": years, "available_years": None,
             "ozone_available_years": None, "emissions_available_years": None,
             "oxidants_available_years": None,
@@ -1581,6 +1588,71 @@ def _times_for_mode(ds, mode: int) -> jdt.Datetime:
 #: The explicit time-alignment modes a config/API may name, and their codes.
 ALIGN_MODES = {"wrap_year": WRAP_YEAR, "by_date": BY_DATE,
                "by_date_interp": BY_DATE_INTERP}
+
+
+#: Coordinate tolerance for joining yearly files: far above the last-bit
+#: differences between builds, far below any grid spacing.
+_YEARLY_COORD_TOL = 1e-9
+
+
+def _grid_coords(ds) -> dict:
+    """``{dim: coordinate}`` of ``ds``'s non-time dimension coordinates."""
+    return {d: ds[d] for d in ds.dims if d != "time" and d in ds.coords}
+
+
+def snap_to_grid(ds, ref: dict, source: str, ref_source: str):
+    """Put ``ds`` on the reference grid ``ref`` (from :func:`_grid_coords`).
+
+    Yearly files of one product built at different times can carry the same
+    grid with last-bit different coordinates (e.g. a Gaussian-latitude solver
+    from a newer library), which xarray's outer join turns into NaN-padded
+    fields. A numeric coordinate within :data:`_YEARLY_COORD_TOL` of the
+    reference takes the reference values (attributes kept); a non-numeric one
+    must be equal. Anything else is a different grid and raises.
+    """
+    for dim, want in ref.items():
+        if dim not in ds.coords:
+            continue
+        got, ref_values = ds[dim].values, want.values
+        numeric = (np.issubdtype(got.dtype, np.number)
+                   and np.issubdtype(ref_values.dtype, np.number))
+        same = got.shape == ref_values.shape and (
+            np.allclose(got, ref_values, rtol=_YEARLY_COORD_TOL,
+                        atol=_YEARLY_COORD_TOL) if numeric
+            else np.array_equal(got, ref_values))
+        if not same:
+            raise ValueError(
+                f"{source}: its {dim!r} coordinate differs from "
+                f"{ref_source}'s; yearly files of one product must share a "
+                "grid.")
+        ds = ds.assign_coords({dim: ds[dim].copy(data=ref_values)})
+    return ds
+
+
+def open_yearly_files(paths, **kwargs):
+    """Open a set of yearly files as one dataset along ``time``.
+
+    Each file is put on the first file's grid (:func:`snap_to_grid`) before
+    ``combine="by_coords"`` joins them. ``kwargs`` go to
+    :func:`xarray.open_mfdataset`.
+    """
+    import xarray as xr
+    if kwargs.get("parallel"):
+        raise ValueError("open_yearly_files needs parallel=False: the first "
+                         "file preprocessed sets the reference grid.")
+    paths = [str(p) for p in paths]
+    ref = {}
+
+    def _snap(ds):
+        # Serial open_mfdataset preprocesses in path order, so the first
+        # call sees paths[0]; its grid is the reference for the rest.
+        if not ref:
+            ref.update({d: c.load() for d, c in _grid_coords(ds).items()})
+            return ds
+        return snap_to_grid(ds, ref, ds.encoding.get("source", "?"), paths[0])
+
+    return xr.open_mfdataset(paths, combine="by_coords", preprocess=_snap,
+                             **kwargs)
 
 
 def resolve_align(align_mode, *, paths=None, config_key: str = "forcing.align",
