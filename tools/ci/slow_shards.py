@@ -1,6 +1,6 @@
-"""The two shards the CI slow suite runs in, and the check that they partition it.
+"""The three shards the CI slow suite runs in, and the check that they partition it.
 
-The slow suite (``pytest -m slow``) is split across two parallel CI jobs in
+The slow suite (``pytest -m slow``) is split across three parallel CI jobs in
 ``.github/workflows/run_test.yaml`` because it no longer fits one job's timeout
 on the hosted runner: the RRTMGP-based ECHAM gradient harnesses alone take
 ~60 min there. The split is by path and is defined only here:
@@ -8,18 +8,24 @@ on the hosted runner: the RRTMGP-based ECHAM gradient harnesses alone take
 ``radiation``
     The ECHAM gradient harnesses and the radiation package — the RRTMGP-heavy
     tests (``RADIATION_PATHS``).
+``physics``
+    Every other slow test under ``jcm/physics`` (``PHYSICS_PATHS``, with the
+    ``radiation`` paths inside it ignored): the column schemes, aerosol and
+    diagnostics, and the ECHAM package tests that are not gradient harnesses.
 ``rest``
     Every other slow test, selected as the complement (``--ignore`` of each
-    ``RADIATION_PATHS`` entry), so a new slow test file lands here by
-    construction and cannot fall out of CI.
+    ``RADIATION_PATHS`` and ``PHYSICS_PATHS`` entry): the model, runner,
+    checkpoint and I/O tests. A new slow test file outside ``jcm/physics``
+    lands here by construction and cannot fall out of CI.
 
-``check`` collects ``-m slow`` three times (whole, each shard) and fails unless
-the two shards are disjoint, non-empty and together equal the whole suite, and
+``check`` collects ``-m slow`` once whole and once per shard and fails unless
+the shards are disjoint, non-empty and together equal the whole suite, and
 every listed path exists. It runs in the ``radiation`` job before its tests.
 
 Usage::
 
     pytest -m slow $(python tools/ci/slow_shards.py args radiation)
+    pytest -m slow $(python tools/ci/slow_shards.py args physics)
     pytest -m slow $(python tools/ci/slow_shards.py args rest)
     python tools/ci/slow_shards.py check
 """
@@ -31,7 +37,7 @@ import sys
 from pathlib import Path
 
 #: Paths of the ``radiation`` shard, relative to the repository root. Chosen so
-#: the two shards take a similar time in CI (~68 and ~62 min of tests,
+#: it and the other shards take a similar time in CI (~68 min of tests,
 #: measured on PR #970).
 RADIATION_PATHS = (
     "jcm/physics/echam/term_gradients_test.py",
@@ -39,15 +45,34 @@ RADIATION_PATHS = (
     "jcm/physics/radiation",
 )
 
-SHARDS = ("radiation", "rest")
+#: Paths of the ``physics`` shard; the ``radiation`` paths inside them are
+#: ignored. The ``rest`` shard of two had grown to 91 min of tests in CI
+#: against a 120-minute limit (2026-12-06), and splitting it at ``jcm/physics``
+#: halves it: timed on the dev workstation (six workers on 24 cores), the slow
+#: tests under ``jcm/physics`` outside ``radiation`` took 48 % of its time and
+#: the remainder 52 %.
+PHYSICS_PATHS = (
+    "jcm/physics",
+)
+
+SHARDS = ("radiation", "physics", "rest")
+
+
+def _inside(path: str, parent: str) -> bool:
+    """Whether repository path ``path`` is ``parent`` or lies under it."""
+    return path == parent or path.startswith(parent.rstrip("/") + "/")
 
 
 def pytest_args(shard: str) -> list[str]:
     """Return the pytest selection arguments for ``shard``."""
     if shard == "radiation":
         return list(RADIATION_PATHS)
+    if shard == "physics":
+        return list(PHYSICS_PATHS) + [
+            f"--ignore={path}" for path in RADIATION_PATHS
+            if any(_inside(path, parent) for parent in PHYSICS_PATHS)]
     if shard == "rest":
-        return [f"--ignore={path}" for path in RADIATION_PATHS]
+        return [f"--ignore={path}" for path in RADIATION_PATHS + PHYSICS_PATHS]
     raise ValueError(f"unknown shard {shard!r}; choose one of {SHARDS}")
 
 
@@ -91,8 +116,8 @@ def partition_errors(whole: set[str], shards: dict[str, set[str]]) -> list[str]:
 
 
 def check(root: Path = Path(".")) -> int:
-    """Collect the whole suite and both shards; print and return the verdict."""
-    errors = [f"{path} does not exist" for path in RADIATION_PATHS
+    """Collect the whole suite and each shard; print and return the verdict."""
+    errors = [f"{path} does not exist" for path in RADIATION_PATHS + PHYSICS_PATHS
               if not (root / path).exists()]
     whole = _collect([])
     shards = {name: _collect(pytest_args(name)) for name in SHARDS}

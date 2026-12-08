@@ -56,8 +56,8 @@ name: Run Unit Tests via Pytest
 # a filtered-out job never reports and the PR blocks forever on a pending
 # check. Revisit this if branch protection is ever enabled — and note the job
 # names: `lint`, `fast-tests`, the slow suite's `slow-tests-radiation`,
-# `slow-tests-rest` and `slow-coverage` (see the slow jobs below), and
-# `extras-tests`.
+# `slow-tests-physics`, `slow-tests-rest` and `slow-coverage` (see the slow
+# jobs below), and `extras-tests`.
 # The two lists are duplicated deliberately: GitHub Actions does not resolve
 # YAML anchors/aliases in workflow files, so `&x`/`*x` would silently not do
 # what it looks like. Keep them in sync by hand.
@@ -301,17 +301,20 @@ jobs:
   # supersedes the run, as does cancelling by hand. Read the `fast-tests` job
   # to tell the three apart.
   #
-  # The slow suite runs as TWO parallel shards plus a coverage job. Single-
+  # The slow suite runs as THREE parallel shards plus a coverage job. Single-
   # process it had grown past this job's 110-minute timeout (~115 min of tests
   # once the ECHAM gradient harnesses moved to RRTMGP, #918), and xdist is not
   # an option here: RRTMGP's reverse pass is the heaviest thing in the suite
   # (~12-14 GB peak in one process), so two workers would not fit the runner.
   # The split is by path and lives in ONE place, tools/ci/slow_shards.py:
   # `radiation` (the ECHAM gradient harnesses and jcm/physics/radiation, ~68
-  # min of tests) and `rest` (everything else, ~62 min), where `rest` is the
-  # complement of `radiation` — so a new slow test file lands in `rest` by
+  # min of tests), `physics` (every other slow test under jcm/physics) and
+  # `rest` (everything else), where `rest` is the complement of the other two
+  # — so a new slow test file outside jcm/physics lands in `rest` by
   # construction — and `slow_shards.py check` fails the `radiation` job unless
-  # the two collections partition `-m slow` exactly.
+  # the three collections partition `-m slow` exactly. The `physics`/`rest`
+  # split replaced a single `rest` shard that had grown to 91 min of tests
+  # (2026-12-06) against its 120-minute limit.
   #
   # Coverage is judged on the COMBINED data: each shard uploads its
   # `.coverage` file and `slow-coverage` combines them and enforces the 80 %
@@ -359,17 +362,49 @@ jobs:
           include-hidden-files: true
           retention-days: 3
 
+  slow-tests-physics:
+    needs: lint
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    # About half of what the single `rest` shard ran before it was split at
+    # jcm/physics (91 min of tests on 2026-12-06, so ~45-55 min), with the
+    # same 120-minute limit and ~2x headroom for runner contention.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v3
+      - uses: ./.github/actions/setup-jcm
+
+      - name: Report runner resources
+        run: nproc && free -m
+
+      - name: Test with pytest (slow suite, physics shard)
+        run: |
+          pytest -v -s -m "slow" --durations=25 $(python tools/ci/slow_shards.py args physics) \
+            --cov=jcm --cov-config=.coveragerc-pr
+          mv .coverage .coverage.physics
+          python -c "import coverage; print(coverage.__version__)" > coverage-version.txt
+
+      - name: Upload coverage data
+        uses: actions/upload-artifact@v4
+        with:
+          name: slow-coverage-physics
+          path: |
+            .coverage.physics
+            coverage-version.txt
+          include-hidden-files: true
+          retention-days: 3
+
   slow-tests-rest:
     needs: lint
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    # ~62 min of tests measured in CI plus ~3 min setup when the shard was
-    # split; it has grown since (every new slow test file lands here by
-    # construction) and on 2026-10-15/16 this job was cancelled at 90 min
-    # eight times across five PRs while its tests were still passing, with
-    # one or two other PR runs on the runners. 120 restores the ~1.6x margin
-    # `fast-tests` carries; split the shard again (tools/ci/slow_shards.py)
-    # before raising this further.
+    # The model, runner, checkpoint and I/O tests outside jcm/physics, about
+    # half of the 91 min of tests the shard ran before `physics` was split off
+    # (2026-12-06). Every new slow test file outside jcm/physics lands here by
+    # construction; on 2026-10-15/16 this job was cancelled at 90 min eight
+    # times across five PRs while its tests were still passing, with one or two
+    # other PR runs on the runners. 120 keeps ~2x headroom; split the shard
+    # again (tools/ci/slow_shards.py) before raising this further.
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v3
@@ -415,7 +450,7 @@ jobs:
   # (which omits utility / orchestration modules already well covered by the
   # fast suite, so the floor reflects main-path integration coverage).
   slow-coverage:
-    needs: [slow-tests-radiation, slow-tests-rest]
+    needs: [slow-tests-radiation, slow-tests-physics, slow-tests-rest]
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -439,6 +474,7 @@ jobs:
         run: |
           coverage combine --rcfile=.coveragerc-pr \
             coverage-data/slow-coverage-radiation/.coverage.radiation \
+            coverage-data/slow-coverage-physics/.coverage.physics \
             coverage-data/slow-coverage-rest/.coverage.rest
 
       # The floor is enforced twice, by two different routes. The first is
