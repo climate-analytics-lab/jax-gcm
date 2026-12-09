@@ -49,10 +49,12 @@ DEFAULT_REPO = "climate-analytics-lab/jax-gcm-data"
 #: ``forcing.slim_file=auto`` resolves. Existing bulk emissions and the #672
 #: land-surface convention are preserved. The ``forcing_era5`` bundles span
 #: 1978 to a one-record 2025, the AIMIP amip run (#1262); the 1M/2M warm states
-#: are still the 3.1 ones the regression bands are drawn from. Keep the
+#: are still the 3.1 ones the regression bands are drawn from. The M7 warm
+#: state also has a float32 copy, ``echam-jam-m7-t63-l47_v31_warm_f32.msgpack``,
+#: the float64 state cast and nothing else, for float32 M7 runs (#1269). Keep the
 #: snapshot immutable so all machines resolve the same inputs regardless of
 #: their HF cache.
-MIRROR_REVISION = "d2342a34a23debec58fbac91a2dc1a6413e27944"
+MIRROR_REVISION = "e3f19922c370e008eceb7d1b48278985baa8c665"
 
 #: Environment variable overriding :data:`MIRROR_REVISION` for a process.
 REVISION_ENV = "JCM_MIRROR_REVISION"
