@@ -88,9 +88,11 @@ See {doc}`../design/jam_carbon_aging`.
   carbon-ageing monolayer threshold: MAM4 ``amicphys`` = 3, HAM ``m7_coat`` = 1),
   the MAM4 value is the default and the parameter is exposed and differentiable.
 - `compute` / `differentiability` — the MAM4-JAX core is float64 by default
-  because its float32 reverse pass is non-finite upstream; forward-only production
-  drivers opt into a *scoped* float32 core while the host model keeps its
-  precision. Gas tracers into the core are ``h2so4`` / ``soag`` only (SO₂/DMS
+  because its float32 reverse pass is non-finite upstream. Building it turns
+  ``jax_enable_x64`` on for the whole model unless ``MAM4_JAX_ENABLE_X64=0``,
+  which every forward-only production launcher sets, so production runs are
+  float32 throughout; ``core_dtype="float32"`` instead scopes float32 to the
+  core inside a float64 host. Gas tracers into the core are ``h2so4`` / ``soag`` only (SO₂/DMS
   oxidation is jcm-side).
 
 **Status & known limitations.** Every shipped MAM4 configuration (``echam-jam``
@@ -1797,6 +1799,13 @@ host↔core boundary this adapter reproduces).
   ``jax.enable_x64(False)`` block and so silently stayed float32 on a
   float64 host; both adapters now apply those casts after the block
   closes, so this is no longer a difference between them.
+- ``compute`` — production runs of the M7 preset are float32 throughout:
+  every launcher sets ``M7_JAX_ENABLE_X64=0``, the M7 core's own variable,
+  beside MAM4's, and the core's float64 default is left for gradient work.
+  The levers were fitted in float64, and a 30-day ensemble A/B from the v3.1
+  warm state puts float32 within weather noise of float64 in every
+  global-mean burden, AOD, water path, precipitation and TOA flux, at 2–5×
+  the speed ({doc}`../design/jam_m7_configuration`, "Precision").
 
 **Status & known limitations.** The preset's reference configuration is
 ``nsnucl = 2`` (Kazil–Lovejoy ion-mediated nucleation, fed by GCR ionisation —

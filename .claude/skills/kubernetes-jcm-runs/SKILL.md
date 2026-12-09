@@ -98,6 +98,14 @@ the per-chunk daily files (hundreds of GB for a JAM year). The completion
 gate reads the per-chunk `Chunk K | Day N` health lines, so it works without
 chunk files.
 
+Runs are float32 by default (`--f32`, on unless `--no-f32`): both JAM cores'
+precision variables, `MAM4_JAX_ENABLE_X64` and `M7_JAX_ENABLE_X64`, are `0`.
+A checkpoint's precision is not converted on load, so a warm start or
+resume must be at the run's precision. A float32 M7 run starts from
+`hf://bundles/t63_l47/init_states/echam-jam-m7-t63-l47_v31_warm_f32.msgpack`,
+not the float64 `_v31_warm.msgpack`. An M7 run launched before M7's variable
+was set wrote float64 checkpoints, and it continues only with `--no-f32`.
+
 ```bash
 ```
 

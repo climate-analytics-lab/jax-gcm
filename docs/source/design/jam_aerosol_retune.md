@@ -1168,6 +1168,8 @@ microphysics_2m.cdnc_min_fixed=10`, bounds 0.3-1.5 on the dust scale and 0.5-3
 on the sea-salt scale, `--toa-gate-limit 1 --toa-gate-scale 1`,
 `--gn-iterations 3`, 5-day chunks; `fit5` `--start`s at fit4's centre and
 `fit6` at fit5's with the dust scale at fit4's. The confirmation year conf4
-is the M7 preset as shipped, with no lever overrides, from conf3b's end state
-in float64; the release matrix runs and bands the same preset in float32
-(`MAM4_JAX_ENABLE_X64=0`).
+is the M7 preset as shipped, with no lever overrides, from conf3b's end state.
+The fit's windows, conf4, and the M7 member's v3.1 release year and regression
+bands all ran in float64, the M7 core's default (`M7_JAX_ENABLE_X64`).
+Production runs the preset in float32, which a 30-day ensemble A/B puts within
+weather noise of float64 ({doc}`jam_m7_configuration`, "Precision").

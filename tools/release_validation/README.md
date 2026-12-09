@@ -47,6 +47,15 @@ preset's own init, and the band file says so (`init_state_provenance`).
 A100 (Derecho) that is too little for `echam-jam-m7-t63-l47`'s stats window,
 so export `XLA_PYTHON_CLIENT_MEM_FRACTION=0.93` there; the workers inherit it.
 
+The workers take their precision from the environment, and a state's
+precision is not converted on load, so each fixture must be generated and
+checked at one precision. The JAM members' fixtures are not all the same: the
+two MAM4 members' are float32 (`MAM4_JAX_ENABLE_X64=0`), and the M7 member's
+is float64, because its 3.1 year ran at the M7 core's default
+(`M7_JAX_ENABLE_X64=1`). Run the regression, and generate a fixture, with
+`MAM4_JAX_ENABLE_X64=0 M7_JAX_ENABLE_X64=1`; under `M7_JAX_ENABLE_X64=0` the M7
+member fails to load its state, naming the dtype.
+
 Then upload the file it wrote — `<member>_fixture_<digest>.msgpack`, whose
 name carries a digest of its own contents — additively under that member's
 `init_states/` prefix (see `docs/source/design/data_mirror.md`). Upload it
@@ -425,7 +434,11 @@ What the Kubernetes door adds, and why:
 - **Resuming.** Evictions need nothing: every retry (`--retries`, default 20,
   is the eviction budget) resumes from the checkpoint. `--resume` re-emits the
   recorded launch — whatever HEAD is now — and refuses `--pin`, `--days`,
-  `--init` and `--extra`, since a resumed run must continue as it began. With
+  `--init` and `--extra`, since a resumed run must continue as it began.
+  Precision is not in the launch record: every job runs at `PRECISION_ENV`,
+  and an M7 run launched before that set `M7_JAX_ENABLE_X64=0` wrote float64
+  checkpoints, which a float32 job refuses to load, so it resumes only from a
+  checkout of that time. With
   `--submit` it replaces the finished Job of that name (Jobs are immutable;
   the output stays on the volume and its log in `run.log`) and never touches
   a running one. `--force-mirror-revision` works as on the PBS path, and
@@ -463,7 +476,11 @@ done
 ```
 
 `--init` takes an `hf://bundles/<grid>_<levels>/init_states/...` state or a
-path on the volume; `--extra` overrides land last, so they win — except the
+path on the volume, at the precision the launcher runs every member at,
+float32 (`PRECISION_ENV` in `launch.py`). The M7 member's hosted
+`_v31_warm.msgpack` is float64 and a float32 run refuses it; warm-start that
+member from its float32 copy,
+`hf://bundles/t63_l47/init_states/echam-jam-m7-t63-l47_v31_warm_f32.msgpack`; `--extra` overrides land last, so they win — except the
 run length (`run.total_time`, `run.end_time`), which is refused there: it is
 `--days`, the target the completion gate checks. Warm-start
 from something that does not move: a permanent archive

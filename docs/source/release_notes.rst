@@ -517,6 +517,25 @@ Dependencies
 Changed behaviour
 ^^^^^^^^^^^^^^^^^
 
+- **JAM-M7 production runs are float32.** The release launcher, the Derecho
+  and Kubernetes run skills and ``tools/benchmark.py --f32`` now set
+  ``M7_JAX_ENABLE_X64=0`` beside ``MAM4_JAX_ENABLE_X64=0``. The M7 core reads
+  only its own variable, so until now they ran M7 in float64, its default,
+  and so did the 3.1 calibration and release year of
+  ``echam-jam-m7-t63-l47``. A
+  30-day ensemble A/B puts float32 within weather noise of float64 in every
+  global-mean burden, AOD, water path, precipitation and TOA flux, and it
+  stays inside the member's 3.1 release bands. It runs 2-5x faster. The core's
+  own default stays float64. The hosted M7 warm state is float64, which a
+  float32 run cannot load, so the data mirror adds
+  ``echam-jam-m7-t63-l47_v31_warm_f32.msgpack``, the same state cast to
+  float32, as the float32 warm start; the pin moves to the commit that adds
+  it, which changes no other file. The M7 regression fixture stays float64,
+  so the release regression runs with ``M7_JAX_ENABLE_X64=1``. A run's
+  provenance now
+  records ``M7_JAX_ENABLE_X64`` and ``M7_JAX_CORE_DTYPE``
+  (:doc:`design/jam_m7_configuration`, "Precision").
+
 - **The MACv2-SP total-column AOD output includes the natural background.**
   Where the MACv2 natural aerosol background is composed with the MACv2-SP
   plumes (by default in the ``echam`` 1M, ``echam-rrtmgp-2m`` and
