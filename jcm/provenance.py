@@ -81,9 +81,12 @@ _DIST_NAMES = {"rrtmgp": "jax-rrtmgp", "mam4_jax": "mam4-jax",
                "jax_cosp": "jax-cosp"}
 #: Packaged dependencies recorded by version only.
 _VERSION_LIBS = ("jax", "jaxlib", "numpy", "xarray", "flax")
-#: Environment variables that silently change precision or compilation.
-_ENV_FLAGS = ("JAX_ENABLE_X64", "MAM4_JAX_ENABLE_X64", "XLA_FLAGS",
-              "JCM_CACHE_DIR")
+#: Environment variables that silently change precision or compilation. Each
+#: JAM aerosol core reads only its own precision variables, so M7's are listed
+#: beside MAM4's: a record that showed MAM4's alone could not say which
+#: precision an M7 run had.
+_ENV_FLAGS = ("JAX_ENABLE_X64", "MAM4_JAX_ENABLE_X64", "M7_JAX_ENABLE_X64",
+              "M7_JAX_CORE_DTYPE", "XLA_FLAGS", "JCM_CACHE_DIR")
 
 #: Parameter arrays up to this many elements are recorded by value; larger
 #: ones become a shape/dtype/hash summary. Embedded NN weights are

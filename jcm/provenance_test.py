@@ -254,6 +254,15 @@ class ProbeEnvironmentTest(unittest.TestCase):
         self.assertTrue(env["hostname"])
         self.assertIn("platform", env)
 
+    def test_every_aerosol_core_precision_variable_is_recorded(self):
+        # Each JAM core reads only its own variable, so the record must name
+        # both cores' for a run's precision to be recoverable from it.
+        flags = {"MAM4_JAX_ENABLE_X64": "0", "M7_JAX_ENABLE_X64": "0",
+                 "M7_JAX_CORE_DTYPE": "float32"}
+        with mock.patch.dict(os.environ, flags):
+            env = provenance.probe_environment()
+        self.assertEqual({k: env["env"].get(k) for k in flags}, flags)
+
 
 class DescribeInputTest(unittest.TestCase):
     def test_size_mtime_default_and_hash_opt_in(self):
