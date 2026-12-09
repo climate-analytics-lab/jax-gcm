@@ -82,9 +82,8 @@ _DIST_NAMES = {"rrtmgp": "jax-rrtmgp", "mam4_jax": "mam4-jax",
 #: Packaged dependencies recorded by version only.
 _VERSION_LIBS = ("jax", "jaxlib", "numpy", "xarray", "flax")
 #: Environment variables that silently change precision or compilation. Each
-#: JAM aerosol core reads only its own precision variables, so M7's are listed
-#: beside MAM4's: a record that showed MAM4's alone could not say which
-#: precision an M7 run had.
+#: JAM aerosol core reads only its own precision variables and sets the whole
+#: process's precision from them, so each core's are listed.
 _ENV_FLAGS = ("JAX_ENABLE_X64", "MAM4_JAX_ENABLE_X64", "M7_JAX_ENABLE_X64",
               "M7_JAX_CORE_DTYPE", "XLA_FLAGS", "JCM_CACHE_DIR")
 

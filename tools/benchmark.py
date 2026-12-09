@@ -1196,17 +1196,20 @@ def _gpu_name(idx: int) -> str:
 def _precision_label(env: dict) -> str:
     """``f32`` / ``f64`` from the core precision variables the run was given.
 
-    A variable the run was not given is at its core's default, ``1``
-    (float64). A report written before ``--f32`` set M7's variable carries
-    only MAM4's, so its float32 held for a MAM4 preset only: it reads
-    ``mixed``, with the variables named.
+    Read as the cores read them (``configure_core_execution``): ``0`` is
+    float32, any other value float64, and a variable the run was not given is
+    at its core's default, float64. A report that carries only MAM4's
+    variable ran an M7 preset in float64, so it reads ``mixed``, with the
+    variables named. ``M7_JAX_CORE_DTYPE``, which runs the M7 core alone in
+    float32 inside a float64 host, is named when the run was given it.
     """
     values = {v: env.get(v, "1") for v in CORE_X64_VARS}
-    kinds = set(values.values())
-    label = ({"0": "f32", "1": "f64"}.get(kinds.pop(), "mixed")
-             if len(kinds) == 1 else "mixed")
-    names = ", ".join(f"{k}={v}" for k, v in values.items())
-    return f"{label} ({names})"
+    kinds = {"f32" if v == "0" else "f64" for v in values.values()}
+    label = kinds.pop() if len(kinds) == 1 else "mixed"
+    names = [f"{k}={v}" for k, v in values.items()]
+    if "M7_JAX_CORE_DTYPE" in env:
+        names.append(f"M7_JAX_CORE_DTYPE={env['M7_JAX_CORE_DTYPE']}")
+    return f"{label} ({', '.join(names)})"
 
 
 def _report(r: dict) -> str:

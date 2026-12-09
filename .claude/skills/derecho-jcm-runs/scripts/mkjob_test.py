@@ -92,6 +92,15 @@ def test_fresh_refuses_and_emits_no_script(tmp):
     assert err == "", err
 
 
+
+def test_every_jam_core_runs_in_float32(tmp):
+    # Each JAM core reads only its own precision variable.
+    out, _, code = _run(tmp, "f32_run")
+    assert code == 0, code
+    for var in ("MAM4_JAX_ENABLE_X64", "M7_JAX_ENABLE_X64"):
+        assert f"export {var}=0\n" in out, var
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(list(globals().items())):

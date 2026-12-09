@@ -220,6 +220,14 @@ class PrecisionLabelTest(unittest.TestCase):
     def test_nothing_set_is_the_cores_default(self):
         self.assertTrue(_precision_label({}).startswith("f64 "))
 
+    def test_read_as_the_cores_read_it(self):
+        # Anything but "0" turns float64 on, and a core-only float32 is named.
+        label = _precision_label({"MAM4_JAX_ENABLE_X64": "true",
+                                  "M7_JAX_ENABLE_X64": "1",
+                                  "M7_JAX_CORE_DTYPE": "float32"})
+        self.assertTrue(label.startswith("f64 "), label)
+        self.assertIn("M7_JAX_CORE_DTYPE=float32", label)
+
 
 class AbsPythonpathTest(unittest.TestCase):
     """Codex review on #1111: a relative ``--pythonpath`` entry means
