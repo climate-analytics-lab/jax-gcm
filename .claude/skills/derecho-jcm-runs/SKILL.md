@@ -78,6 +78,7 @@ source ~/.venvs/jaxgcm/bin/activate
 export PYTHONPATH=$REPO                   # jcm worktree wins over the venv's editable install
 export JAX_PLATFORMS=cuda,cpu
 export MAM4_JAX_ENABLE_X64=0              # f32 MAM4 core (forward-only); f64 default is much slower
+export M7_JAX_ENABLE_X64=0                # the same for M7: each core reads only its own variable
 export XLA_PYTHON_CLIENT_MEM_FRACTION=0.93   # 0.85 when ngpus>1 — 0.93 starves CUDA command buffers
 ```
 

@@ -472,6 +472,17 @@ def member_overrides(run: str, m: dict, d: dict, rundir: str, *,
             + init_overrides(init, fetch_here) + check_extra(extra))
 
 
+#: The release runs' precision, for the PBS script and the Kubernetes Job
+#: alike: float32 throughout. Each JAM aerosol core reads only its own
+#: variable and sets the whole process's precision from it when it is built
+#: (``ModalMicrophysicsTerm.configure_core_execution``), so both cores' are
+#: set; the one a member's preset does not build changes nothing. The cores
+#: default to float64, which is the precision their gradients need, not the
+#: one a release year is run at (``docs/source/design/jam_m7_configuration.md``,
+#: "Precision", has the M7 A/B behind that).
+PRECISION_ENV = "MAM4_JAX_ENABLE_X64=0 M7_JAX_ENABLE_X64=0"
+
+
 PBS = """#!/bin/bash
 #PBS -N {name}
 #PBS -A {account}
@@ -485,8 +496,7 @@ set -euo pipefail
 source {venv}/bin/activate
 {core_check}export PYTHONPATH={repo}
 export JAX_PLATFORMS=cuda,cpu
-export MAM4_JAX_ENABLE_X64=0
-export XLA_PYTHON_CLIENT_MEM_FRACTION=0.93
+{precision_exports}export XLA_PYTHON_CLIENT_MEM_FRACTION=0.93
 export JAX_COMPILATION_CACHE_DIR=${{SCRATCH}}/jcm-jax-cache
 export JCM_MIRROR_REVISION={mirror_revision}
 {mirror_optin}mkdir -p {rundir}
@@ -923,7 +933,7 @@ def k8s_job(defn: dict, site: dict, mirror: tuple, retries: int,
         overrides=defn["overrides"], days=defn["days"],
         resolved={"jcm": (JCM_URL, defn["pins"]["jcm"])},
         setup=pinned_setup(rundir, extras),
-        python_env="MAM4_JAX_ENABLE_X64=0",
+        python_env=PRECISION_ENV,
         retries=retries, gpus=1, cpu=8, memory=memory, env=tuple(env),
         guard=rundir_guard(rundir, mkrun.checkpoint_of(defn["overrides"]),
                            defn, resume, mirror_record))
@@ -1299,6 +1309,8 @@ def main(argv=None):
             mirror_optin=("export JCM_ALLOW_MIRROR_REVISION_CHANGE=1\n"
                           if mirror[tag][1] else ""),
             core_check=core_check(ovs[tag], venv),
+            precision_exports="".join(f"export {kv}\n"
+                                        for kv in PRECISION_ENV.split()),
         )
         path = outdir / f"{tag}.pbs"
         path.write_text(job)

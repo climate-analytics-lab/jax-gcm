@@ -242,7 +242,8 @@ columns, and rejects `init=jw`. Carrying that last one over "for consistency"
 is exactly how it got in.
 
 **Check the precision the configuration needs before launching.** f32
-(`MAM4_JAX_ENABLE_X64=0`) is required above T63 and is forward-only. It
+(`--f32`: `MAM4_JAX_ENABLE_X64=0` and `M7_JAX_ENABLE_X64=0`, since each JAM
+core reads only its own variable) is required above T63 and is forward-only. It
 changes both memory and speed, so it cannot be switched on partway through a
 sweep without making the halves incomparable — decide once, for all configs.
 Memory scales with both axes: T63L47 18 GiB, T63L95 61 GiB, T106L47 62 GiB
@@ -273,7 +274,7 @@ magnitude mistakes.
 
 - Radiation is ~87% of an ECHAM+RRTMGP step, so any RRTMGP change dominates.
 - The AeroCom diagnostic groups cost ~9.4% together at T63L47.
-- f32 (`MAM4_JAX_ENABLE_X64=0`) is **required** above T63 and is forward-only:
+- f32 (`MAM4_JAX_ENABLE_X64=0`, `M7_JAX_ENABLE_X64=0`) is **required** above T63 and is forward-only:
   MAM4 microphysics gradients are non-finite in f32.
 
 ### MA resolution sweep — A100-80GB, 2026-08-11

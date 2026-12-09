@@ -293,6 +293,14 @@ def test_job_exports_the_pinned_commit(scratch, repo):
     assert json.loads(record.read_text())["source"] == "pinned"
 
 
+def test_job_runs_every_jam_core_in_float32(scratch, repo):
+    """Each JAM core reads only its own precision variable, so both are set."""
+    _launch(repo, "--tag", "f32")
+    env = _job_env(repo, "f32")
+    assert env["MAM4_JAX_ENABLE_X64"] == "0"
+    assert env["M7_JAX_ENABLE_X64"] == "0"
+
+
 def test_resume_keeps_the_recorded_commit_when_the_pin_moves(
         scratch, repo, monkeypatch):
     from jcm.data import remote
@@ -484,6 +492,8 @@ def test_nautilus_job_runs_the_pbs_overrides_at_the_pinned_commit(
             "-c /tmp/cuda-jax.txt -e '/work/jcm[mam4]'") in script
     assert launch.pinned_setup(f"/runs/{run}") in script
     assert "PYTHONPATH=" not in script      # the pins, not side-loaded clones
+    # The same precision as the PBS job, both JAM cores in float32.
+    assert "MAM4_JAX_ENABLE_X64=0 M7_JAX_ENABLE_X64=0" in script
 
     ovs = _jcm_main_overrides(job)
     member = yaml.safe_load(
