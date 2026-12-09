@@ -25,6 +25,7 @@ from benchmark import (  # noqa: E402
     _load_ham_inputs,
     _load_mirror_manifest,
     _remote,
+    _precision_label,
     _preset_data_files,
     _pythonpath_jcm_root,
     _summarize_gpu,
@@ -196,6 +197,28 @@ class KeepOutputTest(unittest.TestCase):
         absence must not be read as failure.
         """
         self.assertFalse(should_keep_output({"exit_code": 0}))
+
+
+class PrecisionLabelTest(unittest.TestCase):
+    """The report names the precision every aerosol core was given.
+
+    Each JAM core reads only its own variable, so a run that set MAM4's alone
+    ran an M7 preset in float64: such a report must not read as f32.
+    """
+
+    def test_both_cores_set(self):
+        self.assertTrue(_precision_label(
+            {"MAM4_JAX_ENABLE_X64": "0", "M7_JAX_ENABLE_X64": "0"}).startswith("f32 "))
+        self.assertTrue(_precision_label(
+            {"MAM4_JAX_ENABLE_X64": "1", "M7_JAX_ENABLE_X64": "1"}).startswith("f64 "))
+
+    def test_mam4_only_report_is_mixed(self):
+        label = _precision_label({"MAM4_JAX_ENABLE_X64": "0"})
+        self.assertTrue(label.startswith("mixed "), label)
+        self.assertIn("M7_JAX_ENABLE_X64=1", label)
+
+    def test_nothing_set_is_the_cores_default(self):
+        self.assertTrue(_precision_label({}).startswith("f64 "))
 
 
 class AbsPythonpathTest(unittest.TestCase):

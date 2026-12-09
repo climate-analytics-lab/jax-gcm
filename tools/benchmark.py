@@ -74,6 +74,9 @@ DEFAULT_SCRATCH_ROOT = pathlib.Path(
 # Chunk-to-chunk agreement required before a rate is called converged.
 CONVERGENCE_TOL = 0.03      # 3 % between consecutive chunks
 GPU_SAMPLE_SECONDS = 10.0
+# The precision variable of each JAM aerosol core (MAM4, M7): ``--f32`` sets
+# all of them, and the report reads them back.
+CORE_X64_VARS = ("MAM4_JAX_ENABLE_X64", "M7_JAX_ENABLE_X64")
 # Utilisation above this counts as "the GPU is doing the run",
 # separating integration from the idle stretches during compile.
 _ACTIVE_UTIL_PCT = 5.0
@@ -1075,9 +1078,13 @@ def run(args) -> dict:
     # f32 is required above T63 (the f64 model saturates an 80 GiB card at
     # ~62 GiB and OOMs at T106/T119 L95) and is forward-only — MAM4
     # microphysics gradients are non-finite in f32, which is fine for a
-    # benchmark and not for a training run.
-    env["MAM4_JAX_ENABLE_X64"] = "0" if args.f32 else "1"
-    env_note["MAM4_JAX_ENABLE_X64"] = env["MAM4_JAX_ENABLE_X64"]
+    # benchmark and not for a training run. Each JAM aerosol core reads its
+    # own variable when it is built and sets the whole process's precision
+    # from it (``ModalMicrophysicsTerm.configure_core_execution``), so both
+    # are set: the one the preset's core does not read changes nothing.
+    for var in CORE_X64_VARS:
+        env[var] = "0" if args.f32 else "1"
+        env_note[var] = env[var]
 
     log_path = outdir / "run.log"
     gpu_path = outdir / "gpu.csv"
@@ -1186,6 +1193,22 @@ def _gpu_name(idx: int) -> str:
         return "unknown"
 
 
+def _precision_label(env: dict) -> str:
+    """``f32`` / ``f64`` from the core precision variables the run was given.
+
+    A variable the run was not given is at its core's default, ``1``
+    (float64). A report written before ``--f32`` set M7's variable carries
+    only MAM4's, so its float32 held for a MAM4 preset only: it reads
+    ``mixed``, with the variables named.
+    """
+    values = {v: env.get(v, "1") for v in CORE_X64_VARS}
+    kinds = set(values.values())
+    label = ({"0": "f32", "1": "f64"}.get(kinds.pop(), "mixed")
+             if len(kinds) == 1 else "mixed")
+    names = ", ".join(f"{k}={v}" for k, v in values.items())
+    return f"{label} ({names})"
+
+
 def _report(r: dict) -> str:
     g = r.get("gpu") or {}
     lines = [
@@ -1193,8 +1216,7 @@ def _report(r: dict) -> str:
         "",
         f"- preset: `{r['preset']}`",
         f"- GPU {r['gpu_index']}: {r['gpu_name']}",
-        f"- precision: {'f32' if r.get('env', {}).get('MAM4_JAX_ENABLE_X64') == '0' else 'f64'}"
-        " (MAM4 core)",
+        f"- precision: {_precision_label(r.get('env', {}))}",
         f"- requested {r['requested_days']} d, "
         f"completed {r['completed_days']} d",
         f"- exit code: {r['exit_code']}",
@@ -1317,8 +1339,9 @@ def main(argv=None):
                         "COST of a configuration already known to be "
                         "unstable; the fields are meaningless.")
     p.add_argument("--f32", action="store_true",
-                   help="MAM4_JAX_ENABLE_X64=0 — required above T63; "
-                        "forward-only (MAM4 gradients are non-finite in f32)")
+                   help="MAM4_JAX_ENABLE_X64=0 and M7_JAX_ENABLE_X64=0 — "
+                        "required above T63; forward-only (MAM4 gradients are "
+                        "non-finite in f32)")
     p.add_argument("--tol", type=float, default=DEFAULT_TOL,
                    help="chunk-to-chunk agreement required to call a rate "
                         # %% : argparse %-expands help strings
