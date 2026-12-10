@@ -473,32 +473,33 @@ Performance
   and restart files are unchanged, and so is ``to_xarray``. See
   :doc:`design/chunked_run_io_overlap`.
 
-- **Column physics and radiation keep the column axis contiguous and last.**
-  The RRTMGP term solves all columns together in the model's own
-  ``(nlev, ncols)`` layout through jax-rrtmgp's column-minor entry point,
-  with McICA masks drawn for every column in one vertical scan
-  (:func:`jcm.physics.radiation.mcica.generate_subcolumns_batch`); the
-  TTE-TKE solver sweeps its eight tridiagonal systems as one
-  ``(nlev, 8, ncols)`` array; Tiedtke-Nordeng, the 2M cloud bounds and
-  cirrus, Hines and Lott-Miller replace per-column gathers, scatters and
-  column-leading scans with masked reductions and level scans; the
-  semi-Lagrangian mass fixers correct all tracers in one batched pass; and
-  internal carry fields that are never written (per-band aerosol optics, the
-  ``*noa`` fractions) are dropped before the output accumulation. On an A100
-  ``t63-echam-rrtmgp-2m`` runs 2.1x faster (10.4 to 4.9 s per simulated day
-  on the 80 GB card, the radiation call 174 to 84 ms) in 2 GiB less memory; on a CPU the
-  radiation call is 1.5x faster (2048 columns x 47 levels: 2.21 s to
-  1.45 s); on a TPU v5e chip, where the previous program needs 27 GiB to
-  compile, it runs in the chip's 16 GiB at 12.8 s per simulated day. Fluxes, tendencies and their
-  gradients agree with the previous programs to float32 rounding, so a run
-  diverges from an earlier one as from a rounding-level perturbation.
-  ``column_block="auto"`` cuts the TPU solve into 128-aligned blocks. See
-  :doc:`design/rrtmgp_gpu_performance`.
+- **Column physics and the semi-Lagrangian transport keep the column axis
+  contiguous and last** (#1210). The TTE-TKE solver sweeps its eight
+  tridiagonal systems as one ``(nlev, 8, ncols)`` array; Tiedtke-Nordeng,
+  the 2M cloud bounds and cirrus, Hines and Lott-Miller replace most
+  per-column gathers, scatters and column-leading scans with masked
+  reductions and level scans; the state's spectral transforms run as one
+  stacked call; internal carry fields that are never written (per-band
+  aerosol optics, the ``*noa`` fractions) are dropped before the output
+  accumulation. The semi-Lagrangian mass fixers correct every tracer in one
+  batched pass, take their low-order solution from dinosaur's fused
+  transport (neuralgcm/dinosaur#153) instead of a second interpolation, and
+  run the local fixer on the corrector stage only. Those transport changes
+  move the numerics, not only the speed: in a 30-day float32 ``t63-echam-jam``
+  (M7) A/B from the v3.1 warm state, two members a side, no global-mean
+  burden, AOD, LWP, IWP or precipitation moves by 1 % in days 5–10 and no
+  TOA flux by more than 0.15 W/m² (outgoing longwave +0.14 W/m², 2.8 noise
+  standard errors); the 30-day means agree within 1.1 standard errors. On
+  one A100-80GB, run back to back on the same card, that configuration takes
+  25.1 s per simulated day against 35.7 s on ``dev`` (1.4x).
   ``dycore.sl_max_lat_shift`` and ``dycore.sl_max_vertical_shift`` set the
   stencil windows of the semi-Lagrangian interpolation, which limit the
   displacement per step on every backend and size the interpolation matmul
   on TPU and sharded meshes; the defaults follow the time step and the
-  number of levels. See :doc:`design/tracer_mass_conservation`.
+  number of levels. On a TPU v5e chip ``t63-echam-rrtmgp-2m`` runs in the
+  chip's 16 GiB at 12.8 s per simulated day (measured before the merge of
+  3.1 ``dev``). See
+  :doc:`design/tracer_mass_conservation`.
 
 Dependencies
 ^^^^^^^^^^^^
