@@ -322,17 +322,28 @@ _LAND_TERM_KEYS = ("echam_boundary_conditions", "tte_tke_vertical_diffusion",
                    "echam_surface_exchange")
 
 
-def _apply_land_model(terms_cfg: dict, land_model: str, slim_overrides) -> dict:
-    """Wire ``physics.land_model`` into an ECHAM term list.
+#: Term-list keys of the SPEEDY host the land model reaches.
+_SPEEDY_LAND_TERM_KEYS = ("speedy_forcing", "speedy_surface_flux")
 
-    ``prescribed`` (the default) leaves the list as it is. ``slim`` hands
+
+def _apply_land_model(terms_cfg: dict, land_model: str, slim_overrides) -> dict:
+    """Wire ``physics.land_model`` into an ECHAM or a SPEEDY term list.
+
+    ECHAM: ``prescribed`` (the default) leaves the list as it is. ``slim`` hands
     SLIM's constants (``physics.slim_land``, field overrides of
     :class:`~jcm.physics.surface.slim.SlimParameters`) to the vertical
     diffusion and, with the albedo mode, to the boundary conditions, and inserts
     :class:`~jcm.physics.surface.slim.SlimLand` before the surface-exchange
     publisher, i.e. after the convection and the microphysics, as
     ``echam_physics(land_model="slim")`` composes it.
+
+    SPEEDY (a list with ``speedy_surface_flux``): ``None`` (the default)
+    leaves the term's own default, the slab; ``slab``, ``prescribed`` or
+    ``slim`` set it on the surface and forcing terms, and ``slim`` hands both
+    SLIM's constants, as ``speedy_physics(land_model=...)`` composes it.
     """
+    if "speedy_surface_flux" in terms_cfg:
+        return _apply_speedy_land_model(terms_cfg, land_model, slim_overrides)
     if land_model in (None, "prescribed"):
         if slim_overrides:
             raise ValueError("physics.slim_land sets SLIM's constants, which only "
@@ -358,6 +369,48 @@ def _apply_land_model(terms_cfg: dict, land_model: str, slim_overrides) -> dict:
             entry = {**entry, "land_model": "slim", "slim_params": dict(slim_overrides)}
         out[name] = entry
     return out
+
+
+def _apply_speedy_land_model(terms_cfg: dict, land_model, slim_overrides) -> dict:
+    """Wire ``physics.land_model`` into a SPEEDY term list (see :func:`_apply_land_model`)."""
+    from jcm.physics.speedy.speedy_terms import SPEEDY_LAND_MODELS
+
+    if land_model != "slim" and slim_overrides:
+        raise ValueError("physics.slim_land sets SLIM's constants, which only "
+                         "physics.land_model=slim composes.")
+    # The forcing term's albedo and the surface term's land must agree on
+    # whether the land is SLIM: a SLIM surface under a slab albedo would
+    # brighten the land with the prescribed snow while SLIM's own snow
+    # evolves. The forcing term reads its land only for that (slab and
+    # prescribed share SPEEDY's albedo), so a slab or prescribed surface under
+    # either is one land. physics.land_model must not contradict a land set
+    # on a term (+physics.terms.<term>.land_model=...).
+    own = {k: (terms_cfg.get(k) or {}).get("land_model", None)
+           for k in _SPEEDY_LAND_TERM_KEYS}
+    set_on_terms = {v for v in own.values() if v is not None}
+    if land_model is None:
+        if len({v == "slim" for v in own.values()}) > 1:
+            raise ValueError(
+                f"speedy_forcing and speedy_surface_flux run different lands {own}; "
+                "set physics.land_model to choose one for both.")
+        return terms_cfg
+    if set_on_terms - {land_model}:
+        raise ValueError(
+            f"physics.land_model={land_model} contradicts the land set on a term {own}.")
+    if land_model not in SPEEDY_LAND_MODELS:
+        raise ValueError(
+            f"physics.land_model on SPEEDY must be one of {SPEEDY_LAND_MODELS}, "
+            f"got {land_model!r}")
+    missing = [k for k in _SPEEDY_LAND_TERM_KEYS if terms_cfg.get(k) is None]
+    if missing:
+        raise ValueError(
+            f"physics.land_model={land_model} needs the SPEEDY terms {missing} in "
+            "physics.terms.")
+    extra = {"land_model": land_model}
+    if land_model == "slim":
+        extra["slim_params"] = dict(slim_overrides or {})
+    return {name: ({**entry, **extra} if name in _SPEEDY_LAND_TERM_KEYS else entry)
+            for name, entry in terms_cfg.items()}
 
 
 def build_physics(cfg: DictConfig, coords=None):
@@ -429,7 +482,7 @@ def build_physics(cfg: DictConfig, coords=None):
     terms_cfg = OmegaConf.to_container(terms_raw, resolve=True) or {}
     slim_cfg = physics_cfg.get("slim_land", None)
     terms_cfg = _apply_land_model(
-        terms_cfg, physics_cfg.get("land_model", "prescribed"),
+        terms_cfg, physics_cfg.get("land_model", None),
         None if slim_cfg is None else OmegaConf.to_container(slim_cfg, resolve=True))
     truncation = 63 if coords is None else spectral_truncation(coords)
 

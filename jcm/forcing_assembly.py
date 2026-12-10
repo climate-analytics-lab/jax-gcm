@@ -677,6 +677,21 @@ def _resolve_emission_inputs(forcing_cfg, cfg, coords, is_pyses):
     return OmegaConf.merge(forcing_cfg, updates)
 
 
+def runs_slim_land(cfg) -> bool:
+    """Whether the configured physics runs the SLIM land.
+
+    ``physics.land_model: slim`` (either host), or a term-list entry built
+    with ``land_model: slim`` directly
+    (``+physics.terms.speedy_surface_flux.land_model=slim``).
+    """
+    physics = cfg.get("physics", {}) or {}
+    if str(physics.get("land_model", None)) == "slim":
+        return True
+    terms = physics.get("terms", None) or {}
+    return any(str((entry or {}).get("land_model", None)) == "slim"
+               for entry in terms.values() if hasattr(entry, "get"))
+
+
 def _resolve_slim_input(value, cfg, coords, is_pyses):
     """Resolve ``forcing.slim_file`` (SLIM's surface dataset on the model grid).
 
@@ -687,12 +702,11 @@ def _resolve_slim_input(value, cfg, coords, is_pyses):
     SLIM land then refuses to run without a ``forcing.slim_file`` naming one.
     An explicit path passes through.
     """
-    land_model = str((cfg.get("physics", {}) or {}).get("land_model", "prescribed"))
     if value in (None, "", "null", "none"):
         return None
     if value != "auto":
         return value
-    if land_model != "slim" or is_pyses:
+    if not runs_slim_land(cfg) or is_pyses:
         return None
     manifest = mm.load_manifest()
     if not mm.is_published(manifest, mm.product_for_key(manifest, "slim_file"),
