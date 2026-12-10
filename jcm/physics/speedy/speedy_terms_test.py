@@ -269,5 +269,65 @@ class TestSpeedyPublishedFields(unittest.TestCase):
         np.testing.assert_allclose(ds["pressure_thickness"].sum("level"), ps, rtol=2e-4)
         self.assertTrue(bool((ds["pressure_full"] < ps).all()))
 
+
+class TestSpeedyForcingDiffusionCorrection(unittest.TestCase):
+    """``SpeedyForcing.diffusion_correction``: which surface temperature and
+    which surface geopotential reach SPEEDY's orographic correction.
+    """
+
+    def setUp(self):
+        from jcm.physics.speedy.speedy_terms import SpeedyForcing
+
+        self.coords = get_speedy_coords(layers=8, spectral_truncation=21)
+        nodal = self.coords.horizontal.nodal_shape
+        lon, sin_lat = self.coords.horizontal.nodal_mesh
+        # A sharp mountain, so the truncated phis0 differs from g * orog.
+        mountain = 3000.0 * jnp.exp(-((lon - 1.5) ** 2 + (sin_lat - 0.5) ** 2) / 0.01)
+        self.terrain = TerrainData.from_coords(
+            self.coords, orography=mountain, fmask=(mountain > 100.0).astype(float))
+        self.forcing = ForcingData.zeros(nodal).copy(
+            sea_surface_temperature=290.0 * jnp.ones(nodal),
+            stl_am=280.0 * jnp.ones(nodal))
+        self.term = SpeedyForcing()
+        self.term.cache_coords(self.coords)
+        self.fsg = jnp.asarray(self.term._speedy_coords.get_value().fsg)
+        self.nodal = nodal
+
+    def _expected(self, tsfc):
+        from jcm.physics.forcing.speedy_forcing import diffusion_correction
+
+        return diffusion_correction(tsfc, jnp.asarray(self.terrain.phis0), self.fsg)
+
+    def _assert_same(self, got, expected):
+        for name in ("temperature", "specific_humidity"):
+            np.testing.assert_allclose(np.asarray(got[name]), np.asarray(expected[name]),
+                                       rtol=1e-6, atol=1e-12, err_msg=name)
+
+    def test_the_terrain_is_one_where_truncation_matters(self):
+        import jcm.constants as c
+
+        self.assertGreater(float(jnp.abs(self.terrain.phis0 - c.grav * self.terrain.orog).max()),
+                           100.0)
+
+    def test_published_surface_temperature_is_used(self):
+        from types import SimpleNamespace
+
+        lon, _ = self.coords.horizontal.nodal_mesh
+        published = 270.0 + 5.0 * jnp.cos(lon)
+        got = self.term.diffusion_correction(
+            {"_surface_flux": SimpleNamespace(tsfc=published)}, self.forcing, self.terrain)
+        self._assert_same(got, self._expected(published))
+
+    def test_unfilled_record_falls_back_to_the_climatology(self):
+        from types import SimpleNamespace
+
+        climatology = 290.0 - 10.0 * self.terrain.fmask
+        for diagnostics in ({"_surface_flux": SimpleNamespace(tsfc=jnp.zeros(self.nodal))}, {}):
+            got = self.term.diffusion_correction(diagnostics, self.forcing, self.terrain)
+            self._assert_same(got, self._expected(climatology))
+            for name in ("temperature", "specific_humidity"):
+                self.assertTrue(bool(jnp.all(jnp.isfinite(got[name]))), name)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -263,7 +263,7 @@ class DiffusionFilterAutoTest(unittest.TestCase):
 
     def test_hybrid_untabulated_layers_fall_back_and_warn(self):
         # A hybrid grid at an untabulated level count falls back to the
-        # uniform SPEEDY profile, and must warn since that is unlikely
+        # uniform default profile, and must warn since that is unlikely
         # intended.
         with self.assertLogs("jcm.diffusion", level="WARNING") as captured:
             auto = DiffusionFilter.auto(63, 31, "hybrid")

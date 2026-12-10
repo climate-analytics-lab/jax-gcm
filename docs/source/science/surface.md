@@ -73,6 +73,20 @@ sea-ice tiles return zero prognostic temperature tendencies (SST and ice are
 prescribed from boundary forcing); slab / mixed-layer evolution lives outside the
 repo.
 
+**Surface-drag heating (SPEEDY).** The SPEEDY bulk scheme's surface stress
+removes momentum from the lowest level, and the kinetic energy it destroys is
+returned to that level as heat: ``ΔT = −(v + Δt·Δv/2)·Δv/c_p`` for the drag
+tendency ``Δv``, the exact kinetic-energy loss of the forward-Euler update the
+wind receives, so the layer's ``c_p T + K`` is unchanged by the drag to
+round-off (``speedy_surface_flux.py::drag_heating``). SPEEDY's ``suflux.f90``
+does not heat: without it the drag removes 1.30 W/m² of kinetic energy at T31
+that nothing returns (20-day January ledger of ``speedy-t31``). The heating is
+the dissipation heating ECHAM's vertical diffusion applies (``vdiff.f90``'s
+``zdis``; ported in ``tte_tke/vertical_diffusion.py``), confined here to the
+one level SPEEDY's drag acts on. `science` — a deliberate deviation from
+SPEEDY for energy conservation; see {doc}`dynamical_core` for the host's
+budget. A prescribed (coupler) stress is heated the same way.
+
 **Status & known limitations.** The land is SLIM's by default (*The SLIM land*:
 water and snow buckets and a soil temperature column); the prescribed-moisture
 tile (*The ECHAM land tile*) keeps soil moisture, snow cover and deep soil
@@ -83,7 +97,7 @@ sea-ice configuration is out of scope.
 
 **Code pointers.**
 - ``jcm/physics/surface/speedy_surface_flux.py`` — ``get_surface_fluxes``, the
-  land/sea flux helpers, ``get_orog_land_sfc_drag``.
+  land/sea flux helpers, ``get_orog_land_sfc_drag``, ``drag_heating``.
 - ``jcm/physics/surface/echam/`` — ``surface_physics.py`` (``EchamSurface``,
   ``combine_surface_fluxes``), ``ocean.py``, ``sea_ice.py``, ``land.py``,
   ``turbulent_fluxes.py``, ``surface_types.py``.

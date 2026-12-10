@@ -321,6 +321,25 @@ class PhysicsTerm(nnx.Module):
         """
         return None
 
+    def preferred_frictional_heating(self) -> bool | None:
+        """Whether the dycore should return its hyperdiffusion's KE loss as heat.
+
+        ``True``/``False``, or ``None`` (default) for no preference.
+        ``ComposablePhysics`` aggregates: any ``True`` wins, otherwise any
+        ``False``. A :class:`~jcm.diffusion.DiffusionFilter` that sets
+        ``frictional_heating`` explicitly overrides the physics.
+        """
+        return None
+
+    def diffusion_correction(self, diagnostics, forcing, terrain) -> dict | None:
+        """Gridpoint corrections the dycore adds to fields before diffusing them.
+
+        See :meth:`jcm.physics_interface.Physics.diffusion_correction`.
+        ``diagnostics`` is the step's full diagnostics carry. Default ``None``:
+        this term supplies none.
+        """
+        return None
+
     def adopt_runtime_configuration(self, previous: PhysicsTerm) -> None:
         """Take over post-compose configuration from the term being replaced.
 

@@ -2729,7 +2729,7 @@ class TestBuilderErrorAndSelectorPaths(unittest.TestCase):
                 f"kind={kind} did not pin the matching factory",
             )
             # The lmidatm profiles are level-dependent (del2 at top),
-            # unlike the uniform SPEEDY default.
+            # unlike the uniform default.
             self.assertIsNotNone(diffusion.level_orders_temp)
 
     @staticmethod

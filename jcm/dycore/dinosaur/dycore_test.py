@@ -1193,3 +1193,253 @@ class TrajectoryToXarrayTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "no physics package"):
             standalone.to_xarray(predictions._predictions,
                                  predictions.time_labels())
+
+
+def _windy_state(dycore, seed=5):
+    """Return a state with resolved random wind, temperature and surface pressure."""
+    import jax
+
+    state = dycore.initial_state(None, random_seed=0)
+    grid = dycore.coords.horizontal
+    clean = lambda x: grid.to_modal(grid.to_nodal(x))  # noqa: E731
+    k = jax.random.split(jax.random.PRNGKey(seed), 4)
+    noise = lambda key, like, scale: clean(  # noqa: E731
+        scale * jax.random.normal(key, like.shape, like.dtype))
+    return state.replace(
+        vorticity=noise(k[0], state.vorticity, 2e-5),
+        divergence=noise(k[1], state.divergence, 4e-6),
+        temperature_variation=(state.temperature_variation
+                               + noise(k[2], state.temperature_variation, 2.0)),
+        log_surface_pressure=(state.log_surface_pressure
+                              + noise(k[3], state.log_surface_pressure, 0.05)),
+    )
+
+
+def _energy_change(dycore, a, b):
+    """Global ``sum w dp (c_p dT + dK)`` and ``sum w dp dK`` from ``a`` to ``b``.
+
+    Formed from field differences (the temperature difference in modal space,
+    which is linear), so the float32 rounding of ``c_p T`` does not enter.
+    """
+    import jax.numpy as jnp
+
+    import jcm.constants as c
+    from dinosaur.spherical_harmonic import vor_div_to_uv_nodal
+
+    grid = dycore.coords.horizontal
+    ua, va = vor_div_to_uv_nodal(grid, a.vorticity, a.divergence)
+    ub, vb = vor_div_to_uv_nodal(grid, b.vorticity, b.divergence)
+    dk = 0.5 * ((ub - ua) * (ub + ua) + (vb - va) * (vb + va))
+    dt = grid.to_nodal(b.temperature_variation - a.temperature_variation)
+    w = dycore._nodal_tracer_column_weight(b) * jnp.asarray(grid.quadrature_weights)
+    return float(jnp.sum((c.cpd * dt + dk) * w)), float(jnp.sum(dk * w))
+
+
+@unittest.skipUnless(_sl_available(), "needs the semi-Lagrangian dinosaur")
+class FrictionalHeatingTest(unittest.TestCase):
+    """The momentum hyperdiffusion's kinetic-energy loss returned as heat."""
+
+    def test_off_by_default_and_settled_by_the_physics(self):
+        dycore = _small_dycore()
+        self.assertFalse(dycore.frictional_heating)
+        self.assertEqual(len(dycore._filters), 4)
+        self.assertTrue(dycore.resolve_frictional_heating(True))
+        # div and vor_q fold into one filter that heats.
+        self.assertEqual(len(dycore._filters), 3)
+        self.assertFalse(dycore.resolve_frictional_heating(None))
+        self.assertEqual(len(dycore._filters), 4)
+
+    def test_an_explicit_filter_setting_beats_the_physics(self):
+        from jcm.diffusion import DiffusionFilter
+
+        off = DiffusionFilter.default().replace(frictional_heating=False)
+        self.assertFalse(_small_dycore(diffusion=off).resolve_frictional_heating(True))
+        on = DiffusionFilter.default().replace(frictional_heating=True)
+        dycore = _small_dycore(diffusion=on)
+        self.assertTrue(dycore.frictional_heating)
+        self.assertTrue(dycore.resolve_frictional_heating(None))
+        # ``scaled`` keeps the choice.
+        self.assertTrue(on.scaled(0.5).frictional_heating)
+
+    def test_model_resolves_speedy_on_and_held_suarez_off(self):
+        from jcm.model import Model
+        from jcm.physics.held_suarez.held_suarez_physics import held_suarez_physics
+        from jcm.physics.speedy.speedy_terms import speedy_physics
+
+        self.assertTrue(Model(_small_dycore(), physics=speedy_physics())
+                        .dycore.frictional_heating)
+        self.assertFalse(Model(_small_dycore(), physics=held_suarez_physics())
+                         .dycore.frictional_heating)
+
+    def _diffuse(self, heating):
+        from jcm.diffusion import DiffusionFilter
+
+        dycore = _small_dycore(
+            diffusion=DiffusionFilter.default().replace(frictional_heating=heating))
+        state = _windy_state(dycore)
+        after = state
+        # [ps, temperature, momentum (heated)] or [ps, temperature, div, vor_q]
+        for f in dycore._filters[2:]:
+            after = f(state, after)
+        return dycore, state, after
+
+    def test_total_energy_is_unchanged_to_round_off(self):
+        dycore, before, after = self._diffuse(True)
+        d_energy, d_kinetic = _energy_change(dycore, before, after)
+        self.assertLess(d_kinetic, 0.0)
+        self.assertLess(abs(d_energy), 1e-4 * abs(d_kinetic))
+
+    def test_without_heating_the_loss_is_kinetic_energy(self):
+        dycore, before, after = self._diffuse(False)
+        d_energy, d_kinetic = _energy_change(dycore, before, after)
+        self.assertLess(d_kinetic, 0.0)
+        self.assertEqual(d_energy, d_kinetic)
+
+    def test_heating_is_local(self):
+        """The heat goes where the kinetic energy was lost, not spread evenly."""
+        import numpy as np
+
+        dycore, before, after = self._diffuse(True)
+        grid = dycore.coords.horizontal
+        heat = np.asarray(grid.to_nodal(after.temperature_variation
+                                        - before.temperature_variation))
+        self.assertGreater(heat.std(), heat.mean())
+
+    def test_gradients(self):
+        from jcm.diffusion import DiffusionFilter
+        from jcm.testing import check_gradients
+
+        dycore = _small_dycore(
+            diffusion=DiffusionFilter.default().replace(frictional_heating=True))
+        # A zero background temperature, so the output is the heating alone
+        # rather than a small increment on a field float32 rounds coarsely.
+        state = _windy_state(dycore)
+        state = state.replace(
+            temperature_variation=0.0 * state.temperature_variation)
+        heat_filter = dycore._filters[-1]
+
+        def heated(vor, div, lsp):
+            s = state.replace(vorticity=vor, divergence=div,
+                              log_surface_pressure=lsp)
+            return heat_filter(s, s).temperature_variation
+
+        check_gradients(heated, (state.vorticity, state.divergence,
+                                 state.log_surface_pressure), rtol=1e-2)
+
+
+@unittest.skipUnless(_sl_available(), "needs the semi-Lagrangian dinosaur")
+class DiffusionCorrectionTest(unittest.TestCase):
+    """``step(..., diffusion_correction=c)`` diffuses ``x + c``, not ``x``."""
+
+    def _dycore(self, **kwargs):
+        dycore = _small_dycore(advection="eulerian", **kwargs)
+        # Filters alone: no dynamics in the way of the comparison.
+        dycore._dynamics_step_fn = lambda s: s
+        return dycore
+
+    def _orographic(self, dycore, scale):
+        """Return a smooth, level-dependent gridpoint field shaped like a mountain."""
+        import jax.numpy as jnp
+
+        grid = dycore.coords.horizontal
+        lon, sin_lat = grid.nodal_mesh
+        bump = jnp.exp(-((lon - 1.5) ** 2 + (sin_lat - 0.5) ** 2) / 0.05)
+        sigma = jnp.asarray(dycore.coords.vertical.centers)
+        return scale * sigma[:, None, None] * bump[None]
+
+    def test_the_corrected_field_is_not_diffused(self):
+        """A field that is exactly ``-c`` plus a constant is left alone."""
+        import numpy as np
+
+        dycore = self._dycore()
+        grid = dycore.coords.horizontal
+        state = dycore.initial_state(None, random_seed=0)
+        corr = {"temperature": self._orographic(dycore, 30.0),
+                "specific_humidity": self._orographic(dycore, 4e-3)}
+        state = state.replace(
+            temperature_variation=(state.temperature_variation
+                                   - grid.to_modal(corr["temperature"])),
+            tracers={"specific_humidity": grid.to_modal(
+                0.01 - corr["specific_humidity"])})
+        corrected = dycore.step(state, None, diffusion_correction=corr)
+        raw = dycore.step(state, None)
+        for get in (lambda s: s.temperature_variation,
+                    lambda s: s.tracers["specific_humidity"]):
+            kept = np.abs(np.asarray(get(corrected) - get(state))).max()
+            diffused = np.abs(np.asarray(get(raw) - get(state))).max()
+            self.assertGreater(diffused, 0.0)
+            self.assertLess(kept, 1e-3 * diffused)
+
+    def test_a_uniform_correction_changes_nothing(self):
+        import jax.numpy as jnp
+        import numpy as np
+
+        dycore = self._dycore()
+        state = _windy_state(dycore)
+        shape = (dycore.coords.vertical.layers,) + dycore.coords.horizontal.nodal_shape
+        uniform = {"temperature": 7.0 * jnp.ones(shape)}
+        np.testing.assert_allclose(
+            np.asarray(dycore.step(state, None, diffusion_correction=uniform)
+                       .temperature_variation),
+            np.asarray(dycore.step(state, None).temperature_variation),
+            atol=1e-4)
+
+    def test_nodal_humidity_is_not_corrected(self):
+        dycore = _small_dycore(sl_options={"nodal_humidity": True})
+        modal = dycore._modal_diffusion_correction(
+            {"specific_humidity": self._orographic(dycore, 1e-3)})
+        self.assertEqual(modal, {})
+
+    def test_unknown_fields_are_rejected(self):
+        dycore = self._dycore()
+        with self.assertRaisesRegex(ValueError, "u_wind"):
+            dycore._modal_diffusion_correction(
+                {"u_wind": self._orographic(dycore, 1.0)})
+
+    def test_model_passes_speedy_corrections(self):
+        """A SPEEDY Model hands the dycore finite, non-zero corrections.
+
+        On a mountain with land around it, so both corrections are non-zero:
+        a NaN, or a reshape or unit slip on the way from the physics to the
+        dycore, shows here. Which surface temperature and geopotential the
+        correction uses is pinned in ``speedy_terms_test.py``.
+        """
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+
+        from jcm.dycore.dinosaur.dycore import DinosaurDycore
+        from jcm.forcing import ForcingData
+        from jcm.model import Model
+        from jcm.physics.speedy.speedy_coords import get_speedy_coords
+        from jcm.physics.speedy.speedy_terms import speedy_physics
+        from jcm.terrain import TerrainData
+
+        coords = get_speedy_coords(layers=8, spectral_truncation=21)
+        lon, sin_lat = coords.horizontal.nodal_mesh
+        mountain = 3000.0 * jnp.exp(-((lon - 1.5) ** 2 + (sin_lat - 0.5) ** 2) / 0.05)
+        terrain = TerrainData.from_coords(
+            coords, orography=mountain, fmask=(mountain > 100.0).astype(float))
+        dycore = DinosaurDycore(coords=coords, terrain=terrain, dt_seconds=2400.0)
+        seen = []
+        original = dycore.step
+
+        def spy(state, tendency, diffusion_correction=None):
+            jax.debug.callback(lambda c: seen.append(c), diffusion_correction)
+            return original(state, tendency, diffusion_correction)
+
+        model = Model(dycore, physics=speedy_physics())
+        model.dycore.step = spy
+        nodal = coords.horizontal.nodal_shape
+        forcing = ForcingData.zeros(nodal).copy(
+            sea_surface_temperature=290.0 * jnp.ones(nodal),
+            stl_am=280.0 * jnp.ones(nodal))
+        model.run(forcing=forcing, save_interval=1 / 36, total_time=1 / 36)
+        self.assertTrue(seen)
+        for name in ("temperature", "specific_humidity"):
+            value = np.asarray(seen[0][name])
+            self.assertEqual(value.shape, (8,) + nodal, name)
+            self.assertTrue(np.all(np.isfinite(value)), name)
+            self.assertGreater(np.abs(value).max(), 0.0, name)
+        # ~6 K/km at the summit's lowest level.
+        self.assertGreater(float(np.asarray(seen[0]["temperature"])[-1].max()), 10.0)

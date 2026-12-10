@@ -26,6 +26,7 @@ from dinosaur.filtering import horizontal_diffusion_filter
 from dinosaur.hybrid_coordinates import HybridCoordinates
 from dinosaur.primitive_equations import State
 from dinosaur.scales import SI_SCALE, units
+from dinosaur.spherical_harmonic import vor_div_to_uv_nodal
 
 import jcm.constants as jcm_constants
 from jcm.constants import PhysicalConstants
@@ -245,6 +246,9 @@ class DinosaurDycore(DynamicalCore):
 
     """
 
+    #: :meth:`step` applies a physics ``diffusion_correction``.
+    supports_diffusion_correction = True
+
     def __init__(
         self,
         coords: CoordinateSystem,
@@ -337,6 +341,11 @@ class DinosaurDycore(DynamicalCore):
         self.terrain = terrain
         self.dt_seconds = float(dt_seconds)
         self.diffusion = diffusion or DiffusionFilter.default()
+        # An explicit ``DiffusionFilter.frictional_heating`` is final; ``None``
+        # is settled from the physics by :meth:`resolve_frictional_heating`
+        # (off until then, as for a dycore driven without a Model).
+        self._frictional_heating_request = self.diffusion.frictional_heating
+        self._frictional_heating = bool(self._frictional_heating_request)
         # Optional gridpoint tracer filter (e.g. mass-conserving positivity)
         # applied as this spectral core projects to the physics gridpoint state
         # — see ``to_physics_state``. ``None`` disables it (the default). The
@@ -374,6 +383,11 @@ class DinosaurDycore(DynamicalCore):
         self._physics_specs = physics_specs_from_constants(self.constants)
         self._dt_si = (self.dt_seconds * units.second).to(units.second)
         self._dt = self._physics_specs.nondimensionalize(self._dt_si)
+        # The physics' c_p, so the heat the frictional heating returns is
+        # exactly the kinetic energy the diffusion removed in the c_p T + K
+        # the physics and the energy diagnostics count.
+        self._cp = self._physics_specs.nondimensionalize(
+            self.constants.cpd * units.joule / units.kilogram / units.kelvin)
 
         # Build the dycore's primitive-equations operator + initial-state
         # helper. The reference-temperature profile that comes out of
@@ -593,6 +607,33 @@ class DinosaurDycore(DynamicalCore):
             self._advection = scheme
             self._build_transport()
         return self._advection
+
+    @property
+    def frictional_heating(self) -> bool:
+        """Whether the momentum diffusion returns its kinetic-energy loss as heat."""
+        return self._frictional_heating
+
+    def resolve_frictional_heating(self, preferred: bool | None) -> bool:
+        """Settle the frictional heating from the attached physics' preference.
+
+        An explicit ``DiffusionFilter.frictional_heating`` always wins; with it
+        unset the physics decides (:meth:`Physics.preferred_frictional_heating`,
+        ``None`` meaning off). Rebuilds the filters if the choice changed.
+
+        Args:
+            preferred: The physics' preference, ``True``/``False``/``None``.
+
+        Returns:
+            The resolved choice.
+
+        """
+        if self._frictional_heating_request is not None:
+            return self._frictional_heating
+        heating = bool(preferred)
+        if heating != self._frictional_heating:
+            self._frictional_heating = heating
+            self._filters = self._build_filters()
+        return self._frictional_heating
 
     @property
     def off_centering(self) -> float:
@@ -829,12 +870,18 @@ class DinosaurDycore(DynamicalCore):
             ),
             level_orders=self.diffusion.level_orders_temp,
         )
-        filters = [
-            self._conserve_global_mean_ps,
-            diffuse_div,
-            diffuse_vor_q,
-            diffuse_temp,
-        ]
+        # The three diffusions act on disjoint fields, so their order does
+        # not matter to them; temperature goes first so the frictional heating
+        # below is added after it and is not itself diffused (as in CAM-SE's
+        # ``advance_hypervis``, which heats after the hyperviscosity step).
+        filters = [self._conserve_global_mean_ps, diffuse_temp]
+        if self._frictional_heating:
+            def diffuse_momentum_with_heating(u, u_next):
+                diffused = diffuse_vor_q(u, diffuse_div(u, u_next))
+                return self._add_frictional_heating(u_next, diffused)
+            filters.append(diffuse_momentum_with_heating)
+        else:
+            filters += [diffuse_div, diffuse_vor_q]
         if self._nodal_tracers:
             # Modal hyperdiffusion masks are shaped like the spectral basis —
             # meaningless (and shape-incompatible) for the nodal tracers the
@@ -848,6 +895,82 @@ class DinosaurDycore(DynamicalCore):
                 for f in filters
             ]
         return filters
+
+    def _add_frictional_heating(self, before, after):
+        """Return the kinetic energy the momentum diffusion removed as heat.
+
+        The heating is local, ``dT = -dK / c_p`` with ``dK = (|v_after|^2 -
+        |v_before|^2) / 2`` on the grid (the winds the physics sees), as CAM
+        heats after its hyperviscosity (``prim_advance_mod.F90::
+        advance_hypervis``) and its Eulerian core after its horizontal
+        diffusion (``spegrd.F90``'s call of ``difcor``). The heating is added to the modal temperature, and the
+        projection onto the truncation drops the part of ``dK`` it cannot
+        hold (``dK`` is quadratic in the winds, so it reaches wavenumbers the
+        truncation does not). That part is returned as a uniform temperature
+        increment, so the column ``c_p T + K`` integrated over the globe, with
+        the same Gaussian quadrature and layer masses the mass fixers use,
+        is unchanged by diffusion plus heating to round-off.
+        """
+        grid = self.coords.horizontal
+        # The wind increment comes from the modal increment (the transform is
+        # linear), not from differencing two gridpoint winds: the diffusion
+        # barely touches the energetic large scales, so that difference would
+        # cancel to float32 noise. dK = du.(u0 + du/2) is then exact.
+        u0, v0 = vor_div_to_uv_nodal(grid, before.vorticity, before.divergence)
+        du, dv = vor_div_to_uv_nodal(grid, after.vorticity - before.vorticity,
+                                     after.divergence - before.divergence)
+        dk = du * (u0 + 0.5 * du) + dv * (v0 + 0.5 * dv)
+        heat_modal = grid.to_modal(-dk / self._cp)
+        weight = (self._nodal_tracer_column_weight(after)
+                  * jnp.asarray(grid.quadrature_weights))
+        deficit = (-jnp.sum(dk * weight)
+                   - self._cp * jnp.sum(grid.to_nodal(heat_modal) * weight))
+        offset = deficit / (self._cp * jnp.sum(weight))
+        heat_modal = heat_modal + offset * grid.to_modal(jnp.ones_like(dk[:1]))
+        return after.replace(
+            temperature_variation=after.temperature_variation
+            + heat_modal.astype(after.temperature_variation.dtype))
+
+    def _modal_diffusion_correction(self, correction) -> dict:
+        """Project the physics' gridpoint diffusion corrections onto the spectral basis.
+
+        Only fields this core's filters diffuse are kept: a nodal humidity
+        (semi-Lagrangian ``nodal_humidity``) is not hyperdiffused, so a
+        correction to it would be added and removed with nothing between.
+        """
+        if not correction:
+            return {}
+        unknown = set(correction) - {"temperature", "specific_humidity"}
+        if unknown:
+            raise ValueError(
+                "diffusion_correction may name 'temperature' and "
+                f"'specific_humidity' only, got {sorted(unknown)}")
+        grid = self.coords.horizontal
+        modal = {}
+        if "temperature" in correction:
+            # Temperature crosses the state bridge in kelvin unscaled.
+            modal["temperature"] = grid.to_modal(correction["temperature"])
+        if ("specific_humidity" in correction
+                and "specific_humidity" not in self._nodal_tracers):
+            modal["specific_humidity"] = grid.to_modal(
+                self._physics_specs.nondimensionalize(
+                    correction["specific_humidity"] * units.dimensionless))
+        return modal
+
+    @staticmethod
+    def _shift_diffused_fields(state, modal_correction, sign):
+        """Add (``sign=1``) or remove (``-1``) the modal diffusion corrections."""
+        if "temperature" in modal_correction:
+            t = state.temperature_variation
+            state = state.replace(temperature_variation=t + sign * modal_correction[
+                "temperature"].astype(t.dtype))
+        if "specific_humidity" in modal_correction:
+            tracers = dict(state.tracers)
+            q = tracers["specific_humidity"]
+            tracers["specific_humidity"] = q + sign * modal_correction[
+                "specific_humidity"].astype(q.dtype)
+            state = state.replace(tracers=tracers)
+        return state
 
     # ------------------------------------------------------------------
     # Dynamics step (SL Crank-Nicolson RK2 or Eulerian IMEX-RK SIL3)
@@ -1152,6 +1275,7 @@ class DinosaurDycore(DynamicalCore):
         self,
         state: State,
         physics_tendency: PhysicsTendency | None,
+        diffusion_correction: Mapping[str, Any] | None = None,
     ) -> State:
         """Advance ``state`` by one ``dt``.
 
@@ -1162,6 +1286,13 @@ class DinosaurDycore(DynamicalCore):
         :attr:`local_mass_fixer` is on — see
         :mod:`jcm.dycore.dinosaur.tracer_mass_fixer`) → spectral filters →
         (semi-Lagrangian only) the global mass fixers.
+
+        ``diffusion_correction`` (gridpoint ``"temperature"`` [K] and/or
+        ``"specific_humidity"`` [kg/kg], ``(nlev, lon, lat)``) is added to
+        those fields before the filters and removed after them, so they
+        diffuse ``x + c`` rather than ``x``: SPEEDY's orographic correction
+        (``time_stepping.f90``: ``t + tcorh*tcorv``, ``q + qcorh*qcorv``;
+        :func:`jcm.physics.forcing.speedy_forcing.diffusion_correction`).
 
         SL transport does not conserve ``∫ q·dp`` (dinosaur's own validation
         test says so), so after the filters every SL-transported water and
@@ -1180,8 +1311,13 @@ class DinosaurDycore(DynamicalCore):
         state_after_physics = self._apply_physics_tendency(state, physics_tendency)
         state_after_dyn = self._dynamics_step_fn(state_after_physics)
         state_next = state_after_dyn
+        correction = self._modal_diffusion_correction(diffusion_correction)
+        if correction:
+            state_next = self._shift_diffused_fields(state_next, correction, 1)
         for f in self._filters:
             state_next = f(state, state_next)
+        if correction:
+            state_next = self._shift_diffused_fields(state_next, correction, -1)
         if self._advection != SEMI_LAGRANGIAN:
             return state_next
         if self._nodal_tracers and self._sl_options.get("mass_fixer", True):

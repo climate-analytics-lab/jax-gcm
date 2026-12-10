@@ -748,13 +748,13 @@ def build_diffusion(cfg: DictConfig) -> DiffusionFilter:
     That's the stability stack these grids were tuned for in ECHAM, and it
     is what the L95 middle-atmosphere grids exist to exploit. Any other
     grid — SPEEDY T31L8, Held-Suarez, a hybrid grid at an untabulated level
-    count — gets the uniform SPEEDY del² profile, with a warning in the
+    count — gets the uniform default del²/del⁴ profile, with a warning in the
     hybrid case since that is unlikely to be what was intended (#579). A
     hybrid grid that names its own table (``grid.level_table``) is the
     exception: it gets the ECHAM profile mapped onto its levels by reference
     pressure, at any level count (:func:`jcm.diffusion.echam_lmidatm_orders`).
 
-    Set ``cfg.diffusion.kind: default`` to force the uniform SPEEDY profile
+    Set ``cfg.diffusion.kind: default`` to force the uniform default profile
     (24h temp / 12h vor_q / 2h div), ``echam_lmidatm`` to force the ECHAM
     profile for the configured grid, or ``echam_t63_l47`` / ``echam_t85_l47``
     to pin a specific named profile regardless of grid.
@@ -796,6 +796,12 @@ def build_diffusion(cfg: DictConfig) -> DiffusionFilter:
     zonal = None if diffusion is None else diffusion.get("diffuse_zonal_mean", None)
     if zonal is not None:
         base = dataclasses.replace(base, diffuse_zonal_mean=bool(zonal))
+
+    # null leaves it to the physics (SPEEDY asks for it; see
+    # ``DinosaurDycore.resolve_frictional_heating``).
+    heating = None if diffusion is None else diffusion.get("frictional_heating", None)
+    if heating is not None:
+        base = dataclasses.replace(base, frictional_heating=bool(heating))
 
     base.validate_layers(layers)
     return base.scaled(scale)

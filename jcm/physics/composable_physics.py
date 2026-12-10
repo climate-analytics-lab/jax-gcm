@@ -654,6 +654,38 @@ class ComposablePhysics(nnx.Module, Physics):
                 return scheme
         return None
 
+    def preferred_frictional_heating(self) -> bool | None:
+        """Aggregate per-term frictional-heating preferences (see ``PhysicsTerm``).
+
+        Any term asking for the heating wins, since it is an energy-budget
+        requirement of that term's formulation; otherwise an explicit
+        ``False``, else ``None`` (no preference).
+        """
+        prefs = {term.preferred_frictional_heating() for term in self.terms} - {None}
+        if True in prefs:
+            return True
+        if False in prefs:
+            return False
+        return None
+
+    def diffusion_correction(self, diagnostics, forcing, terrain) -> dict | None:
+        """Merge the terms' diffusion corrections (see ``PhysicsTerm``).
+
+        Raises:
+            ValueError: if two terms correct the same field.
+
+        """
+        merged: dict = {}
+        for term in self.terms:
+            corrections = term.diffusion_correction(diagnostics, forcing, terrain)
+            for name, value in (corrections or {}).items():
+                if name in merged:
+                    raise ValueError(
+                        f"two physics terms supply a diffusion correction for "
+                        f"{name!r}; the dycore can apply only one.")
+                merged[name] = value
+        return merged or None
+
     def compute_tendencies(
         self,
         state: PhysicsState,

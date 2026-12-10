@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 # This is the e-folding time applied at the truncation limit: the damping
 # built below reduces exactly to ``exp(-dt/dampth)`` at ``n = nn`` (see
 # :func:`level_dependent_scaling`), so the table is directly comparable with
-# the SPEEDY-style uniform timescales in :meth:`DiffusionFilter.default`.
+# the uniform timescales of :meth:`DiffusionFilter.default`.
 _ECHAM_DAMPTH_HOURS = {31: 12.0, 63: 7.0, 127: 1.5, 255: 0.5}
 
 # Per-level hyperdiffusion orders from ECHAM6.3 ``mo_hdiff.f90::sudif``,
@@ -252,9 +252,24 @@ class DiffusionFilter:
     # (the Eulerian core, or ``dycore.nodal_humidity: false``) is covered.
     diffuse_zonal_mean: Optional[bool] = None
 
+    # Whether the kinetic energy the divergence and vorticity diffusion
+    # removes is returned as heat where it is removed (CAM's closure:
+    # ``prim_advance_mod.F90::advance_hypervis`` in CAM-SE, ``difcor`` in the
+    # Eulerian core). ``None`` leaves the choice
+    # to the physics (``Physics.preferred_frictional_heating``; off when it
+    # states none): SPEEDY's host asks for it, the ECHAM hosts do not, as
+    # ECHAM's ``hdiff`` returns nothing. See
+    # :meth:`jcm.dycore.dinosaur.dycore.DinosaurDycore.resolve_frictional_heating`.
+    frictional_heating: Optional[bool] = None
+
     @classmethod
     def default(cls):
-        """SPEEDY defaults (temp 24h, vor_q 12h, div 2h); uniform order."""
+        """Uniform default (temp 24h del4, vor_q 12h del4, div 2h del2).
+
+        This is the profile the SPEEDY host runs, but not SPEEDY's own
+        hyperdiffusion, which is del8 at 2.4 h on every field plus a del2
+        stratospheric term and a zonal-mean drag (issue #1272).
+        """
         return cls(
             div_timescale=2 * 60 * 60,
             div_order=1,
@@ -348,7 +363,7 @@ class DiffusionFilter:
         its levels by reference pressure (:func:`echam_lmidatm_orders`), at
         any level count. Any other grid — SPEEDY T31L8, Held-Suarez, a hybrid
         grid at an untabulated level count and no table — gets the uniform
-        SPEEDY del² profile, with a warning in the hybrid case since that is
+        default del²/del⁴ profile, with a warning in the hybrid case since that is
         unlikely to be what was intended (#579).
 
         ``vertical`` is the grid's vertical-coordinate kind (``"hybrid"`` or
@@ -365,7 +380,7 @@ class DiffusionFilter:
             logger.warning(
                 "diffusion.kind=auto found no ECHAM lmidatm profile for a "
                 "hybrid grid with %d levels, so this run uses the uniform "
-                "SPEEDY profile (24h temp / 12h vor_q / 2h div). ECHAM "
+                "default profile (24h temp / 12h vor_q / 2h div). ECHAM "
                 "profiles exist for %s levels. Set diffusion.kind "
                 "explicitly to silence this.",
                 layers, sorted(ECHAM_LMIDATM_LAYERS),
@@ -387,7 +402,7 @@ class DiffusionFilter:
                 f"diffusion profile has {n_orders} levels but the grid has "
                 f"{layers} levels. Use diffusion.kind=auto (or "
                 "'echam_lmidatm') to get the profile matching this grid, or "
-                "'default' for the uniform SPEEDY profile."
+                "'default' for the uniform default profile."
             )
 
     def scaled(self, scale: float) -> "DiffusionFilter":
@@ -409,6 +424,7 @@ class DiffusionFilter:
             level_orders_vor_q=self.level_orders_vor_q,
             level_orders_temp=self.level_orders_temp,
             diffuse_zonal_mean=self.diffuse_zonal_mean,
+            frictional_heating=self.frictional_heating,
         )
 
     @property

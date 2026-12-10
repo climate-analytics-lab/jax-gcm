@@ -303,6 +303,51 @@ class SpeedyForcing(SpeedyTermBase):
         diagnostics["_forcing_2d"] = forcing
         return tend, diagnostics
 
+    def preferred_frictional_heating(self) -> bool:
+        """Ask the dycore to return the hyperdiffusion's kinetic-energy loss as heat.
+
+        SPEEDY's Fortran does not: its momentum hyperdiffusion removes about
+        1.5 W m-2 of kinetic energy at T31 that nothing returns, one of the
+        leaks that break the host's energy closure. The dycore's frictional
+        heating (CAM's closure,
+        :meth:`jcm.dycore.dinosaur.dycore.DinosaurDycore.resolve_frictional_heating`)
+        is a deliberate deviation for energy conservation; see
+        docs/source/science/dynamical_core.md. It is asked for here, by the
+        term that sets SPEEDY's forcing and so defines a SPEEDY host, rather
+        than by every SPEEDY term, so that borrowing one SPEEDY scheme into
+        another host does not change that host's dycore.
+        """
+        return True
+
+    def diffusion_correction(self, diagnostics, forcing, terrain):
+        """SPEEDY's orographic corrections to the diffusion of T and q.
+
+        Set where SPEEDY sets them, with the forcing (``forcing.f90``); see
+        :func:`jcm.physics.forcing.speedy_forcing.diffusion_correction`. The
+        surface temperature is the one this step's surface fluxes saw
+        (``surface_flux.tsfc``: the ice-blended sea temperature and, with the
+        slab land, the land temperature with its anomaly, as SPEEDY's
+        ``sst_am``/``stl_am`` carry them). Every SPEEDY term carries the
+        ``surface_flux`` record, zero until SPEEDY's surface fluxes fill it,
+        so where it is not positive (a composition without them) the
+        forcing's ``fmask``-blend of ``stl_am`` and the SST is used instead.
+        """
+        from jcm.physics.forcing.speedy_forcing import diffusion_correction
+
+        nodal_shape = tuple(self._nodal_shape)
+        climatology = forcing.sea_surface_temperature + terrain.fmask * (
+            forcing.stl_am - forcing.sea_surface_temperature)
+        climatology = jnp.reshape(climatology, nodal_shape)
+        surface_flux = diagnostics.get("_surface_flux")
+        tsfc = climatology
+        if surface_flux is not None:
+            published = jnp.reshape(surface_flux.tsfc, nodal_shape).astype(
+                climatology.dtype)
+            tsfc = jnp.where(published > 0.0, published, climatology)
+        phis0 = jnp.reshape(terrain.phis0, nodal_shape).astype(tsfc.dtype)
+        fsg = jnp.asarray(self._speedy_coords.get_value().fsg, dtype=tsfc.dtype)
+        return diffusion_correction(tsfc, phis0, fsg)
+
 
 class SpeedyHumidity(SpeedyTermBase):
     """Converts specific humidity to relative humidity.

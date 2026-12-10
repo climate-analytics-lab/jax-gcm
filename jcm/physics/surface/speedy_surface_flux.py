@@ -661,14 +661,45 @@ def get_surface_fluxes_by_type(
     grdscp = physics_data.speedy_coords.grdscp[-1]
     lowest = lambda field, increment: jnp.zeros_like(field).at[-1].add(
         increment.astype(field.dtype))
+    du = merged.ustr * rps * grdsig
+    dv = merged.vstr * rps * grdsig
     physics_tendencies = PhysicsTendency(
-        lowest(state.u_wind, merged.ustr * rps * grdsig),
-        lowest(state.v_wind, merged.vstr * rps * grdsig),
-        lowest(state.temperature, merged.shf * rps * grdscp),
+        lowest(state.u_wind, du),
+        lowest(state.v_wind, dv),
+        lowest(state.temperature, merged.shf * rps * grdscp
+               + drag_heating(state.u_wind[-1], state.v_wind[-1], du, dv,
+                              physics_data.dt_seconds)),
         lowest(state.specific_humidity, merged.evap * rps * grdsig),
     )
 
     return physics_tendencies, physics_data, by_type
+
+
+def drag_heating(u, v, du, dv, dt_seconds):
+    """Heating [K/s] that returns the surface drag's kinetic-energy loss.
+
+    SPEEDY's ``suflux.f90`` removes momentum from the lowest level and does
+    not return the kinetic energy it destroys, so the atmosphere loses that
+    energy without heating (about 1.4 W m-2 global mean at T31). jcm returns
+    it as heat in the same layer, as ECHAM's vertical diffusion does with its
+    dissipation (``vdiff.f90``'s ``zdis``, ported in
+    :mod:`jcm.physics.vertical_diffusion.tte_tke.vertical_diffusion`): a
+    deliberate deviation from SPEEDY for energy conservation
+    (docs/source/science/surface.md).
+
+    The loss is the exact one of the forward-Euler update the wind receives,
+    ``(|v + dt dv|^2 - |v|^2) / 2 = dt (v + dt dv / 2) . dv``, so the
+    layer's ``c_p T + K`` is unchanged by the drag to round-off. Every array
+    broadcasts against the others (one level, any horizontal shape).
+
+    Args:
+        u, v: Wind of the lowest level [m/s].
+        du, dv: Drag tendency of that wind [m/s2].
+        dt_seconds: Physics time step [s].
+
+    """
+    dissipation = (u + 0.5 * dt_seconds * du) * du + (v + 0.5 * dt_seconds * dv) * dv
+    return -dissipation / c.cpd
 
 
 def step_slab_land(stl_anom, hfluxn_land, fmask, alb0, dt_seconds,

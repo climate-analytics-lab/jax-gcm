@@ -504,13 +504,10 @@ class TerrainData:
             # to a lower spectral wavenumber than the model truncation, to
             # suppress Gibbs oscillations near sharp coast/mountain edges
             # that would otherwise produce negative effective elevations.
-            modal = target_grid.to_modal(phi0)
-            nx, mx = modal.shape
-            n_idx, m_idx = jnp.meshgrid(jnp.arange(nx), jnp.arange(mx),
-                                        indexing='ij')
-            total_wn = m_idx + n_idx
-            modal = jnp.where(total_wn > orog_envelope_wavenumber, 0.0, modal)
-            phis0 = target_grid.to_nodal(modal)
+            # The cut is triangular, on total wavenumber alone, so the
+            # envelope is isotropic.
+            phis0 = spectral_truncation(target_grid, phi0,
+                                        truncation=orog_envelope_wavenumber)
         else:
             phis0 = spectral_truncation(target_grid, phi0)
 

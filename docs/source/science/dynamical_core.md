@@ -139,12 +139,44 @@ ECHAM ``lmidatm`` level-dependent order profile (∇² near the model top gradin
 ``hdiff`` under ``lmidatm`` leaves the zonal mean (m = 0) of vorticity, divergence
 and temperature undiffused at every level. Humidity, as a nodal tracer, is not
 hyperdiffused at all, as in ECHAM, whose ``hdiff`` acts on vorticity,
-divergence and temperature only; any other grid gets the uniform SPEEDY ∇²/∇⁴ profile on every wavenumber
+divergence and temperature only; any other grid gets the uniform default ∇²/∇⁴ profile on every wavenumber
 (``DiffusionFilter.default``), with a warning for unrecognised hybrid grids
 that name no level table (below). ECHAM's upper sponge (``uspnge``: implicit damping of
 the zonal anomalies of u, v and T, the zonal mean untouched) is enabled via the
 ``run`` group (``jcm/config/run/longrun.yaml``: the top level, 3 h, as ECHAM's
 lmidatm default; see {doc}`gravity_waves`). Resolutions T21–T425 are supported.
+
+**Energy closure of the hyperdiffusion (SPEEDY host).** Two choices make the
+filters of the SPEEDY host return what they take. First, the temperature and
+humidity are diffused as SPEEDY diffuses them, corrected for orography
+(``time_stepping.f90``: ``t + tcorh·tcorv``, ``q + qcorh·qcorv``): the
+dycore adds the physics-supplied correction ``c`` to the field, diffuses
+``x + c`` and removes ``c``
+(``DinosaurDycore.step(..., diffusion_correction=c)``). The correction is
+SPEEDY's: ``tcorh = γ·Φ_s/(1000 g)`` with γ = 6 K/km and ``Φ_s`` the
+surface geopotential truncated at the model's resolution (SPEEDY's ``phis0``,
+``TerrainData.phis0``), ``tcorv =
+σ^(Rγ/1000g)``; ``qcorh = 0.7·(q_sat(T_s + tcorh, 1000 hPa) − q_sat(T_s,
+p_s))`` with ``p_s`` the standard-atmosphere pressure of the ground and
+``qcorv = σ³``; zero at the top level for ``T`` and the top two for ``q``
+(``forcing.f90::set_forcing``, ``horizontal_diffusion.f90``;
+``jcm/physics/forcing/speedy_forcing.py::diffusion_correction``). On σ
+surfaces a mountain is a cold, dry anomaly, and diffusing it carries heat and
+moisture up its slopes; the correction removes most of that contrast from
+what is diffused. SPEEDY sets ``qcorh`` daily from its surface temperature
+``fmask·stl_am + (1 − fmask)·sst_am``; jcm sets it every step from the
+temperature the surface fluxes saw (``surface_flux.tsfc``, the same blend,
+with the slab land's anomaly). Second, the kinetic energy the divergence and
+vorticity diffusion removes is returned as heat where it is removed,
+``ΔT = −ΔK/c_p`` with ``ΔK = (|v_after|² − |v_before|²)/2`` on the grid
+(``DiffusionFilter.frictional_heating``; ``DinosaurDycore._add_frictional_heating``).
+The part of the heating the truncation cannot hold (``ΔK`` is quadratic in
+the winds) is returned as a uniform increment, so diffusion plus heating
+leaves the global ``∫(c_p T + K) dp/g`` unchanged to round-off. The
+temperature is diffused before the heating is added, so the heat is not
+itself diffused. Unset, ``frictional_heating`` follows the physics
+(``Physics.preferred_frictional_heating``): SPEEDY's forcing term asks for it,
+so every SPEEDY host has it; the ECHAM hosts and Held–Suarez do not.
 
 **Vertical coordinate: built-in and user hybrid tables.** A ``hybrid`` grid is
 ECHAM's own L47 or L95 half-level table (``jcm/physics/echam/echam_levels.py::
@@ -246,6 +278,25 @@ separate finite-volume physics grid (pg2; Hannah et al. 2021). Both use hybrid
   4 Pa level for a profile linear in height) and amplify 2Δz structure under
   upwelling; in log-pressure the top levels are near-uniform. See
   {doc}`../design/sl_vertical_interpolation`.
+- `science` — SPEEDY's momentum hyperdiffusion returns nothing of the kinetic
+  energy it removes, and neither does ECHAM's ``hdiff``; jcm's SPEEDY host
+  heats as CAM does (CAM-SE ``prim_advance_mod.F90::advance_hypervis``, the
+  local ``0.5(|v_new|² − |v_old|²)/c_p``; CAM's Eulerian core adds its
+  horizontal diffusion's kinetic-energy dissipation to the temperature in
+  ``spegrd.F90``'s call of ``difcor``, which also corrects its T and q
+  diffusion towards pressure surfaces, as SPEEDY's orographic correction
+  does). Without it the host loses 1.42 W/m² of kinetic energy to
+  the diffusion at T31L8 (0.65 divergence, 0.77 vorticity; 20-day January
+  ledger, ``speedy-t31`` at a 30-minute step), 40 % of the energy-conservation
+  error of the host. A deliberate deviation from SPEEDY for energy
+  conservation; the ECHAM hosts keep ECHAM's ``hdiff``.
+- `science` — the orographic correction of the T and q diffusion is SPEEDY's,
+  ported for fidelity. Its effect on the energy budget: without it the
+  temperature diffusion removes 0.72 W/m² and the humidity diffusion 0.11
+  (diffusing raw fields on σ surfaces moves heat and moisture from high to
+  low surface pressure, where it weighs more); with it they add 0.15 and 0.12.
+  SPEEDY's corrections slightly over-correct both fields, and the humidity
+  one makes the diffusion a water source of about 0.004 mm/day.
 - `science` — ECHAM's ``hdiff`` damhih branch (a thousandfold diffusion at
   wavenumbers whose advective Courant number exceeds one, ``mo_hdiff.f90``)
   is not ported: it guards ECHAM's Eulerian leapfrog advection, and the
@@ -299,13 +350,24 @@ resolution-aware timestep to stay stable (see
 {doc}`../design/speedy_variable_levels`). The ECHAM ``lmidatm`` hyperdiffusion
 index tables exist only for L47/L95; a hybrid grid that names its own level
 table is mapped from them by pressure, and a hybrid grid of any other level
-count without a table falls back to the uniform SPEEDY profile with a warning. The pySES backend's open production gap is that
+count without a table falls back to the uniform default profile with a warning. The pySES backend's open production gap is that
 multi-GPU sharding of the element and physics-column axes
 is unreconciled (see {doc}`../design/pyses_cam_se_dycore`). Its precision seam
 is float64 dynamics driving float32 physics by default
 (``physics_dtype=float32``; ``ComposablePhysics`` pins tendency dtypes to the
 working state), which the canonical ``pyses_ne30l47``/``l95`` configurations
-rely on.
+rely on. The SPEEDY host's global energy budget closes to +0.37 W/m² (the
+atmosphere gains that much more than its boundary fluxes deliver; 20-day
+January ledger at T31L8, against −3.47 without the two choices above and the
+surface-drag heating of {doc}`surface`): the orographically corrected T
+and q diffusion +0.27, the Eulerian dynamics step and the global-mean
+surface-pressure filter together +0.08, and the spectral projection of the
+physics tendency +0.03. No global energy fixer closes the remainder. That
+profile is not SPEEDY's own hyperdiffusion: ``DiffusionFilter.default`` damps
+divergence with ∇² at 2 h and vorticity, humidity and temperature with ∇⁴ at
+12–24 h, where SPEEDY applies ∇⁸ at 2.4 h to all of them (humidity with the
+divergence coefficients) plus a ∇² stratospheric term and a 30-day drag on the
+top level's zonal-mean flow (#1272).
 
 **Code pointers.**
 - ``jcm/dycore/base.py`` — ``DynamicalCore`` protocol (``initial_state``,
@@ -327,7 +389,15 @@ rely on.
 - ``jcm/dycore/dinosaur/log_pressure_interpolation.py`` — the log-pressure
   vertical interpolation (``LogPressureSemiLagrangianHybrid`` / ``…Sigma``).
 - ``jcm/diffusion.py`` — ``DiffusionFilter`` and its ``auto`` / ``echam_lmidatm``
-  / ``default`` constructors; ``_ECHAM_LMIDATM_ORDERS``; ``diffuse_zonal_mean``.
+  / ``default`` constructors; ``_ECHAM_LMIDATM_ORDERS``; ``diffuse_zonal_mean``;
+  ``frictional_heating``.
+- ``jcm/dycore/dinosaur/dycore.py`` — ``resolve_frictional_heating``,
+  ``_add_frictional_heating``, ``_modal_diffusion_correction``, ``step``
+  (which takes the physics' diffusion correction).
+- ``jcm/physics/forcing/speedy_forcing.py`` — ``diffusion_correction`` (SPEEDY's
+  orographic correction of the T and q diffusion).
+- ``jcm/physics/speedy/speedy_terms.py`` — ``SpeedyForcing`` (supplies that
+  correction and asks the dycore for the frictional heating).
 - ``jcm/config/run/longrun.yaml`` — ECHAM upper sponge.
 
 **Validation evidence.** ``jcm/dycore/dinosaur/dycore_test.py``,
