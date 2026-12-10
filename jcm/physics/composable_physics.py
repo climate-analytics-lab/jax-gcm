@@ -20,8 +20,9 @@ See docs/source/design/composable_physics.md for the full design.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -110,6 +111,7 @@ class ComposablePhysics(nnx.Module, Physics):
         vectorize_columns: bool = False,
         dt_seconds: float = 1800.0,
         band_config: RadiationBandConfig | None = None,
+        detach_terms: tuple[str, ...] = (),
         *,
         _band_config_explicit: bool | None = None,
         _owned: bool = False,
@@ -202,6 +204,30 @@ class ComposablePhysics(nnx.Module, Physics):
                 distinction exists and ``test_replace_after_cache_coords_rederives_the_new_radiation_terms_bands``
                 for the bug a value/provenance conflation caused (jax-gcm#926,
                 GitHub review of PR #1096).
+            detach_terms: Names (``term.name``) of terms to detach from the
+                derivative. A detached term runs forward exactly as before,
+                but every tendency it returns and every diagnostic it
+                produces or modifies has zero derivative with respect to
+                all of its inputs (state, diagnostics, forcing, terrain);
+                a diagnostic it passes through unchanged keeps its identity
+                derivative. The cut removes a term's sources and sinks
+                together (cutting one edge of a balanced pair makes
+                derivative growth worse, not better), so there is no
+                per-input variant. A detached term is called without
+                ``jax.checkpoint``: no reverse pass runs through it, and
+                the pass-through test compares object identity, which a
+                checkpointed call would not preserve. Identity, not value,
+                decides: a term that rebuilds a leaf it does not change (an
+                inner ``jax.jit`` around the whole routine, as in every
+                SPEEDY term; the SLIM land carry's per-step re-seeding)
+                counts as producing it, so that leaf's derivative is cut
+                too. The test errs towards cutting more, never less; see
+                ``docs/source/design/multi_step_differentiation.md``. A
+                ``term.name`` is a
+                class-level label and need not be unique in a composition;
+                a name detaches EVERY term carrying it. Static (Python
+                ``str``s, not traced). Unknown names raise ``ValueError``
+                listing the valid ones. See :meth:`with_detached_terms`.
             _band_config_explicit: Internal — whether ``band_config`` is a
                 genuine caller override rather than a value a previous
                 :meth:`_finalize` derived and left on ``self.band_config``.
@@ -276,6 +302,18 @@ class ComposablePhysics(nnx.Module, Physics):
         self.checkpoint_terms = checkpoint_terms
         self.vectorize_columns = vectorize_columns
         self.dt_seconds = float(dt_seconds)
+        # Validated against the OWNED term list, so the check sees exactly
+        # the composition that will run. Stored as a tuple (static, hashable,
+        # order of first mention, duplicates dropped).
+        if isinstance(detach_terms, str):
+            detach_terms = (detach_terms,)
+        valid_names = [t.name for t in self.terms]
+        unknown = [n for n in detach_terms if n not in valid_names]
+        if unknown:
+            raise ValueError(
+                f"detach_terms names unknown term(s) {unknown}; valid term "
+                f"names in this composition: {sorted(set(valid_names))}")
+        self.detach_terms = tuple(dict.fromkeys(detach_terms))
         # `None` means "not yet resolved" -- `_finalize` (called from
         # `cache_coords`) derives it from the final term set every time
         # this composition is actually used, UNLESS `_band_config_explicit`
@@ -779,6 +817,63 @@ class ComposablePhysics(nnx.Module, Physics):
             water_corrections,
         )
 
+    def _call_term(self, term, state, diagnostics, forcing, terrain):
+        """Call one term, checkpointed or detached; shared by both host loops."""
+        if term.name in self.detach_terms:
+            # No checkpoint: nothing differentiates through a detached term,
+            # and the identity test in `_call_detached` needs the term's own
+            # output leaves, not a checkpoint's re-materialised ones.
+            call_fn = functools.partial(_call_detached, term)
+        else:
+            call_fn = jax.checkpoint(term) if self.checkpoint_terms else term
+        # Tag the term's instructions so a profiler trace can be attributed
+        # back to it; see jcm.profiling.
+        call_fn = profiling.scoped(call_fn, term.name)
+        return call_fn(state, diagnostics, forcing, terrain)
+
+    def with_detached_terms(self, *names: str) -> ComposablePhysics:
+        """Return a copy with ``names`` added to the detached terms.
+
+        The union of the existing ``detach_terms`` and ``names`` is detached;
+        ``self`` is unchanged. ``names`` are validated as in the constructor
+        (``ValueError`` listing the valid names). See the constructor's
+        ``detach_terms`` entry for the semantics.
+        """
+        return self._copy_with(
+            _clone_composition_terms(list(self.terms)), extra_detach=names)
+
+    def _copy_with(self, new_terms, *, extra_detach=()):
+        """Build a composition over ``new_terms`` with this one's settings.
+
+        ``new_terms`` is already the one-call clone (owned). This
+        composition's detached names carry over only while some term in
+        ``new_terms`` still has that name, so ``remove``/``replace`` never
+        leave a stale name behind; ``extra_detach`` is added unfiltered and
+        validated by the constructor.
+        """
+        present = {t.name for t in new_terms}
+        carried = tuple(n for n in self.detach_terms if n in present)
+        derived = ComposablePhysics(
+            terms=new_terms,
+            checkpoint_terms=self.checkpoint_terms,
+            vectorize_columns=self.vectorize_columns,
+            dt_seconds=self.dt_seconds,
+            band_config=self.band_config,
+            detach_terms=carried + tuple(extra_detach),
+            _band_config_explicit=self._band_config_explicit,
+            _owned=True,
+        )
+        # The column shardings are a function of the grid and mesh alone, so a
+        # derived composition on the same grid has the source's. Carrying them
+        # keeps the column-sharding constraints of a composition that is used
+        # without a second ``cache_coords`` (a detached or parameter-bound copy
+        # run on a multi-device mesh); the terms cloned from the source already
+        # carry their own cached coordinates, and a later ``cache_coords``
+        # recomputes both.
+        derived._column_state_sharding = self._column_state_sharding
+        derived._column_surface_sharding = self._column_surface_sharding
+        return derived
+
     def _compute_tendencies_3d(
         self, state, forcing, terrain, prev_physics_data=None,
     ):
@@ -815,11 +910,8 @@ class ComposablePhysics(nnx.Module, Physics):
                 "specific_humidity": tendencies.specific_humidity,
                 "tracers": dict(tendencies.tracers),
             }
-            call_fn = jax.checkpoint(term) if self.checkpoint_terms else term
-            # Tag the term's instructions so a profiler trace can be attributed
-            # back to it; see jcm.profiling.
-            call_fn = profiling.scoped(call_fn, term.name)
-            tend, diagnostics = call_fn(state, diagnostics, forcing, terrain)
+            tend, diagnostics = self._call_term(
+                term, state, diagnostics, forcing, terrain)
             tendencies += tend
             tendencies = tendencies.copy(
                 tracers={k: tendencies.tracers[k] for k in tracer_keys})
@@ -912,17 +1004,8 @@ class ComposablePhysics(nnx.Module, Physics):
             # (the tracer key set comes from ``state.tracers``), so this is safe
             # in the ``lax.scan`` carry.
             diagnostics["_tendency_run"] = acc
-            call_fn = (
-                jax.checkpoint(term)
-                if self.checkpoint_terms
-                else term
-            )
-            # Tag the term's instructions so a profiler trace can be attributed
-            # back to it; see jcm.profiling.
-            call_fn = profiling.scoped(call_fn, term.name)
-            tend, diagnostics = call_fn(
-                vectorized_state, diagnostics, forcing, terrain,
-            )
+            tend, diagnostics = self._call_term(
+                term, vectorized_state, diagnostics, forcing, terrain)
             acc = _accumulate(acc, tend)
 
         # Publish the step-start humidity and this step's total physics
@@ -1509,15 +1592,18 @@ class ComposablePhysics(nnx.Module, Physics):
         the same "operand order cannot matter" discipline via
         :func:`_resolve_add_settings`, rather than this method simply
         keeping ``self``'s own values regardless of what ``other`` (if also
-        a composition) carries.
+        a composition) carries. ``detach_terms`` is the union of both
+        operands' detached names (a detached term stays detached whichever
+        side it came from; validated against the combined composition).
         """
         unpacked = _unpack_add_operand(other)
         if unpacked is None:
             return NotImplemented
         other_terms, other_band_config, other_explicit, other_settings, _ = unpacked
         self_terms = list(self.terms)
-        self_settings = (self.checkpoint_terms, self.vectorize_columns,
-                          self.dt_seconds)
+        self_settings = _CompositionSettings(
+            self.checkpoint_terms, self.vectorize_columns, self.dt_seconds,
+            self.detach_terms)
         new_terms = _clone_composition_terms(self_terms + other_terms)
         band_config, band_config_explicit = _add_band_config(
             self.band_config, self._band_config_explicit,
@@ -1619,21 +1705,7 @@ class ComposablePhysics(nnx.Module, Physics):
             )
         new_terms = _clone_composition_terms(combined)
         new_terms[replacement_index].adopt_runtime_configuration(displaced_term)
-        return ComposablePhysics(
-            terms=new_terms,
-            checkpoint_terms=self.checkpoint_terms,
-            vectorize_columns=self.vectorize_columns,
-            dt_seconds=self.dt_seconds,
-            band_config=self.band_config,
-            _band_config_explicit=self._band_config_explicit,
-            # `new_terms` is already the ONE-call clone above, with the
-            # handover applied to the cloned replacement (jax-gcm#1106: the
-            # constructor would otherwise clone it a second, redundant
-            # time, AFTER the handover had already run — harmless since
-            # the handover's own target would simply be cloned again, but
-            # wasteful).
-            _owned=True,
-        )
+        return self._copy_with(new_terms)
 
     def remove(self, category: str) -> ComposablePhysics:
         """Remove all terms of a given category.
@@ -1656,18 +1728,7 @@ class ComposablePhysics(nnx.Module, Physics):
         """
         new_terms = _clone_composition_terms(
             [t for t in self.terms if t.category != category])
-        return ComposablePhysics(
-            terms=new_terms,
-            checkpoint_terms=self.checkpoint_terms,
-            vectorize_columns=self.vectorize_columns,
-            dt_seconds=self.dt_seconds,
-            band_config=self.band_config,
-            _band_config_explicit=self._band_config_explicit,
-            # Already the ONE-call clone above (jax-gcm#1106: the
-            # constructor would otherwise clone it a second, redundant
-            # time).
-            _owned=True,
-        )
+        return self._copy_with(new_terms)
 
     # ------------------------------------------------------------------
     # Validation
@@ -1748,6 +1809,15 @@ def _clone_composition_terms(terms) -> list[PhysicsTerm]:
 # Radiation-derived configuration (jax-gcm#926)
 # ------------------------------------------------------------------
 
+class _CompositionSettings(NamedTuple):
+    """The per-composition settings that travel through ``+``."""
+
+    checkpoint_terms: bool
+    vectorize_columns: bool
+    dt_seconds: float
+    detach_terms: tuple[str, ...] = ()
+
+
 def _unpack_add_operand(x):
     """Unpack an ``__add__`` operand for :meth:`ComposablePhysics.__add__`/
     :meth:`~jcm.physics.physics_term.PhysicsTerm.__add__`, which share this
@@ -1756,8 +1826,8 @@ def _unpack_add_operand(x):
 
     Returns:
         ``(terms, band_config, band_config_explicit, settings,
-        is_composition)`` — ``settings`` is ``(checkpoint_terms,
-        vectorize_columns, dt_seconds)`` for a composition, or ``None`` for
+        is_composition)`` — ``settings`` is a :class:`_CompositionSettings`
+        for a composition, or ``None`` for
         a bare term, which has none of these (nor a ``band_config``) to
         contribute; a bare term's ``band_config_explicit`` is always
         ``False`` for the same reason — it never held a genuine override of
@@ -1770,23 +1840,30 @@ def _unpack_add_operand(x):
     """
     if hasattr(x, 'terms'):
         return (list(x.terms), x.band_config, x._band_config_explicit,
-                (x.checkpoint_terms, x.vectorize_columns, x.dt_seconds), True)
+                _CompositionSettings(x.checkpoint_terms, x.vectorize_columns,
+                                     x.dt_seconds, tuple(x.detach_terms)),
+                True)
     if hasattr(x, 'category') and callable(x):
         return [x], None, False, None, False
     return None
 
 
 def _resolve_add_settings(
-    self_settings: tuple[bool, bool, float] | None,
-    other_settings: tuple[bool, bool, float] | None,
+    self_settings: _CompositionSettings | None,
+    other_settings: _CompositionSettings | None,
 ) -> dict:
-    """Pick ``checkpoint_terms``/``vectorize_columns``/``dt_seconds`` for ``+``.
+    """Pick ``checkpoint_terms``/``vectorize_columns``/``dt_seconds``/
+    ``detach_terms`` for ``+``.
 
-    Each argument is ``(checkpoint_terms, vectorize_columns, dt_seconds)``
-    from that operand's ``ComposablePhysics``, or ``None`` for a bare
-    ``PhysicsTerm`` operand, which has none to contribute — this is also
-    what distinguishes "a composition with these settings" from "no
+    Each argument is that operand's :class:`_CompositionSettings`, or ``None``
+    for a bare ``PhysicsTerm`` operand, which has none to contribute — this
+    is also what distinguishes "a composition with these settings" from "no
     composition here", so no separate ``is_composition`` flag is needed.
+
+    ``detach_terms`` is the union of both operands' names (``self``'s first):
+    detaching is a property of a term, so it survives composition from either
+    side and cannot conflict. The constructor validates the union against the
+    combined term list.
 
     Returns:
         A dict of constructor kwargs to splice into the result's
@@ -1798,7 +1875,8 @@ def _resolve_add_settings(
         coding a second copy of them.
 
     Raises:
-        ValueError: both operands are compositions with DIFFERENT settings —
+        ValueError: both operands are compositions with DIFFERENT
+            ``checkpoint_terms``/``vectorize_columns``/``dt_seconds`` —
             the same "incompatible, not silently resolved by operand order"
             rule :func:`_add_band_config` applies to ``band_config``;
             nothing says whether the LEFT or RIGHT operand's checkpointing,
@@ -1806,20 +1884,78 @@ def _resolve_add_settings(
 
     """
     if self_settings is not None and other_settings is not None:
-        if self_settings != other_settings:
+        if self_settings[:3] != other_settings[:3]:
             raise ValueError(
                 "Both operands of this `+` are a ComposablePhysics with "
                 "different checkpoint_terms/vectorize_columns/dt_seconds "
-                f"({self_settings!r} vs {other_settings!r}); nothing says "
+                f"({tuple(self_settings[:3])!r} vs "
+                f"{tuple(other_settings[:3])!r}); nothing says "
                 "which one should win. Make them match first, or build the "
                 "combined composition directly with ComposablePhysics(...)."
             )
     settings = self_settings if self_settings is not None else other_settings
     if settings is None:
         return {}
-    checkpoint_terms, vectorize_columns, dt_seconds = settings
-    return dict(checkpoint_terms=checkpoint_terms,
-                vectorize_columns=vectorize_columns, dt_seconds=dt_seconds)
+    detach = tuple(dict.fromkeys(
+        (self_settings.detach_terms if self_settings is not None else ())
+        + (other_settings.detach_terms if other_settings is not None else ())))
+    return dict(checkpoint_terms=settings.checkpoint_terms,
+                vectorize_columns=settings.vectorize_columns,
+                dt_seconds=settings.dt_seconds, detach_terms=detach)
+
+
+def _is_float_array(x) -> bool:
+    return isinstance(x, jax.Array) and jnp.issubdtype(x.dtype, jnp.floating)
+
+
+def _call_detached(term, state, diagnostics, forcing, terrain):
+    """Call ``term`` with every derivative path through it cut.
+
+    Inputs: every float ``jax.Array`` leaf of ``(state, diagnostics, forcing,
+    terrain)`` is ``stop_gradient``-ed; integer/bool leaves and non-array
+    entries (``_dt_seconds``, ``_band_config``, static plumbing) are left
+    alone. The tendency returned is therefore derivative-free. A diagnostic
+    leaf the term PRODUCES or MODIFIES is derivative-free for the same reason,
+    including a state, forcing or terrain leaf it stores verbatim under a
+    diagnostic key: only the INPUT ``diagnostics`` are carried diagnostics.
+    A leaf of the input ``diagnostics`` it PASSES THROUGH comes back as the very
+    ``stop_gradient`` object it was given, and is swapped for the original
+    input leaf, which restores the identity derivative of the carried
+    diagnostic. The mapping is built here by ``id`` rather than assuming
+    whether ``stop_gradient`` returns a new object (it may not for a concrete
+    array); the substitution is leaf-wise over the OUTPUT structure, so keys a
+    term adds or drops are handled, and a nested dict rebuilt around the same
+    leaves still matches. A term that copies an unchanged leaf (a cast,
+    ``jnp.asarray`` of a new buffer, a reshape round trip) loses that leaf's
+    derivative: the safe direction.
+    """
+    originals: dict[int, object] = {}
+    kept_alive = []
+
+    def cut(x):
+        if _is_float_array(x):
+            return jax.lax.stop_gradient(x)
+        return x
+
+    def cut_diagnostic(x):
+        y = cut(x)
+        if y is not x:
+            originals[id(y)] = x
+            kept_alive.append(y)
+        return y
+
+    cut_args = (
+        jax.tree_util.tree_map(cut, state),
+        jax.tree_util.tree_map(cut_diagnostic, diagnostics),
+        jax.tree_util.tree_map(cut, forcing),
+        jax.tree_util.tree_map(cut, terrain),
+    )
+    tend, out_diagnostics = term(*cut_args)
+
+    def restore(x):
+        return originals.get(id(x), x)
+
+    return tend, jax.tree_util.tree_map(restore, out_diagnostics)
 
 
 def _add_band_config(self_band_config, self_explicit, other_band_config, other_explicit):

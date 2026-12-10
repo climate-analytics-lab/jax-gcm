@@ -1120,7 +1120,8 @@ class SpeedyVerticalDiffusion(SpeedyTermBase):
 def speedy_physics(parameters: Parameters | None = None, checkpoint_terms: bool = True,
                    diagnose_omega: bool = False, land_model: str | None = None,
                    land_params: LandModelParameters | None = None,
-                   slim_params: SlimParameters | None = None):
+                   slim_params: SlimParameters | None = None,
+                   detach_terms: tuple[str, ...] = ()):
     """Create a ComposablePhysics with the standard SPEEDY term ordering.
 
     Args:
@@ -1140,6 +1141,9 @@ def speedy_physics(parameters: Parameters | None = None, checkpoint_terms: bool 
         land_params: The slab land's parameters (``"slab"`` only).
         slim_params: SLIM's constants (``"slim"`` only), held by both the
             forcing term (the albedo) and the surface term.
+        detach_terms: Names (``term.name``) of terms to detach from the
+            derivative (see
+            :class:`~jcm.physics.composable_physics.ComposablePhysics`).
 
     Returns:
         A ComposablePhysics instance with all SPEEDY terms.
@@ -1185,4 +1189,5 @@ def speedy_physics(parameters: Parameters | None = None, checkpoint_terms: bool 
             *omega_terms,
         ],
         checkpoint_terms=checkpoint_terms,
+        detach_terms=tuple(detach_terms),
     )
