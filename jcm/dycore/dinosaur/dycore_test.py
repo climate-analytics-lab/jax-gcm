@@ -1311,7 +1311,11 @@ class FrictionalHeatingTest(unittest.TestCase):
 
         dycore = _small_dycore(
             diffusion=DiffusionFilter.default().replace(frictional_heating=True))
+        # A zero background temperature, so the output is the heating alone
+        # rather than a small increment on a field float32 rounds coarsely.
         state = _windy_state(dycore)
+        state = state.replace(
+            temperature_variation=0.0 * state.temperature_variation)
         heat_filter = dycore._filters[-1]
 
         def heated(vor, div, lsp):
@@ -1393,25 +1397,49 @@ class DiffusionCorrectionTest(unittest.TestCase):
                 {"u_wind": self._orographic(dycore, 1.0)})
 
     def test_model_passes_speedy_corrections(self):
-        """A SPEEDY Model hands the dycore its corrections every step."""
+        """A SPEEDY Model hands the dycore finite, non-zero corrections.
+
+        On a mountain with land around it, so both corrections are non-zero,
+        and with the forcing's zero surface temperatures, so the corrections
+        come from the temperature SPEEDY's surface fluxes saw: a NaN there, or
+        a reshape or unit slip on the way to the dycore, shows here.
+        """
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+
+        from jcm.dycore.dinosaur.dycore import DinosaurDycore
         from jcm.forcing import ForcingData
         from jcm.model import Model
+        from jcm.physics.speedy.speedy_coords import get_speedy_coords
         from jcm.physics.speedy.speedy_terms import speedy_physics
         from jcm.terrain import TerrainData
 
-        dycore = _small_dycore()
+        coords = get_speedy_coords(layers=8, spectral_truncation=21)
+        lon, sin_lat = coords.horizontal.nodal_mesh
+        mountain = 3000.0 * jnp.exp(-((lon - 1.5) ** 2 + (sin_lat - 0.5) ** 2) / 0.05)
+        terrain = TerrainData.from_coords(
+            coords, orography=mountain, fmask=(mountain > 100.0).astype(float))
+        dycore = DinosaurDycore(coords=coords, terrain=terrain, dt_seconds=2400.0)
         seen = []
         original = dycore.step
 
         def spy(state, tendency, diffusion_correction=None):
-            seen.append(diffusion_correction)
+            jax.debug.callback(lambda c: seen.append(c), diffusion_correction)
             return original(state, tendency, diffusion_correction)
 
-        terrain = TerrainData.from_coords(dycore.coords)
-        dycore.terrain = terrain
         model = Model(dycore, physics=speedy_physics())
         model.dycore.step = spy
-        model.run(forcing=ForcingData.zeros(dycore.coords.horizontal.nodal_shape),
-                  save_interval=1 / 36, total_time=1 / 36)
+        nodal = coords.horizontal.nodal_shape
+        forcing = ForcingData.zeros(nodal).copy(
+            sea_surface_temperature=290.0 * jnp.ones(nodal),
+            stl_am=280.0 * jnp.ones(nodal))
+        model.run(forcing=forcing, save_interval=1 / 36, total_time=1 / 36)
         self.assertTrue(seen)
-        self.assertEqual(set(seen[0]), {"temperature", "specific_humidity"})
+        for name in ("temperature", "specific_humidity"):
+            value = np.asarray(seen[0][name])
+            self.assertEqual(value.shape, (8,) + nodal, name)
+            self.assertTrue(np.all(np.isfinite(value)), name)
+            self.assertGreater(np.abs(value).max(), 0.0, name)
+        # ~6 K/km at the summit's lowest level.
+        self.assertGreater(float(np.asarray(seen[0]["temperature"])[-1].max()), 10.0)

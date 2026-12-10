@@ -67,7 +67,7 @@ def set_forcing(
     return physics_tendencies, physics_data
 
 
-def diffusion_correction(tsfc, orog, fsg) -> dict:
+def diffusion_correction(tsfc, phis0, fsg) -> dict:
     """SPEEDY's orographic corrections to the horizontal diffusion of T and q.
 
     SPEEDY hyperdiffuses ``T + tcorh*tcorv`` and ``q + qcorh*qcorv`` instead of
@@ -94,7 +94,10 @@ def diffusion_correction(tsfc, orog, fsg) -> dict:
     Args:
         tsfc: Surface temperature [K], SPEEDY's ``fmask_l*stl_am +
             fmask_s*sst_am`` (any horizontal shape).
-        orog: Surface height [m], same shape as ``tsfc``.
+        phis0: Spectrally truncated surface geopotential [m2/s2]
+            (``TerrainData.phis0``, SPEEDY's ``phis0``), same shape as
+            ``tsfc``. The truncation matters to ``qcorh``, which is not
+            linear in it.
         fsg: Full sigma levels, top first, shape ``(kx,)``.
 
     Returns:
@@ -109,7 +112,7 @@ def diffusion_correction(tsfc, orog, fsg) -> dict:
     import jcm.constants as c
 
     gamlat = gamma / (1000.0 * c.grav)                 # K per m2 s-2 (setgam)
-    corh = gamlat * c.grav * orog                      # tcorh [K]
+    corh = gamlat * phis0                              # tcorh [K]
     tref = tsfc + corh
     psfc = (tsfc / tref) ** (1.0 / (c.rd * gamlat))    # p_sfc / 1000 hPa
     qref = get_qsat(tref, jnp.ones_like(tref), 1.0)    # at 1000 hPa [g/kg]
