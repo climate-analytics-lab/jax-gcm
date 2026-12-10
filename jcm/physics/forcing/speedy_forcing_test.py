@@ -222,3 +222,21 @@ class DiffusionCorrectionTest(unittest.TestCase):
             lambda t, z: diffusion_correction(t, z, jnp.asarray(fsg, jnp.float32)),
             (jnp.asarray(tsfc, jnp.float32), jnp.asarray(phis0, jnp.float32)),
             rtol=1e-2)
+
+    def test_gradients_on_the_ice_branch(self):
+        """Below 273.16 K at the surface and at sea level alike, the ice
+        branch of SPEEDY's qsat is the one differentiated.
+        """
+        import jcm.constants as c
+        from jcm.physics.forcing.speedy_forcing import diffusion_correction
+        from jcm.testing import check_gradients
+
+        tsfc, phis0, fsg = self._inputs()
+        tsfc = 240.0 + 0.25 * (tsfc - 240.0)        # 240-255 K
+        phis0 = 2000.0 + 0.25 * phis0               # sea-level warming < 9 K
+        gamlat = 6.0 / (1000.0 * c.grav)            # SPEEDY's gamma = 6 K/km
+        assert float((tsfc + gamlat * phis0).max()) < 273.16
+        check_gradients(
+            lambda t, z: diffusion_correction(t, z, jnp.asarray(fsg, jnp.float32)),
+            (jnp.asarray(tsfc, jnp.float32), jnp.asarray(phis0, jnp.float32)),
+            rtol=1e-2)

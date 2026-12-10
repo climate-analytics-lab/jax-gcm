@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 # This is the e-folding time applied at the truncation limit: the damping
 # built below reduces exactly to ``exp(-dt/dampth)`` at ``n = nn`` (see
 # :func:`level_dependent_scaling`), so the table is directly comparable with
-# the SPEEDY-style uniform timescales in :meth:`DiffusionFilter.default`.
+# the uniform timescales of :meth:`DiffusionFilter.default`.
 _ECHAM_DAMPTH_HOURS = {31: 12.0, 63: 7.0, 127: 1.5, 255: 0.5}
 
 # Per-level hyperdiffusion orders from ECHAM6.3 ``mo_hdiff.f90::sudif``,
@@ -363,7 +363,7 @@ class DiffusionFilter:
         its levels by reference pressure (:func:`echam_lmidatm_orders`), at
         any level count. Any other grid — SPEEDY T31L8, Held-Suarez, a hybrid
         grid at an untabulated level count and no table — gets the uniform
-        SPEEDY del² profile, with a warning in the hybrid case since that is
+        default del²/del⁴ profile, with a warning in the hybrid case since that is
         unlikely to be what was intended (#579).
 
         ``vertical`` is the grid's vertical-coordinate kind (``"hybrid"`` or
@@ -380,7 +380,7 @@ class DiffusionFilter:
             logger.warning(
                 "diffusion.kind=auto found no ECHAM lmidatm profile for a "
                 "hybrid grid with %d levels, so this run uses the uniform "
-                "SPEEDY profile (24h temp / 12h vor_q / 2h div). ECHAM "
+                "default profile (24h temp / 12h vor_q / 2h div). ECHAM "
                 "profiles exist for %s levels. Set diffusion.kind "
                 "explicitly to silence this.",
                 layers, sorted(ECHAM_LMIDATM_LAYERS),
@@ -402,7 +402,7 @@ class DiffusionFilter:
                 f"diffusion profile has {n_orders} levels but the grid has "
                 f"{layers} levels. Use diffusion.kind=auto (or "
                 "'echam_lmidatm') to get the profile matching this grid, or "
-                "'default' for the uniform SPEEDY profile."
+                "'default' for the uniform default profile."
             )
 
     def scaled(self, scale: float) -> "DiffusionFilter":

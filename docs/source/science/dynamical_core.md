@@ -139,7 +139,7 @@ ECHAM ``lmidatm`` level-dependent order profile (∇² near the model top gradin
 ``hdiff`` under ``lmidatm`` leaves the zonal mean (m = 0) of vorticity, divergence
 and temperature undiffused at every level. Humidity, as a nodal tracer, is not
 hyperdiffused at all, as in ECHAM, whose ``hdiff`` acts on vorticity,
-divergence and temperature only; any other grid gets the uniform SPEEDY ∇²/∇⁴ profile on every wavenumber
+divergence and temperature only; any other grid gets the uniform default ∇²/∇⁴ profile on every wavenumber
 (``DiffusionFilter.default``), with a warning for unrecognised hybrid grids
 that name no level table (below). ECHAM's upper sponge (``uspnge``: implicit damping of
 the zonal anomalies of u, v and T, the zonal mean untouched) is enabled via the
@@ -350,7 +350,7 @@ resolution-aware timestep to stay stable (see
 {doc}`../design/speedy_variable_levels`). The ECHAM ``lmidatm`` hyperdiffusion
 index tables exist only for L47/L95; a hybrid grid that names its own level
 table is mapped from them by pressure, and a hybrid grid of any other level
-count without a table falls back to the uniform SPEEDY profile with a warning. The pySES backend's open production gap is that
+count without a table falls back to the uniform default profile with a warning. The pySES backend's open production gap is that
 multi-GPU sharding of the element and physics-column axes
 is unreconciled (see {doc}`../design/pyses_cam_se_dycore`). Its precision seam
 is float64 dynamics driving float32 physics by default

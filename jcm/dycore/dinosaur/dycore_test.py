@@ -1399,10 +1399,10 @@ class DiffusionCorrectionTest(unittest.TestCase):
     def test_model_passes_speedy_corrections(self):
         """A SPEEDY Model hands the dycore finite, non-zero corrections.
 
-        On a mountain with land around it, so both corrections are non-zero,
-        and with the forcing's zero surface temperatures, so the corrections
-        come from the temperature SPEEDY's surface fluxes saw: a NaN there, or
-        a reshape or unit slip on the way to the dycore, shows here.
+        On a mountain with land around it, so both corrections are non-zero:
+        a NaN, or a reshape or unit slip on the way from the physics to the
+        dycore, shows here. Which surface temperature and geopotential the
+        correction uses is pinned in ``speedy_terms_test.py``.
         """
         import jax
         import jax.numpy as jnp

@@ -748,13 +748,13 @@ def build_diffusion(cfg: DictConfig) -> DiffusionFilter:
     That's the stability stack these grids were tuned for in ECHAM, and it
     is what the L95 middle-atmosphere grids exist to exploit. Any other
     grid — SPEEDY T31L8, Held-Suarez, a hybrid grid at an untabulated level
-    count — gets the uniform SPEEDY del² profile, with a warning in the
+    count — gets the uniform default del²/del⁴ profile, with a warning in the
     hybrid case since that is unlikely to be what was intended (#579). A
     hybrid grid that names its own table (``grid.level_table``) is the
     exception: it gets the ECHAM profile mapped onto its levels by reference
     pressure, at any level count (:func:`jcm.diffusion.echam_lmidatm_orders`).
 
-    Set ``cfg.diffusion.kind: default`` to force the uniform SPEEDY profile
+    Set ``cfg.diffusion.kind: default`` to force the uniform default profile
     (24h temp / 12h vor_q / 2h div), ``echam_lmidatm`` to force the ECHAM
     profile for the configured grid, or ``echam_t63_l47`` / ``echam_t85_l47``
     to pin a specific named profile regardless of grid.
