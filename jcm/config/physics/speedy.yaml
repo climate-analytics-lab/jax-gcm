@@ -27,9 +27,9 @@ checkpoint_terms: true
 land_model: null
 # ``slim_land`` overrides SLIM's constants (SlimParameters) under
 # ``land_model: slim``, e.g. the calibration levers
-#     physics.slim_land.evap_res_scale=1.2 physics.slim_land.bucket_depth_scale=0.8
+#     +physics.slim_land.evap_res_scale=1.2 +physics.slim_land.bucket_depth_scale=0.8
 # or SPEEDY's own albedo form with the snow bucket's cover:
-#     physics.slim_land.albedo=speedy
+#     +physics.slim_land.albedo=speedy
 slim_land: {}
 
 terms:

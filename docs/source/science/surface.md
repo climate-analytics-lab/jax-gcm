@@ -437,7 +437,7 @@ month, as SLIM's ``nc_import`` reads it; in this dataset none varies.
 
 **Calibration levers.** ``SlimParameters.evap_res_scale`` and
 ``bucket_depth_scale`` (default 1, differentiable) multiply the evaporative
-resistance and bucket capacity maps: ``physics.slim_land.evap_res_scale=1.2``.
+resistance and bucket capacity maps: ``+physics.slim_land.evap_res_scale=1.2``.
 They are the land's calibration levers, as the emission scales are the
 aerosol's.
 
@@ -510,7 +510,7 @@ under SPEEDY's bulk surface exchange
   (``eflx_sh_precip_conversion``): SPEEDY's condensation released only the
   heat of vaporisation;
 - the land albedo is SLIM's snow-masked broadband albedo
-  (``physics.slim_land.albedo=slim``, the default), or SPEEDY's own
+  (``+physics.slim_land.albedo=slim``, the default), or SPEEDY's own
   ``alb0 + cover·(albsn − alb0)`` with the snow bucket's masking factor as
   the cover (``albedo=speedy``); either way the snow that brightens the land
   is the bucket's;
@@ -529,7 +529,8 @@ atmosphere-facing ``R_n − SH − L_v·E`` SPEEDY's atmosphere receives, so the
 coupled energy budget closes; the conversion heat goes to the air because
 that is where an atmosphere with an ice phase would have released it.
 `compute` — the column is ten layers per land point inside an existing term;
-the cost is measured in {doc}`../design/land_skin_energy_balance`.
+its cost on ``speedy-t31`` is measured in
+{doc}`../design/land_skin_energy_balance` ("On the SPEEDY host").
 SLIM excludes SPEEDY's forced-flux mode (a coupler's evaporation would not be
 the buckets').
 

@@ -22,7 +22,7 @@ builder: echam_physics
 # JSBACH tile with a prognostic skin (#979), which needs no SLIM dataset.
 # ``slim_land`` overrides SLIM's constants (SlimParameters), e.g. the
 # calibration levers
-#     physics.slim_land.evap_res_scale=1.2 physics.slim_land.bucket_depth_scale=0.8
+#     +physics.slim_land.evap_res_scale=1.2 +physics.slim_land.bucket_depth_scale=0.8
 # See docs/source/science/surface.md ("The SLIM land").
 land_model: slim
 # SLIM's two calibration levers, fitted with the rest of this preset in the

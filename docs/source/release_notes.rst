@@ -14,7 +14,7 @@ New capabilities
   buckets through SLIM's resistance form, takes SPEEDY's rain and snow
   (split by CLM5's temperature ramp, the conversion heat returned to the
   air) and closes its energy and water budgets to round-off.
-  ``physics.slim_land.albedo=speedy`` keeps SPEEDY's albedo form with the
+  ``+physics.slim_land.albedo=speedy`` keeps SPEEDY's albedo form with the
   bucket's snow. The mirror now carries ``bundles/t31/slim.nc``, so
   ``forcing.slim_file=auto`` resolves on ``speedy-t31``. The slab stays the
   default.

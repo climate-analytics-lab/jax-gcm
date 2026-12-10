@@ -708,8 +708,11 @@ plus `L_f·(snowfall − melt − sublimation)` (`TestSlimLand` in
 `speedy_surface_flux_test.py`). Water closes as on the ECHAM host.
 
 State. The carry is the same `slim_land` key (`SlimLandData`), shaped
-`(10, lon, lat)` on SPEEDY's grid; `surface.land_surface_temperature` is the
-top layer, which SPEEDY's radiation and the next step's balance read. A state
+`(10, lon, lat)` on SPEEDY's grid. The land's surface temperature is the top
+layer: the step-start layer is SPEEDY's land `tsfc` (the band weighting of the
+upward longwave), the solved one its land `tskin`, whose emission `rlus` the
+longwave carries up, and it is `T₀` of the next step's balance. The slab's
+`stl_am` is not read. A state
 without it (a slab-land checkpoint, a cold start) is seeded from the forcing
 as above. With the land fluxes off (`lfluxland` false, an aquaplanet) the
 state is carried unchanged.
@@ -717,12 +720,16 @@ state is carried unchanged.
 Albedo. `SpeedyForcing` builds the land albedo from the previous step's snow
 bucket: SLIM's broadband value below (`albedo=slim`), or SPEEDY's
 `alb0 + cover·(albsn − alb0)` with SLIM's masking factor as the cover
-(`albedo=speedy`). Either way SPEEDY's shortwave and the land balance read the
-same `α`.
+(`albedo=speedy`). SPEEDY computes its shortwave every `nstrad = 3` steps and
+holds `rsds` between them, so the land albedo too changes only on those steps
+(`_hold_land_albedo`, the value carried in `mod_radcon` in between): the land
+absorbs `rsds·(1 − α)` at the `α` the radiation reflected with, and the
+coupled budget closes on every step, not only the radiation steps. The slab's
+albedo follows the daily forcing every step, as the reference has it.
 
 Doors. `physics.land_model` on the `speedy` physics group (`null` keeps the
 term's default, the slab) sets `land_model` on `speedy_forcing` and
-`speedy_surface_flux` together, and `physics.slim_land.<field>` the
+`speedy_surface_flux` together, and `+physics.slim_land.<field>` the
 `SlimParameters`; `forcing.slim_file: auto` resolves the T31 dataset for
 `speedy-t31`. In Python, `speedy_physics(land_model="slim", slim_params=...)`
 with a `ForcingData` carrying `slim_properties`. `land_model="slim"` refuses

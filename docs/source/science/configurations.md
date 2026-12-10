@@ -133,7 +133,7 @@ mirror is reachable, except where noted.
 default, SLIM's buckets and soil column of {doc}`surface`, with
 ``forcing.slim_file: auto`` resolving to the mirror's dataset for the grid,
 published for T31, T63, T106, T127 and T255;
-``physics.slim_land.<field>`` overrides its constants) or ``prescribed`` (the
+``+physics.slim_land.<field>`` overrides its constants) or ``prescribed`` (the
 prescribed-moisture JSBACH tile). ``speedy-t31`` keeps SPEEDY's slab land and
 takes ``physics.land_model=slim`` as an option (the same land under SPEEDY's
 surface exchange, {doc}`surface`; ``auto`` resolves the T31 dataset). The T106, T119 and ne30 configurations select
