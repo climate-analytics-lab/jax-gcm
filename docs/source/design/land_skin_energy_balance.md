@@ -603,7 +603,7 @@ observed state and the buckets adjust over the first months
 
 ### The surface dataset
 
-`slim.nc` (one per Gaussian grid, T63, T106, T127 and T255;
+`slim.nc` (one per Gaussian grid, T31, T63, T106, T127 and T255;
 `forcing.slim_file`) is SLIM's CLM5-derived "realistic"
 dataset of Laguë et al. (2019), the one SLIM's `realistic_from_1850` scenario
 names (`cime_config/namelist_definition_slim.xml`), CESM input data
@@ -619,8 +619,12 @@ mean over the SLIM land in each model cell (exact spherical overlap;
 `evap_res` only where it is not the fill, over non-glacier land); the glacier
 mask comes from the nearest source cell; the cells that are jcm land
 (terrain `lsm > 0`) but hold no SLIM land take the nearest SLIM land cell
-(108 of 7201 land cells at T63, 439 of 20022 at T106, 724 of 28841 at T127,
-3651 of 115689 at T255: coastal cells, 0.1-0.4 % of the land area). The same
+(3 of 1766 land cells at T31, 108 of 7201 at T63, 439 of 20022 at T106,
+724 of 28841 at T127, 3651 of 115689 at T255: coastal cells, 0.04-0.4 % of
+the land area). The T31 land is the one ``speedy-t31`` runs: the T63 mirror
+terrain interpolated to T31 (``TerrainData.from_file(..., interpolate=True)``,
+the preset's ``terrain.interpolate``), so the dataset's land and the model's
+agree cell for cell. The same
 arithmetic serves every grid, and the T63 file is its output at T63. The
 `provenance` attribute records this. The "realistic from 2000" file itself
 (`..._max-ctrl-bucket_rs150_...`) carries a uniform 150 s m⁻² resistance by
@@ -649,6 +653,95 @@ mirror has no T119 bundle), and `echam_physics()` keeps `prescribed` as its Pyth
 because a `ForcingData` built in Python carries no SLIM properties unless the
 caller attaches them.
 
+### On the SPEEDY host
+
+`physics.land_model=slim` on a SPEEDY preset puts the same land under SPEEDY's
+bulk surface exchange, which is explicit: SPEEDY's lowest-level state is held
+fixed through the surface step, as SLIM's coupler holds its own. The whole of
+SLIM's step therefore runs in one place, `SpeedySurfaceFlux`
+(`speedy_surface_flux.py::_slim_land_fluxes`), in SLIM's own order:
+
+1. **Surface temperature.** SPEEDY's land skin balance is one Newton step on
+   the net heat flux into the surface,
+   `(∂F/∂T)·ΔT = F(T₀)`, every flux linearised about the step-start surface
+   temperature `T₀` (SLIM's top soil layer). Its ground term
+   `clambda·(T_s − stl_am)` becomes the top row of SLIM's eliminated soil
+   tridiagonal, `den·ΔT₁ = num + F`:
+
+   ```
+   ΔT₁ = (num + F₀) / (den + ∂F/∂T),
+   ∂F/∂T = 4εσT₀³ + ρ C_h|U|·(c_p + L·factor·∂q_sat/∂T)
+   ```
+
+   with `F₀ = SW↓(1 − α) + LW↓ − εσT₀⁴ − SH₀ − L·E₀`. This is `mml_main`'s
+   solve (`f0 + df0·ΔT` added to the top row, the atmosphere fixed) with
+   SPEEDY's `C_h|U|` (`chl`, its stability factor at `T₀`, its density
+   `ρ = p_s/(R_d T₀_air)`) in place of SLIM's Monin–Obukhov `r_a`. Melt is
+   `melt_energy` against the same capacity `den + ∂F/∂T`; the fluxes are
+   evaluated at `T₀ + ΔT₁`, the column completed (`complete_soil_column`) and
+   `phase_change` run. SPEEDY's `ctday` first-guess excess and `lskineb` switch
+   are slab-land devices and do not apply.
+2. **Evaporation.** `E = ρ C_h|U|·factor·(q_sat(T_s) − q_a)` with SLIM's
+   `factor = β_eff/(1 + C_h|U|·r_evap)` (the form above) and
+   `cap_evaporation_factor`'s limit to `W + S` at the step-start potential.
+   The latent heat charged to the land is `L_v + s·L_f`, so sublimation pays
+   `L_s`.
+3. **Precipitation.** SPEEDY's convection and large-scale condensation run
+   before its surface fluxes, so this step's rain reaches the buckets in this
+   step (`update_buckets`, with the melt and the evaporation). SPEEDY has no
+   ice phase; the land splits the precipitation by CLM5's near-surface
+   temperature ramp (`snowfall_fraction`, `atm2lndMod.F90::repartition_rain_snow`)
+   and returns the fusion heat of the conversion, `L_f·snowfall`, to the
+   lowest level as sensible heat (CLM5's `eflx_sh_precip_conversion`).
+
+Energy. With `E_land = Σ c_v·dz·T − L_f·Σ ice − L_f·S` (the snow bucket's
+latent deficit counted),
+
+```
+ΔE_land/Δt = SW↓(1 − α) + LW↓ − LW↑ − SH − L_v·E
+```
+
+to round-off, where `SH` includes the conversion heat and `L_v·E` is
+SPEEDY's own `alhc·E`: the land changes by exactly the net flux SPEEDY's
+atmosphere and radiation see (`hfluxn`), and the soil alone by that flux
+plus `L_f·(snowfall − melt − sublimation)` (`TestSlimLand` in
+`speedy_surface_flux_test.py`). Water closes as on the ECHAM host.
+
+State. The carry is the same `slim_land` key (`SlimLandData`), shaped
+`(10, lon, lat)` on SPEEDY's grid; `surface.land_surface_temperature` is the
+top layer, which SPEEDY's radiation and the next step's balance read. A state
+without it (a slab-land checkpoint, a cold start) is seeded from the forcing
+as above. With the land fluxes off (`lfluxland` false, an aquaplanet) the
+state is carried unchanged.
+
+Albedo. `SpeedyForcing` builds the land albedo from the previous step's snow
+bucket: SLIM's broadband value below (`albedo=slim`), or SPEEDY's
+`alb0 + cover·(albsn − alb0)` with SLIM's masking factor as the cover
+(`albedo=speedy`). Either way SPEEDY's shortwave and the land balance read the
+same `α`.
+
+Doors. `physics.land_model` on the `speedy` physics group (`null` keeps the
+term's default, the slab) sets `land_model` on `speedy_forcing` and
+`speedy_surface_flux` together, and `physics.slim_land.<field>` the
+`SlimParameters`; `forcing.slim_file: auto` resolves the T31 dataset for
+`speedy-t31`. In Python, `speedy_physics(land_model="slim", slim_params=...)`
+with a `ForcingData` carrying `slim_properties`. `land_model="slim"` refuses
+`prescribed_fluxes` (a coupler's evaporation would not be the buckets').
+
+Cost and climate on `speedy-t31`. The column adds no measurable cost: on CPU,
+slab and SLIM runs of the preset side by side on equal cores take 18 s and
+16 s per ten days after compile. On the AtmosphereBench
+in-sample climate state (2003–2014 under transient ERA5 SST, `jemcal compare`
+against the calibrated preset, jcm-experiments
+`plans/fast-config/results/slim-land.md`), SLIM at the preset's levers raises
+the headline error from 2.12 to 2.31 (SLIM's albedo) or 2.30 (SPEEDY's form),
+about forty times its noise: land evaporation falls by a third, the land warms
+by 1.7–2.7 K, and column water, cloud cover and the TOA fluxes move away from
+the observations, while the energy gates improve slightly and SPEEDY's albedo
+form lowers the `tas` error. The preset's cloud and convection levers were
+fitted around the slab's prescribed soil wetness, and SLIM's own evaporation
+constants are unfitted here, so the slab stays the preset's land.
+
 ### Albedo
 
 The land albedo is SLIM's snow-masked blend for the direct beam, reduced to one
@@ -660,4 +753,5 @@ radiation's per-band, per-beam surface downward fluxes held between solves on
 the carry to close the land budget; the broadband value is the closure that
 needs no new radiation output. `slim_land.albedo = "jsbach"` instead keeps
 JSBACH's broadband form (`land_albedo`) with SLIM's masking factor as its snow
-cover and SLIM's glacier mask.
+cover and SLIM's glacier mask (on the SPEEDY host the alternative is
+`"speedy"`, SPEEDY's own `alb0`/`albsn` form).

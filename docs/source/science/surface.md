@@ -175,7 +175,10 @@ and relaxed back on ``tdland`` = 40 days, only where the land fraction is at
 least 1/3. Soil moisture and snow stay prescribed. The anomaly is stepped every
 physics step, explicitly in the flux and implicitly in the relaxation; a cold
 start and a restart from a state without it begin at the climatology. With
-``land_model="prescribed"`` the land temperature is the climatology.
+``land_model="prescribed"`` the land temperature is the climatology. With
+``land_model="slim"`` (``physics.land_model=slim``, e.g. on ``speedy-t31``)
+the land is SLIM's buckets and soil column under SPEEDY's surface exchange
+(*The SLIM land* below, "On the SPEEDY host").
 
 **What ECHAM/CAM does.** SPEEDY's Fortran runs this slab by default
 (``land_coupling_flag = 1``). Its ``land_model.f90`` states the relaxation in
@@ -428,7 +431,7 @@ doi:10.1029/2018MS001583; uniform bucket capacity 200 kg m⁻², snow-masking de
 soil conductivity 1.5 W m⁻¹ K⁻¹ and heat capacity 2e6 J m⁻³ K⁻¹), regridded to
 the model grid by area-weighted averaging over the CESM 1.9° land
 (``forcing.slim_file``; ``auto`` is the mirror's ``bundles/<grid>/slim.nc``,
-published for the T63, T106, T127 and T255 Gaussian grids, whose
+published for the T31, T63, T106, T127 and T255 Gaussian grids, whose
 ``provenance`` attribute records the method). Every field steps by calendar
 month, as SLIM's ``nc_import`` reads it; in this dataset none varies.
 
@@ -476,12 +479,72 @@ soil column together. It reads rain and snow from the atmosphere.
 The operator split, the evaporation factor, the energy and water budgets and
 the migration of an older state are in {doc}`../design/land_skin_energy_balance`.
 
+**On the SPEEDY host.** ``physics.land_model=slim`` on a SPEEDY preset
+(``SpeedySurfaceFlux(land_model="slim")``, ``speedy_physics(land_model="slim")``;
+the default stays SPEEDY's slab, *The SPEEDY land* above) puts the same land
+under SPEEDY's bulk surface exchange
+(``jcm/physics/surface/speedy_surface_flux.py::_slim_land_fluxes``):
+
+- the land surface is SLIM's top soil layer, solved by SPEEDY's skin energy
+  balance (one Newton step on the land tile's net heat flux, the atmosphere
+  held fixed, every flux linear in the surface temperature) with its ground
+  term ``clambda·(T_s − stl_am)`` replaced by the top row of SLIM's soil
+  tridiagonal eliminated from the bottom, ``den·ΔT₁ = num + F``. With
+  SPEEDY's explicit exchange this *is* SLIM's own surface solve
+  (``mml_main``: ``f0 + df0·ΔT`` added to the top row, the atmosphere fixed);
+- the exchange coefficients are SPEEDY's (``chl``, its stability factor and
+  orographic drag), as the ECHAM coupling keeps ECHAM's; SLIM's roughness is
+  not read;
+- evaporation is SLIM's ``β_eff/(1 + C_h|U|·r_evap)`` form with
+  ``C_h|U|`` SPEEDY's stability-corrected land exchange, limited to the
+  buckets' water; dew is allowed; the land pays ``L_s`` where it has snow;
+- snow melt, phase change and the buckets are SLIM's, all in the surface
+  term, after the fluxes, from this step's precipitation (SPEEDY computes its
+  convection and condensation before its surface fluxes);
+- SPEEDY's precipitation has no ice phase, so the land splits it as CLM5
+  repartitions an atmosphere's precipitation (Lawrence et al. 2019;
+  ``atm2lndMod.F90::repartition_rain_snow``): all snow at or below 0 °C, all
+  rain at or above 2 °C near-surface air temperature, linear between (−2 °C
+  and 0 °C over glacier). The fusion heat of that conversion, ``L_f·snowfall``,
+  goes to the lowest model level as sensible heat, as CLM5 does
+  (``eflx_sh_precip_conversion``): SPEEDY's condensation released only the
+  heat of vaporisation;
+- the land albedo is SLIM's snow-masked broadband albedo
+  (``physics.slim_land.albedo=slim``, the default), or SPEEDY's own
+  ``alb0 + cover·(albsn − alb0)`` with the snow bucket's masking factor as
+  the cover (``albedo=speedy``); either way the snow that brightens the land
+  is the bucket's;
+- the dataset at T31 is the same regridding on the land mask ``speedy-t31``
+  runs (the T63 terrain interpolated to T31).
+
+Why. `science` — SPEEDY's slab land carries no water: its soil moisture and
+snow are prescribed, so land evaporation has no reservoir behind it and land
+P − E is unconstrained (+1.04 mm day⁻¹ per land area in the ``speedy-t31``
+control, 2003–2014). SLIM gives SPEEDY a land that stores and returns both
+water and heat with the fewest added degrees of freedom: two prescribed maps
+(evaporative resistance, bucket capacity) and their calibration levers.
+`science` — with the conversion heat and the snow bucket's latent deficit
+``−L_f·S`` counted, the land's energy changes by exactly the
+atmosphere-facing ``R_n − SH − L_v·E`` SPEEDY's atmosphere receives, so the
+coupled energy budget closes; the conversion heat goes to the air because
+that is where an atmosphere with an ice phase would have released it.
+`compute` — the column is ten layers per land point inside an existing term;
+the cost is measured in {doc}`../design/land_skin_energy_balance`.
+SLIM excludes SPEEDY's forced-flux mode (a coupler's evaporation would not be
+the buckets').
+
 **Status & known limitations.** The dataset's bucket capacity and soil
 properties are uniform, and its fields do not vary by month. SLIM has no vegetation
 physics: no canopy, interception or LAI. A run starting from a state without
 the SLIM land seeds it from the forcing (soil at ``stl_am``, the bucket at
 ``soilw_am`` of its capacity, the snow from the bundle's cover), so the
 buckets spin up over the first months. SLIM's dust fluxes are not used.
+On the SPEEDY host SLIM is an option, not ``speedy-t31``'s land: at that
+preset's calibrated cloud and convection levers it dries and warms the land
+and raises the AtmosphereBench in-sample headline error from 2.12 to about
+2.3, so using it there needs those levers, and SLIM's own evaporation
+constants, refit with it (numbers in
+{doc}`../design/land_skin_energy_balance`, "On the SPEEDY host").
 
 **Code pointers.**
 - ``jcm/physics/surface/slim/slim_land.py`` — the column physics,
@@ -492,6 +555,10 @@ buckets spin up over the first months. SLIM's dust fluxes are not used.
 - ``jcm/physics/vertical_diffusion/tte_tke/matrix_solver.py`` —
   ``couple_surface_tiles`` (the SLIM branch).
 - ``jcm/physics/forcing/echam_boundary_conditions.py`` — ``slim_land_albedo``.
+- ``jcm/physics/surface/speedy_surface_flux.py`` — ``_slim_land_fluxes``,
+  ``snowfall_fraction``, ``get_surface_fluxes_slim`` (the SPEEDY host);
+  ``jcm/physics/speedy/speedy_terms.py`` — ``SpeedySurfaceFlux`` and
+  ``SpeedyForcing`` with ``land_model="slim"``.
 
 **Validation evidence.**
 - ``jcm/physics/surface/slim/slim_land_test.py``: the soil grid against
@@ -507,6 +574,14 @@ buckets spin up over the first months. SLIM's dust fluxes are not used.
 - ``jcm/physics/surface/slim/slim_term_test.py``: the property reader, the
   seed, the composition of the presets with ``physics.land_model=slim``, the
   migration of a state without the SLIM land and a T21 model run.
+- ``jcm/physics/surface/speedy_surface_flux_test.py`` (``TestSlimLand``): on
+  the SPEEDY host, the soil energy budget and the land's total energy against
+  the atmosphere-facing ``hfluxn`` to round-off, the bucket water budget, the
+  CLM5 split and its conversion heat, SLIM's evaporation form and limit, melt
+  at the freezing point, per-column independence of the block shape and
+  gradients; ``jcm/physics/speedy/speedy_slim_test.py``: the Hydra and Python
+  doors, the T31 dataset, the migration of a SPEEDY state without SLIM and a
+  T31 model run.
 
 ## The ECHAM sea-ice tile
 
