@@ -86,8 +86,8 @@ configuration, is the ECHAM-HAM M7 aerosol population (``M7_SPEC``) and
 microphysics core on the same JAM harness as ``echam-jam``, mirroring
 ``t63-echam-jam-mam4``'s grid/init/terrain/forcing/run recipe except for
 1-day chunks (5-day chunks exhaust a 40 GB A100), with the reference's Kazil–Lovejoy ion-mediated nucleation
-(``nsnucl = 2``) and HAM's ``ndust = 5`` dust. It has no regression fixture yet
-(that needs a year-2 warm state). Its HAM inputs (the nucleation tables and the
+(``nsnucl = 2``) and HAM's ``ndust = 5`` dust. Its regression fixture starts
+from its hosted warm state. Its HAM inputs (the nucleation tables and the
 MSG-SEVIRI dust-source map) come from the data mirror. See {doc}`aerosol`
 ("HAM M7 modal aerosol") and {doc}`../design/jam_m7_configuration` for exactly
 what is and is not yet faithful.
@@ -169,9 +169,13 @@ scientific gap, so treat results with care:
   T127, ≈5 min at T255) as a starting point. No named configuration composes
   them and they are not in the release matrix.
 - **Untabulated hybrid level counts with ``diffusion=auto``** — the ECHAM
-  ``lmidatm`` hyperdiffusion profiles exist only for L47/L95; any other hybrid
-  level count falls back to the uniform SPEEDY del² profile with a warning, which
-  is not the ECHAM stability stack such a grid may need (see {doc}`dynamical_core`).
+  ``lmidatm`` index tables exist only for L47/L95. A grid that names its own
+  half-level table (``grid.level_table``) gets the ECHAM orders mapped onto it
+  by pressure; a hybrid grid of any other level count *without* a table falls
+  back to the uniform SPEEDY del² profile with a warning, which is not the ECHAM
+  stability stack such a grid may need (see {doc}`dynamical_core`). A user table
+  is not validated as a configuration: nothing is tuned for it, and the
+  level-resolved ozone and oxidant inputs must be supplied on its levels.
 - **The SLIM land** (``physics.land_model=slim``, the T63 default) — 30-day
   A/Bs and a 120-day spin-up on ``t63-echam-jam`` (M7); nothing is calibrated
   with it yet (see {doc}`surface`).

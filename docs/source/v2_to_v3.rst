@@ -692,12 +692,21 @@ and a gradient with respect to them does not exist:
      - ``precip_onset_width``, default 2000
      - Pa
    * - ``cu_dqcv_width``
-     - ``deep_convergence_width``, default 2e-7
+     - ``deep_convergence_width``, default 0 (reference derivative)
      - kg m⁻² s⁻¹
    * - –
      - ``sub_cloud_supply_width`` (2e-7 kg m⁻² s⁻¹) and
        ``cloud_base_excess_width`` (0.1 of ``zdqmin``), new
      - the ``zlo1`` gate
+   * - –
+     - ``cloud_base_interpolation``, default True
+     - derivative of complete neighboring cloud-base columns
+   * - –
+     - ``lfs_interpolation``, default True
+     - derivative through neighboring downdraft starts and their closures
+   * - –
+     - ``cape_buoyancy_width``, default 0.01 m/s²
+     - LFC/EL window of the separate CAPE/CIN diagnostic
 
 An override of a removed or renamed field is rejected with the list of valid
 fields, from Hydra (``+physics.convection.trigger_cape=...``,
@@ -707,6 +716,10 @@ fields, from Hydra (``+physics.convection.trigger_cape=...``,
 the trigger are ``cu_cminbuoy``/``cu_cmaxbuoy``/``cu_cbfac`` (the sub-grid
 buoyancy excess ``zlift``) and the entrainment rates. Setting a width to zero
 selects the reference derivative, which is zero across each decision.
+Set ``cloud_base_interpolation=False`` and ``lfs_interpolation=False`` as
+well to keep the cloud-base and downdraft-start indices fixed in derivatives.
+Positive ``deep_convergence_width`` values blend
+complete shallow and deep outputs, including their closures.
 ``ConvectionParameters`` is a ``flax.struct`` dataclass: ``.replace`` works
 as before, while ``tree_math`` arithmetic on it (``params * 2``) does not.
 
@@ -1676,30 +1689,33 @@ free.
      - pySES CAM-SE (``jcm[pyses]``)
    * - ``speedy``
      - **Release-validated**, T31 L8 on SPEEDY's sigma table (``speedy-t31``);
-       every gate passes on the release tree
+       every gate passes on ``3.1.0rc1``
      - Composes and builds; no packaged configuration, never validated
    * - ``echam`` (1M)
-     - **Release-validated**, T63 and T106 L47; both years miss the offline
-       cloud-cover floor (0.47 and 0.42 vs 0.5; T106 is the untuned cover
-       blend, #1014), accepted and documented in the release notes
+     - **Release-validated**, T63 and T106 L47; every gate passes on
+       ``3.1.0rc1``. Both read the cover set fitted on the 2M host at T63
+       (interpolated toward ECHAM's T127 row at T106); neither has a fit of
+       its own (#1014)
      - No packaged configuration; composes with ``cu_lmfmid`` on since
        #1175 (:ref:`v3-limitation-omega`)
    * - ``echam-rrtmgp-2m``
-     - **Release-validated**, T63 and T106 L47; T63 misses the offline
-       cloud-cover floor by 0.005, T106 misses the TOA band by 0.2 W/m² and
-       the cover floor (untuned cover blend at T106, #1014), all accepted
-       and documented in the release notes
+     - **Release-validated**, T63 and T106 L47; every gate passes on
+       ``3.1.0rc1``. T106 reads a cover blend interpolated from the T63 fit,
+       not a fit of its own (#1014)
      - No packaged configuration; composes with ``cu_lmfmid`` on since
        #1175 (:ref:`v3-limitation-omega`)
    * - ``echam-jam``
-     - **Release-validated**, T63 L47 (cold year on the calibration targets;
-       warm state published); T63 L95 validated to day 310 of its year (a
-       cluster storage outage interrupted it)
+     - **Release-validated**, T63 L47 and T63 L95 (``ma-t63-l47``,
+       ``ma-t63-l95``) on ``3.1.0rc1``: each cold year fails only the
+       six-month burden-drift line, which reads the seasonal POA, SOA and dust
+       sources as drift, and a warm-started second year passes every gate
+       (:doc:`design/jam_regression`)
      - Benchmark-validated at ne30 L47/L95, with ``cu_lmfmid=false`` and
        prescribed-emission-free (below)
    * - ``echam-jam-m7``
-     - **Release-validated** (matrix member), T63 L47 (``t63-echam-jam``);
-       no regression fixture yet; needs ``jcm[m7]``
+     - **Release-validated** (matrix member), T63 L47 (``t63-echam-jam``) on
+       ``3.1.0rc1``, the same way (its cold year fails the drift line on OC
+       and dust only); with its regression fixture; needs ``jcm[m7]``
      - No packaged configuration
    * - ``echam-emulated-2m``
      - Benchmark-validated, T63 L47
@@ -1903,16 +1919,10 @@ See :doc:`science/boundary_conditions` and :doc:`science/aerosol`.
 Validation gaps in the release matrix
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-*Documented limitation (proposed) — #638.*
+*Documented limitation.*
 
-Two things the matrix does not currently establish, each worth knowing before
-quoting a validated configuration:
-
-* the **T106 members' multi-GPU mesh configurations have never been run for a
-  full year**;
-* ``echam-jam`` at **L95** ran on the release tree to day 310 of its year
-  before a cluster storage outage interrupted it; its band is the previous
-  one.
+The matrix runs every member on one A100, so the **T106 members' multi-GPU
+mesh configurations have never been run for a full year**.
 
 A ``FAIL`` from ``health.py`` is also a recorded verdict rather than
 automatically a blocker: several members fail a gate by design until the

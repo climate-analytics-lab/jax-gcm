@@ -8,11 +8,21 @@ term list):
 
 - **RRTMGP correlated-k** (``jcm/physics/radiation/rrtmgp.py::RRTMGPRadiation``) —
   the production backend. Wraps the external ``jax-rrtmgp`` library behind the
-  ICON radiation interface. The per-column entry point (``radiation_scheme_rrtmgp``)
-  is vmapped over columns; it handles TOA-first ↔ surface-first reordering, a
-  pressure halo that encodes the model's exact boundary-layer Δp, and a
-  float32-end-to-end library boundary with a scoped ``jax.enable_x64(False)`` so
-  it is bit-consistent on x64 hosts (pySES / MAM4-JAX).
+  ICON radiation interface. With the default library placement every column is
+  solved at once in the model's ``(nlev, ncols)`` layout through jax-rrtmgp's
+  column-minor entry point (``_radiation_col_minor_rrtmgp`` calling
+  ``RRTMGP.compute_heating_rate_zc``); the per-column entry point
+  (``radiation_scheme_rrtmgp``), vmapped over columns, solves any other
+  placement and a column axis sharded over several CPU devices. The two are one
+  set of physics (`compute`: the layout is a throughput choice; fluxes and
+  heating rates agree to float32 rounding, gradients to what float32 resolves
+  through their cancellations, the McICA samples bit for bit,
+  ``rrtmgp_test.py::TestRRTMGPColumnMinor``). Both handle TOA-first ↔
+  surface-first reordering, a pressure halo that encodes the model's exact
+  boundary-layer Δp, and a float32-end-to-end library boundary with a scoped
+  ``jax.enable_x64(False)`` so they are bit-consistent on x64 hosts (pySES /
+  MAM4-JAX); the McICA rank draws are float32 in either precision mode for the
+  same reason. See {doc}`../design/rrtmgp_gpu_performance`.
 - **SPEEDY SW/LW** (``jcm/physics/radiation/speedy_shortwave.py``,
   ``speedy_longwave.py`` — 4-band LW). See *SPEEDY radiation* below for
   where jcm's SPEEDY departs from ``radsw``/``radlw``.
@@ -548,6 +558,21 @@ cover it reports is the adjacent-layer Geleyn-Hollingsworth product
   ``_AER_RAD_PMIN`` (``jcm/physics/aerosol/jam/optics/optics_term.py``) and the
   per-layer band τ is capped, to bound heating over ~1 Pa lid layers; aerosol mass
   above ~2 hPa is radiatively negligible.
+- **Float32 solve on float64 hosts.** The library runs in float32 on every
+  host, x64 runs with a float64 physics state included (see
+  ``radiation_scheme_rrtmgp``), so the solve is the same validated float32
+  program whatever the host's precision. A relative input change below about
+  6·10⁻⁸ is therefore lost or flips a rounding. The heating of the 1–4 Pa
+  layers divides a difference of fluxes of a few hundred W m⁻² by a layer
+  about 2 Pa thick, so one rounding unit is visible there: about 0.2 % of the
+  shortwave heating at the top level (3.5·10⁻⁷ of 1.6·10⁻⁴ K/s in an
+  equatorial sunlit column), in nearly every sunlit column, and the longwave
+  flux records show the same flips (T63L47 from a warm state, CPU, November
+  2026). Finite differences and small-perturbation runs read at those levels
+  resolve nothing below that rounding; at the top level a relative
+  temperature step must be of order 10⁻² or larger before the response
+  clears it. Sensitivities through radiation are taken with AD, which the
+  rounding does not affect (see `differentiability` above).
 - **ERFari companion cost** — the exact aerosol-free fluxes repeat the cell
   properties and transport of every g-point inside the radiation call;
   subsampling every Nth step trades fidelity for runtime (see

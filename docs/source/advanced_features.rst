@@ -605,18 +605,17 @@ The default JAM configuration, ``t63-echam-jam``, runs ECHAM6.3-HAM2.3's own
 **M7** aerosol population and microphysics (seven log-normal modes, HAM's own
 species properties and process variants); ``t63-echam-jam-mam4`` runs the
 CAM-derived MAM4 population on the same harness instead. M7 is a
-release-matrix member (``echam-jam-m7-t63-l47``), but — unlike MAM4 — has no
-regression fixture yet; see
+release-matrix member (``echam-jam-m7-t63-l47``) with its own regression
+fixture; see
 :doc:`science/aerosol` ("HAM M7 modal aerosol") and
 :doc:`design/jam_m7_configuration` for exactly what is and is not yet
 faithful.
 
-The M7 microphysics core is a separate package, installed as its own extra.
-It is not on PyPI yet, so install the pinned commit from GitHub first:
+The M7 microphysics core is a separate package, ``m7-jax``, installed as its
+own extra:
 
 .. code-block:: bash
 
-   pip install "m7-jax @ git+https://github.com/reflective-org/M7-JAX.git@8fe0fa7496b86026523984d6c573c1555c86c90e"
    pip install jcm[m7]
 
 .. code-block:: bash

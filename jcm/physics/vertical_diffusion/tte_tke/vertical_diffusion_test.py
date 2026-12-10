@@ -60,6 +60,9 @@ def _turbulence_diagnostics(state, params, k):
     return compute_turbulence_diagnostics(
         state, params, kk, kk, kk,
         boundary_layer_height=jnp.full(ncol, 1000.0),
+        # Passed through untouched; these tests exercise only the surface
+        # exchange and the 10 m wind, so any in-column level will do.
+        boundary_layer_level=jnp.full(ncol, nlev // 2),
         richardson_number=jnp.zeros((ncol, nlev - 1)),
         mixing_length=jnp.full((ncol, nlev - 1), 50.0))
 
@@ -2591,3 +2594,133 @@ def test_batched_level_major_tridiag_solve_matches_dense_and_differentiates():
     )(lower, diag, upper, rhs)
     for g in grads:
         assert jnp.all(jnp.isfinite(g))
+
+
+class TestPblLevelIsPublishedTopFirst:
+    """``vertical_diffusion.pbl_level`` is ``ihpbl``: int32, top-first, unclipped.
+
+    A convection scheme choosing the parcel its closure lifts needs the
+    boundary layer as a LEVEL, and ``pbl_height`` cannot be turned back into
+    one (it is above the surface and capped). So the level is published
+    beside the height, on the same top-first axis as every other level index
+    in the physics frame (``convection.cloud_base``, ``cloud_top``). These
+    tests pin the three properties a consumer relies on: that it is there
+    as int32, which end of the column it counts from, and that it is the
+    level the height was taken at.
+    """
+
+    @staticmethod
+    def _run(lrce):
+        from jcm.forcing import ForcingData
+        from jcm.physics.clouds.cloud_data import CloudData
+        from jcm.physics.surface.echam.surface_types import SurfaceData
+        from jcm.physics_interface import PhysicsState
+        from jcm.terrain import TerrainData
+        from .vertical_diffusion import TteTkeVerticalDiffusion
+        from .vertical_diffusion_types import (VDiffParameters,
+                                               VerticalDiffusionData)
+
+        vstate = _make_marine_bl_state(ncol=1, sst_offset=5.0, wind=10.0)
+        nlev = vstate.u.shape[1]
+        to_col = lambda a: jnp.asarray(a).T  # noqa: E731
+        state = PhysicsState(
+            u_wind=to_col(vstate.u), v_wind=to_col(vstate.v),
+            temperature=to_col(vstate.temperature),
+            specific_humidity=to_col(vstate.qv),
+            geopotential=to_col(vstate.geopotential),
+            normalized_surface_pressure=jnp.ones((1,)),
+            tracers={"qc": jnp.zeros((nlev, 1)), "qi": jnp.zeros((nlev, 1))},
+        )
+        t_sfc = float(vstate.surface_temperature[0, 0])
+        diagnostics = {
+            "_dt_seconds": 900.0,
+            "pressure_full": to_col(vstate.pressure_full),
+            "pressure_half": to_col(vstate.pressure_half),
+            "height_full": to_col(vstate.height_full),
+            "height_half": to_col(vstate.height_half),
+            "surface": SurfaceData.zeros((1,), nlev),
+            "clouds": CloudData.zeros((1,), nlev),
+            "vertical_diffusion": VerticalDiffusionData.zeros((1,), nlev).copy(
+                tke=jnp.full((nlev, 1), 1.0)),
+        }
+        forcing = ForcingData.zeros((1, 1)).copy(
+            stl_am=jnp.full((1, 1), t_sfc),
+            sea_surface_temperature=jnp.full((1, 1), t_sfc),
+            soilw_am=jnp.full((1, 1), 0.5),
+        )
+        term = TteTkeVerticalDiffusion(VDiffParameters.default(lrce=lrce))
+        _, diag = term(state, diagnostics, forcing,
+                       TerrainData.single_column(fmask=0.0))
+        return vstate, nlev, diag["vertical_diffusion"]
+
+    def test_it_is_an_int32_level_inside_the_column(self):
+        _, nlev, vdiff = self._run(lrce=False)
+        level = vdiff.pbl_level
+        # int32 specifically: ``ihpbl`` is a reduction JAX widens to int64
+        # under ``jax_enable_x64``, and this index is carried in the physics
+        # state (``echam_terms_test.TestSixtyFourBitMode``).
+        assert level.dtype == jnp.int32, level.dtype
+        assert level.shape == (1,)
+        assert 0 <= int(level[0]) <= nlev - 1
+
+    def test_it_is_the_level_the_height_was_taken_at(self):
+        """``pbl_height`` is ``min(cap, pgeom1(ihpbl)) / g`` at this level.
+
+        Run under ``lrce``, where the layer is shallow enough that the cap
+        does not bind at the published level: with the cap binding (the
+        default branch on this cold start, whose dynamic height is ~6 km),
+        every level above the cap gives the same height, so the comparison
+        could not tell the published level from its neighbours. ``pgeom1``
+        is rebuilt the way the closure builds it (above the surface, from
+        the virtual temperature), not taken from the model geopotential.
+        """
+        from .closure import PBL_GEOPOTENTIAL_CAP, geopotential_above_surface
+
+        vstate, nlev, vdiff = self._run(lrce=True)
+        to_col = lambda a: jnp.asarray(a).T  # noqa: E731
+        tv = vstate.temperature * (1.0 + PHYS_CONST.vtmpc1 * vstate.qv)
+        pgeom1 = np.asarray(geopotential_above_surface(
+            to_col(vstate.geopotential), to_col(tv),
+            to_col(vstate.pressure_half)))[:, 0]
+        level = int(vdiff.pbl_level[0])
+        assert pgeom1[level] < PBL_GEOPOTENTIAL_CAP, (
+            "the cap binds at the published level, so this test cannot "
+            "distinguish it from the levels above")
+        height = float(vdiff.pbl_height[0])
+        np.testing.assert_allclose(height, pgeom1[level] / float(PHYS_CONST.grav),
+                                   rtol=1e-5)
+        # And it is not either neighbour's: the comparison above resolves
+        # one level, so an off-by-one in the published index fails it.
+        for other in (level - 1, level + 1):
+            if 0 <= other < nlev:
+                expected = min(PBL_GEOPOTENTIAL_CAP, pgeom1[other]) / float(
+                    PHYS_CONST.grav)
+                assert abs(height - expected) > 1e-3 * height, other
+
+    def test_lrce_cannot_deepen_the_layer_which_pins_the_orientation(self):
+        """ECHAM's RCE switch can only make the layer shallower, never deeper.
+
+        ``diagnose_pbl_extension`` sets ``ihpbl = ihpblc`` under ``lrce`` and
+        ``min(ihpblc, ihpbld)`` otherwise, and on the top-first axis a LARGER
+        index is nearer the surface -- so the ``lrce`` level is the larger of
+        the two by construction, whatever the state. A level published
+        surface-first would reverse the inequality, which is what makes this
+        an orientation test rather than a magic number.
+        """
+        _, nlev, deep = self._run(lrce=False)
+        _, _, shallow = self._run(lrce=True)
+        deep_level = int(deep.pbl_level[0])
+        shallow_level = int(shallow.pbl_level[0])
+        assert 0 <= deep_level <= shallow_level <= nlev - 1, (
+            f"lrce=True gave pbl_level={shallow_level} and the default gave "
+            f"{deep_level}; top-first, the RCE branch cannot be the deeper")
+        # The two must differ on this state, or the comparison above would
+        # hold vacuously and pin nothing.
+        assert deep_level < shallow_level
+
+    def test_the_cold_start_seed_is_the_lowest_level_not_the_top(self):
+        from .vertical_diffusion_types import VerticalDiffusionData
+
+        seed = VerticalDiffusionData.zeros((3,), 10).pbl_level
+        assert seed.dtype == jnp.int32
+        np.testing.assert_array_equal(np.asarray(seed), 9)

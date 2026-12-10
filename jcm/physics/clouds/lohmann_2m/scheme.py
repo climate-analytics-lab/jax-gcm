@@ -25,6 +25,7 @@ from jcm.physics.clouds.cloud_data import CLOUD_OUTPUT_ATTRS
 from jcm.physics.clouds.cloud_inputs import cloud_scheme_inputs
 from jcm.physics.clouds.echam_1m import cached_inversion_range, resolve_lonacc_mask
 from jcm.physics.column_ops import take_level_axis0
+from jcm.physics.convection import record as convection_record
 from jcm.physics.diagnostics.moist_air_state import advance_thermo_run
 from jcm.physics.physics_term import PhysicsTerm, TracerSpec
 from jcm.physics_interface import PhysicsState, PhysicsTendency
@@ -2133,6 +2134,15 @@ class Lohmann2MMicrophysics(PhysicsTerm):
                 cloud_fraction.shape[1:], dtype=bool)
             convective_base_activated_cdnc = jnp.zeros_like(cloud_fraction[0])
         else:
+            # A convection scheme that convects without publishing where its
+            # updraft starts would leave its detrained liquid with no droplet
+            # source: the no-convection branch above is right only for a
+            # column with no detrainment, so this refuses instead.
+            convection_record.require_fields(
+                convection, ("ktype", "cloud_base"),
+                consumer="Lohmann2MMicrophysics (the droplet number of "
+                         "detrained liquid, activated at the convective "
+                         "cloud base)")
             has_convective_base = convection.ktype > 0
             safe_base_level = jnp.clip(convection.cloud_base, 0, nlev - 1)
             convective_base_activated_cdnc = take_level_axis0(

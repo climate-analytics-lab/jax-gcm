@@ -61,6 +61,34 @@ in ``jcm/data/input_resolution.py``, driven by the Hydra ``forcing`` group
   outside a product's coverage likewise fail at expansion unless held. The full
   rule, and why there is no inferred default, is
   {doc}`../design/forcing_time_semantics`.
+- **The ERA5 bundle covers the AIMIP amip run.** ``forcing_era5`` holds
+  1978 to 2024 plus a 2025 file with only the 1 January record
+  (``jcm/data/mirror/era5_yearly.py::PARTIAL_YEARS``): the sample after
+  1 December 2024 that ``by_date_interp`` interpolates towards, which the
+  AIMIP Phase 1 forcing (Zenodo doi:10.5281/zenodo.17065758, version 2) adds
+  for the same reason. ``forcing=era5 forcing.years=[1978,2024]
+  run.start_time=1978-10-01`` therefore runs 1 October 1978 to 31 December
+  2024 with December interpolated, not held. SST and sea ice use the AIMIP
+  centred-window construction and match that file to float precision
+  (``tools/validate_era5_bundle.py``).
+- **The land state belongs to the land model, not to the bundle.** Each
+  yearly ERA5 file also carries that year's land state (``stl``,
+  ``soilw_am``, ``soilw_rel``, ``snowc``), which an AMIP experiment
+  (prescribed SST and sea ice only) must not be given. Only lands that read
+  it every step use it: the SPEEDY slab, which relaxes towards ``stl`` and
+  reads soil moisture and snow, and ECHAM's
+  ``physics.land_model=prescribed``. The ECHAM presets' default SLIM land
+  reads it only to seed a cold start
+  (``jcm/physics/surface/slim/slim_term.py``) and is prognostic after that,
+  so ECHAM with SLIM on ``forcing=era5`` is an AMIP run as it stands. For
+  the other two, ``forcing.land_climatology_file`` (e.g.
+  ``hf://bundles/t63/forcing_pd.nc``) replaces those four fields with a
+  12-month climatology replayed ``wrap_year``
+  (``jcm/forcing_assembly.py::_attach_land_climatology``) while SST and ice
+  stay transient. ``forcing_pd``'s land is the ERA5 2005–2014 climatology on
+  the same land-sea mask, the source of the ERA5 bundle's ice-sheet mask and
+  background albedo, so the swap changes the years averaged, not the
+  dataset.
 - **GHG beyond coverage.** CO₂/CH₄/N₂O ride along in the yearly
   files as global-mean annual series, so they share the surface file's
   ``forcing.persist``: past the product endpoint (PCMDI-AMIP ends 2022; the

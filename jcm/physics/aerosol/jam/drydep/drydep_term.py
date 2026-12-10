@@ -17,6 +17,7 @@ Mirrors ``mo_hammoz_drydep``.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import ClassVar
 
 import jax.numpy as jnp
@@ -46,6 +47,14 @@ class DryDepParameters:
     z_ref: jnp.ndarray            # reference height [m]
     z0: jnp.ndarray               # roughness length [m]
     u_star_default: jnp.ndarray   # fallback friction velocity [m/s]
+    # Multiplies the surface-collection (non-gravitational) deposition
+    # velocity of the accumulation modes -- the ones whose ``AerosolMode.name``
+    # starts with ``"accum"`` (MAM4 ``accum``; M7 ``accumulation_soluble`` and
+    # ``accumulation_insoluble``) -- for both moments and both phases. It does
+    # NOT touch gravitational settling, which is ``StokesSedimentation``'s,
+    # nor the other modes.
+    acc_scale: jnp.ndarray = dataclasses.field(
+        default_factory=lambda: jnp.asarray(1.0))
 
     @classmethod
     def default(cls) -> "DryDepParameters":
@@ -53,6 +62,7 @@ class DryDepParameters:
             z_ref=jnp.asarray(10.0),
             z0=jnp.asarray(1.0e-4),
             u_star_default=jnp.asarray(0.3),
+            acc_scale=jnp.asarray(1.0),
         )
 
 
@@ -77,10 +87,18 @@ class SlinnDryDeposition(PhysicsTerm):
         params: DryDepParameters | None = None,
         *,
         spec: ModalAerosolSpec | None = None,
+        split_fluxes: bool = False,
     ):
-        """Hold params and the population."""
+        """Hold params and the population.
+
+        ``split_fluxes`` also publishes the per-species surface-collection
+        flux ``turb_dry_<species>``, the part of ``dry_<species>`` that is
+        not gravitational settling (``echam_physics(
+        jam_split_deposition_fluxes=...)``); off, nothing extra is published.
+        """
         self.params = nnx.Param(params or DryDepParameters.default())
         self._spec = spec or MAM4_SPEC
+        self._split_fluxes = bool(split_fluxes)
         if carry_mode(self._spec):
             # In carry mode the store term must run upstream each step
             # (name-set fixing + vertical mixing); requiring its key makes
@@ -142,6 +160,8 @@ class SlinnDryDeposition(PhysicsTerm):
                     r_sfc, v_grav, u_star, t_sfc, p_sfc, rho_sfc,
                     mode=mode, moment=moment, params=params, terrain=terrain,
                 )
+                if mode.name.startswith("accum"):
+                    v_dep = v_dep * params.acc_scale.astype(v_dep.dtype)
                 loss_rate = v_dep / dz_sfc  # [1/s] applied to bottom layer
                 # Implicit (exponential) removal over the step, bounded to
                 # ≤100% of the layer's mass: q(t+dt) = q·exp(-loss_rate·dt).
@@ -209,6 +229,11 @@ class SlinnDryDeposition(PhysicsTerm):
             diagnostics, flux_tends,
             diagnostics["air_density"], diagnostics["layer_thickness"],
             kind="dry")
+        if self._split_fluxes:
+            diagnostics = accumulate_deposition_fluxes(
+                diagnostics, flux_tends,
+                diagnostics["air_density"], diagnostics["layer_thickness"],
+                kind="turb_dry")
         # Separate the dust dry sinks so lifetime changes can be attributed
         # to settling versus surface collection rather than to their sum.
         diagnostics = {**diagnostics, "turb_dry_du": -sum([
@@ -228,9 +253,10 @@ class CAMDryDeposition(SlinnDryDeposition):
     """
 
     def __init__(self, params: DryDepParameters | None = None, *,
-                 spec: ModalAerosolSpec | None = None):
+                 spec: ModalAerosolSpec | None = None,
+                 split_fluxes: bool = False):
         """Hold host resistance parameters and coordinate-dependent cover."""
-        super().__init__(params, spec=spec)
+        super().__init__(params, spec=spec, split_fluxes=split_fluxes)
         self._fractions = nnx.Variable(jnp.eye(11)[6, :, None])
 
     def cache_coords(self, coords):

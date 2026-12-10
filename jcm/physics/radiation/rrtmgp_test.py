@@ -2695,7 +2695,7 @@ class TestRRTMGPLibraryPerformanceOptions(_RRTMGPTermFixture):
         with pytest.raises(ValueError, match="use_scan"):
             RRTMGPRadiation(use_scan="yes")
 
-    def _library_options_seen(self, monkeypatch, **options):
+    def _library_options_seen(self, monkeypatch, *, column_platform=None, **options):
         from jcm.physics.radiation import rrtmgp as rrtmgp_module
 
         instance = rrtmgp_module._ensure_rrtmgp()
@@ -2718,7 +2718,9 @@ class TestRRTMGPLibraryPerformanceOptions(_RRTMGPTermFixture):
         monkeypatch.setattr(instance, "compute_heating_rate_zc", spy_zc)
         term, state, diagnostics, forcing = self._term_and_inputs()
         diagnostics, state = self._seed_aerosol_and_cloud(diagnostics, state)
-        self._twin(term, **options)(state, diagnostics, forcing, None)
+        twin = self._twin(term, **options)
+        twin._column_platform = column_platform
+        twin(state, diagnostics, forcing, None)
         return set(seen)
 
     def test_options_reach_the_library_call(self, monkeypatch):
@@ -2727,8 +2729,22 @@ class TestRRTMGPLibraryPerformanceOptions(_RRTMGPTermFixture):
             use_scan=False)
         assert seen == {("per_gpt", 2, False)}
 
-    def test_defaults_reach_the_library_call(self, monkeypatch):
-        assert self._library_options_seen(monkeypatch) == {("all_gpts", 64, True)}
+    @pytest.mark.parametrize("backend,column_platform,expected", [
+        ("cpu", None, 64), ("gpu", None, 64), ("tpu", None, 8),
+        ("cpu", "tpu", 8), ("tpu", "gpu", 64),
+    ])
+    def test_defaults_reach_the_library_call(
+            self, monkeypatch, backend, column_platform, expected):
+        monkeypatch.setattr(jax, "default_backend", lambda: backend)
+        assert self._library_options_seen(
+            monkeypatch, column_platform=column_platform) == {
+                ("all_gpts", expected, True)}
+
+    def test_tpu_backend_preserves_explicit_gpt_chunk(self, monkeypatch):
+        monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+        assert self._library_options_seen(monkeypatch, gpt_chunk=16) == {
+            ("all_gpts", 16, True)
+        }
 
     def test_tpu_backend_lowers_default_gpt_chunk_unless_explicit(self, monkeypatch):
         from jcm.physics.radiation.rrtmgp import DEFAULT_TPU_GPT_CHUNK
@@ -2756,6 +2772,7 @@ class TestRRTMGPLibraryPerformanceOptions(_RRTMGPTermFixture):
         others = (
             dict(gas_optics_mode="all_gpts", gpt_chunk=1, use_scan=False),
             dict(gas_optics_mode="all_gpts", gpt_chunk=4, use_scan=False),
+            dict(gpt_chunk=8),  # the TPU default
             dict(),  # the defaults
         )
         _, ref_diag = self._twin(term, **reference_options)(
@@ -2893,19 +2910,29 @@ class TestRRTMGPColumnMinor(_RRTMGPTermFixture):
     NCOLS = 16
     COMPUTE_CRE = True
 
-    def _inputs(self):
+    def _inputs(self, **term_options):
+        """Column-varying inputs; ``term_options`` rebuild the term with them."""
         from flax import nnx
+        from jcm.physics.radiation import SURFACE_OPTICS_KEY
+        from jcm.physics.radiation.rrtmgp import RRTMGPRadiation
 
         term, state, diagnostics, forcing = self._term_and_inputs()
+        if term_options:
+            term = RRTMGPRadiation(params=term.params.get_value(),
+                                   compute_cre=self.COMPUTE_CRE, **term_options)
         term._lats = nnx.Variable(jnp.linspace(-60.0, 60.0, self.NCOLS))
         term._lons = nnx.Variable(jnp.linspace(0.0, 330.0, self.NCOLS))
         diagnostics, state = self._seed_aerosol_and_cloud(diagnostics, state)
         # Partial, column- and level-dependent cloud so the McICA draws differ
-        # by column, and aerosol and ozone that vary with height so a profile
-        # handed to the library upside down could not go unnoticed.
+        # by column, and aerosol, ozone and methane that vary strongly with
+        # height (the chemistry VMRs in ppmv, as ``ChemistryData`` holds
+        # them) so a profile handed to the library upside down could not go
+        # unnoticed. The surface albedo quartet has four distinct values that
+        # vary by column, so a swapped band or direct/diffuse slot would show.
         clouds, aer, chem = (diagnostics[k] for k in ("clouds", "aerosol", "chemistry"))
         ramp = jnp.linspace(0.0, 1.0, self.NCOLS)[None, :]
         height = jnp.linspace(0.2, 1.8, self.NLEV)[:, None]    # TOA -> surface
+        col = ramp[0]
         diagnostics = {
             **diagnostics,
             "clouds": clouds.copy(cloud_fraction=jnp.clip(
@@ -2915,8 +2942,14 @@ class TestRRTMGPColumnMinor(_RRTMGPTermFixture):
                 aod_lw_per_band=aer.aod_lw_per_band * height[None]),
             "chemistry": chem.copy(
                 ozone_vmr=jnp.broadcast_to(
-                    8e-6 * (2.0 - height), (self.NLEV, self.NCOLS)))
-            if hasattr(chem, "ozone_vmr") else chem,
+                    8.0 * (2.0 - height), (self.NLEV, self.NCOLS)),
+                methane_vmr=jnp.broadcast_to(
+                    1.8 * (0.5 + height), (self.NLEV, self.NCOLS))),
+            SURFACE_OPTICS_KEY: dict(
+                albedo_vis=0.08 + 0.1 * col, albedo_nir=0.3 + 0.1 * col,
+                emissivity=0.97 - 0.02 * col,
+                albedo_vis_dir=0.05 + 0.1 * col, albedo_vis_dif=0.12 + 0.1 * col,
+                albedo_nir_dir=0.25 + 0.1 * col, albedo_nir_dif=0.4 + 0.1 * col),
         }
         return term, state, diagnostics, forcing
 
@@ -2948,8 +2981,8 @@ class TestRRTMGPColumnMinor(_RRTMGPTermFixture):
     @staticmethod
     def _per_column(term):
         """Give ``term`` the mesh facts that select the per-column solver."""
-        # A column axis sharded over two CPU devices: the blocked per-column
-        # vmap, B = 8 columns from each device per step at 16 columns.
+        # A column axis sharded over two CPU devices selects the per-column
+        # solver (at 16 columns each device's 8 are one block of it).
         term._column_platform, term._column_shards = "cpu", 2
         return term
 
@@ -2997,12 +3030,20 @@ class TestRRTMGPColumnMinor(_RRTMGPTermFixture):
         assert seen == {"compute_heating_rate"}
 
     def test_every_field_matches_the_per_column_solver(self):
+        """Every published field, the aerosol-free twins included."""
         import dataclasses
 
-        term, state, diagnostics, forcing = self._inputs()
+        term, state, diagnostics, forcing = self._inputs(aerosol_free_interval=1)
         tend, diag = term(state, diagnostics, forcing, None)
         tend_ref, diag_ref = self._per_column(term)(
             state, diagnostics, forcing, None)
+        # Anti-vacuity: the twins are solved and differ from the all-sky
+        # fluxes, so the comparison below covers them.
+        rad = diag["radiation"]
+        for name in ("toa_sw_up", "toa_lw_up", "toa_sw_up_clear", "toa_lw_up_clear"):
+            noa = np.asarray(getattr(rad, f"{name}_noa"))
+            assert np.all(noa > 0.0) or name.startswith("toa_sw"), name
+            assert np.abs(noa - np.asarray(getattr(rad, name))).max() > 1e-3, name
 
         np.testing.assert_allclose(
             np.asarray(tend.temperature), np.asarray(tend_ref.temperature),
@@ -3046,7 +3087,14 @@ class TestRRTMGPColumnMinor(_RRTMGPTermFixture):
                 np.asarray(getattr(diag_ref["radiation"], name)),
                 rtol=2e-5, atol=2e-3, err_msg=name)
 
+    @pytest.mark.slow
     def test_gradients_match_the_per_column_solver(self):
+        """The two solvers' gradients agree.
+
+        Slow (~5 min, 2.8 GiB on a loaded host): the eager reverse pass of
+        both solvers at the production placement, which the column-minor
+        solver always is; one ``jacrev`` per solver covers both functionals.
+        """
         term, state, diagnostics, forcing = self._inputs()
 
         weights = jnp.asarray(np.random.default_rng(0).uniform(
@@ -3059,13 +3107,13 @@ class TestRRTMGPColumnMinor(_RRTMGPTermFixture):
             t_out, d_out = term(s, d, forcing, None)
             return t_out.temperature, d_out["radiation"]
 
-        def fluxes(*args):
-            _, rad = outputs(*args)
-            return (jnp.sum(rad.toa_lw_up) + jnp.sum(rad.toa_sw_up)
-                    + jnp.sum(rad.surface_sw_down) + jnp.sum(rad.surface_lw_down))
-
-        def heating(*args):
-            return jnp.sum(weights * outputs(*args)[0]) * 86400.0
+        def functionals(*args):
+            """Both losses at once, so each solver needs one reverse pass."""
+            heat, rad = outputs(*args)
+            fluxes = (jnp.sum(rad.toa_lw_up) + jnp.sum(rad.toa_sw_up)
+                      + jnp.sum(rad.surface_sw_down) + jnp.sum(rad.surface_lw_down))
+            heating = jnp.sum(weights * heat) * 86400.0
+            return jnp.stack([fluxes, heating])
 
         args = (state.temperature, state.specific_humidity,
                 diagnostics["clouds"].cloud_fraction)
@@ -3085,29 +3133,28 @@ class TestRRTMGPColumnMinor(_RRTMGPTermFixture):
             ("heating", "specific_humidity"): 3e-2,
             ("heating", "cloud_fraction"): 3e-2,
         }
-        for loss in (fluxes, heating):
-            grads = jax.grad(loss, argnums=(0, 1, 2))(*args, term)
-            grads_ref = jax.grad(loss, argnums=(0, 1, 2))(
-                *args, self._per_column(term))
-            # Back to the column-minor solver for the next functional.
-            term._column_platform, term._column_shards = None, 1
+        # ``jacrev`` of the two functionals: rows are (fluxes, heating).
+        jac = jax.jacrev(functionals, argnums=(0, 1, 2))(*args, term)
+        jac_ref = jax.jacrev(functionals, argnums=(0, 1, 2))(
+            *args, self._per_column(term))
+        for row, loss in enumerate(("fluxes", "heating")):
             for name, g, g_ref in zip(
                     ("temperature", "specific_humidity", "cloud_fraction"),
-                    grads, grads_ref):
-                g, g_ref = np.asarray(g), np.asarray(g_ref)
+                    jac, jac_ref):
+                g, g_ref = np.asarray(g[row]), np.asarray(g_ref[row])
                 assert np.all(np.isfinite(g)), name
                 scale = np.abs(g_ref).max()
                 assert scale > 0.0, name
                 np.testing.assert_allclose(
                     g, g_ref, rtol=0.0,
-                    atol=tolerance[loss.__name__, name] * scale,
-                    err_msg=f"{loss.__name__}: {name}")
+                    atol=tolerance[loss, name] * scale,
+                    err_msg=f"{loss}: {name}")
                 # Most entries agree far more closely than the worst one.
                 close = np.abs(g - g_ref) <= 2e-3 * scale
-                assert close.mean() > 0.9, (loss.__name__, name)
+                assert close.mean() > 0.9, (loss, name)
 
     @pytest.mark.parametrize("block", [4, None])
-    def test_column_blocks_and_gradient_chunks_change_nothing(
+    def test_column_blocks_and_col_chunks_change_nothing(
             self, monkeypatch, block):
         term, state, diagnostics, forcing = self._inputs()
         tend_ref, diag_ref = term(state, diagnostics, forcing, None)
@@ -3130,13 +3177,19 @@ class TestRRTMGPColumnMinor(_RRTMGPTermFixture):
         from jcm.physics.radiation.rrtmgp import (
             _merge_trailing_columns, _split_trailing_columns)
 
-        # 12 columns on 2 devices (0..5 | 6..11), 3 steps of 2 per device.
-        x = jnp.broadcast_to(jnp.arange(12.0), (5, 12))
+        # 12 columns on 2 devices (0..5 | 6..11), 3 steps of 2 per device:
+        # (steps, devices, levels, B), the device axis kept apart for the vmap.
+        x = jnp.arange(12.0)[None, :] + 100.0 * jnp.arange(5.0)[:, None]
         split = _split_trailing_columns(x, 2, 3)
-        assert split.shape == (3, 5, 4)
-        np.testing.assert_array_equal(split[:, 0], [
-            [0, 1, 6, 7], [2, 3, 8, 9], [4, 5, 10, 11]])
+        assert split.shape == (3, 2, 5, 2)
+        np.testing.assert_array_equal(split[:, :, 0], [
+            [[0, 1], [6, 7]], [[2, 3], [8, 9]], [[4, 5], [10, 11]]])
+        np.testing.assert_array_equal(split[1, 1, 4], [408, 409])
         np.testing.assert_array_equal(_merge_trailing_columns(split, 2, 12), x)
+        one = _split_trailing_columns(x, 1, 4)
+        assert one.shape == (4, 5, 3)
+        np.testing.assert_array_equal(one[1, 0], [3, 4, 5])
+        np.testing.assert_array_equal(_merge_trailing_columns(one, 1, 12), x)
         np.testing.assert_array_equal(
             _merge_trailing_columns(_split_trailing_columns(x[0], 1, 4), 1, 12),
             x[0])
@@ -3178,3 +3231,18 @@ class TestRRTMGPColumnMinor(_RRTMGPTermFixture):
                 np.asarray(getattr(diag["radiation"], name)),
                 np.asarray(getattr(diag_ref["radiation"], name)),
                 rtol=1e-4, atol=2e-3, err_msg=name)
+
+
+def test_a_library_without_the_column_minor_solve_is_refused(monkeypatch):
+    """A stale jax-rrtmgp (e.g. an old checkout on PYTHONPATH) fails loudly."""
+    import re
+
+    from jcm.physics.radiation import rrtmgp as rrtmgp_module
+
+    class _LibraryBeforeColumnMinor:
+        pass
+
+    monkeypatch.setattr(rrtmgp_module, "_GLOBAL_RRTMGP_INSTANCE", None)
+    monkeypatch.setattr(rrtmgp_module, "RRTMGP", _LibraryBeforeColumnMinor)
+    with pytest.raises(RuntimeError, match=re.escape("jax-rrtmgp>=0.8.0")):
+        rrtmgp_module._ensure_rrtmgp()

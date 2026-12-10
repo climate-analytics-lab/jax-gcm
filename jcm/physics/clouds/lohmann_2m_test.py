@@ -4162,6 +4162,22 @@ class TestConvectiveCloudBaseWiring955:
         np.testing.assert_array_equal(
             np.asarray(captured["has_convective_cloud_base"]), [True, True])
 
+    def test_a_record_without_a_cloud_base_is_refused(self):
+        """Detrained liquid would get no droplet source: refuse, not degrade.
+
+        The no-convection fallback below is right only for a column with no
+        detrainment. A scheme that convects but publishes only the required
+        surface fields (``docs/source/design/convection_record.md``) must not
+        be read that way.
+        """
+        from types import SimpleNamespace
+        convection = SimpleNamespace(
+            precip_conv=jnp.zeros(self.NCOLS),
+            precip_conv_snow=jnp.zeros(self.NCOLS))
+        term, state, diagnostics = self._inputs(convection=convection)
+        with pytest.raises(ValueError, match="convection.ktype, convection.cloud_base"):
+            term(state, diagnostics, None, None)
+
     def test_missing_convection_diagnostic_falls_back_to_no_convective_base(
             self, monkeypatch):
         captured = self._spy_on_vmap(monkeypatch)

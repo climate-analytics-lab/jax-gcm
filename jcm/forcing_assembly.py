@@ -29,6 +29,7 @@ from jcm.data import input_resolution as ir
 from jcm.data import mirror_manifest as mm
 from jcm.forcing import PRESCRIBED_FLUX_FILE_VARS
 from jcm.forcing import expand_yearly_files as _expand_years
+from jcm.forcing import open_yearly_files
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +150,7 @@ def _resolve_auto_ozone(coords):
             _vertical_kind(coords),
         )
         return None
+    reject_user_hybrid_for_mirror_data(coords, "forcing.ozone_file=auto")
     nlon, nlat = (int(v) for v in coords.horizontal.nodal_shape)
     nlev = int(coords.nodal_shape[0])
     manifest = mm.load_manifest()
@@ -288,7 +290,7 @@ def _open_forcing_dataset(path):
     import xarray as xr
     if isinstance(path, (list, tuple)):
         paths = [str(p) for p in path]
-        return (xr.open_mfdataset(paths, combine="by_coords") if len(paths) > 1
+        return (open_yearly_files(paths) if len(paths) > 1
                 else xr.open_dataset(paths[0]))
     return xr.open_dataset(str(path))
 
@@ -355,6 +357,108 @@ def _vertical_kind(coords) -> str:
     """
     from dinosaur.hybrid_coordinates import HybridCoordinates
     return "hybrid" if isinstance(coords.vertical, HybridCoordinates) else "sigma"
+
+
+def _is_user_hybrid(coords) -> bool:
+    """Whether the model's vertical is a hybrid table other than ECHAM's built-ins."""
+    if _vertical_kind(coords) != "hybrid":
+        return False
+    from jcm.physics.echam.echam_levels import is_builtin_table
+    return not is_builtin_table(coords.vertical)
+
+
+def _level_resolved_mirror_path(path) -> bool:
+    """Whether ``path`` names a published level-resolved product (mirror or packaged).
+
+    Recognises the same three spellings as the alignment lookup
+    (``hf://<rel>``, the Hugging Face cache copy ``fetch`` returns, a packaged
+    file under ``jcm``) and then asks the manifest whether the product is
+    level-resolved. A copy saved elsewhere is a user file.
+    """
+    from pathlib import Path
+    manifest = mm.load_manifest()
+    rel = ir._mirror_relative(path, manifest, Path(__file__).resolve().parent)
+    if rel is None:
+        return False
+    return any(rec["levels"] and ir._template_regex(rec["path"]).match(rel)
+               for rec in manifest["products"].values())
+
+
+def check_oxidants_on_model_levels(coords, paths, ds) -> None:
+    """Refuse an oxidant file that cannot be shown to be on the model's levels.
+
+    Every route by which oxidants reach the model (``auto``, an explicit
+    ``hf://bundles/...`` path, a local file, ``ForcingData.from_bundles``) ends
+    at :func:`_attach_oxidants`, and none interpolates vertically: the file is
+    mapped level for level. Where the file carries ``hyam``/``hybm`` they are
+    compared with the model's by :func:`jcm.forcing.validate_oxidant_levels`,
+    for built-in and user tables alike. Where it carries none, a published
+    bundle (which is on a built-in table) is refused on a user table, while a
+    local file is accepted: naming it is the user's statement that it is on
+    their levels, and nothing in it can contradict that. (Ozone makes the same
+    two checks in ``OzoneClimatology.from_file``.)
+
+    Raises:
+        ValueError: a published bundle without a vertical coordinate on a user
+            table.
+
+    """
+    if "hyam" in ds and "hybm" in ds:
+        return
+    path_list = list(paths) if isinstance(paths, (list, tuple)) else [paths]
+    if _is_user_hybrid(coords) and any(
+            _level_resolved_mirror_path(p) for p in path_list):
+        raise ValueError(
+            f"forcing.oxidants_file {path_list[0]!r} is a published "
+            "level-resolved bundle, on one of ECHAM's built-in tables, but "
+            "this grid's levels are a user table (grid.level_table) and the "
+            "file carries no vertical coordinate (hyam/hybm) to check. Supply "
+            "a file built on these levels (a local file is taken as your "
+            "statement that it is), or set forcing.oxidants_file=null.")
+
+
+def reject_user_hybrid_for_mirror_data(coords, what) -> None:
+    """Refuse a mirror/packaged level-resolved product on a user hybrid table.
+
+    The level-resolved boundary data (ozone, oxidants) are published per
+    ``(grid, nlev)`` on the BUILT-IN ECHAM L47/L95 tables, and the model maps
+    them level for level: nothing here interpolates them vertically (the ozone
+    loader checks the level count and horizontal grid only; the oxidant reader
+    checks the count, and the file's ``hyam``/``hybm`` when it carries them).
+    A user table (``grid.level_table``) that merely has 47 or 95 levels would
+    therefore pull a bundle on different pressures without any error — the same
+    silent corruption :func:`_vertical_kind` guards against for sigma grids. So
+    this raises, naming what to supply. A user table whose count is not a
+    published one needs no guard here: no bundle exists for it, and the
+    resolvers already fail (ozone) or report the unresolved key (oxidants).
+
+    Args:
+        coords: the model ``CoordinateSystem``.
+        what: the config key / entry point being resolved, for the message.
+
+    Raises:
+        ValueError: ``coords`` carries a non-built-in hybrid table whose level
+            count is one the mirror publishes bundles for.
+
+    """
+    if _vertical_kind(coords) != "hybrid":
+        return
+    nlev = int(coords.nodal_shape[0])
+    if nlev not in mm.load_manifest()["levels"]:
+        return
+    from jcm.physics.echam.echam_levels import is_builtin_table
+    if is_builtin_table(coords.vertical):
+        return
+    raise ValueError(
+        f"{what} would resolve to the data mirror's {nlev}-level bundle, "
+        f"but this grid's {nlev} hybrid levels are a user table "
+        "(grid.level_table), not the built-in ECHAM "
+        f"L{nlev} table the bundle is on, and the file is mapped level for "
+        "level with no vertical interpolation. Supply a file built for these "
+        "levels (jcm.data.bc.interpolate_ozone.vertical_interp_log_p maps any "
+        "pressure-level field onto them; oxidants must carry matching "
+        "hyam/hybm) via the key, or opt out: forcing.ozone_file=analytic, "
+        "forcing.<key>=null for the others.")
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +538,11 @@ def _resolve_one_emission_input(value, key, coords, jam, is_pyses):
         # pySES only gets here for a grid-free product, which needs no
         # spectral grid identity (and its native coords have none).
         spectral = not is_pyses
+        if spectral:
+            manifest = mm.load_manifest()
+            if mm.product(manifest, mm.product_for_key(manifest, key))["levels"]:
+                reject_user_hybrid_for_mirror_data(
+                    coords, f"forcing.{key}=auto")
         r = ir.resolve_input(
             key, "auto", grid_token=_grid_token(coords) if spectral else None,
             nlev=int(coords.nodal_shape[0]) if spectral else None,
@@ -672,6 +781,7 @@ def assemble_spectral_forcing(forcing_cfg, coords):
             persist=persist, monthly_anchors=_monthly_anchors(forcing_cfg))
     else:
         raise ValueError(f"Unknown forcing.kind={forcing_cfg.kind!r}")
+    forcing = _attach_land_climatology(forcing, forcing_cfg, coords)
     forcing = _attach_ozone(forcing, forcing_cfg, coords)
     forcing = _attach_emissions(forcing, forcing_cfg, coords)
     forcing = _attach_dms(forcing, forcing_cfg, coords)
@@ -685,6 +795,64 @@ def assemble_spectral_forcing(forcing_cfg, coords):
     forcing = _attach_ocean_current(forcing, forcing_cfg, coords)
     forcing = _attach_slim_properties(forcing, forcing_cfg, coords)
     return forcing
+
+
+# ---------------------------------------------------------------------------
+# land-state climatology
+# ---------------------------------------------------------------------------
+
+#: The prescribed land state ``land_climatology_file`` replaces: what the
+#: SPEEDY slab and the ECHAM prescribed land read every step.
+LAND_STATE_FIELDS = ("stl_am", "soilw_am", "soilw_rel", "snowc_am")
+
+
+def _attach_land_climatology(forcing, forcing_cfg, coords):
+    """Replace the surface file's land state with a 12-month climatology.
+
+    ``forcing.land_climatology_file`` names a surface bundle (e.g.
+    ``hf://bundles/t63/forcing_pd.nc``) whose ``stl``/``soilw_am``/
+    ``soilw_rel``/``snowc`` replace those of ``forcing.file``, replayed
+    ``wrap_year``. An AMIP experiment prescribes SST and sea ice only, so a
+    land model that reads the land state every step (SPEEDY's slab, ECHAM's
+    ``land_model=prescribed``) must not be handed a transient bundle's
+    observed land; SLIM ignores it after its cold start. The key declares a
+    climatology, so a file without exactly 12 records is refused rather than
+    replayed. No-op when unset.
+    """
+    if forcing_cfg is None:
+        return forcing
+    spec = forcing_cfg.get("land_climatology_file", None)
+    if spec in (None, "", "null"):
+        return forcing
+    if forcing is None:
+        raise ValueError(
+            "forcing.land_climatology_file replaces the land state of a "
+            "surface file, so it needs forcing.kind=from_file (forcing=era5, "
+            "amip or from_file); the default aquaplanet has none.")
+    import xarray as xr
+
+    from jcm.forcing import ForcingData, _is_monthly_climatology
+
+    path = str(_resolve_data_path(_reject_year_pattern(
+        spec, "land_climatology_file")))
+    with xr.open_dataset(path) as ds:
+        if not _is_monthly_climatology(ds):
+            raise ValueError(
+                f"forcing.land_climatology_file={spec!r} has "
+                f"{ds.sizes.get('time', 0)} time records; it must be a "
+                "12-month climatology (it is replayed wrap_year).")
+    clim = ForcingData.from_file(path, coords=coords, align_mode="wrap_year",
+                                 monthly_anchors=_monthly_anchors(forcing_cfg))
+    if forcing.soilw_rel is not None and clim.soilw_rel is None:
+        # Keeping the surface file's soilw_rel would pair one year's observed
+        # wetness with a climatological soilw_am/stl/snowc.
+        raise ValueError(
+            f"forcing.land_climatology_file={spec!r} carries no soilw_rel but "
+            "forcing.file does; rebuild the climatology with the relative "
+            "soil wetness (#787) so the whole land state comes from one file.")
+    provenance.record_input(path)
+    provenance.record_fact("land_state_source", f"climatology:{path}")
+    return forcing.copy(**{f: getattr(clim, f) for f in LAND_STATE_FIELDS})
 
 
 # ---------------------------------------------------------------------------
@@ -767,8 +935,15 @@ def _attach_ozone(forcing, forcing_cfg, coords):
     align = resolve_align(ozone_align, paths=ozone_file,
                           config_key="forcing.ozone_align",
                           transient="by_date_interp")
+    # The file is compared with the model's levels where it carries them; a
+    # published bundle on a user table has nothing to compare and is refused.
+    unverifiable = (_is_user_hybrid(coords) and any(
+        _level_resolved_mirror_path(p) for p in (
+            ozone_file if isinstance(ozone_file, list) else [ozone_file])))
     climatology = OzoneClimatology.from_file(
         ozone_file,
+        vertical=coords.vertical if _vertical_kind(coords) == "hybrid" else None,
+        require_vertical_axis=unverifiable,
         nlon=int(nlon), nlat=int(nlat), nlev=int(nlev),
         lat_deg=lat_deg, lon_deg=lon_deg, align_mode=align,
         persist=ozone_persist, anchors=_monthly_anchors(forcing_cfg),
@@ -1343,7 +1518,7 @@ def _attach_oxidants(forcing, forcing_cfg, coords):
     # coefficients carry no time axis and must stay 1-D (the default
     # ``data_vars="all"`` would stack them to a spurious ``(nfiles, mlev)`` that
     # breaks ``read_oxidant_vmr`` / ``validate_oxidant_levels``).
-    ds = (xr.open_mfdataset(paths, combine="by_coords", data_vars="minimal")
+    ds = (open_yearly_files(paths, data_vars="minimal")
           if len(paths) > 1 else xr.open_dataset(paths[0]))
     ref = paths if len(paths) > 1 else paths[0]
     try:
@@ -1353,6 +1528,7 @@ def _attach_oxidants(forcing, forcing_cfg, coords):
             persist=_persist(forcing_cfg, "oxidants_file"),
             anchors=_monthly_anchors(forcing_cfg))
         validate_oxidant_levels(ds, coords, ref)
+        check_oxidants_on_model_levels(coords, paths, ds)
     finally:
         ds.close()
     if not mapping:

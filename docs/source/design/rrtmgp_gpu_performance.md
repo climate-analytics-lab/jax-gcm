@@ -2,21 +2,23 @@
 
 The ECHAM+RRTMGP presets (`t63-echam-rrtmgp`) spend most of a model day in the
 radiation call. This page records why that call costs what it does on an
-accelerator, which structural choices in jcm and `jax-rrtmgp` follow
-from that, and the measurements behind them. The longwave solver option it
-discusses is described, with its reference provenance, in
+accelerator, which structural choices in jcm and `jax-rrtmgp` (>= 0.8.0)
+follow from that, and the measurements behind them. The longwave solver option
+it discusses is described, with its reference provenance, in
 {doc}`../science/radiation`.
 
-All timings are A100-80GB PCIe, `t63-echam-rrtmgp`, float32 radiation,
-`compute_cre=True`, one radiation call = the per-column-vmapped solve of the
-whole T63 grid (18,432 columns, 47 levels). "Launches" is the static count of
-kernel launches per call read from the compiled HLO.
+Unless a section says otherwise, timings are A100-80GB PCIe,
+`t63-echam-rrtmgp`, float32 radiation, `compute_cre=True`, one radiation call =
+the per-column-vmapped solve of the whole T63 grid (18,432 columns, 47 levels).
+"Launches" is the static count of kernel launches per call read from the
+compiled HLO.
 
 ## Call structure
 
-The program measured on this page is `radiation_scheme_rrtmgp` vmapped over
-columns (the term's default is now the column-minor solve of the same
-library loop, described below). Inside the
+The library loop described here, and measured in the next two sections, is
+`radiation_scheme_rrtmgp` vmapped over columns: the term's solver for a
+non-default placement. The default solves the same loop column-minor, all
+columns at once ({ref}`below <column-minor-solve>`). Inside the
 library, a solve loops over the 128 longwave (112 shortwave) g-points, and each
 g-point does a gas-optics gather, the cloud/aerosol combination, per-cell
 two-stream (or no-scatter) coefficients, and the vertical recurrences, which are
@@ -170,7 +172,12 @@ option. jcm sets `gas_optics_mode="all_gpts"`, `gpt_chunk=64` and
 `use_scan=True` (`RRTMGPRadiation`, `physics.terms.rrtmgp_radiation.*` on term-list presets, or
 `physics.radiation_{gas_optics_mode,gpt_chunk,use_scan}` on the factory-built
 JAM presets); the
-library's own defaults stay `per_gpt`, 1 and `use_scan=False`. The same program is the GPU one for the column loop (`column_block="auto"` is a single vmap off CPU); the CPU is cache-bound and is covered in {doc}`rrtmgp_cpu_performance`.
+library's own defaults stay `per_gpt`, 1 and `use_scan=False`. These three
+defaults are also what selects the column-minor solve
+({ref}`below <column-minor-solve>`), which on a GPU solves all columns in one
+step (`column_block="auto"`); the per-column vmap is the solver for any other
+placement, and on CPU it is cache-bound and covered in
+{doc}`rrtmgp_cpu_performance`.
 
 **Reverse mode.** The backward pass of the radiation term holds per-g-point
 profiles of every column live, so its scratch grows linearly with columns and
@@ -214,6 +221,7 @@ variant, so it is a property of XLA's GPU compilation of this program (its
 autotuner is the usual source), not of the placement options; it was not
 chased further and the exactness statements above are for the CPU.
 
+(column-minor-solve)=
 ## The column-minor solve
 
 With the default placement (`all_gpts`, scanned, `gpt_chunk > 1`) the term does
@@ -229,11 +237,18 @@ vmap had to build around each column: the `(1, 1, nlev + 2)` halo boxes, the
 transposes between the model's level-leading and the vmap's column-leading
 arrays, and four float `(n_gpt, nlev)` condensate tensors per column.
 
+jax-rrtmgp (>= 0.8.0) runs even a single column through the same column-minor
+kernels (`two_stream._uses_column_minor` takes any 3-D atmosphere with this
+placement), so the per-column vmap is a vmap of one-column column-minor solves,
+which XLA batches into a program close to this one. What the term's own layout
+adds is the removal of the per-column scaffolding above and the many-column
+layout the library's kernels are tuned on; the measured difference is below.
+
 The physics is the per-column scheme's, restated: the two functions must be
 changed together, and `rrtmgp_test.py::TestRRTMGPColumnMinor` holds them to it
 (every published field to float32 rounding, the sampled cloud covers bit for
 bit, and the gradients with respect to temperature, humidity and cloud
-fraction). The per-column scheme remains the solver for any other placement
+fraction to what float32 resolves through their cancellations). The per-column scheme remains the solver for any other placement
 and for a column axis sharded over several CPU devices
 ({doc}`rrtmgp_cpu_performance`), and is the single-column entry point.
 
@@ -245,53 +260,103 @@ batch of keys), so for default keys the module restates the three things
 `jax.random` does with them on two separate word arrays. They are
 implementation details of JAX; the bit-for-bit test against
 `vmap(generate_subcolumns)` is what ties them to it, and any other key type
-or mode goes through `jax.random` itself.
+or mode goes through `jax.random` itself. The rank draws are float32 in either
+precision mode, so the masks do not depend on `jax_enable_x64`.
 
-Measured, one radiation call, 2048 columns x 47 levels, clear-sky fluxes on,
-one multi-threaded CPU device (a shared 255-core host; best of 3):
+A column axis sharded over several devices (a multi-GPU mesh, or several TPU
+chips; each device holds a contiguous run of the flattened columns,
+{doc}`parallelization`) is split into a leading device axis and the column-minor solve is
+vmapped over it (`rrtmgp.py::_maybe_blocked_col_minor`), so each device solves
+its own columns. Handed the sharded trailing axis directly, XLA's SPMD
+partitioner all-gathers the gas-optics interpolation indices and several
+transposes across the columns (20 all-gathers on a two-device test mesh), and
+every device repeats the whole grid's table lookups;
+`rrtmgp_column_block_test.py::TwoDeviceColumnMinorTest` asserts on a
+two-device mesh, in one step and in checkpointed blocks, that the program has
+no collectives and reproduces the unsharded fluxes.
 
-| program | s per call |
-|---|---|
-| per-column vmap, one block | 2.21 |
-| per-column vmap, B = 8 blocks (`column_block="auto"` on CPU) | 8.06 |
-| column-minor, one solve | 1.45 |
-| column-minor, B = 128 / 32 / 8 blocks | 1.73 / 3.27 / 4.12 |
+On CPU, one radiation call of 47 levels with clear-sky fluxes, the faster of
+two interleaved repetitions of five timed calls, both on jax-rrtmgp 0.8.0. The
+host is the shared 255-core development workstation under a load average of
+140-160 from other work, so the absolute times are high and only comparisons
+within a column mean anything:
 
-The column-minor solve is fastest unblocked, which is why `column_block="auto"`
-does not block it on a CPU device; B = 8 is the optimum of the per-column
-solver on a *sharded* CPU mesh and on a core-pinned device, where it was
-measured ({doc}`rrtmgp_cpu_performance`), and is slower than one block on this
-unpinned many-core device. On TPU `"auto"` cuts the columns into
-128-aligned blocks (`rrtmgp.py::tpu_column_steps`; two of 9216 at T63) and
-solves `DEFAULT_TPU_GPT_CHUNK = 16` g-points per spectral-loop iteration, which
-bound the gas-optics scratch so `t63-echam-2m` fits a 16 GiB chip; the lowered
-TPU program is asserted free of gathers, scatters and optimization barriers.
+| program | 2048 columns, one device on all cores | 768 columns, one device on one core |
+|---|---|---|
+| per-column vmap, B = 8 blocks (that solver's `"auto"` on CPU) | 12.3 s | 2.23 s |
+| per-column vmap, one block | 3.70 s | |
+| column-minor, one solve (`"auto"` on one device) | 2.25 s | 3.34 s |
+| column-minor, B = 128 / 8 blocks | 2.39 / 8.26 s | |
 
-On an A100 the column-minor solve halves the radiation call, and with the
-rest of the column-contiguous physics and transport it more than halves the
-model day. Two cards, on each of which both programs ran interleaved twice,
-float32 (`tools/benchmark.py`, 30 days, 5-day chunks; every run converged and
-NaN-free, and the two repetitions agree to 1 %). "Before" is the per-column
-vmap with jax-rrtmgp 0.7.0 and dinosaur 1.5.1:
+On a many-core device the column-minor solve is fastest unblocked, which is why
+`"auto"` does not block it there, and it is 5x the per-column solver's blocked
+default. On a device that is one core the ordering reverses, because the
+per-column blocks keep their working set in cache. That is each device's
+situation on a column axis sharded over many CPU devices, where the term keeps
+the per-column blocks ({doc}`rrtmgp_cpu_performance`). A single CPU device
+restricted to one core takes the column-minor solve and is about 1.5x slower
+than the per-column blocks would be.
 
-| | A100-SXM4-80GB, before | column-minor | A100-SXM4-40GB, before | column-minor |
-|---|---|---|---|---|
-| one radiation call, 18,432 columns x 47 levels | 174 ms | 84 ms | 196 ms | 97 ms |
-| `t63-echam-rrtmgp-2m`, s per simulated day | 10.39, 10.32 | 4.92, 4.92 | 11.46, 11.34 | 5.16, 5.17 |
-| peak memory of that run | 12.6 GiB | 10.7 GiB | 12.6 GiB | 10.7 GiB |
+On TPU `"auto"` cuts the columns into 128-aligned, checkpointed blocks
+(`rrtmgp.py::tpu_column_steps`; two of 9216 at T63), which bound the
+gas-optics scratch to one block's. When the configured `gpt_chunk` is the
+A100 default of 64, jcm uses `DEFAULT_TPU_GPT_CHUNK = 8` on TPU; other chunk
+values pass through unchanged. The platform comes from the model's device
+mesh when configured, otherwise from `jax.default_backend()`. CPU and GPU
+keep the default of 64.
 
-On a TPU v5e (one chip, 15.75 GiB) the same radiation call takes 269 ms, and
-`t63-echam-rrtmgp-2m` runs at 12.8 s per simulated day (two repetitions,
-identical to 0.1 %). The semi-Lagrangian interpolation's cost there follows
-its vertical stencil window: the default window of 2 levels gives the 12.8 s,
-a window of 6 gives 20.6 s
-(`dycore.sl_max_vertical_shift`; {doc}`tracer_mass_conservation` on what
-that window bounds and how its default is chosen). The per-column program
-does not compile there: XLA needs 27.3 GiB of temporaries for it.
+The TPU default is a speed choice, separate from the library's vector-memory
+cap (`two_stream.TPU_CHUNK_VMEM_BYTES`, 32 MiB, which allows 16 for a
+9216-column T63L47 block). Eight g-points use half the `(nz, chunk, nc)`
+scratch memory of 16 and divide both supported LW/SW table sizes (128/112
+and 256/224) without tail padding. The library still caps larger configured
+chunks to the available vector memory.
 
-The other A100 timings on this page are of the per-column vmap program on the
-80 GB PCIe card, and were not repeated for the column-minor one; nor was its
-reverse pass measured.
+The measurements in [#1218](https://github.com/climate-analytics-lab/jax-gcm/issues/1218)
+use a TPU v5e, JAX 0.11.0 and jax-rrtmgp commit `805f53c` (included in
+releases after 0.7.0), with LW, SW, clear-sky fluxes, McICA and aerosol:
+
+| columns per block | 8 g-points | 16 g-points |
+|---|---|---|
+| 9216 | 109.3 ms | 130.9 ms |
+| 4608 | 51.6 ms | 59.2 ms |
+
+A T63L47 radiation step with two 9216-column blocks takes 222.9 ms at 8,
+against 265.9 ms at 16, about 16% less time. These are radiation timings;
+an end-to-end simulated-day comparison remains to be measured.
+
+The lowered TPU program is asserted free of
+gathers, scatters and optimization barriers
+(`TestRRTMGPColumnMinor::test_tpu_program_has_no_gather_or_scatter`).
+
+On an A100 the column-minor call is about 10 % faster than the per-column vmap
+on the same library and compiles a quarter faster. Measured on one held
+A100-80GB PCIe, the arms interleaved, both on jax-rrtmgp 0.8.0, float32
+radiation (`tools/benchmark.py`, 30 days in 5-day chunks, every run NaN-free;
+the radiation call through the term on a fixture of 18,432 columns x 47
+levels with clear-sky fluxes, ten timed calls):
+
+| | per-column vmap | column-minor |
+|---|---|---|
+| one radiation call, minimum (median) | 99 (100), 97 (98) ms | 89 (91), 88 (89) ms |
+| compile and first call | 67, 62 s | 48, 51 s |
+| `t63-echam-rrtmgp`, s per simulated day | 10.01, 10.13, 9.30 | 9.52, 9.74 |
+| `t63-echam-jam` (f32), s per simulated day | 29.13 | 28.57 |
+| peak memory, `t63-echam-rrtmgp` / `t63-echam-jam` | 13.1-13.6 / 35.6 GiB | 13.2-13.6 / 35.6 GiB |
+
+With radiation every two hours (twelve calls a simulated day) the call's 10 ms
+is about 0.12 s of a T63L47 day, which the whole-model runs do not resolve:
+repetitions of one program on this shared host spread by 9 %, and the
+column-minor ones fall inside the per-column vmap's range. Most of the A100
+gain of the column-minor kernels arrives with the library itself, for both
+programs: in the same sequence `t63-echam-rrtmgp` took 10.75 and 10.31 s per
+simulated day on jax-rrtmgp 0.7.0, whose per-column solve is level-minor, and
+on an A100-SXM4-80GB that program's radiation call is 174 ms against 84 ms
+column-minor. The column-minor layout is what the TPU and CPU programs need
+(above), and what a sharded mesh keeps per device.
+
+The other A100 timings on this page are of the per-column vmap program, and
+were not repeated for the column-minor one; nor was its reverse pass measured.
 
 ## The no-scatter longwave solver
 
@@ -367,13 +432,18 @@ reformulation) and `vmr_ref` must not be stored in plain half precision.
 
 ## Provenance
 
-The column-minor comparison: November 2026, a Nautilus pod (A100-SXM4-80GB)
-and a Google Cloud `a2-highgpu-1g` spot instance (A100-SXM4-40GB, jax 0.10.2),
-jcm `959fd064` against `4ccf8870` with jax-rrtmgp `fd0232f` and dinosaur
-`cdee085`; the CPU table on a shared 255-core host. The TPU figures: a Google
-Cloud `ct5lp-hightpu-1t` spot instance, jax 0.10.2 with libtpu 0.0.42.1, the
-same commits, 30 days in 5-day chunks through `python -m jcm.main`, reduced
-with `tools/chunk_timing.py` (two repetitions, identical to 0.1 %).
+The column-minor comparison: November 2026, on the shared development
+workstation, one A100-80GB PCIe held for the whole sequence by an idle
+placeholder, with every tenant of the card logged (none but the runs), and
+the arms interleaved: jcm `f3c49175` (per-column vmap) against the
+column-minor solve (`36694c6d`), jax 0.10.2, flax 0.12.8, dinosaur 1.5.1,
+jax-rrtmgp 0.8.0 (0.7.0 for the two runs quoted as such), whole-model runs with
+`tools/benchmark.py` and the radiation call through the term's own test
+fixture. The CPU table: the same commits on the same host, jax 0.10.2.
+The A100-SXM4-80GB call times: a Nautilus pod, jax-rrtmgp 0.7.0 against
+`fd0232f`, a pre-release commit of 0.8.0's column-minor solve. The TPU radiation call: a Google Cloud
+`ct5lp-hightpu-1t` spot instance, jax 0.10.2 with libtpu 0.0.42.1, this
+radiation code with jax-rrtmgp `805f53c` (released as 0.8.0).
 
 All other measurements: November 2026, on the shared development workstation's
 A100-80GB PCIe, with `tools/benchmark.py` following the `jcm-benchmark` method

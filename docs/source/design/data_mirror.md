@@ -63,9 +63,14 @@ construction is stamped in the file attrs). Land monthly means are
 blended `0.5·(prev+cur)` onto the same month-start axis; the `snowc`
 ice-sheet mask and background albedo stay climatological so ice sheets
 cannot flicker year-to-year. Built with `--stage era5-transient
---years 1979,2024` (buildable from 1941; land monthly means are reduced
+--years 1978,2025` (buildable from 1941; land monthly means are reduced
 from 6-hourly analyses outside the 1979–2022 pre-computed range; GHGs
-are trend-extrapolated past 2022, stamped in the attrs).
+are trend-extrapolated past 2022, stamped in the attrs). The span is the
+AIMIP amip run's: 1978 so a run can start on 1 October 1978, and a 2025
+file holding only the 1 January record (`era5_yearly.PARTIAL_YEARS`), the
+closing sample `by_date_interp` needs to reach 31 December 2024. A partial
+year's Tier A intermediates are rebuilt if their length no longer matches
+`PARTIAL_YEARS`, so extending 2025 later is a constant change and a rerun.
 Supported grids: `t63`, `t106`, `t127`, `t255` (Gaussian) and `ne30pg3`
 (native columns, `terrain.nc` only — the pySES path interpolates the Gaussian
 forcing files and uses the native CESM CEDS emissions product). `t127` and
@@ -252,15 +257,21 @@ Three kinds live there today:
   starting point for a run of that member's release preset
   (`+configuration=<preset> init=from_state init.file=hf://bundles/<grid>_<levels>/init_states/<member>_v31_warm.msgpack`).
   Each ECHAM member's ends a 365-day year of its release preset on the
-  physics the pin belongs to, started from the member's previous hosted state
+  physics of the revision it was written at, started from the member's previous hosted state
   (the JAM members' second such year or later: the first carries the spin-up
   of the SLIM buckets, which a state written before the SLIM land seeds from
-  the forcing, and of the dust that follows them). A file is overwritten in
-  place when the physics it describes moves, so an earlier pin still reads
-  the earlier state: the seven ECHAM states were last written at mirror
+  the forcing, and of the dust that follows them). A file is replaced in place
+  when its member's year is rerun, so an earlier pin still reads the earlier
+  state: the seven ECHAM states were last written at mirror
   revision `53803a0b` (the SLIM land and the surface, sea-ice and humidity
-  changes of {doc}`jam_aerosol_retune`, "The structural refit"), and before
-  that the three JAM ones at `8f31f1ef` (volcanic SO₂, #1190, and M7's
+  changes of {doc}`jam_aerosol_retune`, "The structural refit"); the four
+  1M and 2M states predate the MACv2 natural aerosol background that the
+  pin `d1b5e09e` added to those members' presets, and are kept for
+  3.1 by maintainer decision (2026-11-22; the current pin, `d2342a34`,
+  restores them over the #1208 warm states written in place at `6c46242b`): the regression bands are drawn
+  from these same states, and rerunning them would move the pin and with it
+  every band. Before that the
+  three JAM ones at `8f31f1ef` (volcanic SO₂, #1190, and M7's
   biogenic-OC and residential/energy channels, #1188). Each
   has a `<state>.provenance.json` beside it (run, length, code, environment,
   ancestry), which is what `generate_stats` requires of an `init_state`, and
@@ -424,7 +435,7 @@ published ranges differ:
 M="python -m jcm.data.mirror.build_mirror"
 $M --products forcing --stage bundles
 $M --products forcing --stage amip --years 1950,2022
-$M --stage era5-transient --years 1979,2024
+$M --stage era5-transient --years 1978,2025
 $M --stage manifest,registry,upload
 ```
 

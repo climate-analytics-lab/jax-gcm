@@ -7,405 +7,471 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
-- **Liquid and ice water paths as a satellite imager retrieves them.** With
-  ``cosp_modis`` the COSP term publishes ``lwpcci`` and ``iwpcci``: the MODIS
-  simulator's subcolumn retrievals under ESA Cloud_cci's definition (column
-  optical depth times cloud-top effective radius, McGarragh et al. 2018,
-  with every detected subcolumn booked to its cloud-top phase, so liquid
-  beneath an ice top counts as ice), as all-sky means. Both are zero without
-  daylight; divide a time mean by that of ``cosp_sunlit_cci`` for the mean
-  over the daylight hours (the product's overpass-time sampling is not
-  modelled). They are the fields to compare with satellite ``lwp`` and
-  ``clivi``; the grid-mean ``clouds`` paths are not. Needs a ``jax-cosp``
-  with ``jcosp.modis.imager``. See :doc:`science/clouds_microphysics`.
+- **``forcing=era5`` covers the AIMIP amip run, 1 October 1978 to
+  31 December 2024.** The ``forcing_era5`` bundles now start in 1978 and
+  end with a 2025 file holding only the 1 January record, so December 2024
+  is interpolated towards January instead of held:
+  ``forcing=era5 forcing.years=[1978,2024] run.start_time=1978-10-01``.
+  Their SST and sea ice match the AIMIP Phase 1 forcing (Zenodo
+  doi:10.5281/zenodo.17065758, version 2) to float precision at T63 and T106.
+- **``forcing.land_climatology_file``** takes the land state (``stl``,
+  ``soilw_am``, ``soilw_rel``, ``snowc``) from a 12-month climatology such as
+  ``hf://bundles/t63/forcing_pd.nc`` and leaves SST and sea ice transient.
+  A SPEEDY or ``land_model=prescribed`` run on ``forcing=era5`` reads the
+  land state every step, so it needs this to be an AMIP experiment; the
+  ECHAM presets' SLIM land does not. Also
+  ``ForcingData.from_bundles(land_climatology_file=...)``.
+- **A convection scheme from another package can replace Tiedtke-Nordeng.**
+  ``echam_physics().replace("convection", OtherConvection())`` composes a
+  term that publishes its own record under ``"convection"``. That record
+  now has a written contract (design page *The convection record*,
+  ``jcm.physics.convection.record``): the record is a dataclass pytree,
+  ``precip_conv`` and ``precip_conv_snow`` are required, everything else is
+  optional (a field set to ``None`` counts as absent), and level indices
+  count from the model top. Consumers that previously assumed
+  Tiedtke's ``ConvectionData`` now check for the fields they read. The
+  Sundqvist stratocumulus guard, radiation's cloud-inhomogeneity choice and
+  the 1M shallow re-typing read a record without ``ktype`` as
+  non-convecting and log one warning. Lohmann 2M microphysics, JAM wet
+  deposition, convective tracer transport and the CloudSat simulator raise
+  a ``ValueError`` naming the missing fields, rather than an
+  ``AttributeError`` or a silent no-convection reading. Nothing changes
+  with ``TiedtkeConvection``, which publishes every field.
+- **TTE-TKE publishes its boundary-layer level,**
+  ``vertical_diffusion.pbl_level``: ECHAM's ``ihpbl`` as an int32 index
+  counted from the model top, beside ``pbl_height``. Unlike the height it is
+  not capped at 50000 m2 s-2 of geopotential, so a convection scheme that
+  picks its source parcel from the boundary layer reads this rather than a
+  level recovered from the height. It is a new carry field, so an older
+  checkpoint resumes with the cold-start seed (the lowest level) until the
+  first step. Integer level indices are left out of interval-mean output,
+  as ``convection.cloud_base`` is.
+- **Four new AeroCom diagnostic groups: ``aerosol_surface``, ``cloud_base``,
+  ``aerosol_mmr`` and ``vertical_velocity``.** ``physics.aerocom_groups``
+  accepts them; none is in a preset's list, and nothing is computed or
+  published without them. All keys carry the ``aerocom_`` prefix.
+  ``aerosol_surface`` (2-D) adds ``od550aer_fine`` (nucleation, Aitken and
+  accumulation modes), ``ang440670aer``, ``ec355aer_<h>m`` (the 355 nm
+  extinction coefficient at 20, 200, 500, 1000, 2000, 3500, 6000 and 10000 m
+  above ground, linear in height, ready for ``run.snapshot_variables``),
+  ``so4sf``, ``so4bl`` (1 km above ground), ``bcsf``, ``pm1sf``, ``pm2p5sf``,
+  ``pm10sf`` (dry mass, aerodynamic cuts, the same treatment as the
+  model-level ``aerocom_PM1``/``aerocom_PM10``), ``loadoa`` and
+  ``loadaerh2o``. ``cloud_base`` (2-D) adds ``lts1000`` (theta(700 hPa) -
+  theta(1000 hPa); ``aerocom_lts`` is unchanged), ``n_liq_layer`` and ``cbh``
+  (liquid cloud layer count and base height above ground, on the cloud-top
+  code's detection thresholds) and ``prc_rain``/``prc_snow`` (convective
+  precipitation split by the convection scheme's own phase).
+  ``aerosol_mmr`` (3-D) adds the model-level mass mixing ratios ``mmrso4``,
+  ``mmrbc``, ``mmroa``, ``mmrdust``, ``mmrss`` and ``mmraerh2o`` (aerosol
+  water, by the optics term's own growth-factor rule). ``vertical_velocity``
+  (3-D) adds the upward air velocity ``wa`` and switches the dycore omega
+  provider on. Two switches select further output, independent of the
+  groups. ``physics.jam_split_deposition_fluxes=true`` (JAM only) publishes
+  the settling flux ``sed_<species>`` and the surface-collection flux
+  ``turb_dry_<species>`` separately for sulfate, black carbon, organics and
+  sea salt; their sum is the existing ``dry_<species>``, which is unchanged
+  (dust already had ``sed_du`` and ``turb_dry_du``).
+  ``physics.cosp_modis_extra=true`` (with ``cosp_modis``) adds the MODIS total
+  optical thickness ``tautmodis`` and the ice-topped CTP-tau histogram
+  ``clmodisice``. The optics-derived aerosol fields need
+  ``aerocom_optics=true`` and update at the radiation cadence. No existing
+  output changes. jcm has no SO2 dry or wet deposition process, so ``dryso2``
+  and ``wetso2`` are not produced, and the activation updraft at cloud base
+  is not written because the M7 activation draws its updraft from a PDF and
+  does not publish it.
 
-- **SPEEDY recalibrated for coupled use; its slab land is back.** SPEEDY
-  runs its own slab land (``land_model.f90``, the reference default; the
-  prescribed land absorbed 2.4 W/m² of the global mean) from every door --
-  ``physics=speedy``, ``speedy-t31`` and the Python ``speedy_physics()`` build
-  one composition, the slab being ``SpeedySurfaceFlux``'s default.
-  ``speedy-t31`` also computes clear-sky fluxes, reads the shared solar constant, adds a
-  clear-sky backscatter reflectance (``refclr``) and carries SPEEDY parameters
-  calibrated at T31 with JEM-Cal, at a 30-minute step (the Python ``Model``'s
-  own for this physics): the clear-sky longwave fitted to RRTMGP, and 29
-  cloud, shortwave, convection, condensation and surface-flux parameters
-  fitted around it against CERES, GPCP, ERA5, ESA-CCI and MERRA-2. Against
-  those observations its net TOA flux is -0.6 W/m², OLR -1.4, reflected
-  shortwave +1.8, surface downward shortwave -0.5 and precipitable water
-  +0.3 kg/m² (reference SPEEDY: +4.1, -8.4, +5.9, +13.2, +4.3). SPEEDY now publishes the ``radiation.*`` TOA/surface fields, the
-  cloud cover its shortwave sees, and ``pressure_full``/``pressure_thickness``.
-  **This changes every SPEEDY climate over land, and every ``speedy-t31``
-  climate.** ``land_model="prescribed"``
-  (``+physics.terms.speedy_surface_flux.land_model=prescribed``) holds the
-  land at the climatology as before. ``physics=speedy`` and
-  ``speedy_physics()`` keep SPEEDY's reference parameters; the calibrated
-  values are the ``speedy-t31`` configuration's. See
-  :doc:`design/speedy_retune`.
+- Added new hooks that downstream models had to patch ``jcm`` internals for
+  (#1237); each is now a config key or a public argument, and every default
+  leaves existing behaviour unchanged.
 
-- **The surface-exchange contract carries land/sea flux tiles and what a
-  coupled sea ice reads.** SPEEDY now publishes its sea and land fluxes as the
-  ``*_tile`` fields of ``SurfaceExchange`` (tile axis ``("sea", "land")``,
-  fractions ``1 - fmask`` and ``fmask``; their weighted sum is the delivered
-  grid mean), so a coupled land or ocean model on a partly-land cell can be
-  forced with its own surface's flux, and the sea and land air those fluxes
-  were computed against. Every publisher also fills five new guaranteed
-  fields: ``downward_shortwave_flux`` and ``downward_longwave_flux``
-  (incident), ``air_temperature`` and ``air_specific_humidity`` (at the new
-  static ``air_reference``: SPEEDY's surface-layer air, ECHAM's lowest model
-  level) and ``surface_pressure`` (jax-esm#141). The static ``tile_names``
-  names each struct's tile axis, ``SurfaceExchange.tile(field, name)`` reads a
-  tile by name, and ``validate()`` holds a tile sum to the rounding of its
-  terms. SPEEDY's ``surface_flux`` gains ``q0``. A coupled sea-ice model hands
-  SPEEDY its skin temperature through the optional
-  ``ForcingData.sea_ice_temperature``, the field a forcing file's
-  ``sea_ice_temperature`` variable fills (see the entry below).
-  **Breaking** for code that builds a ``SurfaceExchange`` itself: the
-  five fields and the ``air_reference`` keyword are required. See
-  :doc:`design/surface_exchange`.
+  - **A tracer can opt out of the semi-Lagrangian mass fixers.**
+    ``TracerSpec(conserved=False)`` declares a tracer whose physics imposes a
+    value (an age-of-air clock, a tracer relaxed to a profile). It is
+    transported and limited like any other, but neither the local
+    Bermejo-Conde fixer nor the global proportional one restores its
+    pre-transport mass. Two terms declaring the same tracer must agree on the
+    flag (:doc:`design/tracer_mass_conservation`).
+  - **Choose which variables a run writes.** ``run.output_keep`` and
+    ``run.output_drop`` (``output_keep=`` / ``output_drop=`` on ``Model.run``
+    and ``Model.resume``) select the written variables. Unselected diagnostics
+    and prognostics are pruned before the output accumulation, so they cost no
+    device time or memory; the chunked health gate still computes the fields it
+    reads. An unknown name raises before the integration starts. A selected run
+    agrees with an unselected one to round-off, not bit for bit
+    (:doc:`design/output_selection`).
+  - **User-supplied hybrid level tables.** A hybrid grid can name its own
+    half-level table with ``grid.level_table``: inline ``a``/``b`` coefficients
+    or a netCDF file carrying ``vct_a``/``vct_b``. ECHAM's level-dependent
+    hyperdiffusion orders are mapped onto it by reference pressure. A user
+    table with 47 or 95 levels does not pull the built-in table's ozone or
+    oxidant bundle: ``auto`` raises and says what to supply.
+  - **A nudging top that follows latitude.** ``nudging.lat_top`` sets a
+    tropical and a polar top pressure with a smooth blend between and a
+    vertical taper, so one run can keep nudging the tropical upper troposphere
+    while leaving the extratropical lowermost stratosphere free. ``null`` keeps
+    the single ``min_pressure_hpa`` step (:doc:`design/era5_nudging`).
+  - **Hines launch level as a pressure.** ``launch_pressure_hpa`` on
+    ``HinesGwd`` (``hines_launch_pressure_hpa`` on ``echam_physics``) is
+    resolved once to the nearest full level, for vertical tables where ECHAM's
+    count of ten levels above the surface lands somewhere else. The count is
+    now settable too (``launch_level``); the default is unchanged.
+  - **Held-Suarez on the column-vectorized path.** ``HeldSuarez`` is
+    broadcasting-native, so ``held_suarez_physics(vectorize_columns=True)``
+    composes it with column-only terms. Whole-grid results are bit-identical.
+  - **Small keys.** ``dycore.sl_departure_iterations`` sets the
+    semi-Lagrangian departure-point iteration count (default 1), and
+    ``run.health.max_q_gkg`` makes the health gate's humidity ceiling
+    configurable (default 100 g/kg, ``null`` disables it).
+  - **Drive JCM from a host process.** ``jcm.configurations.from_config``
+    builds the model, forcing and ``run_kwargs`` from any composed config, a
+    downstream overlay's included; ``load`` is now compose-then-``from_config``
+    and takes an ``extra_config_dir``. ``jcm.nudging.window_forcing`` puts one
+    segment's window of a host-resident nudging target on the device, the same
+    call the chunked runner makes, so a caller alternating ``Model.run`` and
+    ``Model.resume`` no longer carries the whole target there.
+    ``runners.apply_log_level`` is public. A co-simulation host needs no
+    ``runners._*`` call (:doc:`design/packaged_config_tree`).
+  - **The ERA5 prefetch regrids in time chunks.** ``python -m jcm.data.era5``
+    streams each chunk into the cache file, so its peak host memory follows the
+    chunk (a 4 GiB working set by default, ``--time-chunk`` to change it) and
+    not the window. Cache files and keys are unchanged.
 
-- **SPEEDY's clear-sky longwave can be fitted to a reference.** The band
-  fractions (``ModRadConParameters.fbco2_*``, ``fbwv1_*``, ``fbwv2_*``), the
-  CO2-band absorptivity (``ablco2_ref``) and a new water-vapour continuum
-  term in the window band (``ShortwaveRadiationParameters.ablwvc``) are
-  differentiable parameters; every default is SPEEDY's value (the continuum
-  off). Against RRTMGP on the columns of a ``speedy-t31`` calibrated with
-  SPEEDY's own longwave form, that scheme's
-  clear-sky OLR is 6.6 W/m² low and its clear-sky surface downward flux 18.6
-  low; a joint fit brings both within 0.3 W/m² in the mean and about 3 W/m²
-  RMS. ``speedy-t31`` carries the fitted values, with its other parameters
-  calibrated around them. See :doc:`design/speedy_longwave_fit`.
+- **ERA5 nudging targets after January 2023.** ``nudging=era5`` and
+  ``init=era5`` read WeatherBench2, which stops on 10 January 2023. A run
+  whose window ends later now takes the target from Google's public
+  ARCO-ERA5 store (anonymous read) automatically, on the same 13 pressure
+  levels and through the same regridding, so a date that both stores hold
+  gives the same T63L47 target to interpolation rounding. Windows that end
+  before that date still use WeatherBench2 and their cache files are
+  unchanged. ``jcm.data.era5.dataset_on_model_grid`` and ``nudging_target``
+  take ``source="auto"|"wb2"|"arco"``, and the prefetch command
+  ``python -m jcm.data.era5`` takes ``--source``.
 
-- **Natural aerosol background under the MACv2-SP plumes.** The non-JAM ECHAM
-  packages on RRTMGP (``echam``, ``echam-rrtmgp-2m``, ``echam-rrtmgp-2m-cosp``
-  and ``echam_physics()`` with the simple plumes) now compose
-  ``Macv2NaturalAerosol``, which adds the coarse mode (dust, sea salt) and
-  pre-industrial fine mode of the MACv2 climatology (Kinne 2019) to the
-  radiation's aerosol optics, shortwave and longwave. The data are a new mirror
-  product, ``bundles/<grid>/macv2_natural_aerosol.nc`` (``--stage macv2``), on
-  the four Gaussian grids and on T31 and T42, resolved by
-  ``forcing.natural_aerosol_file`` (``auto`` by default; ``null`` restores the
-  plumes alone). **This changes the radiation budget of those packages**: on
-  ``t63-echam-1m`` and ``t63-echam-2m`` clear-sky reflected shortwave rises by
-  3.3 W m⁻², all-sky by 1.5 and 1.4, and net top-of-atmosphere radiation falls
-  by 1.4 and 1.3 W m⁻² (days 5-10 of 30-day January A/Bs; about 1 W m⁻² over
-  the month), with cloud cover and precipitation unchanged beyond noise. The
-  packages' cloud calibration and the Twomey factor are unchanged. See the
-  aerosol section of the model description.
+- **The COSP satellite diagnostics have gradients.** Every simulated cloud
+  cover, histogram and occurrence frequency the COSP term publishes
+  (``cltmodis``, ``clmodis``, ``cltisccp``, ``cltcalipso``, the CloudSat
+  warm-rain frequencies, ...) is a count of subcolumns passing hard tests, so
+  its derivative in the model state was exactly zero and a gradient-based
+  calibration against a satellite cloud product had nothing to follow.
+  ``jax-cosp`` now gives each of them the reference value with a surrogate
+  derivative, including one in the model cloud fraction through the SCOPS
+  subcolumn sampler, and the CALIPSO path of the term passes the sampler's
+  weight on so the layered lidar covers and the scattering-ratio CFAD respond
+  as the MODIS, ISCCP and radar diagnostics do. No output value changes. The
+  gradient estimates the derivative of the expected diagnostic over SCOPS
+  draws, so it differs from a finite difference of one run by design and
+  carries sampling noise that averages down over gridpoints and time steps.
+  Needs a ``jax-cosp`` with ``jcosp.surrogate``. See
+  :doc:`design/surrogate_gradients`.
 
-- **Faster RRTMGP radiation on GPUs (needs jax-rrtmgp >= 0.6.0).**
-  ``t63-echam-rrtmgp`` on an A100 goes from 16.05 to about 9.1 s/sim-day (about
-  43 %), and the RRTMGP call from 739 to 139 ms: the clear-sky (CRE) fluxes now
-  share the all-sky solve's gas optics, the unrolled recurrences are fenced from
-  XLA fusion (both in the library), and ``RRTMGPRadiation`` evaluates the gas
-  optics of all g-points ahead of the spectral loop and runs the vertical
-  recurrences as a ``lax.scan`` inside 64-g-point chunks. The first two leave the fluxes unchanged
-  (longwave bit-identical, shortwave clear-sky within two float32 ulp); the
-  last two agree to a few ulp (at most 12). Three new options with these
-  defaults, ``gas_optics_mode="all_gpts"``, ``gpt_chunk=64`` and
-  ``use_scan=True``, cost +4 GiB (T63L47) / +8 GiB (T63L95) of peak memory over
-  the unrolled form and set from Hydra, on the term-composed presets as
-  ``physics.terms.rrtmgp_radiation.gas_optics_mode=per_gpt`` and on the
-  factory-built ones (``echam-jam``, ``echam-jam-m7``, ``echam-forced-flux``) as
-  ``physics.radiation_gas_optics_mode=per_gpt``. A TPU user of the matmul table
-  lookup should set ``per_gpt``. A new ``lw_solver=noscat`` option
-  (``physics.terms.rrtmgp_radiation.lw_solver`` or
-  ``physics.radiation_lw_solver``) selects RTE's no-scattering longwave solver,
-  as ECHAM6 uses; it is not the default because it shifts the tuned energy
-  balance. See :doc:`design/rrtmgp_gpu_performance`.
+- **The AeroCom CMOR tool converts a whole run, and takes conventions from
+  files.** ``tools/aerocom_cmor.py --run-prefix <run output prefix> --stream
+  monthly|snapshots --year Y`` writes one compressed file per variable per
+  year (time concatenated, ``time_bounds`` on the monthly stream), reading the
+  3-hourly snapshot stream in memory-bounded passes; ``--every-hours N`` keeps
+  the samples taken at hours divisible by N. ``--convention-file`` loads a
+  YAML file (``load_convention``) that gives a protocol's file-name template
+  (with ``--simulation`` and ``--member``), the names it uses for the default
+  names, the quantities it forms from several model fields, the list of names
+  it asks for (optionally restricting the output to them, and reporting the
+  ones the stream does not provide), and notes for the report; the tool itself
+  carries no protocol's tables. The snapshot files' underscored names
+  (``radiation_toa_sw_up``) now convert, ``ang550865aer`` is mapped, 55 more
+  model fields have default names (CCN, aerosol and cloud diagnostics, number
+  mixing ratios, interface heights and pressures, per-species sedimentation),
+  and every field of a stream is either converted or reported with a reason.
+  ``albedo`` is no longer written under the default names: the model's field is
+  zero at night, so its time mean is not an albedo (a convention can derive it
+  from the mean fluxes).
 
-- **SLIM land is the ECHAM presets' land** (``physics.land_model``, default
-  ``slim``). SLIM, the Simple Land Interface Model (Laguë, Bonan and Swann
-  2019), replaces the prescribed-moisture land tile with a water bucket, a snow
-  bucket and a ten-layer soil temperature column under prescribed monthly
-  surface properties (albedos, evaporative resistance and vegetation height
-  from CLM5; bucket capacity; soil thermal properties; glacier mask), read from
-  ``forcing.slim_file`` (``auto``: the mirror's ``bundles/<grid>/slim.nc``,
-  published for T63, T106, T127 and T255). Its
-  surface is solved with the lowest model level as the prescribed tile's is;
-  the buckets take the step's rain and snow, which the convection now also
-  splits by phase (``convection.precip_conv_snow``;
-  ``surface_exchange.precip_rain``/``precip_snow`` are filled); the land
-  roughness becomes a tenth of the vegetation height; and the JAM dust gates
-  read the buckets. ``physics.slim_land.evap_res_scale`` and
-  ``bucket_depth_scale`` are calibration levers. ``physics.land_model=prescribed``
-  keeps the previous land, and the T106, T119 and ne30 configurations select
-  it: the T106 ones because their cloud settings, warm states and regression
-  bands are that land's, the T119 and ne30 ones because the mirror has no
-  SLIM dataset for their grids. A hand-composed ECHAM run on a grid without
-  one (``physics=echam grid=echam_t42_...``, a pySES mesh, the default T31
-  grid) has no SLIM dataset to resolve and is refused
-  until it names one in ``forcing.slim_file`` or adds
-  ``physics.land_model=prescribed``. ``echam_physics()`` called from Python
-  keeps ``land_model="prescribed"`` as its default (a bare ``ForcingData`` has
-  no SLIM properties). A state without the SLIM land is seeded from the
-  forcing. **This changes the climate of every T63 ECHAM configuration.** See
-  :doc:`science/surface` ("The SLIM land") and
-  :doc:`design/land_skin_energy_balance`.
+- **Per-species emission scales and emitted sizes are settable from the command line.**
+  Per-species scales for anthropogenic and biomass-burning SO2, BC and OC
+  (``anthropogenic_{so2,bc,oc}_scale``, ``biomass_burning_{so2,bc,oc}_scale``),
+  separate accumulation and coarse sea-salt scales (``accumulation_scale``,
+  ``coarse_scale``, Long scheme), a linear dust flux scale (``flux_scale``) and
+  the emitted BC/OC count median radius in nm for fossil and biomass burning
+  (``fossil_fuel_cmr_nm``, ``biomass_burning_cmr_nm``, M7), set as
+  ``++physics.anthropogenic_params.biomass_burning_oc_scale=2.0`` and so on. Each defaults to
+  the current behaviour exactly: no output changes unless one is set. See
+  :doc:`design/jam`.
 
-- **Convection type and depth survive time averaging.** The integer
-  ``convection.ktype``/``cloud_top``/``cloud_base`` are dropped from
-  interval-mean output, so the Tiedtke term now also publishes
-  ``convection.deep_frequency``, ``shallow_frequency`` and
-  ``midlevel_frequency`` (0/1 per step; the time mean is the frequency) and a
-  deep plume's ``deep_top_pressure``/``deep_base_pressure`` [Pa] times the
-  deep indicator (the time mean over that of ``deep_frequency`` is the mean
-  deep cloud-top/base pressure). Five more 2-D fields in every ECHAM output
-  file. See :doc:`science/convection` ("In-plume precipitation and the
-  condensate reaching the anvil").
+- **Daily biomass-burning emissions beside monthly anthropogenic ones.** A
+  second ``forcing.emissions_file`` product carrying
+  ``emis_biomass_burning_{so2,bc,oc}`` on a daily time axis, read ``by_date``,
+  is held per day while the anthropogenic product stays monthly. A chunked run
+  now hands each chunk only the samples that bracket it for any emission stream
+  sampled more often than weekly, through the same ``jcm.nudging.window_forcing``
+  call as the nudging target, so a host stepping ``Model.run``/``Model.resume``
+  gets both windowed by one call; monthly streams are unchanged. See :doc:`design/jam`.
 
-- **The AeroCom aerosol-free fluxes come out of the one radiation call (needs
-  jax-rrtmgp >= 0.7.0).** ``aerosol_free_interval`` no longer runs a second
-  RRTMGP solve with the aerosol optics zeroed: the library solves the
-  aerosol-free twin of the all-sky and clear-sky problems inside the same
-  g-point loop on the shared gas optics, so the exact diagnostic (``1``)
-  costs +48 % per radiation call instead of +88 %
-  (T63L47 ``echam-jam-aerocom``, A100). The twins are now the problem with no
-  aerosol at all rather than with zeroed optics mixed in, which moves the
-  ``*noa`` fluxes at float rounding; the simulation itself is unchanged. See
-  :doc:`design/aerocom_erfari_sampling`.
-
-- **Volcanic SO₂ in both JAM presets** (#1190). ``echam-jam`` and
-  ``echam-jam-m7`` now emit two volcanic sources (``jam_volcanic``):
-
-  - **Continuous degassing.** The AeroCom inventory as CESM2 builds it for
-    CMIP6, 12.6 Tg S/yr (25.2 Tg SO₂/yr) on its own altitude profile, 2.5 % of
-    it as primary sulfate.
-  - **Eruptions.** The CMIP7 ``utsvolcemis`` list, 1750–2023, injected over
-    each eruption's day. AeroCom AP4 asks for these in place of prescribed
-    stratospheric aerosol.
-
-  Both come from one grid-free product, ``products/volcanic_so2_cmip.nc``
-  (data-mirror revision ``90b40ab7``). It is read through the new
-  ``forcing.volcanic_file`` (``auto``) and mapped onto any grid, pySES
-  included; ``forcing.volcanic_eruption_year`` replays one year's eruptions
-  every model year. **This changes the climate of every JAM configuration.**
-  In the nudged M7 AP4 pair:
-
-  - pre-industrial sulfate rises by two-thirds;
-  - ERFaci weakens by about 0.1 W/m², the size of one month's noise;
-  - present-day net TOA falls by 0.3–0.5 W/m².
-
-  The v3.1 calibration was fitted without volcanic sulfur. See
-  :doc:`design/jam_volcanic_so2`.
-
-- **Optional prescribed sea-ice surface temperature for the SPEEDY sea
-  flux.** A surface forcing file may carry a ``sea_ice_temperature`` [K]
-  variable (SPEEDY's ``tice_am``). The spectral and pySES readers load it,
-  and the SPEEDY sea-surface flux blends it into the effective temperature
-  ``tsea = SST + sice·(T_ice − SST)``. Its valid range is 180–275 K. A file
-  without it, which is every packaged and data-mirror file, still uses
-  ``T_ice = min(SST, 273.2 − 1.8 K)``, so existing runs are bit-identical.
-  ``ForcingData.zeros``/``ones`` leave the field ``None``. See
-  :doc:`science/surface`.
+- **A new AeroCom field for the activation updraft.** The ``nearsurface``
+  group now also writes ``aerocom_wb_activ`` [m/s], the protocol's ``wb``: the
+  PDF-weighted mean updraft over the positive bins the droplet activation
+  integrates (its own weights, ``w_scale`` included, normalised by their sum),
+  or the single characteristic updraft where the activation uses one, taken
+  from the activation's own call of the step (the TKE it used, not the one
+  the vertical diffusion has updated since), at the
+  lowest cloudy level (zero without cloud), sampled like ``aerocom_wbase``.
+  It is not ``aerocom_wbase`` (``0.7 sqrt(2 TKE)``, unchanged), and with HAM's
+  updraft PDF (the ``echam-jam-m7`` preset) it is not the PDF centre
+  ``-omega/(g rho) * w_scale`` either, which is signed. It is zero when no JAM
+  activation term is composed and adds nothing when the AeroCom diagnostics
+  are off. It can be listed in ``run.snapshot_variables`` like the other 2-D
+  AeroCom fields.
   
-Changed physics
-^^^^^^^^^^^^^^^
+- **AeroCom CCN and size-binned aerosol number diagnostics.** Two new
+  ``physics.aerocom_groups`` entries, both off unless listed and computing
+  nothing when absent. ``ccn3d`` gives the 3-D CCN number at supersaturation
+  0.1, 0.3 and 0.5 % (``aerocom_ccn01``, ``aerocom_ccn03``, ``aerocom_ccn05``,
+  m-3). ``ccn`` gives the same at the lowest level (``ccn01sf``,
+  ``ccn03sf``, ``ccn05sf``), 1 km above the surface (``ccn01bl``,
+  ``ccn03bl``), column-integrated (``ccn01vi``, ``ccn03vi``, m-2), and the
+  dry-diameter-binned
+  number at the lowest level (``conccn30_50sf``, ``conccn50_100sf``,
+  ``conccn100_500sf``, ``conccn250_500sf``, ``conccn500_800sf``) and
+  ``conccn150vi`` (D > 150 nm). CCN counts the interstitial particles of the
+  activating modes above the Kohler critical dry size, using the HAM
+  activation's own Kelvin and hygroscopicity coefficients at the local
+  temperature. All keys carry the ``aerocom_`` prefix, work in monthly means
+  and ``run.snapshot_variables`` (2-D ones), and are mapped by
+  ``tools/aerocom_cmor.py``. Written for the M7 population; the MAM4 species
+  have no HAM electrolyte entry beyond sulfate and sea salt.
 
-- **Humidity is a gridpoint field on the semi-Lagrangian Dinosaur core**
-  (``dycore.nodal_humidity``, default ``true``; closes #954). As in ECHAM,
-  whose ``qm1`` is moved on the grid by ``tpcore`` and never hyperdiffused,
-  ``specific_humidity`` is now a nodal semi-Lagrangian tracer under the nodal
-  tracers' local and global mass fixers, and each physics increment of it is
-  added whole instead of through its T63 projection. The projection dropped
-  about half the grid-scale variance of every humidity increment, including
-  the drying under raining columns, which painted a stationary checkerboard
-  into the tropical precipitation, condensate and clouds. Over a January of
-  ``t63-echam-jam`` (M7) the precipitation's share of zonal power beyond the
-  truncation falls from 0.038 to 0.010 and its pattern correlation with GPCP
-  rises from 0.67 to 0.70, but the cloud climate shifts (shortwave cloud
-  forcing −53 → −63 W/m²): configurations calibrated with spectral humidity
-  need recalibrating. Checkpoints of either kind restore under both settings
-  (converted on load); ``dycore.nodal_humidity=false`` restores the previous
-  arrangement. The Eulerian core (SPEEDY) is unchanged. See
-  :doc:`design/tracer_mass_conservation`.
+- **``run.checkpoint_every``: checkpoint a chunked run less often than every
+  chunk.** A number of sim-days; 0, the default, keeps a checkpoint after
+  every healthy chunk. With a larger value the checkpoint and the pending
+  month's state are written after a fresh start's first healthy chunk, at
+  the first healthy chunk boundary past each multiple of it on the model
+  clock, and always after the run's last chunk.
+  Short chunks bound device memory, but with many output variables the
+  restart state is the largest write of each chunk (20–25 s of the 32–36 s of
+  host work per 1-day chunk in the T63L47 JAM-M7 AeroCom configuration), and
+  on a busy host it alone can exceed the chunk's integration. A resume
+  re-integrates from the last checkpoint, up to ``run.checkpoint_every``
+  sim-days back, and (with the same configuration) writes the chunk,
+  snapshot and monthly files of those days again with the same fields; a run
+  that stops on an unhealthy chunk restarts from the last checkpoint, not
+  the last healthy chunk. ``run.archive_ckpt_every`` copies are made
+  at the first checkpoint past each multiple, so they follow the cadence.
+  One difference without the option: an archive multiple crossed by an
+  unhealthy chunk (``run.bail_on_unhealthy=false``) is now archived at the
+  next checkpoint, where it used to be skipped. See
+  :doc:`running_at_scale` and :doc:`design/checkpoint_compatibility`.
 
-- **The ECHAM-JAM M7 preset is refitted on this tree, with ECHAM-HAM's
-  convection constants.** The SLIM land, the open-water and sea-ice surface
-  changes and gridpoint humidity move the climate the v3.1 values were fitted
-  on: the ``t63-echam-jam`` (M7) year at them has a shortwave cloud forcing of
-  −57.6 W/m² (CERES −45.7), 70 g/m² of liquid water path and a dust burden of
-  85 mg/m². ``physics/echam-jam-m7.yaml`` now sets the pair ECHAM-HAM uses
-  for a prognostic droplet number at T63 L47 with Abdul-Razzak & Ghan
-  activation, ``cprcon`` 9e-4 and ``entrpen`` 2e-4 (the other presets keep
-  ECHAM6's 2.5e-4 and 1e-4), which dries the tropical upper troposphere from
-  1.4-1.5 to 0.8-1.1 times ERA5, and thirteen levers fitted jointly around it
-  on four seasonal 30-day windows with net TOA as a target: its own cover set
-  (``clouds:`` ``crt``, ``crs``, ``nex``, ``csatsc``, ``cinv`` = 0.780, 0.915,
-  1.02, 0.816, 0.173), ``ccraut`` 19.8, ``w_sigma_min`` 0.0499, dust threshold
-  scale 1.16, sea-salt scale 1.85, wet-removal scale 1.59, DMS flux scale
-  1.15, and SLIM's ``evap_res_scale`` 1.01 and ``bucket_depth_scale`` 1.18.
-  The confirmation year of the shipped preset passes every release health
-  gate, with a net TOA flux of +3.4 W/m² (CERES +1.0), a shortwave cloud
-  forcing of −51.1 W/m² and a longwave one of 27.3 (27.9), 63 g/m² of liquid
-  water path, an AOD of 0.161 on the retrieval's coverage (0.145), a dust
-  burden of 22 mg/m² and a dust emission of 864 Tg/yr.
-  The 2M, 1M and JAM-MAM4 presets keep the v3.1 values and are not refitted
-  for these changes: their years on this tree pass every release health gate,
-  with net TOA fluxes of +4.1 (2M T63), +5.8 (2M T106), −2.1 (1M T63), −0.6
-  (1M T106) and −1.8 and −1.9 W/m² (JAM-MAM4 L47 and L95). See
-  :doc:`design/jam_aerosol_retune` ("The structural refit") and
-  :doc:`science/convection`.
+- **More JAM aerosol and warm-rain parameters are settable.** The imaginary
+  refractive index of an aerosol species at 550 nm
+  (``physics.jam_optics_ni_550.<species>``, both optics backends; the
+  species' shortwave spectrum is scaled as a whole), a scale on the activated
+  droplet number (``activation.aero_scale``) and on the activation vertical
+  velocity (``activation.w_scale``, ARG and HAM's updraft PDF), the two
+  exponents of the Khairoutdinov-Kogan autoconversion rate
+  (``microphysics_2m.ccraut_cdnc_expo``, and ``ccraut_lwp_expo``, which sets
+  ``exm1_1`` and ``exp_1`` together), a scale on accumulation-mode dry
+  deposition (``drydep.acc_scale``) and one on the gas-phase SO2 + OH rate
+  (``sulfur_gas.so2_oh_scale``). Every default leaves the model unchanged.
 
-- **JAM-MAM4's dust threshold scale is 0.85** (``NDUSCALE_JCM_T63_SCALE``;
-  0.720 in v3.1). SLIM's roughness and bucket-based dust gates raise the
-  emission: an equilibrated ``echam-jam-t63-l47`` year at 0.720 emits 2703
-  Tg/yr and carries 98 mg/m², outside both release bands. At 0.85 the release
-  years emit 1614 Tg/yr with 55.5 mg/m² (L47) and 1019 Tg/yr with 32.7 mg/m²
-  (L95; AeroCom 1640 and 37.6). The host's other levers are unchanged. See
-  :doc:`science/aerosol` (the dust emission entry).
+- **The M7 core's sulfate hygroscopicity and ageing coating are options.**
+  ``jam_microphysics_options.kappa_so4`` sets the sulfate kappa of the core's
+  water uptake (and of sulfate in the aerosol state a kappa-Koehler activation
+  reads) and ``n_so4_monolayers`` the number of sulfate layers an insoluble
+  particle needs to age into the soluble mode; for example
+  ``++physics.jam_microphysics_options.kappa_so4=0.45`` and
+  ``++physics.jam_microphysics_options.n_so4_monolayers=2.5`` on
+  ``echam-jam-m7``. Unset they are M7's own 0.6 and 1.0 and nothing changes,
+  bit for bit. The default ``ham_arg`` activation computes Koehler B from the
+  electrolyte parameters, not kappa, so it does not respond to ``kappa_so4``.
+  Needs an ``m7-jax`` whose ``step_all_soa`` takes ``sulfate_kappa`` and
+  ``so4_coating_threshold`` (construction says so when it does not).
 
-- **The ECHAM warm states and release bands are this tree's.** Each of the
-  seven hosted ECHAM warm states is the end of a 365-day year of its release
-  preset on this tree, started from the member's previous hosted state (the
-  JAM members' second such year or later), overwritten in place at mirror
-  revision ``53803a0b``; an earlier pin still reads the earlier states. All
-  eight regression fixtures are new and all eight release-matrix bands are
-  drawn at that revision. A state written before the SLIM land seeds its
-  buckets from the forcing and spends most of its first year filling them,
-  with a dust emission to match, so start a T63 ECHAM run from the hosted
-  state rather than from an earlier one. The JAM-MAM4 bands carry the
-  cloud-borne Aitken-mode masses as column burdens
-  (``jam_cloud_borne.mc_<species>_ait_column``) instead of level by level:
-  above the boundary layer those levels hold a handful of activation events
-  and differ between identical runs by more than a band drawn from seven
-  windows. For the same reason the regression bands the fringe levels of
-  cloud water, cloud ice and the cloud-borne aerosol masses (those holding
-  under 1 % of the profile peak) at 1 % of that peak. See
-  :doc:`design/data_mirror` ("Hosted initial states").
+- **A CMOR writer, and one source table for both CMOR tools.**
+  ``tools/cmor_writer.py`` converts JCM output files or a run directory into
+  one CMOR variable per file (the ``Amon`` and ``day`` tables and the ``fx``
+  fields ``sftlf`` and ``areacella``), named
+  ``<var>_<table>_<model>_<experiment>_<member>_<grid>_<dates>.nc``. It knows
+  no experiment: the variables, the pressure levels and the output directory
+  are options. 3-D fields are interpolated to pressure levels (by default
+  ``plev19`` monthly and ``plev8`` daily) with
+  ``jcm.analysis.to_pressure_levels``; an input whose
+  cadence does not fit the table is refused. Daily input that is not already
+  calendar-day means (sub-daily, or day-long intervals that do not run from
+  midnight to midnight) is aggregated to calendar days: with averaged input (``cell_methods: time: mean``) each
+  interval is weighted by the time it spends in the day (so unequal intervals
+  and intervals that cross midnight are apportioned correctly), with
+  instantaneous input each sample counts in the day of its time stamp, days
+  the input does not cover completely are left out, and ``tasmax``/``tasmin``
+  are the extremes of the intervals or samples that touch the day. The
+  column water vapour formed from the humidity profile is integrated at the
+  input cadence and then averaged, and ``--start-year``/``--end-year`` select
+  the days written, so a mean that crosses New Year still completes the days
+  on either side of it.
+  Instantaneous input already at the table's cadence is written with a
+  warning, one sample per period not being its mean, and so are means for
+  ``Amon`` whose intervals are not calendar months. ``tas``, ``uas``, ``vas`` and ``clt`` are the surface,
+  vertical-diffusion and cloud schemes' own fields whether or not the AeroCom
+  diagnostics term ran, and a run that carried the MODIS simulator also gets
+  ``cltmodis``, its time mean corrected for night with ``cosp_sunlit``. The
+  JCM-to-CMOR
+  source table, CF standard names, file-name token check and the atomic
+  NetCDF writer are in ``jcm/cmor_converter.py``, and ``tools/aerocom_cmor.py``
+  takes them from there: the two tools resolve the 25 names they share from
+  the same sources in the same order (the AeroCom converter alone puts the
+  AeroCom diagnostics term's own 2 m temperature, 10 m wind and thresholded
+  cloud cover ahead of them for its ``tas``, ``uas``, ``vas`` and ``clt``),
+  the AeroCom converter can now also fill
+  those names from the fallback fields a run without the usual ones carries,
+  it converts ``geopotential`` to ``zg`` with the model's own ``c.grav``, and
+  it no longer leaves a partly written file behind.
 
 Bug fixes
 ^^^^^^^^^
 
+- **Yearly forcing files built apart join without NaN padding.** Files of
+  one product whose grid coordinates differ in the last bit (a newer
+  library's Gaussian latitudes) were outer-joined by
+  ``open_mfdataset(combine="by_coords")``, NaN-padding every field. Every
+  yearly multi-file read (surface, emissions, oxidants and ozone) now puts
+  each file on the first file's grid (``jcm.forcing.snap_to_grid``) when the
+  coordinates agree to 1e-9; a different grid still raises.
+- **Tiedtke column transitions use complete plume calculations** (#665, #1223).
+  Cloud-base derivatives interpolate neighboring plume outputs at the dry
+  parcel's saturation crossing. This includes each candidate's moisture
+  budget, closure and heat/water ledger. The static option
+  ``cloud_base_interpolation=False`` restores the fixed-index derivative.
+  Downdraft-start interpolation likewise carries both candidate descents
+  through their closures and final ledgers; ``lfs_interpolation=False``
+  restores the fixed-start derivative. The separate CAPE/CIN diagnostic
+  interpolates neighboring lifts and uses a smooth first-buoyant-layer
+  LFC/EL window (``cape_buoyancy_width=0.01`` m/s², zero for the exact window).
+  ``deep_convergence_width`` now defaults to zero, selecting the reference
+  derivative of the type decision. The previous ``2e-7`` kg/m²/s logistic
+  amplified the lagged humidity difference into large artificial gradients.
+  A synthetic-column regression checks forward and reverse derivatives
+  against finite differences while staying inside one regime. Forward
+  physics values are unchanged. Explicit positive widths now blend complete
+  shallow and deep column outputs, including their different closures;
+  narrow widths can still amplify sensitivities. The other surrogate widths
+  keep their defaults. The interpolants supply the derivatives of the
+  extensive ledgers, and the division by the layer air mass is
+  differentiated exactly, so the tangent water budget also closes under a
+  surface-pressure perturbation. Cloud-base and type-interpolation tests
+  check state and parameter derivatives and the water ledger without
+  external data.
+- **JAM wet deposition ignores rounding remainders** (#1221). An emptied
+  in-cloud pool whose formation ledger was a rounding remainder
+  (3e-26 kg/kg) got a scavenged fraction of 1, and a crystal-number
+  remainder (1e-11 per kg) where the two-moment scheme removed all the ice
+  gave modes an in-ice share, so whether a cell's whole cloud-borne store
+  rained out or was released turned on whether a remainder was exactly
+  zero. The fractions now divide by the pool floored at ``zmin = 1e-10``,
+  so in an emptied pool a formation of at least ``zmin`` still removes
+  everything and a remainder removes nothing. The crystal number has 1e-3
+  per kg subtracted. Both are continuous. In a float64 T63L47 run from a January
+  state, the 1-hour change in global sulfate burden from a 1e-12 start
+  perturbation falls from 7.6e-11 to 5e-15 kg m⁻². The forward changes
+  slightly: global sulfate +2e-4 and AOD +4e-4 relative after one hour,
+  +7e-4 and +1.6e-3 after six.
+- **Saved omega belongs to the saved state** (#1237). ``omega`` in the output
+  was diagnosed from the state the last step started from, one time step
+  behind the ``u``, ``v`` and ``T`` saved beside it. Snapshot frames are now
+  re-diagnosed on the saved state and interval means are aligned to the same
+  post-step states as the dynamics fields. The omega the physics reads is
+  unchanged.
+- **Tracer tendencies accumulate on the whole-grid physics path** (#1237).
+  With ``vectorize_columns=False``, a term returning a tracer tendency raised
+  a tree-structure error. ``PhysicsTendency`` now adds as a union over tracer
+  keys, as the column-vectorized path already did.
+- **Run provenance cannot stop a run** (#1237). A modified tracked binary or
+  non-UTF-8 file crashed the git probe with ``UnicodeDecodeError``. The
+  dirty-tree fingerprint is now hashed over git's raw bytes, and every probe
+  that cannot produce its value records a ``<probe failed: ...>`` marker
+  instead of raising. The fingerprint of a dirty tree, and so its
+  ``run_hash``, differs from the one earlier versions recorded for the same
+  tree (:doc:`design/run_provenance`).
+- **Provenance keeps what a Python-built model recorded** (#1236). In a
+  process that never called ``start_run()``, the first ``collect()`` emptied
+  the input and fact registries, so they were missing from the output
+  attributes, the sidecar and ``run_hash``. ``start_run()`` is now the only
+  call that clears them.
+- **Terrain SSO statistics on another grid are ignored, not loaded raw**
+  (#1237). ``terrain.kind=from_file`` with a file coarser than the model grid
+  interpolated the orography but kept the file's subgrid-orography fields at
+  their own shape, which crashed Lott-Miller at the first step and was
+  silently zeroed by the dust scheme. They are now dropped with a warning
+  and derived from the interpolated orography, as ``TerrainData.from_file``
+  does. A run with Lott-Miller drag still needs a terrain file built for its
+  grid.
+- **Hines warns where its default launch level does not exist** (#1237). On
+  a grid with ten levels or fewer the default launch level falls off the top
+  of the column and the scheme applies no drag. It now says so; results are
+  unchanged.
 - **McICA sub-columns are the same with ``jax_enable_x64`` on or off.** The
-  rank draws are float32 in every precision mode (they were the session's
-  default float, so a run with x64 enabled, which importing ``mam4_jax``
-  does, sampled a different stream from one without).
-
-- **SPEEDY's upward longwave reflects the downward longwave off the surface.**
-  The downward pass did not hand its band fluxes to the upward pass, which
-  reflected ``1 - emisfc`` of whatever the shared array last held (the
-  shortwave fluxes on a radiation step, the previous step's outgoing longwave
-  otherwise). It now reflects the downward band fluxes, as ``speedy.f90`` does,
-  and the column longwave budget closes. **This changes every SPEEDY
-  climate:** in ``speedy-t31`` the clear-sky OLR falls by 0.7 W/m², the OLR by
-  0.5 and the net TOA flux rises by 1.1 (one-year means; the weather noise is
-  0.1).
-
-- **SPEEDY's ``radiation.surface_lw_down`` / ``surface_lw_up`` are the fluxes
-  through the surface.** They carried SPEEDY's absorbed and emitted parts, each
-  ``1 - emisfc`` of the downward flux (about 6.5 W/m²) below the same fields of
-  the other backends and of CERES. ``surface_flux.rlds`` / ``rlus`` and the net
-  flux are unchanged.
-
-- **The model receives the full insolation (RRTMGP, grey and NN-emulator
-  radiation).** With the default 2-hour radiation interval a column that was
-  dark when radiation ran stayed dark until the next solve, so the monthly-mean
-  incoming shortwave was 6 W/m² (1.8 %) low everywhere, with ~12 longitude
-  stripes of the solve spacing, and the absorbed shortwave 3 to 4 W/m² low. The
-  shortwave is now carried as ECHAM's transmissivities and rebuilt every step
-  from the instantaneous sun, the solve being made at the interval midpoint at
-  ECHAM's floored zenith. The tuned energy balance moves accordingly. Existing
-  checkpoints load: the new ``radiation.<field>_trans`` leaves are derived from
-  the stored shortwave (a column dark in the file gets a transmissivity at the
-  next solve). See :doc:`science/radiation`.
-- **The sea-ice surface temperature is prognostic, as in ECHAM6.3.** The ECHAM
-  hosts had pinned the ice tile at ``min(SST, ctfreez)`` = 271.38 K, so a cold
-  winter atmosphere over the Arctic ice drew sensible and latent heat from a
-  surface that could not cool. The ice surface now integrates ``s_sicetemp``'s
-  balance (``mo_surface_ice.f90``): the net radiation, sensible and latent
-  fluxes the ice tile exchanged this step, conduction through the ice
-  (``alice/siced``, 2 m north and 1 m south of the equator, ``clsst.f90``) to
-  the freezing water below, the heat capacity of a 5 cm ice layer, and a cap
-  at 273.15 K. The temperature is carried in ``surface.ice_surface_temperature``
-  (with ``ice_net_heat_flux``, ``ice_conductive_heat_flux`` and
-  ``ice_melt_residual_flux``) and read by the ice albedo and the tile-weighted
-  radiative temperature. There is no snow on the ice yet. Existing checkpoints
-  load: the field starts at ``min(SST, ctfreez)``. See :doc:`science/surface`.
-- **Open water exchanges heat and moisture by free convection under light
-  wind, as ECHAM6.3 does** (#1147). The ECHAM surface layer's unstable heat and
-  moisture coefficient over open water is now ``precalc_ocean``'s own: the
-  neutral coefficient times ``(1 + zcr^cgam)^(1/cgam)``, with ``zcr`` built
-  from the surface-layer buoyancy (``cfreec = 1e-3``, ``cgam = 1.25``; the new
-  ``VDiffParameters`` leaves ``free_convection_coefficient`` and
-  ``free_convection_exponent``). Land and sea ice keep the Louis form. In a
-  30-day January A/B of ``t63-echam-jam`` (M7) from the v3.1 warm state the
-  open-water exchange coefficient rises by 4–8 % (most in the deep tropics),
-  ocean evaporation by 2.4 % and the global liquid water path by 2.7 %.
-  **This changes the climate of every ECHAM configuration.** See
-  :doc:`science/vertical_diffusion`.
-- **M7's clear-sky relative humidity is finite under full cloud cover in
-  float32.** ``ham_subm_interface`` caps the cover at ``1 − 1e-10``, which
-  rounds to exactly 1 in float32, so an overcast cell divided by zero: a NaN
-  that entered the M7 state wherever the cell was also exactly saturated, and
-  a NaN derivative in every overcast cell. The cap is now one float32 epsilon
-  below 1 in float32; float64 keeps HAM's value bit for bit. Only the float32
-  ``m7_jax`` path is affected.
-
-- **The mirror's emissions bundles carry M7's biogenic OC and its
-  residential/energy channels** (#1188). Every PD, PI and AMIP emissions
-  bundle, on every grid, now has ``emis_biogenic_oc`` (HAM's AeroCom-II
-  climatology, 19.06 Tg/yr) and ``emis_residential_*``/``emis_energy_*`` for
-  SO2, BC and OC (mirror revision ``8a613eb2`` onward).
-  Until now an M7 run on the mirror's inputs had no biogenic OC unless a
-  separate product was listed in ``forcing.emissions_file``, and sized the
-  residential and energy sectors as their super-sectors' parent class. The
-  existing channels match the previous files to 7e-15. MAM4 reads none of the new channels.
-  ``products/ceds_anthro.zarr`` carries the two sectors as well, so a bundle
-  rebuilt from the mirror keeps them.
-
-- **The JAM years with the new inputs** (#1188, #1190). On the v3.1 physics,
-  a further year of each JAM release preset with volcanic SO₂ on (and, for
-  M7, the bundles' new channels) has an annual net TOA flux, against the v3.1
-  year before it, of −2.26 against −1.56 W/m² (JAM L47), −4.37 against
-  −2.05 W/m² (JAM L95) and +0.70 against +2.18 W/m² (M7); these include
-  year-to-year variability. Mirror revision ``8f31f1ef`` holds those years'
-  end states; the pinned warm states and bands are this tree's ("Changed
-  physics" above). In a same-start M7 pair without volcanic SO₂,
-  the biogenic OC raises the OC burden by a third and moves the net TOA flux
-  by −0.2 W/m², within the fit's noise.
-
-- **An M7 run without a biogenic-OC channel now warns** (#1188). An absent
-  ``emis_biogenic_oc`` reads as zero, which until now happened silently. The
-  mirror's bundles carry the channel (entry above); the warning catches a
-  user-supplied emissions file that lacks it.
-
-- **The AeroCom aerosol diagnostics run on M7.** The ``aerosol`` group's
-  N70/N100/PM integrals took MAM4's four modes whatever the population, so an
-  M7 run with ``enable_aerocom`` stopped at start with "4 mode widths ... but
-  the modal state carries 7 modes". ``echam_physics`` now hands
-  ``AerocomDiagnostics`` the JAM core's own spec (``aerosol_spec``).
-  ``tools/aerocom_cmor.py`` groups M7's ``oc`` optics into ``od550oa`` /
-  ``abs550oa`` beside MAM4's three organic species, where they were dropped
-  as unmapped.
-
-- **Missing-input warnings report the run's own forcing.** The build traces
-  every term once against an empty forcing to learn the diagnostics' shapes,
-  and four checks ran inside that trace: the SOAG warning and the M7
-  emission-channel warnings reported channels missing from no file at all,
-  and the ``soilw_rel`` notice was logged on every ECHAM run whether or not
-  its forcing had the field. Each now runs once, in the term's
-  ``validate_forcing``, on the run's own forcing: the emission checks cover a
-  run with no emissions file too, and the ``soilw_rel`` notice appears only
-  when the forcing's ``soilw_am`` has values to stand in with.
-
-- **A nudged M7 run uses HAM's nudged dust-threshold vector.** The M7 preset
-  never declared ``jam_dust_nudged``, so it kept the free-running vector
-  (1.05/1.45 at T63) under ``nudging=era5`` where HAM, and the MAM4 preset,
-  switch to the nudged one (0.95/1.25). It now follows the run like MAM4's.
-  The preset's dust threshold scale is fitted free-running.
+  rank draws are float32 in every precision mode. They were the session's
+  default float, so a run with x64 enabled (importing ``mam4_jax`` enables it)
+  sampled a different cloud stream from the same run without.
+- **The global mean reduces only the horizontal axes** (#1233).
+  ``jcm.analysis.global_mean`` used to reduce every dimension not on a list
+  of known non-horizontal ones. That list missed the SLIM ``soil_layer`` and
+  the per-band optics' ``sw_band``/``lw_band``, so a global mean of
+  ``slim_land.soil_temperature`` averaged the ten soil layers into one
+  number, and a ``*_sw_per_band`` field lost its spectrum. It now reduces by
+  whitelist: a dimension whose coordinate carries CF ``axis`` ``X`` or ``Y``,
+  which every backend's output has on ``lon`` and ``lat``, or, with no
+  ``axis`` attribute, one named ``lon`` or ``lat``. Every other dimension is
+  kept. A field on another horizontal layout names its dimensions with the
+  new ``dims=`` argument (``global_mean(da, dims=("x", "y"))``), and a field
+  with no horizontal dimension raises instead of being averaged over
+  whatever it has. The release gates and regression bands average only
+  ``lat``/``lon`` fields and are unchanged.
 
 Performance
 ^^^^^^^^^^^
 
-- **A chunked nudged run holds one chunk's nudging targets on the device,
-  not the run's.** The ERA5 target (about 15 GB for a 6-hourly year at
-  T63L47) went to the GPU whole and was carried through every chunk's
-  compiled loop, which roughly doubled it in device memory: a year of
-  6-hourly nudging could not fit a 40 GB A100 beside JAM with the AeroCom
-  diagnostics. The target now stays in host memory and each chunk gets
-  the samples that bracket it (:func:`jcm.nudging.window_target`), a fixed
-  number per chunk so the compiled program is reused. The selected targets,
-  and so the run, are unchanged.
+- **The JAM microphysics cores share one execution layer, with optional cell
+  chunking.** ``M7JaxMicrophysics`` and ``Mam4JaxMicrophysics`` now run
+  through ``ModalMicrophysicsTerm``'s shared precision scope, tracer fetch
+  and ``_jam_state`` assembly. A new ``chunk_size`` option
+  (``physics.jam_microphysics_options.chunk_size``, or the
+  ``M7_JAX_CHUNK_SIZE``/``MAM4_JAX_CHUNK_SIZE``/``JAM_MICROPHYSICS_CHUNK_SIZE``
+  environment variable) integrates the cells in fixed blocks under
+  ``jax.lax.scan`` with ``jax.checkpoint``. That cuts a gradient's temporary
+  device memory by roughly an order of magnitude, for a slower forward step,
+  so it is off by default. The M7 core calls m7-jax's structure-of-arrays
+  ``step_all_soa`` on separate per-component fields, and the MAM4 core builds
+  its state in one stack instead of 45 full-grid scatters. Results change only
+  by floating-point reassociation (:doc:`design/jam`, "Core execution").
+  
+- **The RRTMGP term solves all columns at once, column-minor.** With the
+  default placement it hands jax-rrtmgp every column in the model's own
+  ``(nlev, ncols)`` layout through ``RRTMGP.compute_heating_rate_zc``, with
+  the McICA masks of every column drawn in one vertical scan
+  (:func:`jcm.physics.radiation.mcica.generate_subcolumns_batch`) and passed
+  as 1-byte booleans. The per-column scheme remains the solver for any other
+  placement and for a column axis sharded over several CPU devices. Fluxes
+  and heating rates agree with it to float32 rounding, gradients to what
+  float32 resolves through their cancellations, and the sampled cloud covers
+  bit for bit. On an A100 the T63L47 radiation call
+  is about 10 % faster (98 to 89 ms) and compiles a quarter faster; the
+  model day is unchanged within run-to-run noise, since radiation runs every
+  two hours. On one many-core CPU device the call is 5x faster than the
+  per-column solver's default blocks (2048 columns: 12.3 to 2.3 s). On TPU, ``column_block="auto"`` cuts the solve
+  into 128-aligned blocks and the lowered program has no gathers or scatters.
+  A column axis sharded over several GPUs or TPU chips is solved per device,
+  with no collectives. See :doc:`design/rrtmgp_gpu_performance`.
+
+- **A chunked run with many output variables is no longer host-bound.**
+  The chunk loop fetches each chunk from the device once, as a whole
+  (the new ``ModelPredictions.on_host``), before converting it; it used to
+  convert device arrays, at one device operation per variable and one
+  device-to-host transfer per later read, each queued behind the next
+  chunk's integration. The monthly-mean stream's input conversion no longer
+  rebuilds the Dataset once per variable, which was quadratic in the variable
+  count. With the 1,472 variables of a T63L47 JAM-M7 run with the AeroCom
+  diagnostics and COSP in 1-day chunks, a chunk's host work falls from
+  91–99 s to 32–36 s on one A100, below the 45 s the chunk takes to
+  integrate, so the run goes from 38 to 78 simulated days per hour. Output
+  and restart files are unchanged, and so is ``to_xarray``. See
+  :doc:`design/chunked_run_io_overlap`.
 
 - **Column physics and radiation keep the column axis contiguous and last.**
   The RRTMGP term solves all columns together in the model's own
@@ -437,32 +503,83 @@ Performance
 Dependencies
 ^^^^^^^^^^^^
 
-- **jax-rrtmgp with the column-minor solve and dinosaur with the fused
-  semi-Lagrangian transport are required** (climate-analytics-lab/jax-rrtmgp#45,
-  neuralgcm/dinosaur#153): the radiation term calls
-  ``RRTMGP.compute_heating_rate_zc`` and the tracer mass fixer takes its
-  low-order solution from dinosaur's transport.
-- **The jax upper bound is gone.** ``requirements.txt`` required
-  ``jax<0.11`` because flax 0.12.9 imports a ``jax.experimental.hijax``
-  symbol that no jax ≥ 0.11 provides (#853); flax 0.12.10 fixed that, so
-  the bound is now ``jax>=0.10`` with ``flax!=0.12.9``, the one pair that
-  cannot import. jcm passes the fast and slow suites on jax 0.12.0.1 with
-  flax 0.12.12, and ``t63-echam-rrtmgp`` runs 20 days clean on an A100,
-  diverging from jax 0.10.2 no faster than a 1-ppm noise twin. It is also
-  about 15 % slower there (8.5–8.8 vs 9.5–10.3 compute s per simulated
-  day), so 0.10.2 remains the validated and recommended line; CI, on
-  Python 3.11, cannot resolve anything newer either way.
-- ``requirements.txt`` carries one reason-and-pointer line per pin; the
-  history behind each pin lives in these notes and the design docs.
+- **The m7 extra installs from PyPI.** ``jcm[m7]`` pins ``m7-jax==0.2.0``, so
+  ``pip install jcm[m7]`` is the whole install for the default JAM
+  configuration (``t63-echam-jam``), and ``tools/ci/extras_preinstall.txt``
+  no longer carries a GitHub commit for it.
+  
+- **The radiation term calls jax-rrtmgp's column-minor entry point,**
+  ``RRTMGP.compute_heating_rate_zc``, which 0.8.0 (already the floor since
+  3.1.0) provides, and refuses to start on an older checkout with a message
+  that names the release.
 
-v3.1.0 (2026-11-02)
+- **dinosaur with the fused semi-Lagrangian transport is required**
+  (neuralgcm/dinosaur#153): the tracer mass fixer takes its low-order
+  solution from dinosaur's transport, and the local fixer runs on the
+  corrector stage only. No release carries it yet, so ``requirements.txt``
+  pins dinosaur ``main`` at ``236b42a9``; the pin becomes ``dinosaur>1.5.1``
+  with the next release (and a wheel cannot be published to PyPI until then).
+
+- **jax 0.12.1 is allowed again** (``jax>=0.10``, #1226). The nine fast
+  tests it failed were fragile tests, not model changes. Five controls relied
+  on division's reverse pass overflowing in float32, which 0.12.1 made
+  overflow-safe; they now build that overflow explicitly
+  (``jcm.testing.inverse_square_quotient``), and the guards they check are
+  unchanged. The other four turned on float32 rounding: one ulp of 0.12.1's
+  vectorized CPU ``log`` flipped the sign of a round-off remainder an
+  ``echam_1m`` test column was tuned to land on, the column and block layouts
+  differ by a ~1e-23 residue in ``zdxlcor``, and two finite-difference
+  secants in the ``check_gradients`` self-test coincided (the checker rule
+  behind that is #1264). From the same initial state, SPEEDY T31 runs and
+  gradients on 0.12.1 match 0.12.0.1 to the level of a noise twin. 0.10.2
+  remains the validated line.
+
+- **On jaxlib 0.10 to 0.12.0.x, importing jcm turns off XLA:CPU's YNNPACK
+  fusion.** On those releases a jitted ``dot`` against a broadcast operand,
+  followed by a reduction, returns wrong values without an error once the
+  output has 4096 elements (jax-ml/jax#41414, fixed in jaxlib 0.12.1): the
+  upstream reproducer gives 4096 for 32768 on 0.10.2, 0.11.1 and 0.12.0.1.
+  ``import jcm`` appends ``--xla_cpu_experimental_ynn_fusion_type=`` to
+  ``XLA_FLAGS`` before any backend exists, so every ``dot`` takes XLA's
+  ordinary CPU path. A value the caller already set is left alone, which is
+  also the way to opt out, and a warning says when a backend existed first
+  and the flag came too late. GPU programs never take this path. Python 3.11
+  installs, CI among them, resolve jaxlib 0.10.2, so they now run CPU code
+  with the fusion off (``jcm/_xla_cpu_ynn.py``).
+
+
+Changed behaviour
+^^^^^^^^^^^^^^^^^
+
+- **The MACv2-SP total-column AOD output includes the natural background.**
+  Where the MACv2 natural aerosol background is composed with the MACv2-SP
+  plumes (by default in the ``echam`` 1M, ``echam-rrtmgp-2m`` and
+  ``echam-rrtmgp-2m-cosp`` packages, and in ``echam_physics()`` with the
+  simple plumes on RRTMGP), ``macsp.od550aer`` is the 550 nm optical depth
+  of the column the radiation sees, plumes plus background: 0.128 in the
+  global annual mean, where it was the plumes' 0.038 alone in 3.1. The
+  plumes' own column stays available as ``macsp.aod_anthropogenic``, and the
+  background's two modes as ``natural_od550_coarse`` and
+  ``natural_od550_fine``. The release health gate reads ``macsp.od550aer``,
+  so it now gates the total. No radiative flux changes: the field is
+  diagnostic. The four non-JAM ECHAM release-matrix bands are redrawn for
+  it. See the aerosol section of the model description.
+
+v3.1.0 (2026-11-24)
 -------------------
 
-v3.1 adds the ECHAM-JAM M7 aerosol as the default JAM configuration, recalibrates
-the T63 ECHAM hosts for the physics corrected since 3.0.0, and ships a spun-up
-initial state for every release configuration on the data mirror. The
-calibration and the corrected physics below change the climate every ECHAM
-configuration produces.
+v3.1 makes the ECHAM-HAM M7 aerosol the default JAM configuration. It
+recalibrates the T63 ECHAM hosts (#1164), makes SLIM the land of the T63 ECHAM
+presets, and refits the M7 preset on that land, the corrected open-water and
+sea-ice surfaces and gridpoint humidity. It adds the MACv2 natural aerosol
+background to the non-JAM ECHAM packages and volcanic SO₂ to both JAM
+presets, recalibrates SPEEDY with its slab land restored, and hosts a spun-up
+initial state for every release configuration on the data mirror. Several of
+these change the climate a configuration produces. All eight release-matrix
+members pass their gates on ``3.1.0rc1``: each JAM member's cold year fails
+only the six-month burden-drift line, which reads the seasonal biomass-burning
+and dust sources as drift, and its warm-started second year passes every gate
+(:doc:`design/jam_regression`).
 
 Changed behaviour
 ^^^^^^^^^^^^^^^^^
@@ -471,7 +588,10 @@ Changed behaviour
   ECHAM-HAM M7 population (``physics=echam-jam-m7``); the MAM4 configuration
   it was in 3.0 is now ``t63-echam-jam-mam4``, unchanged. So
   ``+configuration=t63-echam-jam`` needs the ``jcm[m7]`` extra (m7-jax is not
-  on PyPI yet: ``pip install -r tools/ci/extras_preinstall.txt`` first). The
+  on PyPI yet: ``pip install "m7-jax @ git+https://github.com/reflective-org/M7-JAX.git@8fe0fa7496b86026523984d6c573c1555c86c90e"``
+  first). Without it, building the configuration says exactly that, and names
+  ``t63-echam-jam-mam4`` as the configuration whose extra installs from PyPI;
+  a missing ``jcm[mam4]`` names its install line the same way. The
   ``physics=echam-jam`` preset, the ``ma-*`` sweep and the AeroCom variants
   stay MAM4. The benchmark preset ``t63-echam-jam`` follows the
   configuration, so compare a 3.0 ``t63-echam-jam`` number with
@@ -508,38 +628,191 @@ New capabilities
     (``CloudParameters.default(jam_aerosol=True)``,
     ``echam_cloud_defaults(truncation, jam_aerosol=True)``), and the
     ``CloudParams2M`` defaults ``ccraut`` 30 and ``cdnc_min_fixed`` 10 cm⁻³
-    (HAM's lower floor);
+    (HAM's lower floor); the M7 preset overrides the cover set and ``ccraut``
+    with its own (below);
   - JAM-MAM4: ARG ``tke_factor`` 0.246, dust threshold scale 0.720
-    (``NDUSCALE_JCM_T63_SCALE``), sea-salt scale 1.53
+    (``NDUSCALE_JCM_T63_SCALE``, raised to 0.85 for the SLIM land under
+    "Changed physics"), sea-salt scale 1.53
     (``SEASALT_SCALE_DEFAULT``) and one wet-removal scale of 1.22 on
     ``wetdep.incloud_scale``, ``wetdep.impact_scale`` and
     ``conv_transport.conv_scav_scale``, set in ``physics/echam-jam.yaml`` (an
     override names them without Hydra's ``+``);
-  - JAM-M7 (``physics/echam-jam-m7.yaml``): sea-salt scale 2.0, dust threshold
-    scale 0.983, ``w_sigma_min`` 0.0552, wet-removal scale 1.10 and its own
-    ``ccraut`` of 13, which brings its net TOA flux to CERES.
+  - JAM-M7 (``physics/echam-jam-m7.yaml``): this fit's sea-salt scale 2.0,
+    dust threshold scale 0.983, ``w_sigma_min`` 0.0552, wet-removal scale
+    1.10 and ``ccraut`` 13 are replaced by the structural refit's values (the
+    M7 entry under "Changed physics").
 
-  365-day years of all four hosts pass every release health gate, with annual
-  net TOA fluxes of -1.6 (JAM-MAM4), +2.2 (JAM-M7), +3.3 (2M) and -2.7 W/m²
-  (1M; CERES +1.0). JAM-MAM4 activates more droplets than JAM-M7 at the same
-  cloud levers, which holds its ``ccraut`` on the fit's upper bound (#1184).
+  On the tree it was fitted on, 365-day years of all four hosts pass every
+  release health gate, with annual net TOA fluxes of -1.6 (JAM-MAM4), +2.2
+  (JAM-M7), +3.3 (2M) and -2.7 W/m² (1M; CERES +1.0); the release's years, on
+  the SLIM land and the surface and humidity changes, are in the M7 entry
+  under "Changed physics". JAM-MAM4 activates more droplets than JAM-M7 at
+  the same cloud levers, which holds its ``ccraut`` on the fit's upper bound
+  (#1184).
   T106 and the cubed sphere take the new T63 sets as in
   :doc:`design/resolution_defaults`; the fits, years and reproduction are in
   :doc:`design/jam_aerosol_retune`.
+
+- **SLIM land is the ECHAM presets' land** (``physics.land_model``, default
+  ``slim``). SLIM, the Simple Land Interface Model (Laguë, Bonan and Swann
+  2019), replaces the prescribed-moisture land tile with a water bucket, a snow
+  bucket and a ten-layer soil temperature column under prescribed monthly
+  surface properties (albedos, evaporative resistance and vegetation height
+  from CLM5; bucket capacity; soil thermal properties; glacier mask), read from
+  ``forcing.slim_file`` (``auto``: the mirror's ``bundles/<grid>/slim.nc``,
+  published for T63, T106, T127 and T255). Its
+  surface is solved with the lowest model level as the prescribed tile's is;
+  the buckets take the step's rain and snow, which the convection now also
+  splits by phase (``convection.precip_conv_snow``;
+  ``surface_exchange.precip_rain``/``precip_snow`` are filled); the land
+  roughness becomes a tenth of the vegetation height; and the JAM dust gates
+  read the buckets. ``physics.slim_land.evap_res_scale`` and
+  ``bucket_depth_scale`` are calibration levers. ``physics.land_model=prescribed``
+  keeps the previous land, and the T106, T119 and ne30 configurations select
+  it: the T106 ones because their cloud settings, warm states and regression
+  bands are that land's, the T119 and ne30 ones because the mirror has no
+  SLIM dataset for their grids. A hand-composed ECHAM run on a grid without
+  one (``physics=echam grid=echam_t42_...``, a pySES mesh, the default T31
+  grid) has no SLIM dataset to resolve and is refused
+  until it names one in ``forcing.slim_file`` or adds
+  ``physics.land_model=prescribed``. ``echam_physics()`` called from Python
+  keeps ``land_model="prescribed"`` as its default (a bare ``ForcingData`` has
+  no SLIM properties). A state without the SLIM land is seeded from the
+  forcing. **This changes the climate of every T63 ECHAM configuration.** See
+  :doc:`science/surface` ("The SLIM land") and
+  :doc:`design/land_skin_energy_balance`.
+
+- **Natural aerosol background under the MACv2-SP plumes.** The non-JAM ECHAM
+  packages on RRTMGP (``echam``, ``echam-rrtmgp-2m``, ``echam-rrtmgp-2m-cosp``
+  and ``echam_physics()`` with the simple plumes) now compose
+  ``Macv2NaturalAerosol``, which adds the coarse mode (dust, sea salt) and
+  pre-industrial fine mode of the MACv2 climatology (Kinne 2019) to the
+  radiation's aerosol optics, shortwave and longwave. The data are a new mirror
+  product, ``bundles/<grid>/macv2_natural_aerosol.nc`` (``--stage macv2``), on
+  the four Gaussian grids and on T31 and T42, resolved by
+  ``forcing.natural_aerosol_file`` (``auto`` by default; ``null`` restores the
+  plumes alone). **This changes the radiation budget of those packages**: on
+  ``t63-echam-1m`` and ``t63-echam-2m`` clear-sky reflected shortwave rises by
+  3.3 W m⁻², all-sky by 1.5 and 1.4, and net top-of-atmosphere radiation falls
+  by 1.4 and 1.3 W m⁻² (days 5-10 of 30-day January A/Bs; about 1 W m⁻² over
+  the month), with cloud cover and precipitation unchanged beyond noise. The
+  packages' cloud calibration and the Twomey factor are unchanged. See the
+  aerosol section of the model description.
+
+- **Volcanic SO₂ in both JAM presets** (#1190). ``echam-jam`` and
+  ``echam-jam-m7`` now emit two volcanic sources (``jam_volcanic``):
+
+  - **Continuous degassing.** The AeroCom inventory as CESM2 builds it for
+    CMIP6, 12.6 Tg S/yr (25.2 Tg SO₂/yr) on its own altitude profile, 2.5 % of
+    it as primary sulfate.
+  - **Eruptions.** The CMIP7 ``utsvolcemis`` list, 1750–2023, injected over
+    each eruption's day. AeroCom AP4 asks for these in place of prescribed
+    stratospheric aerosol.
+
+  Both come from one grid-free product, ``products/volcanic_so2_cmip.nc``
+  (data-mirror revision ``90b40ab7``). It is read through the new
+  ``forcing.volcanic_file`` (``auto``) and mapped onto any grid, pySES
+  included; ``forcing.volcanic_eruption_year`` replays one year's eruptions
+  every model year. **This changes the climate of every JAM configuration.**
+  In the nudged M7 AP4 pair:
+
+  - pre-industrial sulfate rises by two-thirds;
+  - ERFaci weakens by about 0.1 W/m², the size of one month's noise;
+  - present-day net TOA falls by 0.3–0.5 W/m².
+
+  JAM-MAM4's v3.1 calibration was fitted without volcanic sulfur; the M7
+  preset's structural refit (under "Changed physics") was fitted with it. See
+  :doc:`design/jam_volcanic_so2`.
+
+- **SPEEDY recalibrated for coupled use; its slab land is back.** SPEEDY
+  runs its own slab land (``land_model.f90``, the reference default; the
+  prescribed land absorbed 2.4 W/m² of the global mean) from every door --
+  ``physics=speedy``, ``speedy-t31`` and the Python ``speedy_physics()`` build
+  one composition, the slab being ``SpeedySurfaceFlux``'s default.
+  ``speedy-t31`` also computes clear-sky fluxes, reads the shared solar constant, adds a
+  clear-sky backscatter reflectance (``refclr``) and carries SPEEDY parameters
+  calibrated at T31 with JEM-Cal, at a 30-minute step (the Python ``Model``'s
+  own for this physics): the clear-sky longwave fitted to RRTMGP, and 29
+  cloud, shortwave, convection, condensation and surface-flux parameters
+  fitted around it against CERES, GPCP, ERA5, ESA-CCI and MERRA-2. Against
+  those observations its net TOA flux is -0.6 W/m², OLR -1.4, reflected
+  shortwave +1.8, surface downward shortwave -0.5 and precipitable water
+  +0.3 kg/m² (reference SPEEDY: +4.1, -8.4, +5.9, +13.2, +4.3). SPEEDY now publishes the ``radiation.*`` TOA/surface fields, the
+  cloud cover its shortwave sees, and ``pressure_full``/``pressure_thickness``.
+  **This changes every SPEEDY climate over land, and every ``speedy-t31``
+  climate.** ``land_model="prescribed"``
+  (``+physics.terms.speedy_surface_flux.land_model=prescribed``) holds the
+  land at the climatology as before. ``physics=speedy`` and
+  ``speedy_physics()`` keep SPEEDY's reference parameters; the calibrated
+  values are the ``speedy-t31`` configuration's. See
+  :doc:`design/speedy_retune`.
+
+- **SPEEDY's clear-sky longwave can be fitted to a reference.** The band
+  fractions (``ModRadConParameters.fbco2_*``, ``fbwv1_*``, ``fbwv2_*``), the
+  CO2-band absorptivity (``ablco2_ref``) and a new water-vapour continuum
+  term in the window band (``ShortwaveRadiationParameters.ablwvc``) are
+  differentiable parameters; every default is SPEEDY's value (the continuum
+  off). Against RRTMGP on the columns of a ``speedy-t31`` calibrated with
+  SPEEDY's own longwave form, that scheme's
+  clear-sky OLR is 6.6 W/m² low and its clear-sky surface downward flux 18.6
+  low; a joint fit brings both within 0.3 W/m² in the mean and about 3 W/m²
+  RMS. ``speedy-t31`` carries the fitted values, with its other parameters
+  calibrated around them. See :doc:`design/speedy_longwave_fit`.
 
 - **Spun-up initial states for every release configuration** (#762). The
   data mirror hosts ``<member>_v31_warm.msgpack`` under
   ``bundles/<grid>_<levels>/init_states/`` for each of the eight
   release-matrix configurations (SPEEDY T31; ECHAM 1M and 2M at T63 and T106;
-  JAM-MAM4 at T63L47 and T63L95; JAM-M7 at T63L47): end states at the v3.1
-  defaults, two years in for the aerosol hosts, each with a provenance record
-  (the three JAM states were since replaced in place by a further year with
-  volcanic SO₂; see the unreleased notes above).
-  ``+configuration=<preset> init=from_state
+  JAM-MAM4 at T63L47 and T63L95; JAM-M7 at T63L47), each with a provenance
+  record. ``+configuration=<preset> init=from_state
   init.file=hf://bundles/<grid>_<levels>/init_states/<member>_v31_warm.msgpack``
-  starts a run from one instead of a months-long spin-up. The release-matrix
-  regression bands of all eight are redrawn from them (#943); see
-  :doc:`design/data_mirror`.
+  starts a run from one instead of a months-long spin-up. Each of the seven
+  ECHAM states is the end of a 365-day year of its release preset on this
+  release's physics, started from the member's previous hosted state (the JAM
+  members' second such year or later), written at mirror revision
+  ``53803a0b``; the four 1M and 2M states predate the MACv2 natural aerosol
+  background (above), which their presets compose. They ship as they are, by
+  maintainer decision: a run started from one adjusts to the added aerosol,
+  the regression bands are drawn from these same states, and rerunning them
+  would move the mirror pin and with it every band. SPEEDY's is the end of a
+  year at SPEEDY's reference parameters and prescribed land, from before the
+  ``speedy-t31`` recalibration (above). A state file is replaced in place
+  when its member's year is rerun, so an earlier pin still reads the earlier
+  state. A state written before the SLIM land seeds its buckets from
+  the forcing and spends most of its first year filling them, with a dust
+  emission to match, so start a T63 ECHAM run from the hosted state rather
+  than from an earlier one. The release-matrix regression bands of all eight
+  (#943) start from fixture states spun up from these at ``53803a0b`` and are
+  drawn at mirror revision ``d1b5e09e`` on jax-rrtmgp 0.8.0 (under
+  "Dependencies"). The JAM-MAM4 bands carry the cloud-borne Aitken-mode masses
+  as column burdens (``jam_cloud_borne.mc_<species>_ait_column``) instead of
+  level by level: above the boundary layer those levels hold a handful of
+  activation events and differ between identical runs by more than a band
+  drawn from seven windows. For the same reason the regression bands the
+  fringe levels of cloud water, cloud ice and the cloud-borne aerosol masses
+  (those holding under 1 % of the profile peak) at 1 % of that peak. See
+  :doc:`design/data_mirror` ("Hosted initial states").
+
+- **The surface-exchange contract carries land/sea flux tiles and what a
+  coupled sea ice reads.** SPEEDY now publishes its sea and land fluxes as the
+  ``*_tile`` fields of ``SurfaceExchange`` (tile axis ``("sea", "land")``,
+  fractions ``1 - fmask`` and ``fmask``; their weighted sum is the delivered
+  grid mean), so a coupled land or ocean model on a partly-land cell can be
+  forced with its own surface's flux, and the sea and land air those fluxes
+  were computed against. Every publisher also fills five new guaranteed
+  fields: ``downward_shortwave_flux`` and ``downward_longwave_flux``
+  (incident), ``air_temperature`` and ``air_specific_humidity`` (at the new
+  static ``air_reference``: SPEEDY's surface-layer air, ECHAM's lowest model
+  level) and ``surface_pressure`` (jax-esm#141). The static ``tile_names``
+  names each struct's tile axis, ``SurfaceExchange.tile(field, name)`` reads a
+  tile by name, and ``validate()`` holds a tile sum to the rounding of its
+  terms. SPEEDY's ``surface_flux`` gains ``q0``. A coupled sea-ice model hands
+  SPEEDY its skin temperature through the optional
+  ``ForcingData.sea_ice_temperature``, the field a forcing file's
+  ``sea_ice_temperature`` variable fills (see the entry below).
+  **Breaking** for code that builds a ``SurfaceExchange`` itself: the
+  five fields and the ``air_reference`` keyword are required. See
+  :doc:`design/surface_exchange`.
 
 - **Virtual observers from the command line**: the top-level ``observers``
   config key attaches :mod:`jcm.observers` stations (inline or from a
@@ -571,8 +844,8 @@ New capabilities
   ``compute_surface_diagnostics`` and previously discarded entirely (the
   sibling finding to #1118's ``surface.bulk_*``). The 2 m dew point's
   placeholder formula (``temp_2m - 20*(1 - q/0.01)``, no saturation-physics
-  basis) is replaced by ``jcm.physics.convection.saturation.
-  dewpoint_temperature``, the exact analytic inverse of the Tetens
+  basis) is replaced by
+  ``jcm.physics.convection.saturation.dewpoint_temperature``, the exact analytic inverse of the Tetens
   saturation law that module's constants are ECHAM's own (documented there
   as used "only to invert the 2 m dew point"), tested by round-tripping it
   through the forward saturation law over both the water and ice branches.
@@ -607,21 +880,19 @@ New capabilities
   ``ndust = 5`` (HAM's own reference-run choice: ``ndust = 4``'s Zobler/
   East-Asian mixture plus the MSG-SEVIRI Saharan dust-source-activation
   override, ``forcing.dust_msg``, from the mirror). The mirror's emissions
-  bundles do not yet carry the residential/energy channels the sizing splits
-  out, nor the ``emis_biogenic_oc`` channel (#1188): each super-sector takes
-  its parent class's size, and the biogenic source is zero unless a product
-  carrying it is listed in ``forcing.emissions_file``. The v3.1 calibration,
-  warm state and regression band of this configuration were made without
-  either.
+  bundles carry the residential/energy channels the sizing splits out and the
+  ``emis_biogenic_oc`` channel (#1188, under "Bug fixes").
   Every variant is a new
   selector whose default leaves the MAM4 configurations bit for bit
-  unchanged. Three settings deviate from the r7492 reference by maintainer
+  unchanged. Four settings deviate from the r7492 reference by maintainer
   decision: the updraft PDF (``nactivpdf = 1``), the corrected
-  ``cdroprad(6) = 30`` µm in-cloud impaction axis, and the warm-rain pair (a
-  10 cm⁻³ droplet floor with its own ``ccraut`` of 13, where HAM pairs
-  40 cm⁻³ with 10.6). Its dust thresholds (0.983) and sea-salt source (2.0)
-  are scaled for jcm's weak surface winds, fitted with the rest of the v3.1
-  calibration (the first entry above). Its HAM inputs (the
+  ``cdroprad(6) = 30`` µm in-cloud impaction axis, the warm-rain pair (a
+  10 cm⁻³ droplet floor with its own ``ccraut`` of 19.8, where HAM pairs
+  40 cm⁻³ with 10.6), and ``ccsaut``, which stays the generic 95 where HAM
+  pairs its convection settings (``cprcon``, ``entrpen``, both adopted) with
+  900. Its sea-salt source (1.85) and dust thresholds (1.16)
+  are scaled for jcm's surface winds and land, fitted with the rest of its
+  structural refit (the M7 entry under "Changed physics"). Its HAM inputs (the
   Kazil-Lovejoy and GCR nucleation tables, the MSG-SEVIRI dust map, the
   biogenic OC) are on the data mirror. The release statistics close its
   sulfur family in M7's own sulfate (SO4, 96.06 g/mol, where MAM4's ``so4``
@@ -631,6 +902,7 @@ New capabilities
   reported ``so4`` lifetime is 16.5 % shorter than before (the tool converted
   at 96/64 for every population). See
   :doc:`design/jam_m7_configuration` and :doc:`design/jam_regression`.
+
 - **The JAM dust door, closing #995**: ``+physics.dust.<field>=`` (e.g.
   ``+physics.dust.r_dust_umin=18.0``) on the factory-built JAM presets, the
   last of the twelve JAM process schemes to reach one. Its base object
@@ -640,8 +912,8 @@ New capabilities
   layered on ``DustParameters.preset(...)`` built from those flags —
   they still choose the preset the mapping sits on top of. An explicit
   ``DustParameters`` object (the ``dust=`` argument of ``echam_physics``)
-  is used as given, same as :class:`~jcm.physics.aerosol.jam.emissions.
-  dust.DustEmissions` itself.
+  is used as given, same as
+  :class:`~jcm.physics.aerosol.jam.emissions.dust.DustEmissions` itself.
 
 - **Monthly output no longer needs a hand-aligned run** (#903).
   ``run.monthly_means=true`` used to refuse any ``run.start_time`` /
@@ -674,6 +946,7 @@ New capabilities
   :doc:`running_at_scale`'s "Constant pressure-surface output",
   :doc:`advanced_features` and
   ``docs/source/design/output_vertical_conventions.md``.
+
 - **RRTMGP takes a per-band direct and diffuse surface albedo** (#959),
   rather than collapsing the surface scheme's visible/near-IR pair to one
   broadband value used for both the direct beam and diffuse light.
@@ -688,6 +961,7 @@ New capabilities
   (one SW band) and the NN radiation emulator (trained on the broadband
   feature) are unaffected and keep publishing one value in every slot. See
   :doc:`science/radiation` and :doc:`science/surface`.
+
 - **RRTMGP can take a host's own cloud effective radii** (#1135):
   ``RRTMGPRadiation(use_host_effective_radii=True)`` (or
   ``physics.radiation_use_host_effective_radii=true`` on a factory-built
@@ -701,6 +975,71 @@ New capabilities
   are interchangeable from the solve's point of view; the ice-radius law
   itself is entirely the host's choice. Default False, bit-identical to
   every prior release. See :doc:`science/radiation`.
+
+- **Liquid and ice water paths as a satellite imager retrieves them.** With
+  ``cosp_modis`` the COSP term publishes ``lwpcci`` and ``iwpcci``: the MODIS
+  simulator's subcolumn retrievals under ESA Cloud_cci's definition (column
+  optical depth times cloud-top effective radius, McGarragh et al. 2018,
+  with every detected subcolumn booked to its cloud-top phase, so liquid
+  beneath an ice top counts as ice), as all-sky means. Both are zero without
+  daylight; divide a time mean by that of ``cosp_sunlit_cci`` for the mean
+  over the daylight hours (the product's overpass-time sampling is not
+  modelled). They are the fields to compare with satellite ``lwp`` and
+  ``clivi``; the grid-mean ``clouds`` paths are not. Needs a ``jax-cosp``
+  with ``jcosp.modis.imager``. See :doc:`science/clouds_microphysics`.
+
+- **Faster RRTMGP radiation on GPUs (needs jax-rrtmgp >= 0.6.0).**
+  ``t63-echam-rrtmgp`` on an A100 goes from 16.05 to about 9.1 s/sim-day (about
+  43 %), and the RRTMGP call from 739 to 139 ms: the clear-sky (CRE) fluxes now
+  share the all-sky solve's gas optics, the unrolled recurrences are fenced from
+  XLA fusion (both in the library), and ``RRTMGPRadiation`` evaluates the gas
+  optics of all g-points ahead of the spectral loop and runs the vertical
+  recurrences as a ``lax.scan`` inside 64-g-point chunks. The first two leave the fluxes unchanged
+  (longwave bit-identical, shortwave clear-sky within two float32 ulp); the
+  last two agree to a few ulp (at most 12). Three new options with these
+  defaults, ``gas_optics_mode="all_gpts"``, ``gpt_chunk=64`` and
+  ``use_scan=True``, cost +4 GiB (T63L47) / +8 GiB (T63L95) of peak memory over
+  the unrolled form and set from Hydra, on the term-composed presets as
+  ``physics.terms.rrtmgp_radiation.gas_optics_mode=per_gpt`` and on the
+  factory-built ones (``echam-jam``, ``echam-jam-m7``, ``echam-forced-flux``) as
+  ``physics.radiation_gas_optics_mode=per_gpt``. A TPU user of the matmul table
+  lookup should set ``per_gpt``. A new ``lw_solver=noscat`` option
+  (``physics.terms.rrtmgp_radiation.lw_solver`` or
+  ``physics.radiation_lw_solver``) selects RTE's no-scattering longwave solver,
+  as ECHAM6 uses; it is not the default because it shifts the tuned energy
+  balance. See :doc:`design/rrtmgp_gpu_performance`.
+
+- **Convection type and depth survive time averaging.** The integer
+  ``convection.ktype``/``cloud_top``/``cloud_base`` are dropped from
+  interval-mean output, so the Tiedtke term now also publishes
+  ``convection.deep_frequency``, ``shallow_frequency`` and
+  ``midlevel_frequency`` (0/1 per step; the time mean is the frequency) and a
+  deep plume's ``deep_top_pressure``/``deep_base_pressure`` [Pa] times the
+  deep indicator (the time mean over that of ``deep_frequency`` is the mean
+  deep cloud-top/base pressure). Five more 2-D fields in every ECHAM output
+  file. See :doc:`science/convection` ("In-plume precipitation and the
+  condensate reaching the anvil").
+
+- **The AeroCom aerosol-free fluxes come out of the one radiation call (needs
+  jax-rrtmgp >= 0.7.0).** ``aerosol_free_interval`` no longer runs a second
+  RRTMGP solve with the aerosol optics zeroed: the library solves the
+  aerosol-free twin of the all-sky and clear-sky problems inside the same
+  g-point loop on the shared gas optics, so the exact diagnostic (``1``)
+  costs +48 % per radiation call instead of +88 %
+  (T63L47 ``echam-jam-aerocom``, A100). The twins are now the problem with no
+  aerosol at all rather than with zeroed optics mixed in, which moves the
+  ``*noa`` fluxes at float rounding; the simulation itself is unchanged. See
+  :doc:`design/aerocom_erfari_sampling`.
+
+- **Optional prescribed sea-ice surface temperature for the SPEEDY sea
+  flux.** A surface forcing file may carry a ``sea_ice_temperature`` [K]
+  variable (SPEEDY's ``tice_am``). The spectral and pySES readers load it,
+  and the SPEEDY sea-surface flux blends it into the effective temperature
+  ``tsea = SST + sice·(T_ice − SST)``. Its valid range is 180–275 K. A file
+  without it, which is every packaged and data-mirror file, still uses
+  ``T_ice = min(SST, 273.2 − 1.8 K)``, so existing runs are bit-identical.
+  ``ForcingData.zeros``/``ones`` leave the field ``None``. See
+  :doc:`science/surface`.
 
 Corrected physics
 ^^^^^^^^^^^^^^^^^
@@ -729,6 +1068,7 @@ Corrected physics
   below ``drh = 0`` the same way. Forward values are bit-identical at any
   width, and every width still defaults to 0. See
   :doc:`design/surrogate_gradients`.
+
 - **The TTE-TKE vertical diffusion is ECHAM6.3's closure** (#996): Louis
   (1979) stability functions of the moist Richardson number in place of
   constant ``c_m = 0.4``/``c_h = 0.5``; Blackadar's mixing length with the
@@ -807,8 +1147,8 @@ Corrected physics
   round-off. Stable land/ice/water surface layers (nights, snow, high
   latitudes) are therefore less strongly coupled to the atmosphere than
   before this fix. The unstable branch is unchanged (already ECHAM's land/
-  ice form to 0.1 %; the open-water tile's own free-convection gustiness
-  enhancement is still not reproduced, tracked as #1147). See
+  ice form to 0.1 %; the open-water tile takes ECHAM's own
+  free-convection form, #1147, under "Bug fixes"). See
   :doc:`science/vertical_diffusion`.
 
 - **ECHAM mid-month interpolation anchors for climatology forcing, default
@@ -877,6 +1217,66 @@ Corrected physics
   (#1159). See :doc:`science/clouds_microphysics` and
   :doc:`design/lohmann_2m_column_processes`.
 
+Changed physics
+^^^^^^^^^^^^^^^
+
+- **Humidity is a gridpoint field on the semi-Lagrangian Dinosaur core**
+  (``dycore.nodal_humidity``, default ``true``; closes #954). As in ECHAM,
+  whose ``qm1`` is moved on the grid by ``tpcore`` and never hyperdiffused,
+  ``specific_humidity`` is now a nodal semi-Lagrangian tracer under the nodal
+  tracers' local and global mass fixers, and each physics increment of it is
+  added whole instead of through its T63 projection. The projection dropped
+  about half the grid-scale variance of every humidity increment, including
+  the drying under raining columns, which painted a stationary checkerboard
+  into the tropical precipitation, condensate and clouds. Over a January of
+  ``t63-echam-jam`` (M7) the precipitation's share of zonal power beyond the
+  truncation falls from 0.038 to 0.010 and its pattern correlation with GPCP
+  rises from 0.67 to 0.70, but the cloud climate shifts (shortwave cloud
+  forcing −53 → −63 W/m²): configurations calibrated with spectral humidity
+  need recalibrating, and of the release presets only M7 is refitted (next
+  entry). Checkpoints of either kind restore under both settings
+  (converted on load); ``dycore.nodal_humidity=false`` restores the previous
+  arrangement. The Eulerian core (SPEEDY) is unchanged. See
+  :doc:`design/tracer_mass_conservation`.
+
+- **The ECHAM-JAM M7 preset is refitted on this tree, with ECHAM-HAM's
+  convection constants.** The SLIM land, the open-water and sea-ice surface
+  changes and gridpoint humidity move the climate the v3.1 values were fitted
+  on: the ``t63-echam-jam`` (M7) year at them has a shortwave cloud forcing of
+  −57.6 W/m² (CERES −45.7), 70 g/m² of liquid water path and a dust burden of
+  85 mg/m². ``physics/echam-jam-m7.yaml`` now sets the pair ECHAM-HAM uses
+  for a prognostic droplet number at T63 L47 with Abdul-Razzak & Ghan
+  activation, ``cprcon`` 9e-4 and ``entrpen`` 2e-4 (the other presets keep
+  ECHAM6's 2.5e-4 and 1e-4), which dries the tropical upper troposphere from
+  1.4-1.5 to 0.8-1.1 times ERA5, and thirteen levers fitted jointly around it
+  on four seasonal 30-day windows with net TOA as a target: its own cover set
+  (``clouds:`` ``crt``, ``crs``, ``nex``, ``csatsc``, ``cinv`` = 0.780, 0.915,
+  1.02, 0.816, 0.173), ``ccraut`` 19.8, ``w_sigma_min`` 0.0499, dust threshold
+  scale 1.16, sea-salt scale 1.85, wet-removal scale 1.59, DMS flux scale
+  1.15, and SLIM's ``evap_res_scale`` 1.01 and ``bucket_depth_scale`` 1.18.
+  The confirmation year of the shipped preset passes every release health
+  gate, with a net TOA flux of +3.4 W/m² (CERES +1.0), a shortwave cloud
+  forcing of −51.1 W/m² and a longwave one of 27.3 (27.9), 63 g/m² of liquid
+  water path, an AOD of 0.161 on the retrieval's coverage (0.145), a dust
+  burden of 22 mg/m² and a dust emission of 864 Tg/yr.
+  The 2M, 1M and JAM-MAM4 presets keep the v3.1 values (JAM-MAM4 with the
+  dust threshold scale below) and are not refitted for these changes: their
+  years on this tree pass every release health gate, with net TOA fluxes of
+  +4.1 (2M T63), +5.8 (2M T106), −2.1 (1M T63), −0.6 (1M T106) and −1.8 and
+  −1.9 W/m² (JAM-MAM4 L47 and L95); the 1M and 2M years are without the
+  MACv2 natural aerosol background, which lowers their net TOA by about
+  1 W/m² (under "New capabilities"). See
+  :doc:`design/jam_aerosol_retune` ("The structural refit") and
+  :doc:`science/convection`.
+
+- **JAM-MAM4's dust threshold scale is 0.85** (``NDUSCALE_JCM_T63_SCALE``;
+  0.720 in the v3.1 calibration). SLIM's roughness and bucket-based dust
+  gates raise the emission: an equilibrated ``echam-jam-t63-l47`` year at
+  0.720 emits 2703 Tg/yr and carries 98 mg/m², outside both release bands. At 0.85 the release
+  years emit 1614 Tg/yr with 55.5 mg/m² (L47) and 1019 Tg/yr with 32.7 mg/m²
+  (L95; AeroCom 1640 and 37.6). The host's other levers are unchanged. See
+  :doc:`science/aerosol` (the dust emission entry).
+
 Performance
 ^^^^^^^^^^^
 
@@ -894,8 +1294,90 @@ Performance
   dynamic argument — see ``docs/source/design/forcing_time_semantics.md``
   — and the search fix alone already meets the target.)
 
+- **A chunked nudged run holds one chunk's nudging targets on the device,
+  not the run's.** The ERA5 target (about 15 GB for a 6-hourly year at
+  T63L47) went to the GPU whole and was carried through every chunk's
+  compiled loop, which roughly doubled it in device memory: a year of
+  6-hourly nudging could not fit a 40 GB A100 beside JAM with the AeroCom
+  diagnostics. The target now stays in host memory and each chunk gets
+  the samples that bracket it (:func:`jcm.nudging.window_target`), a fixed
+  number per chunk so the compiled program is reused. The selected targets,
+  and so the run, are unchanged.
+
 Bug fixes
 ^^^^^^^^^
+
+- **The model receives the full insolation (RRTMGP, grey and NN-emulator
+  radiation).** With the default 2-hour radiation interval a column that was
+  dark when radiation ran stayed dark until the next solve, so the monthly-mean
+  incoming shortwave was 6 W/m² (1.8 %) low everywhere, with ~12 longitude
+  stripes of the solve spacing, and the absorbed shortwave 3 to 4 W/m² low. The
+  shortwave is now carried as ECHAM's transmissivities and rebuilt every step
+  from the instantaneous sun, the solve being made at the interval midpoint at
+  ECHAM's floored zenith. The tuned energy balance moves accordingly. Existing
+  checkpoints load: the new ``radiation.<field>_trans`` leaves are derived from
+  the stored shortwave (a column dark in the file gets a transmissivity at the
+  next solve). See :doc:`science/radiation`.
+
+- **Open water exchanges heat and moisture by free convection under light
+  wind, as ECHAM6.3 does** (#1147). The ECHAM surface layer's unstable heat and
+  moisture coefficient over open water is now ``precalc_ocean``'s own: the
+  neutral coefficient times ``(1 + zcr^cgam)^(1/cgam)``, with ``zcr`` built
+  from the surface-layer buoyancy (``cfreec = 1e-3``, ``cgam = 1.25``; the new
+  ``VDiffParameters`` leaves ``free_convection_coefficient`` and
+  ``free_convection_exponent``). Land and sea ice keep the Louis form. In a
+  30-day January A/B of ``t63-echam-jam`` (M7) from the v3.1 warm state the
+  open-water exchange coefficient rises by 4–8 % (most in the deep tropics),
+  ocean evaporation by 2.4 % and the global liquid water path by 2.7 %.
+  **This changes the climate of every ECHAM configuration.** See
+  :doc:`science/vertical_diffusion`.
+
+- **The sea-ice surface temperature is prognostic, as in ECHAM6.3.** The ECHAM
+  hosts had pinned the ice tile at ``min(SST, ctfreez)`` = 271.38 K, so a cold
+  winter atmosphere over the Arctic ice drew sensible and latent heat from a
+  surface that could not cool. The ice surface now integrates ``s_sicetemp``'s
+  balance (``mo_surface_ice.f90``): the net radiation, sensible and latent
+  fluxes the ice tile exchanged this step, conduction through the ice
+  (``alice/siced``, 2 m north and 1 m south of the equator, ``clsst.f90``) to
+  the freezing water below, the heat capacity of a 5 cm ice layer, and a cap
+  at 273.15 K. The temperature is carried in ``surface.ice_surface_temperature``
+  (with ``ice_net_heat_flux``, ``ice_conductive_heat_flux`` and
+  ``ice_melt_residual_flux``) and read by the ice albedo and the tile-weighted
+  radiative temperature. There is no snow on the ice yet. Existing checkpoints
+  load: the field starts at ``min(SST, ctfreez)``. See :doc:`science/surface`.
+
+- **SPEEDY's upward longwave reflects the downward longwave off the surface.**
+  The downward pass did not hand its band fluxes to the upward pass, which
+  reflected ``1 - emisfc`` of whatever the shared array last held (the
+  shortwave fluxes on a radiation step, the previous step's outgoing longwave
+  otherwise). It now reflects the downward band fluxes, as ``speedy.f90`` does,
+  and the column longwave budget closes. **This changes every SPEEDY
+  climate:** in ``speedy-t31`` the clear-sky OLR falls by 0.7 W/m², the OLR by
+  0.5 and the net TOA flux rises by 1.1 (one-year means; the weather noise is
+  0.1).
+
+- **The mirror's emissions bundles carry M7's biogenic OC and its
+  residential/energy channels** (#1188). Every PD, PI and AMIP emissions
+  bundle, on every grid, now has ``emis_biogenic_oc`` (HAM's AeroCom-II
+  climatology, 19.06 Tg/yr) and ``emis_residential_*``/``emis_energy_*`` for
+  SO2, BC and OC (mirror revision ``8a613eb2`` onward).
+  Until now an M7 run on the mirror's inputs had no biogenic OC unless a
+  separate product was listed in ``forcing.emissions_file``, and sized the
+  residential and energy sectors as their super-sectors' parent class. The
+  existing channels match the previous files to 7e-15. MAM4 reads none of the new channels.
+  ``products/ceds_anthro.zarr`` carries the two sectors as well, so a bundle
+  rebuilt from the mirror keeps them.
+
+- **The JAM years with the new inputs** (#1188, #1190). On the v3.1 physics,
+  a further year of each JAM release preset with volcanic SO₂ on (and, for
+  M7, the bundles' new channels) has an annual net TOA flux, against the v3.1
+  year before it, of −2.26 against −1.56 W/m² (JAM L47), −4.37 against
+  −2.05 W/m² (JAM L95) and +0.70 against +2.18 W/m² (M7); these include
+  year-to-year variability. Mirror revision ``8f31f1ef`` holds those years'
+  end states; the release's warm states and bands are later ones (the
+  spun-up initial states entry under "New capabilities"). In a same-start M7
+  pair without volcanic SO₂, the biogenic OC raises the OC burden by a third
+  and moves the net TOA flux by −0.2 W/m², within the fit's noise.
 
 - **A JAM emissions file without the SOA precursor now warns.**
   MAM4's ``g_soag`` has no source but the emissions file, so a file without
@@ -936,6 +1418,7 @@ Bug fixes
   :doc:`design/jam_aerosol_removal`'s "Mode-wise stratiform nucleation
   fractions" section for the diagnostic, the mode mapping and the
   measured A/B.
+
 - **The chunked-run health gate now catches an unforced core drifting to
   unphysical wind speeds or temperatures, not just a NaN** (#1145).
   ``jcm.diagnostics.check_health`` previously bounded temperature only at
@@ -949,6 +1432,7 @@ Bug fixes
   and ``run.health.max_temperature`` (default 400 K), fail the chunk the
   same way a NaN does; either may be set to ``null`` for a deliberately
   hot/windy experiment. See :doc:`running_at_scale`.
+
 - **A sporadic netCDF ``PermissionError`` no longer truncates a chunked
   run outright** (#736). Derecho scratch filesystems occasionally refuse a
   chunk's netCDF write with ``EACCES``/``EPERM`` for no reproducible
@@ -1045,6 +1529,51 @@ Bug fixes
   including ``humidity.rh`` and ``humidity.qsat`` themselves, is otherwise
   bit-for-bit unchanged; ``relative_humidity`` is the only new field, and
   it is the one to read going forward.
+
+- **SPEEDY's ``radiation.surface_lw_down`` / ``surface_lw_up`` are the fluxes
+  through the surface.** They carried SPEEDY's absorbed and emitted parts, each
+  ``1 - emisfc`` of the downward flux (about 6.5 W/m²) below the same fields of
+  the other backends and of CERES. ``surface_flux.rlds`` / ``rlus`` and the net
+  flux are unchanged.
+
+- **M7's clear-sky relative humidity is finite under full cloud cover in
+  float32.** ``ham_subm_interface`` caps the cover at ``1 − 1e-10``, which
+  rounds to exactly 1 in float32, so an overcast cell divided by zero: a NaN
+  that entered the M7 state wherever the cell was also exactly saturated, and
+  a NaN derivative in every overcast cell. The cap is now one float32 epsilon
+  below 1 in float32; float64 keeps HAM's value bit for bit. Only the float32
+  ``m7_jax`` path is affected.
+
+- **An M7 run without a biogenic-OC channel now warns** (#1188). An absent
+  ``emis_biogenic_oc`` reads as zero, which until now happened silently. The
+  mirror's bundles carry the channel (entry above); the warning catches a
+  user-supplied emissions file that lacks it.
+
+- **The AeroCom aerosol diagnostics run on M7.** The ``aerosol`` group's
+  N70/N100/PM integrals took MAM4's four modes whatever the population, so an
+  M7 run with ``enable_aerocom`` stopped at start with "4 mode widths ... but
+  the modal state carries 7 modes". ``echam_physics`` now hands
+  ``AerocomDiagnostics`` the JAM core's own spec (``aerosol_spec``).
+  ``tools/aerocom_cmor.py`` groups M7's ``oc`` optics into ``od550oa`` /
+  ``abs550oa`` beside MAM4's three organic species, where they were dropped
+  as unmapped.
+
+- **Missing-input warnings report the run's own forcing.** The build traces
+  every term once against an empty forcing to learn the diagnostics' shapes,
+  and four checks ran inside that trace: the SOAG warning and the M7
+  emission-channel warnings reported channels missing from no file at all,
+  and the ``soilw_rel`` notice was logged on every ECHAM run whether or not
+  its forcing had the field. Each now runs once, in the term's
+  ``validate_forcing``, on the run's own forcing: the emission checks cover a
+  run with no emissions file too, and the ``soilw_rel`` notice appears only
+  when the forcing's ``soilw_am`` has values to stand in with.
+
+- **A nudged M7 run uses HAM's nudged dust-threshold vector.** The M7 preset
+  never declared ``jam_dust_nudged``, so it kept the free-running vector
+  (1.05/1.45 at T63) under ``nudging=era5`` where HAM, and the MAM4 preset,
+  switch to the nudged one (0.95/1.25). It now follows the run like MAM4's.
+  The preset's dust threshold scale is fitted free-running.
+
 - **Parameter-struct fields with no consumer, closing #999.** A repo-wide
   static scan (``jcm/parameter_fields_test.py``) found every ``*Parameters``
   field no non-test code reads by name — a documented, differentiable
@@ -1102,23 +1631,60 @@ Dependencies
   install the validated commit first, then ``pip install jcm[m7]``
   (:doc:`advanced_features` gives both lines).
 
+- **The jax upper bound is gone.** ``requirements.txt`` required
+  ``jax<0.11`` because flax 0.12.9 imports a ``jax.experimental.hijax``
+  symbol that no jax ≥ 0.11 provides (#853); flax 0.12.10 fixed that, so
+  the bound is now ``jax>=0.10`` (less 0.12.1, next entry) with
+  ``flax!=0.12.9``, the one pair that cannot import. jcm passes the fast and
+  slow suites on jax 0.12.0.1 with flax 0.12.12, and ``t63-echam-rrtmgp``
+  runs 20 days clean on an A100, diverging from jax 0.10.2 no faster than a
+  1-ppm noise twin. It is also
+  about 15 % slower there (8.5–8.8 vs 9.5–10.3 compute s per simulated
+  day), so 0.10.2 remains the validated and recommended line; CI, on
+  Python 3.11, cannot resolve anything newer either way, and the GPU Docker
+  image installs the 0.10 line.
+
+- **jax 0.12.1 is excluded, as a stopgap** (``jax>=0.10,!=0.12.1.*``, which
+  also excludes its ``0.12.1.x`` hotfixes). It fails nine fast tests that
+  0.12.0 and 0.10.2 pass. Five are controls
+  asserting that an unguarded division's reverse pass overflows in float32,
+  which 0.12.1's rewritten division derivative no longer does; the guarded
+  helpers they check still pass. The other four are float32 tolerances not
+  yet diagnosed. The exclusion stays until #1226 resolves them.
+
+- ``requirements.txt`` carries one reason-and-pointer line per pin; the
+  history behind each pin lives in these notes and the design docs.
+
+- **jax-rrtmgp 0.8.0 is the floor.** It is the version the release-matrix
+  bands are drawn on. jcm's per-column call (one column at a time under
+  ``vmap``) runs through 0.8.0's column-minor two-stream solve, which
+  jax-rrtmgp tests against its level-minor solve to float32 rounding, so
+  results are not bit for bit with 0.7.0; the three JAM members' bands,
+  redrawn on it, sit within 0.62 of their 0.7.0 half-widths in every
+  variable. (The four other ECHAM members moved further, from the MACv2
+  natural aerosol above, which their previous bands predate.) On one A100
+  it is no slower: 10.0 against 10.8 s per simulated day for
+  ``t63-echam-rrtmgp``, 29.1 against 29.3 for ``t63-echam-jam`` (f32),
+  interleaved on one card at jax 0.10.2.
+
 API changes
 ^^^^^^^^^^^
 
 - **#999 removed ten fields with no consumer** — layout selectors whose
-  tile count already comes from array shapes, constants with no
-  thermodynamic scheme to drive them, and a band table the shortwave path
-  never reads:
+  tile count already comes from array shapes, constants no thermodynamic
+  scheme reads from ``SurfaceParameters``, and a band table the shortwave
+  path never reads:
 
   - ``VDiffParameters.nsfc_type``, ``VDiffParameters.itop`` (ECHAM's
     hard-coded ``vdiff.f90`` loop bound, always 1; the vectorized JAX
     solve has no use for it).
   - ``SurfaceParameters.nsfc_type``.
   - ``SurfaceParameters.ml_depth``, ``rho_water``, ``cp_water`` (mixed-layer
-    ocean) and ``rho_ice``, ``cp_ice``, ``conduct_ice`` (sea ice): jcm's
-    ocean and sea-ice surface temperatures are prescribed boundary
-    conditions, so there is no slab-ocean or sea-ice thermodynamic scheme
-    for these to drive.
+    ocean): jcm's ocean surface temperature is a prescribed boundary
+    condition, so there is no slab-ocean scheme for these to drive.
+  - ``SurfaceParameters.rho_ice``, ``cp_ice``, ``conduct_ice`` (sea ice): the
+    prognostic sea-ice surface temperature (under "Bug fixes") reads its own
+    ``SeaIceTemperatureParameters`` instead.
   - ``RadiationParameters.sw_band_limits``: the grey scheme's shortwave
     path never reads it (it splits the TOA flux evenly across bands and
     derives its per-band wavelengths from the module-level

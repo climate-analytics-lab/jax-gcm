@@ -96,16 +96,16 @@ def _ensure_rrtmgp():
     rrtmgp_data_path = rrtmgp_root / "optics" / "rrtmgp_data"
     test_data_path = rrtmgp_root / "optics" / "test_data"
 
-    # Constructed under scoped x64-off so the lookup tables load float32 even
-    # on x64 hosts (pySES / MAM4-JAX) — see the compute_heating_rate call in
-    # ``radiation_scheme_rrtmgp`` for the full rationale.
     if not hasattr(RRTMGP, "compute_heating_rate_zc"):
         raise RuntimeError(
             "the installed jax-rrtmgp has no column-minor solve "
             "(RRTMGP.compute_heating_rate_zc), which jcm's RRTMGP term "
             "calls. Install a current release:\n"
-            "    pip install 'jax-rrtmgp>0.7.0'\n"
+            "    pip install 'jax-rrtmgp>=0.8.0'\n"
             "and remove any older jax-rrtmgp checkout from PYTHONPATH.")
+    # Constructed under scoped x64-off so the lookup tables load float32 even
+    # on x64 hosts (pySES / MAM4-JAX) — see the compute_heating_rate call in
+    # ``radiation_scheme_rrtmgp`` for the full rationale.
     with warnings.catch_warnings(), jax.enable_x64(False):
         warnings.simplefilter("ignore")
         _GLOBAL_RRTMGP_INSTANCE = RRTMGP(
@@ -718,12 +718,11 @@ GAS_OPTICS_MODES = ("per_gpt", "all_gpts")
 DEFAULT_GAS_OPTICS_MODE = "all_gpts"
 DEFAULT_GPT_CHUNK = 64
 DEFAULT_USE_SCAN = True
-# What a term left at ``DEFAULT_GPT_CHUNK`` solves per spectral-loop iteration
-# on TPU. 16 divides both the compact (128/112) and the full (256/224) g-point
-# sets with no tail padding and keeps the ``(nz, chunk, nc)`` recurrences of a
-# 9216-column block (~26 MiB) resident in TPU VMEM; the A100 optimum of 64
-# does not fit there.
-DEFAULT_TPU_GPT_CHUNK = 16
+# TPU v5e T63L47 measurements (#1218): 8 g-points take 109.3 ms per
+# 9216-column block versus 130.9 ms at 16; two blocks take 222.9 vs 265.9 ms.
+# Eight divides 128/112 and 256/224 without tail padding and halves the
+# (nz, chunk, nc) scratch memory of 16. The library still applies its VMEM cap.
+DEFAULT_TPU_GPT_CHUNK = 8
 
 
 def _check_library_options(
@@ -2128,34 +2127,39 @@ def tpu_column_steps(ncols: int) -> int:
     The column-minor solve keeps the columns on the minor (128-lane) axis, so
     a block must stay a multiple of 128 columns to fill the physical tiles.
     :data:`TPU_COLUMN_STEPS` blocks of at least 256 such columns bound the
-    ``all_gpts`` gas-optics scratch (T63: two blocks of 9216) so a T63L47 run
-    fits a 16 GiB chip; a column count that cannot be split that way is solved
+    ``all_gpts`` gas-optics scratch to one block's (T63: two blocks of 9216),
+    for a 16 GiB chip; a column count that cannot be split that way is solved
     in one step.
     """
-    for k in (TPU_COLUMN_STEPS, 4, 2):
-        if ncols >= k * 256 and ncols % k == 0 and (ncols // k) % 128 == 0:
-            return k
+    k = TPU_COLUMN_STEPS
+    if ncols >= k * 256 and ncols % k == 0 and (ncols // k) % 128 == 0:
+        return k
     return 1
 
 
 def _split_trailing_columns(x, n_shards: int, steps: int):
     """:func:`_split_columns` for a column-minor ``(..., ncols)`` array.
 
-    Returns ``(steps, ..., n_shards * B)``: each step's block is one 2-D-ready
-    trailing axis holding ``B`` columns from each device in device order, so a
-    sharded column axis stays split the same way inside the block.
+    Returns ``(steps, n_shards, ..., B)`` -- ``(steps, ..., B)`` when
+    ``n_shards == 1`` -- where device ``d``'s ``B`` columns of step ``s`` are
+    its contiguous columns ``s * B`` to ``(s + 1) * B``. The device axis is a
+    separate leading axis, never merged into the column axis, because the
+    solve is mapped over it (:func:`_maybe_blocked_col_minor`).
     """
     lead, block = x.shape[:-1], x.shape[-1] // (n_shards * steps)
-    x = jnp.moveaxis(x.reshape(*lead, n_shards, steps, block), -2, 0)
-    return x.reshape(steps, *lead, n_shards * block)
+    nl = len(lead)
+    x = jnp.moveaxis(x.reshape(*lead, n_shards, steps, block),
+                     (nl + 1, nl), (0, 1))
+    return x if n_shards > 1 else x[:, 0]
 
 
 def _merge_trailing_columns(x, n_shards: int, ncols: int):
     """Inverse of :func:`_split_trailing_columns` for per-step results."""
-    steps, lead = x.shape[0], x.shape[1:-1]
-    block = x.shape[-1] // n_shards
-    x = jnp.moveaxis(x.reshape(steps, *lead, n_shards, block), 0, -2)
-    return x.reshape(*lead, ncols)
+    if n_shards == 1:
+        x = x[:, jnp.newaxis]
+    nl = x.ndim - 3
+    x = jnp.moveaxis(x, (0, 1), (nl + 1, nl))
+    return x.reshape(*x.shape[:nl], ncols)
 
 
 def _maybe_blocked_col_minor(fn, in_axes, *, column_block=None,
@@ -2168,14 +2172,26 @@ def _maybe_blocked_col_minor(fn, in_axes, *, column_block=None,
     first (checkpointed steps, for the reverse pass's memory), then
     ``column_block``. ``"auto"`` is :func:`tpu_column_steps` steps on TPU and
     one solve of all columns elsewhere: unlike the per-column vmap, this solve
-    is fastest unblocked on a CPU device (2048 columns x 47 levels, one
-    multi-threaded device: 1.45 s unblocked, 1.73 s at B = 128, 4.12 s at B = 8).
+    is fastest unblocked on a many-core CPU device (2048 columns x 47 levels:
+    2.25 s unblocked, 2.39 s at B = 128, 8.3 s at B = 8;
+    ``docs/source/design/rrtmgp_gpu_performance.md``).
     The TPU steps are checkpointed, so a gradient through them is bounded by
     one block as well.
+
+    A column axis sharded over ``n_shards`` devices is split into a leading
+    device axis and ``fn`` is ``vmap``-ed over it, so each device solves its
+    own columns column-minor. Handing ``fn`` the sharded trailing axis
+    directly instead lets XLA's SPMD partitioner all-gather the library's
+    gas-optics indices and transposes over the columns, so every device would
+    repeat the whole grid's table lookups;
+    ``rrtmgp_column_block_test.py::TwoDeviceColumnBlockTest`` asserts the
+    program has no collectives.
     """
     import os
 
     n_chunks = int(os.environ.get("JCM_RRTMGP_COL_CHUNKS", "0"))
+    # Over the leading device axis of :func:`_split_trailing_columns`.
+    device_axes = tuple(None if ax is None else 0 for ax in in_axes)
 
     def run(*args):
         first = next(a for a, ax in zip(args, in_axes) if ax is not None)
@@ -2194,14 +2210,23 @@ def _maybe_blocked_col_minor(fn, in_axes, *, column_block=None,
                 None if column_block == "auto" else column_block, ncols, shards)
             steps = 1 if block is None else ncols // (shards * block)
             remat = False
-        if steps == 1:
+        if steps == 1 and shards == 1:
             return fn(*args)
+        solve = fn if shards == 1 else jax.vmap(fn, in_axes=device_axes)
+        split = functools.partial(
+            _split_trailing_columns, n_shards=shards, steps=steps)
+        merge = functools.partial(
+            _merge_trailing_columns, n_shards=shards, ncols=ncols)
+        if steps == 1:
+            blocks = [
+                a if ax is None else jax.tree_util.tree_map(
+                    lambda x: split(x)[0], a)
+                for a, ax in zip(args, in_axes)
+            ]
+            return jax.tree_util.tree_map(
+                lambda y: merge(y[jnp.newaxis]), solve(*blocks))
         return _map_column_blocks(
-            fn, args, in_axes, remat=remat,
-            split=functools.partial(
-                _split_trailing_columns, n_shards=shards, steps=steps),
-            merge=functools.partial(
-                _merge_trailing_columns, n_shards=shards, ncols=ncols))
+            solve, args, in_axes, remat=remat, split=split, merge=merge)
 
     return run
 
@@ -2238,8 +2263,8 @@ class RRTMGPRadiation(PhysicsTerm):
     Any other placement, and a column axis sharded over several CPU devices,
     is a ``jax.vmap`` of the per-column :func:`radiation_scheme_rrtmgp`. How
     either is cut into column blocks is ``column_block`` (default ``"auto"``):
-    one solve of all columns on a GPU, 128-aligned blocks on TPU so a T63L47
-    run fits a 16 GiB chip, and for the per-column solver on CPU a scan over
+    one solve of all columns on a GPU, 128-aligned blocks on TPU that bound
+    the gas-optics scratch, and for the per-column solver on CPU a scan over
     small blocks strided across the mesh devices. See
     ``docs/source/design/rrtmgp_gpu_performance.md`` and
     ``docs/source/design/rrtmgp_cpu_performance.md``.
@@ -2439,15 +2464,17 @@ class RRTMGPRadiation(PhysicsTerm):
             gpt_chunk: g-points the library solves per spectral-loop iteration
                 (default 64, with ``use_scan``; 1 is the library's own default
                 and the smallest memory footprint, 16 the largest chunk that
-                adds no memory). Changes no physics.
+                adds no memory on A100). On TPU, the configured default of 64
+                selects :data:`DEFAULT_TPU_GPT_CHUNK` (8); other values pass
+                through unchanged. Changes no physics.
             use_scan: run the vertical recurrences as a ``lax.scan`` over
                 levels (default True) instead of an unrolled chain. Together
                 with ``gpt_chunk=64`` and ``gas_optics_mode="all_gpts"`` this is
                 the measured A100 optimum, at +4 GiB (T63L47) / +8 GiB (T63L95)
                 of peak memory over the unrolled form; the fluxes differ by at
-                most 12 float32 ulp. On TPU a ``gpt_chunk`` left at
-                :data:`DEFAULT_GPT_CHUNK` is solved with
-                :data:`DEFAULT_TPU_GPT_CHUNK`; any other value is used as given.
+                most 12 float32 ulp. On TPU the default chunk is 8, and the
+                library's column-minor solve also caps larger chunks to what
+                fits the chip's vector memory; see :data:`DEFAULT_TPU_GPT_CHUNK`.
             column_block: how the column solve is laid out; static, not a
                 pytree leaf, and no effect on the physics (fluxes agree with
                 the single solve to float32 rounding). An integer B solves B
@@ -2807,12 +2834,9 @@ class RRTMGPRadiation(PhysicsTerm):
         # Where the columns live decides the layout defaults below: the mesh's
         # platform when the model is sharded, else the default backend.
         platform = self._column_platform or jax.default_backend()
-        # ``DEFAULT_GPT_CHUNK`` is the A100 optimum and what the shipped
-        # configs spell out, so on TPU it stands for "the platform default".
-        gpt_chunk = (
-            DEFAULT_TPU_GPT_CHUNK
-            if platform == "tpu" and self._gpt_chunk == DEFAULT_GPT_CHUNK
-            else self._gpt_chunk)
+        gpt_chunk = self._gpt_chunk
+        if platform == "tpu" and gpt_chunk == DEFAULT_GPT_CHUNK:
+            gpt_chunk = DEFAULT_TPU_GPT_CHUNK
         # The library's column-minor entry point places the gas optics ahead
         # of a scanned, chunked spectral loop; any other placement the user
         # selects is solved by the per-column scheme. So is a column axis

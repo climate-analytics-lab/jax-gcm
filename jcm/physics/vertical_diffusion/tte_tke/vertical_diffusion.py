@@ -294,6 +294,7 @@ def vertical_diffusion_column(
     diagnostics = compute_turbulence_diagnostics(
         state, params, km, kh, kh,
         boundary_layer_height=closure.pbl.geopotential / c.grav,
+        boundary_layer_level=closure.pbl.level,
         richardson_number=ri, mixing_length=closure.mixing_length.T,
     )
 
@@ -735,6 +736,18 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
                 "(vdiff.f90 l.730-765). It is the depth over which the "
                 "Blackadar mixing length applies, not a diagnosed inversion "
                 "height; the TTE-TKE closure reads it as a level index."),
+        },
+        "vertical_diffusion.pbl_level": {
+            "units": "1",
+            "long_name": ("boundary-layer extension level index on the "
+                          "top-first physics axis (0 = model top; ECHAM ihpbl)"),
+            "comment": (
+                "The full level pbl_height was diagnosed at. Unlike "
+                "pbl_height it is not capped at 50000 m2 s-2 of "
+                "geopotential, so above a ~5 km layer the two describe "
+                "different heights by design (vdiff.f90 l.761 clips only "
+                "the length scale). Counts from the model top, not from the "
+                "first index of this file's surface-first level axis."),
         },
         "vertical_diffusion.wind_10m_current_relative": {
             "units": "m s-1",
@@ -1380,6 +1393,7 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
             surface_exchange_moisture=surface_exchange_moisture,
             surface_exchange_momentum=surface_exchange_momentum,
             pbl_height=pbl_height,
+            pbl_level=vdiff_diagnostics.boundary_layer_level,
             surface_friction_velocity=u_star,
             surface_friction_velocity_tile=u_star_tile,
             wind_10m=wind_10m,

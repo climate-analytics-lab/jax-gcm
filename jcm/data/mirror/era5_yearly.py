@@ -59,6 +59,17 @@ ERA5_FIRST_YEAR = 1941
 #: Last year in the CR-CMIP GHG source; later years are extrapolated.
 CR_LAST_YEAR = 2022
 
+#: Years the mirror holds only in part: year -> number of month-start records.
+#: The AIMIP amip run ends 31 December 2024, and ``by_date_interp`` needs a
+#: closing sample after the last December, so 2025 carries 1 January only
+#: (the record AIMIP's Zenodo v2 forcing adds for the same reason).
+PARTIAL_YEARS = {2025: 1}
+
+
+def months_in_year(year: int) -> int:
+    """Return the number of month-start records the mirror builds for ``year``."""
+    return PARTIAL_YEARS.get(year, 12)
+
 
 def _open_an_month(code: str, year: int, month: int,
                    every: int = 6) -> xr.DataArray:
@@ -79,25 +90,33 @@ def _month_midpoint(year: int, month: int) -> np.datetime64:
     return start + (end - start).astype("timedelta64[h]") // 2
 
 
-def _month_starts(year: int) -> np.ndarray:
+def _month_starts(year: int, n_months: int = 12) -> np.ndarray:
     return np.array([np.datetime64(f"{year:04d}-{m:02d}-01")
-                     for m in range(1, 13)])
+                     for m in range(1, n_months + 1)])
 
 
-def build_sstice_year(year: int) -> xr.Dataset:
-    """12 month-start SST/ice boundary values (AIMIP centred window).
+def _check_n_months(n_months: int) -> None:
+    if not 1 <= n_months <= 12:
+        raise ValueError(f"n_months={n_months}; expected 1-12")
+
+
+def build_sstice_year(year: int, n_months: int = 12) -> xr.Dataset:
+    """Month-start SST/ice boundary values (AIMIP centred window).
 
     The value stamped at the start of month ``m`` is the mean of the
     6-hourly analyses over ``[mid(m-1), mid(m))``, so each month is
     streamed once, split at its midpoint, and the second half combined
     with the next month's first half. Land cells are NaN throughout
     (ERA5's ocean mask is static) — filled at bundle assembly.
+    ``n_months`` < 12 builds only the first months of the year (see
+    :data:`PARTIAL_YEARS`); 1 January needs December and January only.
     """
     if year < ERA5_FIRST_YEAR:
         raise ValueError(f"ERA5 6-hourly analyses start 1940 — cannot "
                          f"build {year} (first buildable year is "
                          f"{ERA5_FIRST_YEAR})")
-    months = [(year - 1, 12)] + [(year, m) for m in range(1, 13)]
+    _check_n_months(n_months)
+    months = [(year - 1, 12)] + [(year, m) for m in range(1, n_months + 1)]
     results: dict[str, list[np.ndarray]] = {v: [] for v in AN_CODES}
     prev_half: dict[str, tuple[np.ndarray, int]] = {}
     template = None
@@ -117,7 +136,7 @@ def build_sstice_year(year: int) -> xr.Dataset:
         {var: (("time", "latitude", "longitude"),
                np.stack(results[var]).astype(np.float32))
          for var in AN_CODES},
-        coords={"time": _month_starts(year),
+        coords={"time": _month_starts(year, n_months),
                 "latitude": template.latitude,
                 "longitude": template.longitude})
     ds.attrs = {
@@ -144,17 +163,19 @@ def _land_month_mean(code: str, year: int, month: int) -> xr.DataArray:
         time=[np.datetime64(f"{year:04d}-{month:02d}-01")])
 
 
-def build_land_year(year: int) -> xr.Dataset:
-    """13 land monthly means: Dec(year-1), then Jan–Dec of ``year``.
+def build_land_year(year: int, n_months: int = 12) -> xr.Dataset:
+    """Land monthly means: Dec(year-1), then the first ``n_months`` of ``year``.
 
-    Thirteen so the assembly can blend adjacent pairs onto the 12
-    month-start boundary values. Carries every ``era5_land`` field
-    including ``skt`` (evaluation only — ``stl`` is what jcm prescribes,
-    since ``SpeedySurfaceFlux`` adds its own diagnostic skin response).
+    One more mean than month starts, so the assembly can blend adjacent
+    pairs onto the ``n_months`` month-start boundary values. Carries
+    every ``era5_land`` field including ``skt`` (evaluation only —
+    ``stl`` is what jcm prescribes, since ``SpeedySurfaceFlux`` adds its
+    own diagnostic skin response).
     """
     if year < ERA5_FIRST_YEAR:
         raise ValueError(f"first buildable year is {ERA5_FIRST_YEAR}")
-    months = [(year - 1, 12)] + [(year, m) for m in range(1, 13)]
+    _check_n_months(n_months)
+    months = [(year - 1, 12)] + [(year, m) for m in range(1, n_months + 1)]
     out = {}
     for var, code in FIELDS.items():
         out[var] = xr.concat([_land_month_mean(code, y, m)
@@ -173,7 +194,7 @@ def build_land_year(year: int) -> xr.Dataset:
 
 def _blend_to_month_starts(da: xr.DataArray,
                            times: np.ndarray) -> xr.DataArray:
-    """13 monthly means -> 12 month-start values, 0.5·(prev + cur)."""
+    """N+1 monthly means -> N month-start values, 0.5·(prev + cur)."""
     v = 0.5 * (da.isel(time=slice(None, -1)).values
                + da.isel(time=slice(1, None)).values)
     coords = {d: da[d] for d in da.dims if d != "time"}
@@ -209,6 +230,10 @@ def build_forcing_year(clim_path: str, sstice_path: str, year: int,
                        lats, lons, out_path: str,
                        land: xr.Dataset | None = None) -> None:
     """One year of all-ERA5 boundary forcing on a Gaussian grid.
+
+    The year's records follow ``sstice_path``'s time axis: 12 month
+    starts, or fewer for a :data:`PARTIAL_YEARS` entry, with ``land``
+    holding one more monthly mean than that.
 
     ``clim_path`` is the 2005–2014 land climatology (``era5`` stage):
     it supplies the invariants (``cvh``/``cvl``/``slt``), the fixed
@@ -258,10 +283,12 @@ def build_forcing_year(clim_path: str, sstice_path: str, year: int,
         ds[name] = _to_lonlat(da)
     for gas in ("co2", "ch4", "n2o"):
         value, note = ghg_ppmv_extended(gas, year)
-        ds[gas] = (("time",), np.full(12, value, dtype=np.float32),
+        ds[gas] = (("time",), np.full(len(times), value, dtype=np.float32),
                    {"units": "ppmv", "source": note})
     ds.attrs = {
-        "title": f"jax-gcm transient ERA5 forcing, year {year}",
+        "title": (f"jax-gcm transient ERA5 forcing, year {year}"
+                  + ("" if len(times) == 12 else
+                     f" (first {len(times)} month-start record(s) only)")),
         "source": ("ERA5 (NCAR RDA): SST/ice from 6-hourly sstk/ci "
                    "(d633000), land from monthly means (d633001; "
                    "6-hourly reduction outside 1979-2022); GHG: "

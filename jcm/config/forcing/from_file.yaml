@@ -12,6 +12,12 @@
 # internet first; compute nodes reuse the cache).
 kind: from_file
 land_skin_temperature_file: null
+# A 12-month surface climatology whose land state (stl, soilw_am, soilw_rel,
+# snowc) replaces ``file``'s, replayed wrap_year — e.g.
+# ``hf://bundles/t63/forcing_pd.nc``. For an AMIP run on a transient bundle
+# with a land that reads that state every step (SPEEDY's slab, ECHAM's
+# ``land_model=prescribed``); see forcing/era5.yaml. ``null`` keeps ``file``'s.
+land_climatology_file: null
 # SLIM's surface dataset on the model grid (``physics.land_model=slim``, the
 # ECHAM presets' default): the monthly albedos, bucket capacity, evaporative
 # resistance, vegetation height, soil thermal properties and the glacier mask.

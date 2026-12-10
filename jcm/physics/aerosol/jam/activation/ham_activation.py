@@ -340,8 +340,45 @@ def ham_logtail(count_median_radius, cutoff_radius, sigmaln, mass_factor=1.0):
     return jnp.where(normal_branch, tail, jnp.where(has_class, 1.0, 0.0))
 
 
+def ham_updraft_mean(tke, omega, air_density, w_min, fact_tke, n_pdf_bins=None,
+                     w_sigma_min=W_SIGMA_MIN, w_scale=1.0):
+    """Mean updraft [m/s] over the bins :func:`ham_arg` integrates.
+
+    Calls :func:`ham_updraft` exactly as the activation does and reduces it
+    to ``sum(w pwpdf) / sum(pwpdf)`` over the bins with ``w > ZEPS`` (the
+    bins :func:`ham_arg` lets contribute to the activated fraction), with
+    ``w_scale`` already applied in ``w`` and ``pwpdf``.
+
+    * ``n_pdf_bins=None`` (single characteristic updraft): that updraft,
+      ``max(w_min, w_large + w_turb)``.
+    * ``n_pdf_bins`` set: the PDF-weighted mean of the positive bin
+      centres. The bins span ``[0, 4 sigma_w]``, so they are positive unless
+      ``w_scale`` is not positive; the weights are Gaussian about the signed
+      large-scale ``w_large``, so the result is not ``w_large``. It is zero
+      where no bin is positive or the weights vanish.
+    """
+    if n_pdf_bins is None:
+        w, _ = ham_updraft(tke, omega, air_density, w_min, fact_tke,
+                           n_pdf_bins=None, w_sigma_min=w_sigma_min,
+                           w_scale=w_scale)
+        return w[0]
+    # A non-positive ``w_scale`` leaves no positive bin (and a zero one makes
+    # the PDF's width zero): evaluate at a safe scale and return zero there,
+    # so no NaN reaches the value or its gradient.
+    w_scale = jnp.asarray(w_scale, dtype=jnp.asarray(tke).dtype)
+    scale_ok = w_scale > 0.0
+    w, pwpdf = ham_updraft(tke, omega, air_density, w_min, fact_tke,
+                           n_pdf_bins=n_pdf_bins, w_sigma_min=w_sigma_min,
+                           w_scale=jnp.where(scale_ok, w_scale, 1.0))
+    weight = jnp.where(w > ZEPS, pwpdf, 0.0)
+    total = jnp.sum(weight, axis=0)
+    ok = scale_ok & (total > 0.0)
+    return jnp.where(
+        ok, jnp.sum(w * weight, axis=0) / jnp.where(ok, total, 1.0), 0.0)
+
+
 def ham_updraft(tke, omega, air_density, w_min, fact_tke, n_pdf_bins=None,
-                w_sigma_min=W_SIGMA_MIN):
+                w_sigma_min=W_SIGMA_MIN, w_scale=1.0):
     """Stratiform activation updraft velocity bins and their PDF weights.
 
     Port of ``activ_updraft`` (mo_activ.f90:75-152) with
@@ -375,6 +412,14 @@ def ham_updraft(tke, omega, air_density, w_min, fact_tke, n_pdf_bins=None,
         w_sigma_min: floor on the PDF's standard deviation
             ``sqrt(2/3 TKE)`` [m/s] (``aero_activ_updraft_sigma``); read
             only by the PDF path, where ``w_min`` and ``fact_tke`` are not.
+        w_scale: multiplier on the activation vertical velocity (not a HAM
+            parameter; ``1`` is HAM). It
+            scales the velocity distribution as HAM diagnoses it: the
+            large-scale and turbulent parts of the single updraft, and for
+            the PDF both its centre (``w_large``) and its width ``sigma_w``,
+            the floor ``w_sigma_min`` included, so the PDF is that of
+            ``w_scale * w``. The single-updraft floor ``w_min`` is an
+            absolute bound on the result and is not scaled.
 
     Returns:
         ``(w, pwpdf)``, both ``(n_w, *cell)`` with ``n_w = 1`` or
@@ -392,14 +437,15 @@ def ham_updraft(tke, omega, air_density, w_min, fact_tke, n_pdf_bins=None,
     tke_pos = tke_nonneg > 0.0
     sqrt_tke = jnp.where(tke_pos, jnp.sqrt(jnp.where(tke_pos, tke_nonneg, 1.0)), 0.0)
 
-    w_large = -omega / (_GRAV * air_density)
-    w_turb = fact_tke * sqrt_tke
+    w_scale = jnp.asarray(w_scale, dtype=tke_nonneg.dtype)
+    w_large = (-omega / (_GRAV * air_density)) * w_scale
+    w_turb = fact_tke * sqrt_tke * w_scale
     if n_pdf_bins is None:
         w = jnp.maximum(w_min, w_large + w_turb)[jnp.newaxis, ...]
         return w, jnp.ones_like(w)
     sqrt_23tke = jnp.where(
         tke_pos, jnp.sqrt(jnp.where(tke_pos, (2.0 / 3.0) * tke_nonneg, 1.0)), 0.0)
-    sigma_w = jnp.maximum(w_sigma_min, sqrt_23tke)
+    sigma_w = jnp.maximum(w_sigma_min, sqrt_23tke) * w_scale
     bin_width = 4.0 * sigma_w / n_pdf_bins
     # Bin centres (jw - 0.5)*width for the Fortran's 1-indexed jw = 1..nw
     # (mo_activ.f90:223); jw below is 0-indexed, so the same centre is

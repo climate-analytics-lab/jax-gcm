@@ -1,8 +1,116 @@
 """Phase 6 tests: harness factory + echam_physics(aerosol_module="jam")."""
 
+import contextlib
+import sys
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import pytest
+
+
+class OptionalCoreInstallHintTest(unittest.TestCase):
+    """A missing optional microphysics core says how to install it.
+
+    The default JAM configuration runs M7, whose core is the optional
+    ``jcm[m7]`` extra, so a plain ``pip install jcm`` meets the missing core
+    on its first JAM run, and a bare ``No module named 'm7_jax'`` does not
+    say which extra provides it. The core is made absent here (``None`` in ``sys.modules``) whatever this
+    environment has installed, and its adapter unloaded so it re-imports.
+    """
+
+    M7_ADAPTER = "jcm.physics.aerosol.jam.microphysics.m7_jax"
+    MAM4_ADAPTER = "jcm.physics.aerosol.jam.microphysics.mam4_jax"
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _absent(package, adapter):
+        """``package`` uninstallable and ``adapter`` unloaded, for the block.
+
+        Only these two ``sys.modules`` keys are saved and restored. Restoring
+        the whole dict would also drop every module first imported inside the
+        block (the adapter's own imports), while their parent packages kept
+        them as attributes: a later ``from pkg import mod`` would then return
+        that copy and a dotted import load a second one.
+        """
+        keys = (package, adapter)
+        saved = {key: sys.modules[key] for key in keys if key in sys.modules}
+        sys.modules.pop(adapter, None)
+        sys.modules[package] = None
+        try:
+            yield
+        finally:
+            for key in keys:
+                sys.modules.pop(key, None)
+            sys.modules.update(saved)
+
+    def test_missing_m7_core_names_its_extra(self):
+        from jcm.physics.aerosol.jam import jam_terms
+        with self._absent("m7_jax", self.M7_ADAPTER), \
+                self.assertRaises(ModuleNotFoundError) as cm:
+            jam_terms._load_m7_jax()
+        message = str(cm.exception)
+        self.assertIn("pip install 'jcm[m7]'", message)
+        self.assertIn("t63-echam-jam", message)
+        self.assertEqual(cm.exception.name, "m7_jax")
+
+    def test_missing_mam4_core_names_its_extra(self):
+        from jcm.physics.aerosol.jam import jam_terms
+        with self._absent("mam4_jax", self.MAM4_ADAPTER), \
+                self.assertRaises(ModuleNotFoundError) as cm:
+            jam_terms._load_mam4_jax()
+        self.assertIn("pip install 'jcm[mam4]'", str(cm.exception))
+        self.assertIn("mam4_jax_astem", str(cm.exception))
+        self.assertEqual(cm.exception.name, "mam4_jax")
+
+    def test_package_attribute_gives_the_same_hint(self):
+        """``microphysics.M7JaxMicrophysics`` is the other way in."""
+        from jcm.physics.aerosol.jam import microphysics
+        with self._absent("m7_jax", self.M7_ADAPTER), \
+                self.assertRaises(ModuleNotFoundError) as cm:
+            microphysics.M7JaxMicrophysics  # noqa: B018
+        self.assertIn("pip install 'jcm[m7]'", str(cm.exception))
+
+    def test_a_missing_dependency_of_the_core_keeps_its_message(self):
+        """A broken install is not reworded as a missing core."""
+        from jcm.physics.aerosol.jam import jam_terms, microphysics
+        broken = ModuleNotFoundError("No module named 'some_dependency'",
+                                     name="some_dependency")
+        with mock.patch.object(microphysics.importlib, "import_module",
+                               side_effect=broken), \
+                self.assertRaises(ModuleNotFoundError) as cm:
+            jam_terms._load_m7_jax()
+        self.assertIs(cm.exception, broken)
+
+    def test_only_the_core_itself_is_reworded(self):
+        """A module the core's own code imports keeps its own message."""
+        from jcm.physics.aerosol.jam.microphysics import _missing_core
+        self.assertTrue(_missing_core(
+            ModuleNotFoundError(name="m7_jax.model"), "m7_jax"))
+        self.assertFalse(_missing_core(
+            ModuleNotFoundError(name="some_dependency"), "m7_jax"))
+        self.assertFalse(_missing_core(ModuleNotFoundError(), "m7_jax"))
+
+    def test_m7_installs_from_pypi_wherever_its_install_is_read(self):
+        """The m7 extra pins m7-jax exactly, and nothing installs it otherwise.
+
+        The adapter imports m7-jax's process modules and its
+        structure-of-arrays entry points, which upstream does not version as
+        public API, so the extra pins one release. A GitHub install line in
+        CI's preinstall file or an install doc would put a different core
+        under the adapter than the one the extra pins.
+        """
+        import tomllib
+        root = Path(__file__).resolve().parents[4]
+        with open(root / "pyproject.toml", "rb") as f:
+            extra = tomllib.load(f)["project"]["optional-dependencies"]["m7"]
+        self.assertEqual(len(extra), 1)
+        self.assertRegex(extra[0], r"^m7-jax==\d+\.\d+\.\d+$")
+        for path in (root / "tools" / "ci" / "extras_preinstall.txt",
+                     *(root / "docs" / "source" / doc for doc in (
+                         "getting_started.rst", "advanced_features.rst",
+                         "running_at_scale.rst"))):
+            self.assertNotIn("M7-JAX.git", path.read_text(), path.name)
 
 
 class JamFactoryTest(unittest.TestCase):
@@ -396,6 +504,26 @@ def test_mam4_jam_package_traces_under_x64_without_mixed_dtype_scatters():
     with jax.enable_x64(False):
         assert jnp.asarray(adapter.data.MMR_TO_VMR).dtype == jnp.float32, (
             "a float64 copy of a MAM4-JAX constant outlived the x64 trace")
+
+
+@pytest.mark.requires_extra("m7")
+def test_m7_jam_package_traces_under_x64_without_mixed_dtype_scatters():
+    """The ECHAM+JAM package with the M7-JAX aerosol core in 64-bit mode."""
+    import gc
+
+    import jax
+    import jax.numpy as jnp
+
+    before = bool(jax.config.read("jax_enable_x64"))
+    _trace_float32_physics_under_x64(jam_microphysics="m7_jax", jam_cloud_borne=False)
+    assert bool(jax.config.read("jax_enable_x64")) == before
+
+    gc.collect()
+    from jcm.physics.aerosol.jam.microphysics.m7_jax import M7JaxMicrophysics
+
+    core_f32 = M7JaxMicrophysics(core_dtype="float32")
+    with jax.enable_x64(False):
+        assert jnp.asarray(core_f32._kappa_growth_flat_np).dtype == jnp.float32
 
 
 if __name__ == "__main__":

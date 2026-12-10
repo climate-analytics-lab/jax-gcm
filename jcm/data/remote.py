@@ -47,9 +47,12 @@ DEFAULT_REPO = "climate-analytics-lab/jax-gcm-data"
 #: SLIM-land tree, and ``bundles/<grid>/slim.nc`` carries the SLIM land
 #: dataset for T63, T106, T127 and T255, which is what
 #: ``forcing.slim_file=auto`` resolves. Existing bulk emissions and the #672
-#: land-surface convention are preserved. Keep the snapshot immutable so all
-#: machines resolve the same inputs regardless of their HF cache.
-MIRROR_REVISION = "d1b5e09ec5936efe0f4c4c7925fc3cda5d7ec75c"
+#: land-surface convention are preserved. The ``forcing_era5`` bundles span
+#: 1978 to a one-record 2025, the AIMIP amip run (#1262); the 1M/2M warm states
+#: are still the 3.1 ones the regression bands are drawn from. Keep the
+#: snapshot immutable so all machines resolve the same inputs regardless of
+#: their HF cache.
+MIRROR_REVISION = "d2342a34a23debec58fbac91a2dc1a6413e27944"
 
 #: Environment variable overriding :data:`MIRROR_REVISION` for a process.
 REVISION_ENV = "JCM_MIRROR_REVISION"

@@ -114,9 +114,10 @@ purpose, as in CI: the pySES delegating-config chunk peaks at ~12.7 GB. About
 `tools/ci/optional_extras.py`). `local_ci.sh` does not run it: it needs its
 own venv, so run the three commands yourself.
 
-Gate 3 runs the whole slow suite in one command. CI runs the same tests as two
-parallel path shards (`slow-tests-radiation` / `slow-tests-rest`, defined with
-their partition check in `tools/ci/slow_shards.py`) and enforces the 80% floor
+Gate 3 runs the whole slow suite in one command. CI runs the same tests as three
+parallel path shards (`slow-tests-radiation` / `slow-tests-physics` /
+`slow-tests-rest`, defined with their partition check in
+`tools/ci/slow_shards.py`) and enforces the 80% floor
 on their combined coverage in `slow-coverage`; the local gate is equivalent.
 
 The trailing `coverage report` is not redundant — it mirrors the two
