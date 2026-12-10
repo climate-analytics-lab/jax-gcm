@@ -27,7 +27,8 @@ from jcm.physics.speedy.speedy_coords import (
     SpeedyCoords, compute_speedy_vertical_coords, get_speedy_coords)
 from jcm.physics.speedy.test_utils import convert_to_speedy_latitudes
 from jcm.physics.surface.speedy_surface_flux import (
-    SEA_ICE_FREEZING_TEMPERATURE, get_orog_land_sfc_drag, get_surface_fluxes)
+    SEA_ICE_FREEZING_TEMPERATURE, drag_heating, get_orog_land_sfc_drag,
+    get_surface_fluxes)
 from jcm.physics_interface import PhysicsState, PhysicsTendency
 
 IX, IL, KX = 96, 48, 8
@@ -406,8 +407,62 @@ class TestSurfaceFluxesUnit(unittest.TestCase):
         rps = 1.0 / args["state"].normalized_surface_pressure
         self.assertTrue(jnp.allclose(
             tendencies.u_wind[-1], sflux.ustr * rps * speedy_coords.grdsig[-1]))
+        heating = drag_heating(
+            args["state"].u_wind[-1], args["state"].v_wind[-1],
+            tendencies.u_wind[-1], tendencies.v_wind[-1],
+            args["physics_data"].dt_seconds)
         self.assertTrue(jnp.allclose(
-            tendencies.temperature[-1], sflux.shf * rps * speedy_coords.grdscp[-1]))
+            tendencies.temperature[-1],
+            sflux.shf * rps * speedy_coords.grdscp[-1] + heating))
+        self.assertTrue(jnp.all(heating > 0.0), "drag must heat the layer")
+
+    def test_drag_returns_its_kinetic_energy_as_heat(self):
+        """The lowest layer's c_p T + K is unchanged by the drag to round-off.
+
+        The sensible heat flux is set to zero so the temperature tendency is
+        the drag heating alone; one forward-Euler step of the wind and the
+        temperature then leaves ``c_p T + |v|^2 / 2`` where it was.
+        """
+        import numpy as np
+
+        args = build_inputs(ua=12.0, va=-7.0)
+        tendencies, physics_data = get_surface_fluxes(**args)
+        dt = float(args["physics_data"].dt_seconds)
+        u0 = np.asarray(args["state"].u_wind[-1], np.float64)
+        v0 = np.asarray(args["state"].v_wind[-1], np.float64)
+        du = np.asarray(tendencies.u_wind[-1], np.float64)
+        dv = np.asarray(tendencies.v_wind[-1], np.float64)
+        rps = 1.0 / np.asarray(args["state"].normalized_surface_pressure, np.float64)
+        sensible = (np.asarray(physics_data.surface_flux.shf, np.float64) * rps
+                    * float(args["physics_data"].speedy_coords.grdscp[-1]))
+        heat = np.asarray(tendencies.temperature[-1], np.float64) - sensible
+        dk = 0.5 * ((u0 + dt * du) ** 2 + (v0 + dt * dv) ** 2 - u0 ** 2 - v0 ** 2)
+        # Relative to the energy the drag moves, which is the scale of the
+        # float32 rounding the tendencies carry.
+        np.testing.assert_allclose(c.cpd * dt * heat, -dk,
+                                   rtol=1e-5, atol=1e-6 * np.abs(dk).max())
+
+    def test_drag_heating_broadcasts(self):
+        """A single column, a column block and a grid agree per column."""
+        import numpy as np
+
+        key = jax.random.PRNGKey(0)
+        u, v, du, dv = (jax.random.normal(k, (6, 5))
+                        for k in jax.random.split(key, 4))
+        du, dv = 1e-3 * du, 1e-3 * dv
+        grid = drag_heating(u, v, du, dv, 1800.0)
+        block = drag_heating(u.reshape(-1), v.reshape(-1), du.reshape(-1),
+                             dv.reshape(-1), 1800.0)
+        column = drag_heating(u[2, 3], v[2, 3], du[2, 3], dv[2, 3], 1800.0)
+        np.testing.assert_allclose(np.asarray(block), np.asarray(grid).reshape(-1))
+        np.testing.assert_allclose(float(column), float(grid[2, 3]), rtol=1e-6)
+
+    def test_drag_heating_gradients(self):
+        key = jax.random.PRNGKey(1)
+        u, v = (5.0 + jax.random.normal(k, (4, 3)) for k in jax.random.split(key, 2))
+        du, dv = -1e-4 * u, -1e-4 * v
+        check_gradients(lambda *a: drag_heating(*a, 1800.0), (u, v, du, dv),
+                        rtol=1e-3)
 
     def test_grad_surface_flux(self):
         args = build_inputs()

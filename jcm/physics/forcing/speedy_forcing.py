@@ -65,3 +65,63 @@ def set_forcing(
     physics_tendencies = PhysicsTendency.zeros(state.temperature.shape)
 
     return physics_tendencies, physics_data
+
+
+def diffusion_correction(tsfc, orog, fsg) -> dict:
+    """SPEEDY's orographic corrections to the horizontal diffusion of T and q.
+
+    SPEEDY hyperdiffuses ``T + tcorh*tcorv`` and ``q + qcorh*qcorv`` instead of
+    the raw fields (``time_stepping.f90::step``): on sigma surfaces the
+    temperature and humidity fall with the height of the ground, and diffusing
+    that orographic contrast would carry heat and moisture up the slopes of
+    every mountain. The corrections add back, to first order, what a sigma
+    level loses by lying at the height of the orography, so the diffused field
+    is roughly the one on pressure surfaces. The horizontal components are set
+    with the forcing (``forcing.f90::set_forcing``), the vertical ones once
+    (``horizontal_diffusion.f90::initialize_horizontal_diffusion``):
+
+    - ``tcorh = gamma/(1000 g) * phis0``, the temperature a standard lapse
+      rate ``gamma`` puts between sea level and the ground, and
+      ``tcorv = sigma**(R gamma / (1000 g))``, zero at the top level;
+    - ``qcorh = refrh1 * (qsat(tsfc + tcorh, 1000 hPa) - qsat(tsfc, psfc))``,
+      the humidity at ``refrh1`` relative humidity the same column would
+      carry at sea level over what it carries at the ground (``psfc`` is the
+      standard-atmosphere pressure there), and ``qcorv = sigma**(hscale/hshum)``,
+      zero at the top two levels.
+
+    The top-level zeros are SPEEDY's level indices, kept on any level count.
+
+    Args:
+        tsfc: Surface temperature [K], SPEEDY's ``fmask_l*stl_am +
+            fmask_s*sst_am`` (any horizontal shape).
+        orog: Surface height [m], same shape as ``tsfc``.
+        fsg: Full sigma levels, top first, shape ``(kx,)``.
+
+    Returns:
+        ``{"temperature": [K], "specific_humidity": [kg/kg]}``, each
+        ``(kx, *horiz)``: the corrections the dynamical core adds before it
+        diffuses and removes afterwards
+        (:meth:`jcm.dycore.dinosaur.dycore.DinosaurDycore.step`).
+
+    """
+    from jcm.physics.clouds.speedy_humidity import get_qsat
+    from jcm.physics.speedy.physical_constants import gamma, hscale, hshum, refrh1
+    import jcm.constants as c
+
+    gamlat = gamma / (1000.0 * c.grav)                 # K per m2 s-2 (setgam)
+    corh = gamlat * c.grav * orog                      # tcorh [K]
+    tref = tsfc + corh
+    psfc = (tsfc / tref) ** (1.0 / (c.rd * gamlat))    # p_sfc / 1000 hPa
+    qref = get_qsat(tref, jnp.ones_like(tref), 1.0)    # at 1000 hPa [g/kg]
+    qsfc = get_qsat(tsfc, psfc, 1.0)                   # at the ground [g/kg]
+    qcorh = 1.0e-3 * refrh1 * (qref - qsfc)            # [kg/kg]
+
+    kx = fsg.shape[0]
+    levels = jnp.arange(kx)
+    tcorv = jnp.where(levels >= 1, fsg ** (c.rd * gamlat), 0.0)
+    qcorv = jnp.where(levels >= 2, fsg ** (hscale / hshum), 0.0)
+    column = (kx,) + (1,) * jnp.ndim(tsfc)
+    return {
+        "temperature": tcorv.reshape(column) * corh,
+        "specific_humidity": qcorv.reshape(column) * qcorh,
+    }

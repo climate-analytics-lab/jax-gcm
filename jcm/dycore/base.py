@@ -150,6 +150,11 @@ class DynamicalCore(abc.ABC):
             shared by two Models holds the later one's, as it does its
             ``tracer_specs``; ``ModelPredictions.to_xarray`` passes its own
             physics and is unaffected.
+        supports_diffusion_correction: Whether :meth:`step` accepts a
+            ``diffusion_correction`` (the physics' gridpoint corrections the
+            hyperdiffusion adds before it diffuses and removes afterwards;
+            :meth:`jcm.physics_interface.Physics.diffusion_correction`).
+            :class:`Model` passes one only to a backend that sets this.
     """
 
     coords: Any
@@ -157,6 +162,7 @@ class DynamicalCore(abc.ABC):
     terrain: "TerrainData"
     tracer_specs: dict
     output_physics: Any = None
+    supports_diffusion_correction: bool = False
 
     # ------------------------------------------------------------------
     # State construction

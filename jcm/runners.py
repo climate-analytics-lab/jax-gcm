@@ -797,6 +797,12 @@ def build_diffusion(cfg: DictConfig) -> DiffusionFilter:
     if zonal is not None:
         base = dataclasses.replace(base, diffuse_zonal_mean=bool(zonal))
 
+    # null leaves it to the physics (SPEEDY asks for it; see
+    # ``DinosaurDycore.resolve_frictional_heating``).
+    heating = None if diffusion is None else diffusion.get("frictional_heating", None)
+    if heating is not None:
+        base = dataclasses.replace(base, frictional_heating=bool(heating))
+
     base.validate_layers(layers)
     return base.scaled(scale)
 

@@ -779,6 +779,13 @@ class Model:
         if resolve_advection is not None:
             preferred = getattr(self.physics, "preferred_advection", None)
             resolve_advection(preferred() if preferred is not None else None)
+        # Likewise the frictional heating of the hyperdiffusion: SPEEDY asks
+        # for it (its host's energy closure), a DiffusionFilter that sets it
+        # explicitly overrides the physics.
+        resolve_heating = getattr(self.dycore, "resolve_frictional_heating", None)
+        if resolve_heating is not None:
+            preferred = getattr(self.physics, "preferred_frictional_heating", None)
+            resolve_heating(preferred() if preferred is not None else None)
         # Convenience aliases so callers don't have to type ``self.dycore.coords``.
         self.coords = dycore.coords
         self.terrain = dycore.terrain
@@ -1282,8 +1289,20 @@ class Model:
                                 new_physics_state[POST_PHYSICS_STATE_KEY],
                                 physics_state_grid.temperature.shape[-1], axis),
                         }
+            step_kwargs = {}
+            correction_fn = getattr(self.physics, "diffusion_correction", None)
+            if (correction_fn is not None
+                    and getattr(self.dycore, "supports_diffusion_correction", False)):
+                # The physics' corrections to the fields the dycore diffuses
+                # (SPEEDY's orographic ones), from this step's diagnostics,
+                # forcing and terrain; see Physics.diffusion_correction.
+                correction = correction_fn(new_physics_state, forcing_now,
+                                           self.terrain)
+                if correction:
+                    step_kwargs["diffusion_correction"] = correction
             with profiling.scope(profiling.DYNAMICS):
-                state_next = self.dycore.step(state, physics_tendency)
+                state_next = self.dycore.step(state, physics_tendency,
+                                              **step_kwargs)
             return state_next, new_physics_state
 
         return step
