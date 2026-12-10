@@ -1,0 +1,286 @@
+diff --git a/rrtmgp/rrtmgp.py b/rrtmgp/rrtmgp.py
+index 9c85229..1fe793e 100644
+--- a/rrtmgp/rrtmgp.py
++++ b/rrtmgp/rrtmgp.py
+@@ -601,6 +601,8 @@ class RRTMGP:
+       cloud_path_ice_sw_per_gpt: Array | None = None,
+       cloud_mask_lw_per_gpt: Array | None = None,
+       cloud_mask_sw_per_gpt: Array | None = None,
++      cloud_log_probability_lw_per_gpt: Array | None = None,
++      cloud_log_probability_sw_per_gpt: Array | None = None,
+       vmr_fields: dict[str, Array] | None = None,
+       aerosol_optics_lw: dict[str, Array] | None = None,
+       aerosol_optics_sw: dict[str, Array] | None = None,
+@@ -644,6 +646,13 @@ class RRTMGP:
+       * `cloud_mask_{lw,sw}_per_gpt`: boolean McICA masks of the bulk paths,
+         in the same layout, as an alternative to per-g-point paths (one byte
+         per entry rather than four floats; see `two_stream.solve_lw_zc`).
++      * `cloud_log_probability_{lw,sw}_per_gpt`: experimental differentiable
++        log probability of each realized cloud pattern, `(n_gpt, nc)`.
++        Adds its likelihood-ratio contribution to each spectral flux before
++        summing. Forward values are unchanged. Gradients estimate a response
++        averaged over independent cloud draws; they are not derivatives of
++        a fixed realization. Caller is responsible for the correct sampling
++        law and for validating noise and use with nonlinear objectives.
+       * `aerosol_optics_{lw,sw}`: `(n_bnd, nz[+2], nc)` per key.
+       * `vmr_fields`: `(nz + 2, nc)` per gas.
+       * `zenith`, `irrad`, `sfc_alb`, `sfc_emis`, `sfc_temperature`: scalars
+@@ -704,6 +713,7 @@ class RRTMGP:
+           lw_solver=lw_solver,
+           lw_secant=lw_secant,
+           cloud_mask_per_gpt=cloud_mask_lw_per_gpt,
++          cloud_log_probability_per_gpt=cloud_log_probability_lw_per_gpt,
+           **common,
+       )
+     with jax.named_scope('sw'):
+@@ -720,6 +730,7 @@ class RRTMGP:
+           sfc_alb_dir=sfc_alb_dir,
+           sfc_alb_dif=sfc_alb_dif,
+           cloud_mask_per_gpt=cloud_mask_sw_per_gpt,
++          cloud_log_probability_per_gpt=cloud_log_probability_sw_per_gpt,
+           **common,
+       )
+     return self._outputs(
+diff --git a/rrtmgp/rte/two_stream.py b/rrtmgp/rte/two_stream.py
+index f3efb0a..57a0eb1 100644
+--- a/rrtmgp/rte/two_stream.py
++++ b/rrtmgp/rte/two_stream.py
+@@ -1736,6 +1736,41 @@ def _aerosol_zc(
+   }
+ 
+ 
++def _cloud_score_fluxes(fluxes, log_probability):
++  """Add a zero-valued, per-gpoint likelihood-ratio gradient contribution.
++
++  The cloud-free flux is a control variate independent of the cloud draw.
++  Doing this before the spectral sum avoids the high variance of multiplying
++  a broadband flux by the sum of every gpoint's score. Ordinary pathwise
++  derivatives through the cloud optics remain in place. Clear-sky fields
++  receive no cloud-sampling contribution.
++
++  This estimates the derivative of the expected flux. Applying a nonlinear
++  objective to a noisy flux/gradient pair does not in general yield an
++  unbiased derivative of the expected objective; validate downstream use.
++  This is a first-order estimator; its automatic higher derivatives are not
++  estimators of the corresponding higher derivatives of the expectation.
++  """
++  score_zero = log_probability - jax.lax.stop_gradient(log_probability)
++  out = {}
++  for key, flux in fluxes.items():
++    if key.startswith(_CLEAR_PREFIX) or key.startswith(
++        _AEROSOL_FREE_PREFIX + _CLEAR_PREFIX):
++      out[key] = flux
++      continue
++    if key.startswith(_AEROSOL_FREE_PREFIX):
++      clear = (_AEROSOL_FREE_PREFIX + _CLEAR_PREFIX
++               + key[len(_AEROSOL_FREE_PREFIX):])
++    else:
++      clear = _CLEAR_PREFIX + key
++    baseline = fluxes.get(clear, jnp.zeros_like(flux))
++    score = score_zero
++    while score.ndim < flux.ndim:
++      score = score[jnp.newaxis]
++    out[key] = flux + jax.lax.stop_gradient(flux-baseline) * score
++  return out
++
++
+ def _spectral_sum_zc(
+     solve_chunk: Callable[[Array, Array], dict[str, Array]],
+     selector: Array,
+@@ -1744,6 +1779,7 @@ def _spectral_sum_zc(
+     chunk: int,
+     needs_mask: bool,
+     init: dict[str, Array],
++    cloud_log_probability: Array | None = None,
+ ) -> dict[str, Array]:
+   """`_solve_over_gpoints` for the column-minor solve.
+ 
+@@ -1761,6 +1797,13 @@ def _spectral_sum_zc(
+   Returns:
+     The sum over the spectrum.
+   """
++  logp_packed = None
++  if cloud_log_probability is not None:
++    if cloud_log_probability.shape != (n_gpt, jax.tree.leaves(init)[0].shape[-1]):
++      raise ValueError('cloud_log_probability must have shape (n_gpt, nc)')
++    logp_packed = jnp.pad(
++        cloud_log_probability, ((0, n_chunks*chunk-n_gpt), (0, 0))
++    ).reshape(n_chunks, chunk, -1)
+   valid = None
+   if needs_mask:
+     valid = jnp.asarray(
+@@ -1773,6 +1816,10 @@ def _spectral_sum_zc(
+         ichunk,
+         jax.lax.dynamic_index_in_dim(selector, ichunk, axis=0, keepdims=False),
+     )
++    if logp_packed is not None:
++      fluxes = _cloud_score_fluxes(
++          fluxes, jax.lax.dynamic_index_in_dim(
++              logp_packed, ichunk, axis=0, keepdims=False))
+     mask = (
+         None
+         if valid is None
+@@ -1824,6 +1871,7 @@ def solve_lw_zc(
+     *,
+     per_gpt_axis: int = 1,
+     cloud_mask_per_gpt: Array | None = None,
++    cloud_log_probability_per_gpt: Array | None = None,
+ ) -> dict[str, Array]:
+   """`solve_lw` for a column-minor `(nz + 2, nc)` atmosphere.
+ 
+@@ -1871,6 +1919,10 @@ def solve_lw_zc(
+       are seen by a g-point only where its mask is set. Cannot be combined
+       with per-g-point cloud paths. One byte per (level, g-point, column)
+       instead of a float per phase.
++    cloud_log_probability_per_gpt: Experimental log probabilities of the
++      sampled cloud patterns, `(n_gpt, nc)`. Adds a likelihood-ratio estimate
++      for the cloud-sampling sensitivity, using per-gpoint clear-sky fluxes
++      as control variates when available. Does not alter forward fluxes.
+ 
+   Returns:
+     `(nz + 2, nc)` face fluxes [W/m^2], `flux_up`, `flux_down` and
+@@ -2061,7 +2113,8 @@ def solve_lw_zc(
+       )
+   }
+   fluxes = _spectral_sum_zc(
+-      solve_chunk, selector, n_gpt, n_chunks, chunk, needs_mask, init
++      solve_chunk, selector, n_gpt, n_chunks, chunk, needs_mask, init,
++      cloud_log_probability=cloud_log_probability_per_gpt,
+   )
+   # The face below the bottom halo carries no flux.
+   zero_halo = jnp.zeros((1, nc), dtype=dtype)
+@@ -2124,6 +2177,7 @@ def solve_sw_zc(
+     *,
+     per_gpt_axis: int = 1,
+     cloud_mask_per_gpt: Array | None = None,
++    cloud_log_probability_per_gpt: Array | None = None,
+ ) -> dict[str, Array]:
+   """`solve_sw` for a column-minor `(nz + 2, nc)` atmosphere.
+ 
+@@ -2172,6 +2226,10 @@ def solve_sw_zc(
+       are seen by a g-point only where its mask is set. Cannot be combined
+       with per-g-point cloud paths. One byte per (level, g-point, column)
+       instead of a float per phase.
++    cloud_log_probability_per_gpt: Experimental log probabilities of the
++      sampled cloud patterns, `(n_gpt, nc)`. Adds a likelihood-ratio estimate
++      for the cloud-sampling sensitivity, using per-gpoint clear-sky fluxes
++      as control variates when available. Does not alter forward fluxes.
+ 
+   Returns:
+     `(nz + 2, nc)` face fluxes [W/m^2], `flux_up`, `flux_down` and
+@@ -2348,7 +2406,8 @@ def solve_sw_zc(
+       init[f'{prefix}{key}'] = jnp.zeros((nz + 1, nc), dtype=dtype)
+     init[f'{prefix}flux_down_dir_sfc'] = jnp.zeros((nc,), dtype=dtype)
+   fluxes = _spectral_sum_zc(
+-      solve_chunk, selector, n_gpt, n_chunks, chunk, needs_mask, init
++      solve_chunk, selector, n_gpt, n_chunks, chunk, needs_mask, init,
++      cloud_log_probability=cloud_log_probability_per_gpt,
+   )
+   zero_halo = jnp.zeros((1, nc), dtype=dtype)
+   out = {}
+diff --git a/rrtmgp/rte/cloud_score_test.py b/rrtmgp/rte/cloud_score_test.py
+new file mode 100644
+index 0000000..977490e
+--- /dev/null
++++ b/rrtmgp/rte/cloud_score_test.py
+@@ -0,0 +1,100 @@
++"""First-order cloud-sampling score and spectral-reduction checks."""
++
++import jax
++import jax.numpy as jnp
++import numpy as np
++import pytest
++
++from rrtmgp.rte.two_stream import _cloud_score_fluxes, _spectral_sum_zc
++
++
++def test_recovers_missing_cloud_area_response_without_changing_values():
++    masks = jnp.array([[[False], [True]]])
++    load = 0.7
++
++    def outcomes(c):
++        return masks[0].astype(c.dtype) * (-jnp.expm1(-load / c[0, 0]))
++
++    def estimate(c, correct):
++        logp = jnp.log(jnp.concatenate([1 - c, c], axis=0))
++        weights = jax.lax.stop_gradient(jnp.exp(logp))
++        f = outcomes(c)
++        if correct:
++            corrected = _cloud_score_fluxes(
++                {"flux_up": f, "clear_flux_up": jnp.zeros_like(f)}, logp
++            )
++            f = corrected["flux_up"]
++        return jnp.sum(weights * f)
++
++    cf = jnp.array([[0.3]])
++    def expected(c):
++        return c[0, 0] * (-jnp.expm1(-load / c[0, 0]))
++    assert jax.grad(lambda c: estimate(c, False))(cf)[0, 0] < 0
++    assert jax.grad(expected)(cf)[0, 0] > 0
++    np.testing.assert_allclose(
++        jax.grad(lambda c: estimate(c, True))(cf), jax.grad(expected)(cf), rtol=1e-6
++    )
++    logp = jnp.log(jnp.concatenate([1 - cf, cf], axis=0))
++    f = outcomes(cf)
++    corrected = _cloud_score_fluxes(
++        {"flux_up": f, "clear_flux_up": jnp.zeros_like(f)}, logp
++    )
++    np.testing.assert_array_equal(corrected["flux_up"], f)
++
++
++def test_clear_sky_and_aerosol_free_control_variates():
++    p = jnp.array([[0.25], [0.75]])
++    fields = {
++        "flux_up": jnp.array([[4.0], [6.0]]),
++        "clear_flux_up": jnp.array([[1.0], [2.0]]),
++        "aerosol_free_flux_up": jnp.array([[3.0], [5.0]]),
++        "aerosol_free_clear_flux_up": jnp.array([[0.5], [1.0]]),
++    }
++    actual = _cloud_score_fluxes(fields, jnp.log(p))
++    for k in fields:
++        np.testing.assert_array_equal(actual[k], fields[k])
++    tangent = jax.jvp(
++        lambda lp: _cloud_score_fluxes(fields, lp), (jnp.log(p),), (jnp.ones_like(p),)
++    )[1]
++    np.testing.assert_array_equal(tangent["clear_flux_up"], 0.0)
++    np.testing.assert_array_equal(tangent["aerosol_free_clear_flux_up"], 0.0)
++    np.testing.assert_array_equal(
++        tangent["flux_up"], fields["flux_up"] - fields["clear_flux_up"]
++    )
++    np.testing.assert_array_equal(
++        tangent["aerosol_free_flux_up"],
++        fields["aerosol_free_flux_up"] - fields["aerosol_free_clear_flux_up"],
++    )
++
++
++def test_spectral_padding_excludes_nonexistent_gpoints():
++    selector = jnp.zeros((2, 3), dtype=jnp.int32)
++    init = {"flux_up": jnp.zeros((1,)), "clear_flux_up": jnp.zeros((1,))}
++
++    def solve(i, sel):
++        del i, sel
++        return {"flux_up": jnp.ones((3, 1)) * 2, "clear_flux_up": jnp.ones((3, 1))}
++
++    def summed(lp):
++        return _spectral_sum_zc(solve, selector, 5, 2, 3, True, init, lp)[
++            "flux_up"
++        ].sum()
++
++    lp = jnp.zeros((5, 1))
++    np.testing.assert_array_equal(summed(lp), 10.0)
++    np.testing.assert_array_equal(jax.grad(summed)(lp), jnp.ones_like(lp))
++
++
++def test_rejects_log_probability_with_wrong_shape():
++    init = {"flux_up": jnp.zeros((2,))}
++    with pytest.raises(ValueError, match="shape"):
++        _spectral_sum_zc(
++            lambda i, sel: {},
++            jnp.zeros((1, 2)),
++            2,
++            1,
++            2,
++            False,
++            init,
++            jnp.zeros((2, 3)),
++        )
