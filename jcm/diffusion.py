@@ -252,6 +252,16 @@ class DiffusionFilter:
     # (the Eulerian core, or ``dycore.nodal_humidity: false``) is covered.
     diffuse_zonal_mean: Optional[bool] = None
 
+    # Whether the kinetic energy the divergence and vorticity diffusion
+    # removes is returned as heat where it is removed (CAM's closure:
+    # ``prim_advance_mod.F90::advance_hypervis`` in CAM-SE, ``difcor`` in the
+    # Eulerian core). ``None`` leaves the choice
+    # to the physics (``Physics.preferred_frictional_heating``; off when it
+    # states none): SPEEDY's host asks for it, the ECHAM hosts do not, as
+    # ECHAM's ``hdiff`` returns nothing. See
+    # :meth:`jcm.dycore.dinosaur.dycore.DinosaurDycore.resolve_frictional_heating`.
+    frictional_heating: Optional[bool] = None
+
     @classmethod
     def default(cls):
         """SPEEDY defaults (temp 24h, vor_q 12h, div 2h); uniform order."""
@@ -409,6 +419,7 @@ class DiffusionFilter:
             level_orders_vor_q=self.level_orders_vor_q,
             level_orders_temp=self.level_orders_temp,
             diffuse_zonal_mean=self.diffuse_zonal_mean,
+            frictional_heating=self.frictional_heating,
         )
 
     @property

@@ -25,6 +25,13 @@ scale: 1.0
 # uniform default.
 diffuse_zonal_mean: null
 
+# Whether the kinetic energy the divergence and vorticity diffusion removes is
+# returned as heat where it is removed (CAM's frictional heating):
+# null | true | false. null leaves it to the physics: SPEEDY asks for it (its
+# host otherwise loses ~1.5 W/m2 of kinetic energy to the diffusion), the
+# ECHAM hosts and Held-Suarez do not (ECHAM's ``hdiff`` returns nothing).
+frictional_heating: null
+
 # Dycore-side mass-conserving positivity filter on the gridpoint tracers
 # (applied as the spectral core projects to the physics state). Prescribed/
 # prognostic aerosol emissions have sharp near-zero sources that ring negative

@@ -109,8 +109,9 @@ def get_qsat(ta, ps, sig):
     qsat = jnp.where(ta >= t0, e0 * jnp.exp(c1 * (ta - t0) / (ta - t1)),
                       e0 * jnp.exp(c2 * (ta - t0) / (ta - t2)))
     
-    # If sig > 0, P = Ps * sigma, otherwise P = Ps(1) = const
-    qsat = jnp.where(sig <= 0.0, 622.0 * qsat / (ps[0,0] - 0.378 * qsat),
+    # If sig > 0, P = Ps * sigma, otherwise P = Ps(1) = const: the first
+    # point, whatever the rank of ``ps`` (a grid, a column block or a point).
+    qsat = jnp.where(sig <= 0.0, 622.0 * qsat / (jnp.ravel(ps)[0] - 0.378 * qsat),
                       622.0 * qsat / (sig * ps - 0.378 * qsat))
 
     return qsat

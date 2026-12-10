@@ -322,6 +322,33 @@ class Physics:
         """
         return None
 
+    def preferred_frictional_heating(self) -> bool | None:
+        """Whether the dycore should return its hyperdiffusion's KE loss as heat.
+
+        Consulted by :class:`~jcm.model.Model` for a dycore whose
+        :class:`~jcm.diffusion.DiffusionFilter` leaves ``frictional_heating``
+        unset (see
+        :meth:`jcm.dycore.dinosaur.dycore.DinosaurDycore.resolve_frictional_heating`).
+        ``None`` means no preference (no heating). ``ComposablePhysics``
+        aggregates per-term preferences.
+        """
+        return None
+
+    def diffusion_correction(self, diagnostics, forcing, terrain) -> dict | None:
+        """Gridpoint corrections the dycore adds to fields before diffusing them.
+
+        A dycore that supports it (``DynamicalCore.supports_diffusion_correction``)
+        hyperdiffuses ``x + c`` and subtracts ``c`` afterwards, for each field
+        ``x`` named in the returned mapping (``"temperature"`` [K],
+        ``"specific_humidity"`` [kg/kg]; each ``(nlev, *horiz)``). SPEEDY's
+        orographic corrections are the case in point
+        (:func:`jcm.physics.forcing.speedy_forcing.diffusion_correction`).
+        :class:`~jcm.model.Model` calls this every step after the physics, with
+        the step's diagnostics carry, forcing slice and terrain. ``None`` (the
+        default) means no correction.
+        """
+        return None
+
     def required_dycore_fields(self):
         """Names of dycore-supplied fields this physics needs each step.
 
