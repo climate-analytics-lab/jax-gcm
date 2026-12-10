@@ -1,7 +1,8 @@
 from jcm.terrain import TerrainData
 from jcm.physics.speedy.params import Parameters
 from jcm.physics.speedy.physics_data import ablco2_ref, PhysicsData
-from jcm.forcing import ForcingData, DEFAULT_CO2_VMR_PPMV, land_snow_cover
+from jcm.forcing import ForcingData, DEFAULT_CO2_VMR_PPMV
+from jcm.forcing import land_snow_cover as land_snow_cover_of
 from jcm.physics_interface import PhysicsState, PhysicsTendency
 from jcm.physics.radiation.speedy_shortwave import get_zonal_average_fields
 import jax.numpy as jnp
@@ -37,8 +38,17 @@ def set_forcing(
     physics_data: PhysicsData,
     parameters: Parameters,
     forcing: ForcingData=None,
-    terrain: TerrainData=None
+    terrain: TerrainData=None,
+    land_snow_cover=None,
+    land_albedo=None,
 ) -> tuple[PhysicsTendency, PhysicsData]:
+    """Set the step's radiative boundary conditions (albedo, CO2, insolation).
+
+    ``land_snow_cover`` replaces the prescribed snow cover and ``land_albedo``
+    the land albedo when an interactive land supplies them (the SLIM land:
+    its snow bucket's cover, and its own albedo maps or ``None`` for SPEEDY's
+    ``alb0 + cover·(albsn − alb0)``).
+    """
     # 2. daily-mean radiative forcing
     physics_data = get_zonal_average_fields(state, physics_data, forcing=forcing, terrain=terrain)
 
@@ -51,9 +61,14 @@ def set_forcing(
     # is exactly the tile average of the glacier at ``albsn`` and the
     # non-glacier land at its background plus snow. A forcing without a
     # glacier map (the T30 climatology) gives ``min(1, snowc_am)``.
-    snowc = land_snow_cover(forcing.snowc_am,
-                            getattr(forcing, "glacier_fraction", None))
+    if land_snow_cover is None:
+        snowc = land_snow_cover_of(forcing.snowc_am,
+                                   getattr(forcing, "glacier_fraction", None))
+    else:
+        snowc = land_snow_cover
     alb_l = forcing.alb0 + snowc * (parameters.mod_radcon.albsn - forcing.alb0)
+    if land_albedo is not None:
+        alb_l = land_albedo
     alb_s = parameters.mod_radcon.albsea + forcing.sice_am * (parameters.mod_radcon.albice - parameters.mod_radcon.albsea)
     albsfc = alb_s + fmask * (alb_l - alb_s)
 

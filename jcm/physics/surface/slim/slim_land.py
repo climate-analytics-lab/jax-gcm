@@ -57,6 +57,8 @@ __all__ = [
     "update_buckets",
     "snow_masking_factor",
     "land_albedos",
+    "broadband_land_albedo",
+    "snow_cover",
 ]
 
 #: Number of soil layers (``mml_nsoi = 10`` in ``mml_main.F90``).
@@ -107,10 +109,13 @@ class SlimParameters:
     melt_width: float = struct.field(pytree_node=False, default=0.5)
 
     # --- configuration (static) ------------------------------------------
-    #: Where the land albedo comes from: ``"slim"`` (default) the snow-masked
-    #: blend of SLIM's ground and snow albedo maps; ``"jsbach"`` jcm's
-    #: JSBACH form (:func:`jcm.physics.surface.echam.albedo.land_albedo`) fed
-    #: by the snow bucket's masking factor as its snow cover.
+    #: Where the land albedo comes from: ``"slim"`` (default, both hosts) the
+    #: snow-masked blend of SLIM's ground and snow albedo maps; or the host's
+    #: own land albedo form fed by the snow bucket's masking factor as its
+    #: snow cover: ``"jsbach"`` on the ECHAM hosts (jcm's JSBACH form,
+    #: :func:`jcm.physics.surface.echam.albedo.land_albedo`), ``"speedy"`` on
+    #: the SPEEDY host (``alb0 + cover·(albsn − alb0)``,
+    #: :func:`jcm.physics.forcing.speedy_forcing.set_forcing`).
     albedo: str = struct.field(pytree_node=False, default="slim")
 
     @classmethod
@@ -119,14 +124,20 @@ class SlimParameters:
         return cls()
 
 
-#: The values of :attr:`SlimParameters.albedo`.
+#: The values of :attr:`SlimParameters.albedo` the ECHAM hosts take.
 SLIM_ALBEDO_MODES = ("slim", "jsbach")
+#: The values of :attr:`SlimParameters.albedo` the SPEEDY host takes.
+SPEEDY_SLIM_ALBEDO_MODES = ("slim", "speedy")
 
 
-def check_albedo_mode(params: SlimParameters) -> str:
-    """Return ``params.albedo``, refusing a value that is not a mode."""
-    if params.albedo not in SLIM_ALBEDO_MODES:
-        raise ValueError(f"SlimParameters.albedo must be one of {SLIM_ALBEDO_MODES}, "
+def check_albedo_mode(params: SlimParameters, modes=SLIM_ALBEDO_MODES) -> str:
+    """Return ``params.albedo``, refusing a value that is not one of ``modes``.
+
+    ``modes`` is the host's set: :data:`SLIM_ALBEDO_MODES` (ECHAM, the
+    default) or :data:`SPEEDY_SLIM_ALBEDO_MODES` (SPEEDY).
+    """
+    if params.albedo not in modes:
+        raise ValueError(f"SlimParameters.albedo must be one of {modes} on this host, "
                          f"got {params.albedo!r}")
     return params.albedo
 
@@ -522,3 +533,34 @@ def land_albedos(props, snow):
 
     return (blend("alb_gvd", "alb_svd"), blend("alb_gnd", "alb_snd"),
             blend("alb_gvf", "alb_svf"), blend("alb_gnf", "alb_snf"))
+
+
+#: Weight of the visible albedo in a broadband one: the ~0.46/0.54 split of
+#: the solar spectrum about 0.7 um that the RRTMGP wrapper uses to collapse a
+#: vis/nir pair (``jcm.physics.radiation.rrtmgp``).
+VISIBLE_WEIGHT = 0.46
+
+
+def broadband_land_albedo(props, snow):
+    """Return the SLIM land's broadband albedo.
+
+    SLIM's snow-masked blend of its ground and snow albedos
+    (:func:`land_albedos`) for the direct beam, combined over the bands as
+    ``0.46·vis + 0.54·nir``. One broadband value goes to every band and beam
+    slot, so the shortwave the land absorbs (``SW↓·(1 − α)``) is the
+    shortwave the radiation lets the land absorb: a per-band land albedo
+    would need the radiation's per-band surface fluxes held between solves to
+    close the land's budget (``docs/source/design/land_skin_energy_balance.md``).
+    """
+    vis_dir, nir_dir, _, _ = land_albedos(props, snow)
+    return VISIBLE_WEIGHT * vis_dir + (1.0 - VISIBLE_WEIGHT) * nir_dir
+
+
+def snow_cover(snow, snow_mask_depth, glacier):
+    """Return the land's snow cover: :func:`snow_masking_factor`, 1 on glacier.
+
+    The cover a host's own land albedo form takes in place of a prescribed
+    snow cover (``SlimParameters.albedo`` ``"speedy"``).
+    """
+    return jnp.where(jnp.asarray(glacier) > 0.5, 1.0,
+                     snow_masking_factor(snow, snow_mask_depth))

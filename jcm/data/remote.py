@@ -45,8 +45,8 @@ DEFAULT_REPO = "climate-analytics-lab/jax-gcm-data"
 #: JAM members' warm states and fixtures run on those inputs and volcanic
 #: SO2. The seven ECHAM warm states and all eight fixtures are those of the
 #: SLIM-land tree, and ``bundles/<grid>/slim.nc`` carries the SLIM land
-#: dataset for T63, T106, T127 and T255, which is what
-#: ``forcing.slim_file=auto`` resolves. Existing bulk emissions and the #672
+#: dataset for T31 (the SPEEDY host's grid), T63, T106, T127 and T255, which
+#: is what ``forcing.slim_file=auto`` resolves. Existing bulk emissions and the #672
 #: land-surface convention are preserved. The ``forcing_era5`` bundles span
 #: 1978 to a one-record 2025, the AIMIP amip run (#1262); the 1M/2M warm states
 #: are still the 3.1 ones the regression bands are drawn from. The M7 warm
@@ -54,7 +54,7 @@ DEFAULT_REPO = "climate-analytics-lab/jax-gcm-data"
 #: the float64 state cast and nothing else, for float32 M7 runs (#1269). Keep the
 #: snapshot immutable so all machines resolve the same inputs regardless of
 #: their HF cache.
-MIRROR_REVISION = "e3f19922c370e008eceb7d1b48278985baa8c665"
+MIRROR_REVISION = "efbfe16570cbbabae771c47da740e88ea266ec4d"
 
 #: Environment variable overriding :data:`MIRROR_REVISION` for a process.
 REVISION_ENV = "JCM_MIRROR_REVISION"

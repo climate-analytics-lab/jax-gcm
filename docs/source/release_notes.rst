@@ -7,6 +7,17 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
+- **SPEEDY can run the SLIM land.** ``physics.land_model=slim`` on a SPEEDY
+  preset (``speedy_physics(land_model="slim")``) replaces the slab land with
+  SLIM's soil-water and snow buckets and ten-layer soil column, under
+  SPEEDY's own surface exchange coefficients. The land evaporates from its
+  buckets through SLIM's resistance form, takes SPEEDY's rain and snow
+  (split by CLM5's temperature ramp, the conversion heat returned to the
+  air) and closes its energy and water budgets to round-off.
+  ``+physics.slim_land.albedo=speedy`` keeps SPEEDY's albedo form with the
+  bucket's snow. The mirror now carries ``bundles/t31/slim.nc``, so
+  ``forcing.slim_file=auto`` resolves on ``speedy-t31``. The slab stays the
+  default.
 - **``forcing=era5`` covers the AIMIP amip run, 1 October 1978 to
   31 December 2024.** The ``forcing_era5`` bundles now start in 1978 and
   end with a 2025 file holding only the 1 January record, so December 2024

@@ -18,6 +18,10 @@
 #    composes no SSO scheme (interpolation would otherwise corrupt the
 #    sub-grid-orography statistics).
 #  - forcing from the mirror's present-day T63 bundle (interpolated to T31).
+#  - the land is SPEEDY's slab (physics.land_model left null). physics.land_model=slim
+#    puts SLIM's buckets and ten-layer soil under SPEEDY's surface exchange; forcing.slim_file
+#    then resolves the mirror's T31 dataset, built on this preset's interpolated land mask
+#    (docs/source/science/surface.md, "The SLIM land"). The calibration below is the slab's.
 #  - run.time_step=30 min on the default (short) run group: the step the Python Model takes for
 #    this physics on this grid (SpeedySurfaceFlux.stable_time_step_minutes, capped at 30), so
 #    the CLI and the Python API integrate, and are calibrated at, the same step.

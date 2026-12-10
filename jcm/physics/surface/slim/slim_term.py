@@ -137,40 +137,50 @@ SLIM_OUTPUT_ATTRS = {
 
 #: The refusal of a SLIM run without its surface properties. ``forcing.slim_file:
 #: auto`` supplies them only where the mirror publishes the dataset, so the
-#: message names both ways out: the dataset on the run's grid, or the land that
+#: message names both ways out: the dataset on the run's grid, or a land that
 #: needs none.
 MISSING_PROPERTIES_MESSAGE = (
     "land_model='slim' needs SLIM's surface properties and this run has none. "
-    "forcing.slim_file=auto finds the mirror's dataset on the T63, T106, T127 "
-    "and T255 Gaussian grids only (not on another truncation or a pySES grid). "
-    "Either set "
+    "forcing.slim_file=auto finds the mirror's dataset on the T31, T63, T106, "
+    "T127 and T255 Gaussian grids only (not on another truncation or a pySES "
+    "grid). Either set "
     "forcing.slim_file to a SLIM surface dataset on the model grid (from "
-    "Python: ForcingData.slim_properties), or run the prescribed-moisture land "
-    "with physics.land_model=prescribed.")
+    "Python: ForcingData.slim_properties), or run a land without one: "
+    "physics.land_model=prescribed (ECHAM's prescribed-moisture tile) or "
+    "slab (SPEEDY's slab land).")
 
 
-def column_properties(forcing: ForcingData, ncols: int,
+def _horizontal_shape(horiz) -> tuple[int, ...]:
+    """``(ncols,)`` for an integer, the shape itself for a tuple."""
+    return (horiz,) if isinstance(horiz, int) else tuple(horiz)
+
+
+def column_properties(forcing: ForcingData, horiz,
                       params: SlimParameters | None = None) -> dict:
-    """SLIM's property fields for this step, each ``(ncols,)``.
+    """SLIM's property fields for this step, each shaped ``horiz``.
 
-    With ``params`` the evaporative resistance and the bucket capacity carry
-    the calibration levers ``evap_res_scale`` and ``bucket_depth_scale``.
+    ``horiz`` is the column count of a flattened host (the ECHAM terms) or the
+    horizontal shape of a gridded one (SPEEDY's ``(lon, lat)``). With
+    ``params`` the evaporative resistance and the bucket capacity carry the
+    calibration levers ``evap_res_scale`` and ``bucket_depth_scale``.
     """
     props = getattr(forcing, "slim_properties", None)
     if props is None:
         raise ValueError(MISSING_PROPERTIES_MESSAGE)
-    out = {name: jnp.asarray(value).reshape(ncols) for name, value in props.items()}
+    shape = _horizontal_shape(horiz)
+    out = {name: jnp.asarray(value).reshape(shape) for name, value in props.items()}
     if params is not None:
         out["evap_res"] = params.evap_res_scale * out["evap_res"]
         out["bucketdepth"] = params.bucket_depth_scale * out["bucketdepth"]
     return out
 
 
-def resolve_state(data: SlimLandData, forcing: ForcingData, props: dict, ncols: int,
+def resolve_state(data: SlimLandData, forcing: ForcingData, props: dict, horiz,
                   params: SlimParameters) -> SlimLandData:
     """Return the carried state, seeded from the forcing where it is unset.
 
-    A column is unset when its surface temperature is ``<= 0`` (a cold start,
+    ``horiz`` as in :func:`column_properties`. A column is unset when its
+    surface temperature is ``<= 0`` (a cold start,
     or a carry restored from a checkpoint without the SLIM fields; the
     checkpoint logs the seeded fields). It then starts from the observed
     climatology: every soil layer at the forcing's land temperature
@@ -181,20 +191,22 @@ def resolve_state(data: SlimLandData, forcing: ForcingData, props: dict, ncols: 
     of water, no snow, the soil at 275 K) needs years of spin-up; this one
     starts each column near its observed state.
     """
-    t_soil = data.soil_temperature.reshape(NSOIL, ncols)
+    shape = _horizontal_shape(horiz)
+    t_soil = data.soil_temperature.reshape((NSOIL,) + shape)
     unset = t_soil[0] <= 0.0
-    stl = jnp.asarray(forcing.stl_am).reshape(ncols).astype(t_soil.dtype)
-    t_seed = jnp.broadcast_to(stl, (NSOIL, ncols))
+    stl = jnp.asarray(forcing.stl_am).reshape(shape).astype(t_soil.dtype)
+    t_seed = jnp.broadcast_to(stl, (NSOIL,) + shape)
     _, _, _, max_water = slim_land.soil_layer_geometry(params)
     ice_seed = slim_land.seed_soil_ice(t_seed, max_water.astype(t_soil.dtype))
-    fill = jnp.clip(jnp.asarray(forcing.soilw_am).reshape(ncols), 0.0, 1.0)
+    fill = jnp.clip(jnp.asarray(forcing.soilw_am).reshape(shape), 0.0, 1.0)
     water_seed = fill * props["bucketdepth"]
-    snow_seed = jnp.clip(jnp.asarray(forcing.snowc_am).reshape(ncols), 0.0, 1.0) * SNOW_COVER_SWE
+    snow_seed = jnp.clip(jnp.asarray(forcing.snowc_am).reshape(shape), 0.0, 1.0) * SNOW_COVER_SWE
     return data.copy(
         soil_temperature=jnp.where(unset[None], t_seed, t_soil),
-        soil_ice=jnp.where(unset[None], ice_seed, data.soil_ice.reshape(NSOIL, ncols)),
-        water=jnp.where(unset, water_seed, data.water.reshape(ncols)).astype(t_soil.dtype),
-        snow=jnp.where(unset, snow_seed, data.snow.reshape(ncols)).astype(t_soil.dtype),
+        soil_ice=jnp.where(unset[None], ice_seed,
+                           data.soil_ice.reshape((NSOIL,) + shape)),
+        water=jnp.where(unset, water_seed, data.water.reshape(shape)).astype(t_soil.dtype),
+        snow=jnp.where(unset, snow_seed, data.snow.reshape(shape)).astype(t_soil.dtype),
     )
 
 

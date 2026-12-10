@@ -66,9 +66,9 @@ from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics.surface.slim.slim_land import (
     SLIM_ALBEDO_MODES,
     SlimParameters,
+    broadband_land_albedo,
     snow_masking_factor,
 )
-from jcm.physics.surface.slim.slim_land import land_albedos as slim_land_albedos
 from jcm.physics.surface.slim.slim_term import (
     SLIM_LAND_KEY,
     SlimLandData,
@@ -227,26 +227,13 @@ def _surface_optical_properties(
             albedo_vis_dir, albedo_vis_dif, albedo_nir_dir, albedo_nir_dif)
 
 
-#: Weights of the visible and near-infrared albedo in a broadband one: the
-#: ~0.46/0.54 split of the solar spectrum about 0.7 um that the RRTMGP
-#: wrapper uses to collapse a vis/nir pair (``jcm.physics.radiation.rrtmgp``).
-_VIS_WEIGHT = 0.46
-
-
 def slim_land_albedo(props, snow):
     """Return the SLIM land's broadband albedo.
 
-    SLIM's snow-masked blend of its ground and snow albedos
-    (:func:`~jcm.physics.surface.slim.slim_land.land_albedos`) for the direct
-    beam, combined over the bands as ``0.46·vis + 0.54·nir``. One broadband
-    value goes to every band and beam slot, as for JSBACH's land, so the
-    shortwave the land tile absorbs (``SW↓·(1 − α)``) is the shortwave the
-    radiation lets the land absorb: a per-band land albedo would need the
-    radiation's per-band surface fluxes held between solves to close the
-    land's budget (``docs/source/design/land_skin_energy_balance.md``).
+    :func:`~jcm.physics.surface.slim.slim_land.broadband_land_albedo`, the one
+    both hosts' radiation reads; see it for why the value is broadband.
     """
-    vis_dir, nir_dir, _, _ = slim_land_albedos(props, snow)
-    return _VIS_WEIGHT * vis_dir + (1.0 - _VIS_WEIGHT) * nir_dir
+    return broadband_land_albedo(props, snow)
 
 
 def tile_weighted_radiative_temperature(

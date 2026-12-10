@@ -16,6 +16,22 @@
 
 checkpoint_terms: true
 
+# The land. ``null`` (default): the surface term's own default, SPEEDY's slab
+# land (see speedy_surface_flux below). ``slab`` or ``prescribed`` select it
+# explicitly; ``slim`` runs SLIM (Lague, Bonan and Swann 2019): a soil-water
+# bucket, a snow bucket and a ten-layer soil column under SPEEDY's own surface
+# exchange, with prescribed monthly surface properties from
+# ``forcing.slim_file`` (``auto``: the mirror's bundles/<grid>/slim.nc, on the
+# T31, T63, T106, T127 and T255 Gaussian grids). See
+# docs/source/science/surface.md ("The SLIM land").
+land_model: null
+# ``slim_land`` overrides SLIM's constants (SlimParameters) under
+# ``land_model: slim``, e.g. the calibration levers
+#     +physics.slim_land.evap_res_scale=1.2 +physics.slim_land.bucket_depth_scale=0.8
+# or SPEEDY's own albedo form with the snow bucket's cover:
+#     +physics.slim_land.albedo=speedy
+slim_land: {}
+
 terms:
   speedy_flags:
     _target_: jcm.physics.speedy.speedy_terms.SpeedyFlags

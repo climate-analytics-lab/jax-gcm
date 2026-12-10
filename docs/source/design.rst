@@ -156,7 +156,7 @@ trigger (``cubasmc``) composes and runs on this backend like any other
        physics.land_model=prescribed
 
 (``physics.land_model=prescribed`` because the SLIM land's surface dataset is
-published for the Gaussian grids only, T63, T106, T127 and T255; the
+published for the Gaussian grids only, T31, T63, T106, T127 and T255; the
 ``ma-ne30-*`` configurations set it themselves.)
 
 A composition can still turn ``cubasmc`` off with ECHAM's own namelist

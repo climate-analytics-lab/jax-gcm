@@ -243,11 +243,14 @@ class TestResolveNaturalAerosolInput(_BundleCase):
         for grid in ("t31", "t42", "t63", "t106", "t127", "t255"):
             self.assertTrue(fa.mm.is_published(manifest, name, grid))
         self.assertFalse(fa.mm.is_published(manifest, name, "t85"))
-        # Nothing else is published on the two SPEEDY-family grids.
+        # Nothing else is published on the two SPEEDY-family grids, except
+        # SLIM's surface dataset on T31 (speedy-t31's optional SLIM land).
         for other, rec in manifest["products"].items():
             if other != name and rec["grids"] is not None:
-                self.assertNotIn("t31", rec["grids"])
+                if other != "slim":
+                    self.assertNotIn("t31", rec["grids"])
                 self.assertNotIn("t42", rec["grids"])
+        self.assertTrue(fa.mm.is_published(manifest, "slim", "t31"))
 
     def test_emission_resolution_carries_the_key(self):
         cfg = _cfg(self.physics, kind="from_file",
