@@ -1,0 +1,273 @@
+# Multi-step differentiation and the sensitivity check
+
+Users differentiate runs of days, not steps: an emission inversion
+differentiates a burden with respect to a source, a calibration differentiates
+a radiative flux with respect to a cloud parameter, an SST sensitivity study
+differentiates precipitation with respect to a boundary condition, and online
+training differentiates a loss with respect to network weights. `jcm.sensitivity`
+is the supported way to take those derivatives, and `jcm.sensitivity_check`
+measures whether the result can be trusted.
+
+## Three traps in a hand-rolled loop
+
+A loop written by hand on the private `Model._get_op_split_step_fn` meets the
+same three traps.
+
+1. **A parameter is not a traced argument.** `Model._run_from_state` is jitted
+   with the model static, and `ComposablePhysics` wraps each term in
+   `jax.checkpoint(term)`, whose trace cache is keyed by the term *object*.
+   Patching an `nnx.Param` of a live model and tracing again therefore reuses
+   the first trace (a stale value) or leaks a tracer from it
+   (`UnexpectedTracerError`).
+2. **A tape over the whole run does not fit.** `jax.grad` through a `lax.scan`
+   or a python loop of steps holds every step's reverse-mode tape. One hour of
+   T63L47 ECHAM-2M needs 158 GiB.
+3. **A derivative cut made on a term's inputs cuts too much.** A
+   `stop_gradient` on the inputs of a term also removes the derivative of every
+   diagnostic the term merely passes through, and cutting one edge of a
+   balanced pair (a source without its sink) makes the growth of the
+   derivative worse, not better.
+
+## The API
+
+`Model.step_function(forcing, *, physics=None)` is the public single step
+`step(state, carry, date) -> (state_next, carry_next)`. Everything else is in
+`jcm.sensitivity`.
+
+**Controls.** A control is a pure function
+`controls(theta, values, forcing) -> (values, forcing)`. `values` is the pytree
+of every `nnx.Param` value of the physics, from `split_parameters(physics)`,
+and `theta` is any pytree. The ready-made constructors are
+`parameter_control` (theta replaces one parameter field), `parameter_scale`
+(theta multiplies it, optionally over a mask), `forcing_offset`,
+`forcing_scale`, `forcing_scale_entries` (the entries of a dict-valued forcing
+such as the anthropogenic emissions) and `combine_controls`. A parameter is
+addressed by term name and field name; a parameter held in a plain
+`nnx.Variable` is part of the model's static structure and is not reachable.
+
+**Avoiding trap 1.** A parameter enters a `Rollout` only through
+`ParameterBinding.bind(values)`, which returns a *fresh* physics object graph
+(`nnx.merge`) carrying the values. Fresh term objects make the per-term
+checkpoint cache miss by construction. The control parameter `theta` is a
+traced argument of the jitted single-step programs, never a closure constant,
+so one compilation serves every `theta`.
+
+**Avoiding trap 2.** A `Rollout` is a python loop over *one* jitted program;
+there is no `lax.scan` over steps.
+
+- `Rollout.tangent` carries a forward-mode derivative step by step (one jitted
+  `jax.jvp` of the step). Memory is one step's forward tangent, independent of
+  the run length, and the objective's tangent is available at every recorded
+  step in one pass.
+- `Rollout.adjoint` computes the reverse-mode gradient of a summed per-step
+  loss by stored trajectory with two levels of checkpointing. The forward sweep
+  keeps a host snapshot of (state, carry) every `segment_steps` steps. The
+  backward sweep recomputes one segment at a time, keeps that segment's states
+  on the device, and pulls the cotangent back one step at a time with one
+  jitted `jax.vjp`. Memory is one step's reverse tape plus one segment of
+  states, and the snapshots live in host memory (a weakly typed leaf, a
+python-scalar-like array, stays a device object: a host round trip would make
+it strongly typed, a different `jit` signature, and compile the step a second
+time for the recompute). The default segment length is
+  the square root of the number of steps, which balances the recomputation
+  against the stored states.
+
+The clock advances as in `Model._run_from_state` and is not differentiated;
+integer and boolean leaves of the state and carry carry `float0` tangents.
+
+## Detached terms
+
+A derivative cut is made on a *whole term*:
+`ComposablePhysics(detach_terms=...)` (the Hydra key `physics.detach_terms`)
+or `physics.with_detached_terms(*names)`. For a detached term the forward
+values are bit-identical. The derivative of every tendency it returns, and of
+every diagnostic it produces or modifies, with respect to all of its inputs is
+zero, while a diagnostic it passes through unchanged keeps its identity
+derivative. Only the input `diagnostics` can be passed through: a state,
+forcing or terrain leaf that a term stores verbatim under a diagnostic key is a
+produced diagnostic, so its derivative is cut. A derived composition
+(`with_detached_terms`, `replace`, `remove`, a bound parameter set) carries the
+cached coordinate state of its source, including the column-sharding layout.
+
+Only whole-term cuts are offered. A term's sources and sinks (a condensation
+tendency and the vapour it consumes, an emission and the loss that balances it)
+are removed together, which is the only consistent cut, and a cut on inputs
+would sever the pass-through diagnostics (trap 3). A detached term is called
+without `jax.checkpoint`, since there is no reverse pass through it to bound;
+that also makes the detection of a pass-through diagnostic by object identity
+possible.
+
+Pass-through is decided by identity, not by value: a leaf counts as passed
+through only when the term returns the very array it received. A term that
+rebuilds a leaf it does not change is treated as producing it, so its derivative
+is cut as well. This errs towards cutting more, never less. Two cases exist in
+the shipped physics:
+
+- An inner `jax.jit` never returns its input object, so a routine jitted as a
+  whole rebuilds everything it returns. Every SPEEDY routine is, and a detached
+  SPEEDY term therefore also cuts the carried structs that flow through it.
+- The ECHAM terms forward their diagnostics by identity, with one exception: the
+  SLIM land carry is re-seeded through `jnp.where` on every step
+  (`slim_term.resolve_state`), so detaching `slim_land` or
+  `tte_tke_vertical_diffusion` also cuts the derivative of the carried soil
+  temperature, soil ice, water and snow.
+
+## Fixed meteorology
+
+For a tracer-driven control such as an emission scale, the response of interest
+is the aerosol's, not the meteorology's. `fixed_meteorology(model, keep_terms,
+keep_tracers)` returns a physics with every term not in `keep_terms` detached,
+a `detach_state` that stop-gradients every dycore-state leaf except the named
+tracers, and a `detach_carry` that does the same in the physics carry. The
+carry holds copies of the meteorology: the post-physics anchor (temperature,
+humidity and the tracers, written from the step-start state plus the physics
+tendencies, so a kept radiation or microphysics term puts a derivative into it)
+and the previous-step record. A cloud scheme differences the state against that
+anchor, so cutting only the state would leave one side of the difference
+differentiable. `Rollout` applies both cuts inside the step, so the forward,
+recompute, `jvp` and `vjp` programs all see them. The forward run is unchanged.
+The derivative flows only through the kept terms and the dycore's transport of
+the kept tracers, so the meteorology (winds, temperature, humidity, clouds) is a
+fixed background in the derivative. The tangent in this mode isolates the part
+that is the aerosol response from the part that is the growth of meteorological
+perturbations, which is what an aerosol-source control wants to read. A kept
+term still sees the meteorology through the forward values.
+
+## The growth monitor
+
+Every tangent and adjoint step reports, for each float leaf of the (state,
+carry) derivative, the maximum absolute value, the RMS and the number of
+non-finite entries, computed on the device inside the jitted step and returned
+as one small array. `first_nonfinite_step` names the step at which a
+derivative first becomes non-finite, `growth()` the amplification of a leaf
+relative to a reference step, and `leaf_names` the `jax.tree_util.keystr` path
+of each leaf. A tangent that grows without bound is the symptom of a derivative
+that is not informative at that horizon, and the monitor says where in the
+state it first happens.
+
+## The sensitivity check
+
+### Why a single-trajectory finite difference is not a reference
+
+The atmosphere is chaotic. A perturbation of 1e-6 of a control is also a
+perturbation of the trajectory, and it grows into weather noise within days.
+The difference quotient of one pair of runs measures that noise as much as the
+response, so beyond a few hours it is not a reference for a derivative, and a
+disagreement between it and a tangent says nothing about either.
+
+What is well defined is the *ensemble-mean* response. The check takes the
+central finite difference `(J(theta + h d) - J(theta - h d)) / 2h` for each of
+`M` members whose initial conditions differ by a tiny temperature perturbation,
+and averages over the members. The noise averages down as the square root of
+`M`, and the spread across members gives its standard error.
+
+### Definition of informative
+
+At each horizon (default days 1, 3, 5, 7) the tangent of an objective is
+**informative** when
+
+- the ensemble-mean finite difference is **resolved**: its magnitude is at
+  least `noise_multiple` (3) times its standard error; and
+- the tangent is finite, has the same sign as that mean, and lies within a
+  `factor` (2) of it: `1/factor <= tangent / mean <= factor`.
+
+At a horizon where the mean is not resolved the response cannot be measured by
+the ensemble. The check reports it as *unresolved*, which is neither a pass nor
+a failure. A pair that is resolved but not informative, or whose tangent is not
+finite, fails. The check is how a change to the model's differentiability is
+scored: the number of informative pairs, and the horizon at which they stop.
+
+### What the engine does
+
+`jcm.sensitivity_check.run_check` takes a `Rollout`, an initial state and
+carry, a base control value and a direction, and does the following.
+
+- One tangent rollout on the unperturbed member along the direction. If the
+  tangent goes non-finite the step is recorded and the tangent stops; the
+  finite differences carry on and fill every horizon.
+- Two primal rollouts per member, at `theta +- h d`. Member 0 is unperturbed;
+  member `m` adds nodal white noise of standard deviation `amplitude * 250 K`
+  (default `amplitude = 1e-6`, 2.5e-4 K), spectrally truncated, to the
+  temperature of the dinosaur state, with seed `seed + m`. The
+  `DynamicalCore` protocol has no state-perturbation hook, so another backend
+  needs one (or the `perturb=` argument of `run_check`).
+- The noise twin: the unperturbed objective of each member is the midpoint of
+  its two runs, equal to the objective at `theta` up to a curvature term of
+  order `h**2` that is far below the weather noise it measures. Its spread across
+  members is reported next to the finite difference, so the divergence of the
+  members is measured, not assumed. With a single member, one extra rollout
+  from a perturbed state supplies the twin that the resolution test needs.
+- The growth of the dycore-state tangent at each horizon relative to the first
+  horizon, and the first non-finite step.
+
+The verdict arithmetic is a pure function of numbers (`verdict`), tested on
+hand-made values. The result is a dataclass with `to_dataset()`, an
+`xarray.Dataset` with dimensions `objective`, `horizon` and `member`, and a
+`summary()` table for the log.
+
+### Objectives
+
+Objectives are generic reductions; nothing in them is specific to an
+experiment. Each is an area-weighted mean over the Gaussian weights of the
+horizontal grid, global or over a latitude and longitude box (a box mean divides
+by the weight inside the box): a per-column diagnostic addressed by a dotted
+path into the physics carry (an attribute or a dict key per segment; a leading
+`-` subtracts), the column burden of tracers (mixing ratio times air density
+times layer thickness), the column water vapour, and the precipitation rate.
+A path or tracer that the selected preset does not have fails at start-up with
+the names that are available, which is what a JAM-only objective does on
+another preset. Radiation-derived diagnostics are those of the last radiation
+solve, so they change in steps every radiation interval; the tangent, the
+finite differences and the twin see the same staircase.
+
+### The Hydra run mode
+
+The check is a run mode of the CLI, `run=sensitivity`, configured by the
+`sensitivity` config group (`jcm/config/sensitivity/default.yaml` documents
+every key):
+
+```bash
+python -m jcm.main +configuration=t63-echam-2m run=sensitivity \
+    sensitivity=sst-offset init=from_state init.file=<warm state> \
+    run.start_time=2000-12-31
+```
+
+`run=sensitivity` composes the `sensitivity` group itself (at the top level of
+the config), so the key does not exist in the composed config of any other run
+mode and the provenance hash of an ordinary run does not depend on it. The
+forcing coverage window is `[start, start + max(horizons_days)]`, not
+`run.total_time`: `Rollout` never runs `Model.run`, so the horizons are the
+run length.
+
+The control is `forcing_offset`, `forcing_scale` (optionally over a box, and
+over named entries of a dict-valued forcing) or `parameter` (optionally
+`relative`, so the finite difference is per fractional change, and over a box).
+Five named configurations ship: a uniform SST offset; the Tiedtke-Nordeng CAPE
+adjustment time; the Sundqvist critical relative humidity; the sea-salt
+emission scale over a stratocumulus box; and the anthropogenic SO2 emission
+scale over East Asia. The two aerosol files carry a commented
+`fixed_meteorology` block: the mode to enable when the aerosol response, rather
+than the full tangent, is the quantity wanted.
+
+The mode writes the result dataset into the run directory and the summary to
+the log. With `acceptance.enforce: true` it then raises, after the dataset is
+written, listing the objective and horizon pairs that are resolved but not
+informative or whose tangent is not finite.
+
+### Reading the result
+
+Three outcomes are expected and each means something different.
+
+- Informative at every resolved horizon: the tangent is the response the
+  ensemble measures, and a gradient-based use of it is justified at that
+  horizon.
+- Informative early and not later: the tangent follows the response until
+  the perturbation of the trajectory dominates it. The horizon at which this
+  happens is the horizon up to which a gradient of that objective is usable.
+- Unresolved: the ensemble could not measure the response either, so nothing
+  is claimed. Lengthen the ensemble, enlarge the step, or choose an objective
+  with a larger signal.
+
+The finite-difference step has to be large enough that a difference of two
+float32 runs is above rounding and small enough to stay in the linear range of
+the response. Each named configuration states its step and why.

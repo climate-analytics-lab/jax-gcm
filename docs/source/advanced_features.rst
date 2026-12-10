@@ -637,6 +637,51 @@ different optics configuration from the one the preset's dust and sea-salt
 scales were fitted with, so point ``HAM_INPUT_DIR`` at a directory holding only
 the nucleation tables to change nothing else.
 
+Multi-step gradients and the sensitivity check
+----------------------------------------------
+
+Use this when you need the derivative of a quantity after days of integration
+with respect to a parameter, a boundary condition or an initial condition
+(an emission inversion, a calibration, an SST sensitivity study), and want to
+know whether the gradient is usable. :class:`jcm.sensitivity.Rollout` takes a
+multi-step tangent or adjoint without holding the whole run's tape, and
+the check compares the tangent with an ensemble finite difference.
+
+.. code-block:: python
+
+   import jax.numpy as jnp
+   from jcm import sensitivity as S
+
+   state, carry = model.bootstrap_state()
+   rollout = S.Rollout(
+       model, forcing,
+       controls=S.forcing_offset("sea_surface_temperature"),    # theta = SST offset [K]
+       objective=lambda x, c: {"olr": jnp.mean(c["radiation"].toa_lw_up)},
+   )
+   res = rollout.tangent(state, carry, jnp.float32(0.0), dtheta=jnp.float32(1.0),
+                         n_steps=240, record_steps=[240])
+   res.d_objective["olr"]     # d(OLR)/d(SST offset) after 240 steps
+
+A parameter is a control through ``S.parameter_control(term, field)`` (or
+``S.parameter_scale`` for a relative change); :meth:`~jcm.sensitivity.Rollout.adjoint`
+gives the reverse-mode gradient of a summed per-step loss.
+
+From the command line, the sensitivity check is a run mode:
+
+.. code-block:: bash
+
+   python -m jcm.main +configuration=t63-echam-2m run=sensitivity \
+       sensitivity=sst-offset init=from_state init.file=<warm state>
+
+It prints, for each objective and horizon (days 1, 3, 5, 7 by default),
+the tangent, the ensemble-mean finite difference and whether the tangent is
+informative, and writes the result as a netCDF file. The named files in
+``jcm/config/sensitivity/`` cover an SST offset, convection and cloud
+parameters, and sea-salt and SO2 emission scales.
+:doc:`design/multi_step_differentiation` defines "informative", explains why
+a single-trajectory finite difference is not a reference, and covers detached
+terms and fixed-meteorology runs.
+
 Where to next
 -------------
 
