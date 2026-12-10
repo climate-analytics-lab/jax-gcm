@@ -82,13 +82,15 @@ TRANSIENT_GRIDS = frozenset({"t63", "t106"})
 _NLAT = {"t63": 96, "t106": 160, "t127": 192, "t255": 384}
 GRIDS = {grid: _NLAT[grid] for grid in sorted(PUBLISHED_GRIDS)}
 
-#: Low-resolution Gaussian grids (``{grid: nlat}``) that carry the MACv2
-#: natural-aerosol background and nothing else: T31 and T42, the grids of the
-#: SPEEDY-family configurations (``grid=speedy_t31_l8``,
-#: ``grid=echam_t42_l8_sigma``). They are deliberately not in
-#: :data:`PUBLISHED_GRIDS`, which the manifest expands every other per-grid
-#: product over — no other bundle exists for them; the manifest lists them
-#: for ``macv2_natural_aerosol`` alone. Only the ``macv2`` stage builds them;
+#: Low-resolution Gaussian grids (``{grid: nlat}``) of the SPEEDY-family
+#: configurations (``grid=speedy_t31_l8``, ``grid=echam_t42_l8_sigma``), which
+#: carry the MACv2 natural-aerosol background and, on T31, SLIM's surface
+#: properties (``speedy-t31`` with ``physics.land_model=slim``). They are
+#: deliberately not in :data:`PUBLISHED_GRIDS`, which the manifest expands
+#: every other per-grid product over; the manifest lists them for
+#: ``macv2_natural_aerosol`` and (T31) the explicit grid set of ``slim``. The
+#: ``macv2`` stage builds the natural-aerosol files; ``slim`` is staged (built
+#: from the SimpleLand source outside this script, as on every grid);
 #: ``--grids`` accepts their tokens so they can be built on their own.
 MACV2_ONLY_GRIDS = {"t31": 48, "t42": 64}
 assert not set(MACV2_ONLY_GRIDS) & PUBLISHED_GRIDS
@@ -187,9 +189,11 @@ _MANIFEST_PRODUCTS: tuple[dict, ...] = (
     # SLIM's surface properties (land_model: slim): the SimpleLand
     # realistic_fromCLM5 dataset regridded to the model grid (area-weighted
     # over land; provenance attribute in the file). The Gaussian grids only:
-    # the reader takes a lat/lon dataset, so ne30pg3 has none.
+    # the reader takes a lat/lon dataset, so ne30pg3 has none. T31 is the
+    # SPEEDY host's grid (speedy-t31), regridded onto the land mask that
+    # configuration runs (the T63 terrain interpolated to T31).
     {"name": "slim", "path": "bundles/{grid}/slim.nc",
-     "grids": ("t63", "t106", "t127", "t255"), "levels": False, "coverage": None,
+     "grids": ("t31", "t63", "t106", "t127", "t255"), "levels": False, "coverage": None,
      "alignment": "climatology", "key": "slim_file", "auto": True,
      "staged": True},
     {"name": "ozone_pd", "path": "bundles/{grid}_l{nlev}/ozone_pd.nc",
