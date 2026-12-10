@@ -985,6 +985,40 @@ class TestLoadStatesPressureGuard(unittest.TestCase):
             np.asarray(state.temperature)[:, 0, 0],
             ds["temperature"].values[::-1, 0, 0])
 
+class TestSpectralTruncationOnTotalWavenumber(unittest.TestCase):
+    """``spectral_truncation`` cuts on total wavenumber, as SPEEDY's does."""
+
+    def _grid(self):
+        from jcm.physics.speedy.speedy_coords import get_speedy_coords
+
+        return get_speedy_coords(layers=8, spectral_truncation=31).horizontal
+
+    def _harmonic(self, grid, m_index, total):
+        coeffs = np.zeros(grid.modal_shape, np.float32)
+        coeffs[m_index, total] = 1.0
+        return grid.to_nodal(jnp.asarray(coeffs))
+
+    def test_keeps_every_resolved_zonal_wavenumber(self):
+        from jcm.utils import spectral_truncation
+
+        grid = self._grid()
+        m_axis = np.asarray(grid.modal_axes[0])
+        for m in (0, 11, 20, 31):
+            for sign in ((1,) if m == 0 else (1, -1)):
+                field = self._harmonic(grid, int(np.where(m_axis == sign * m)[0][0]), 31)
+                np.testing.assert_allclose(np.asarray(spectral_truncation(grid, field)),
+                                           np.asarray(field), atol=1e-5,
+                                           err_msg=f"m={sign * m}, l=31")
+
+    def test_removes_total_wavenumbers_above_the_truncation(self):
+        from jcm.utils import spectral_truncation
+
+        grid = self._grid()
+        self.assertEqual(grid.total_wavenumbers - 2, 31)
+        field = self._harmonic(grid, 0, 32)
+        self.assertLess(float(jnp.abs(spectral_truncation(grid, field)).max()), 1e-5)
+
 
 if __name__ == '__main__':
     unittest.main()
+
