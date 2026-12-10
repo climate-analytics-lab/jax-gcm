@@ -192,7 +192,8 @@ class TestSpectralTruncation(unittest.TestCase):
 
         truncated = spectral_truncation(grid, high_freq_field)
 
-        # High frequency (wavenumber 20) should be removed for T21
+        # Zonal wavenumber 20 survives T21 only at total wavenumbers 20 and 21,
+        # so most of this field's variance (projected onto l > 21) is removed
         # The result should have lower variance than the input
         input_var = jnp.var(high_freq_field)
         output_var = jnp.var(truncated)
@@ -1017,6 +1018,26 @@ class TestSpectralTruncationOnTotalWavenumber(unittest.TestCase):
         self.assertEqual(grid.total_wavenumbers - 2, 31)
         field = self._harmonic(grid, 0, 32)
         self.assertLess(float(jnp.abs(spectral_truncation(grid, field)).max()), 1e-5)
+
+    def test_an_envelope_truncation_is_isotropic(self):
+        """A lower ``truncation`` cuts on total wavenumber too: an orography
+        envelope keeps every zonal wavenumber up to it, both phases alike.
+        """
+        from jcm.utils import spectral_truncation
+
+        grid = self._grid()
+        m_axis = np.asarray(grid.modal_axes[0])
+        envelope = 15
+        for m in (1, 8, 15):
+            for sign in (1, -1):
+                index = int(np.where(m_axis == sign * m)[0][0])
+                kept = self._harmonic(grid, index, envelope)
+                np.testing.assert_allclose(
+                    np.asarray(spectral_truncation(grid, kept, truncation=envelope)),
+                    np.asarray(kept), atol=1e-5, err_msg=f"m={sign * m}, l={envelope}")
+                removed = self._harmonic(grid, index, envelope + 1)
+                self.assertLess(float(jnp.abs(
+                    spectral_truncation(grid, removed, truncation=envelope)).max()), 1e-5)
 
 
 if __name__ == '__main__':

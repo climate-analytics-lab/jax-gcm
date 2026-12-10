@@ -180,8 +180,8 @@ def get_coords(
         **partition_specs,
     )
 
-def spectral_truncation(grid: HorizontalGridTypes, grid_field):
-    """Truncate a gridpoint field to total wavenumber ``total_wavenumbers - 2``.
+def spectral_truncation(grid: HorizontalGridTypes, grid_field, truncation=None):
+    """Truncate a gridpoint field to a total wavenumber, by default the model's.
 
     SPEEDY's ``spectral_truncation`` (``boundaries.f90``, which makes ``phis0``
     from ``phi0``): every coefficient whose total wavenumber exceeds the
@@ -195,6 +195,9 @@ def spectral_truncation(grid: HorizontalGridTypes, grid_field):
     Args:
         grid: dinosaur horizontal grid.
         grid_field: gridpoint field, shape ``grid.nodal_shape``.
+        truncation: highest total wavenumber kept. ``None`` keeps the model's
+            own truncation, ``grid.total_wavenumbers - 2``; a lower value
+            gives an envelope (a smoother field on the same grid).
 
     Returns:
         The truncated gridpoint field.
@@ -202,7 +205,7 @@ def spectral_truncation(grid: HorizontalGridTypes, grid_field):
     """
     spectral_field = grid.to_modal(grid_field)
     total_wavenumber = jnp.arange(spectral_field.shape[-1])
-    truncation_number = grid.total_wavenumbers - 2
+    truncation_number = grid.total_wavenumbers - 2 if truncation is None else truncation
     spectral_field = jnp.where(total_wavenumber > truncation_number, 0.0, spectral_field)
     return grid.to_nodal(spectral_field)
 
