@@ -1026,9 +1026,14 @@ def _tiedtke_convection_toa_first(
         # Without this cap the closure can return arbitrarily large mass
         # fluxes when CAPE is high relative to the convective timescale,
         # producing run-away latent heating in a single step.
-        mfu_cfl_max = take_level_axis0(
-            layer_air_mass, jnp.maximum(cloud_base - 1, 0)
-        ) / dt
+        # Direct indexing here, in the demotion depth and in the shallow
+        # re-closure below, not ``take_level_axis0``. The masked reduction is
+        # exact by itself, but with it two compiled variants of the scheme
+        # (a surrogate width opted into or not) gave forward values one
+        # float64 ulp apart on XLA:CPU, where they must be equal
+        # (``surrogate_gradients_test.py::
+        # test_default_type_gradient_matches_lagged_humidity_response``).
+        mfu_cfl_max = layer_air_mass[jnp.maximum(cloud_base - 1, 0)] / dt
         mass_flux_base = jnp.minimum(mass_flux_base, mfu_cfl_max)
         
         # --- First-pass cloud top and organized-detrainment onset -----------
@@ -1078,10 +1083,7 @@ def _tiedtke_convection_toa_first(
         # The demotion precedes the closure, and the final ascent below runs
         # with the demoted type's entrainment (ECHAM sets ``zentr = entrscv``
         # before its second cuasc).
-        zpbmpt = (
-            take_level_axis0(env.paph, cloud_base)
-            - take_level_axis0(env.paph, actual_ktop)
-        )
+        zpbmpt = env.paph[cloud_base] - env.paph[actual_ktop]
         conv_type_final = jnp.where(
             ldcum_first & (conv_type == 1) & (zpbmpt < 2.0e4),
             jnp.asarray(2, conv_type.dtype), conv_type,
@@ -1166,16 +1168,14 @@ def _tiedtke_convection_toa_first(
             # (an LFS was found); a negative downdraft mass flux AT the cloud-base
             # interface already implies it, so that is tested directly.
             zeps = jnp.where(
-                take_level_axis0(downdraft_state.mfd, ikb) < 0.0, config.cmfdeps, 0.0,
+                downdraft_state.mfd[ikb] < 0.0, config.cmfdeps, 0.0,
             )
-            qenh_ikb = take_level_axis0(env.qenh, ikb)
             zqumqe_sh = (
-                take_level_axis0(updraft_state.qu, ikb)
-                + take_level_axis0(updraft_state.lu, ikb)
-                - zeps * take_level_axis0(downdraft_state.qd, ikb)
-                - (1.0 - zeps) * qenh_ikb
+                updraft_state.qu[ikb] + updraft_state.lu[ikb]
+                - zeps * downdraft_state.qd[ikb]
+                - (1.0 - zeps) * env.qenh[ikb]
             )
-            zdqmin_sh = jnp.maximum(0.01 * qenh_ikb, 1.0e-10)
+            zdqmin_sh = jnp.maximum(0.01 * env.qenh[ikb], 1.0e-10)
             # The re-closed flux is accepted within a 20% window of the first
             # guess and then clipped to jcm's CFL cap / cmfcmax (see
             # ``shallow_reclosure_flux`` — ECHAM's shallow branch omits that final

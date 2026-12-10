@@ -58,23 +58,6 @@ def _batch_to_nodal(grid, arrays):
     return tuple(grid.to_nodal(a) for a in arrays)
 
 
-def _batch_to_modal(grid, arrays):
-    """Apply ``grid.to_modal`` to identically shaped arrays in one stacked call."""
-    if not arrays:
-        return ()
-    if len(arrays) == 1 or grid.spmd_mesh is not None:
-        return tuple(grid.to_modal(a) for a in arrays)
-    first = jnp.asarray(arrays[0])
-    if all(
-        jnp.asarray(a).shape == first.shape and jnp.asarray(a).dtype == first.dtype
-        for a in arrays[1:]
-    ):
-        stacked = grid.to_modal(jnp.stack(arrays, axis=0))
-        return tuple(stacked[i] for i in range(len(arrays)))
-    return tuple(grid.to_modal(a) for a in arrays)
-
-
-
 #: Prognostic condensate species that load the virtual temperature. ECHAM6
 #: computes ``Tv = T (1 + vtmpc1 q - (xl + xi))`` in both its dynamics
 #: (``dyn.f90::ztv``) and the geopotential it hands physics
@@ -328,24 +311,38 @@ def physics_tendency_to_dynamics_tendency(
 
     The returned ``State`` is intended to be forward-Euler-added to the
     dycore's current modal state (operator-split Lie a).
+
+    Each field takes its own spectral transform. A single transform of the
+    stacked ``[u, v, T]`` tendencies (as :func:`dynamics_state_to_physics_state`
+    does for the state) agrees to float32 rounding, but on XLA:CPU that
+    rounding then depends on the rest of the compiled step: adding a
+    diagnostic-only term such as ``AerocomDiagnostics`` moved the trajectory
+    by one ulp per step (``aerocom_test.py::EndToEndTest::
+    test_no_tendency_is_applied``).
     """
-    grid = dynamics.coords.horizontal
     u_tend = physics_tendency.u_wind
     v_tend = physics_tendency.v_wind
     t_tend = physics_tendency.temperature
+    q_tend = physics_tendency.specific_humidity
+
     q_tend = dynamics.physics_specs.nondimensionalize(
-        physics_tendency.specific_humidity * units.dimensionless / units.second
+        q_tend * units.dimensionless / units.second
     )
 
-    modal_inputs = [u_tend / grid.cos_lat, v_tend / grid.cos_lat, t_tend]
-    modal_tracer_names = []
-    nodal_tend_map = {}
-    if 'specific_humidity' in nodal_tracers:
-        nodal_tend_map['specific_humidity'] = jnp.asarray(q_tend)
-    else:
-        modal_tracer_names.append('specific_humidity')
-        modal_inputs.append(q_tend)
+    vor_tend_modal, div_tend_modal = uv_nodal_to_vor_div_modal(
+        dynamics.coords.horizontal, u_tend, v_tend,
+    )
+    t_tend_modal = dynamics.coords.horizontal.to_modal(t_tend)
+    q_tend_modal = (jnp.asarray(q_tend) if 'specific_humidity' in nodal_tracers
+                    else dynamics.coords.horizontal.to_modal(q_tend))
 
+    # The dinosaur ``State.log_surface_pressure`` is shape ``(1, n_lat_modes,
+    # n_lon_modes)`` (a leading vertical axis of size 1 for broadcasting). The
+    # op-split path adds the tendency directly to the state via tree_math,
+    # which requires *exact* shape matches — keep the leading axis.
+    log_sp_tend_modal = jnp.zeros_like(t_tend_modal[:1, ...])
+
+    tracers_tend_modal = {'specific_humidity': q_tend_modal}
     for tracer_name, tracer_tend in physics_tendency.tracers.items():
         spec = tracer_specs.get(tracer_name) if tracer_specs else None
         if spec is not None and not spec.nondimensionalize:
@@ -357,30 +354,9 @@ def physics_tendency_to_dynamics_tendency(
         # Nodal tracer tendencies stay gridpoint so the operator-split
         # forward-Euler add matches the nodal state entries shape-for-shape.
         if tracer_name in nodal_tracers:
-            nodal_tend_map[tracer_name] = jnp.asarray(tracer_tend_nd)
+            tracers_tend_modal[tracer_name] = jnp.asarray(tracer_tend_nd)
         else:
-            modal_tracer_names.append(tracer_name)
-            modal_inputs.append(tracer_tend_nd)
-
-    modal_outputs = _batch_to_modal(grid, modal_inputs)
-    u_over_cos_lat, v_over_cos_lat, t_tend_modal = modal_outputs[:3]
-    vor_tend_modal = grid.curl_cos_lat((u_over_cos_lat, v_over_cos_lat), clip=True)
-    div_tend_modal = grid.div_cos_lat((u_over_cos_lat, v_over_cos_lat), clip=True)
-    modal_tend_map = {
-        name: modal_outputs[3 + idx] for idx, name in enumerate(modal_tracer_names)
-    }
-
-    # The dinosaur ``State.log_surface_pressure`` is shape ``(1, n_lat_modes,
-    # n_lon_modes)`` (a leading vertical axis of size 1 for broadcasting). The
-    # op-split path adds the tendency directly to the state via tree_math,
-    # which requires *exact* shape matches — keep the leading axis.
-    log_sp_tend_modal = jnp.zeros_like(t_tend_modal[:1, ...])
-
-    ordered_keys = ['specific_humidity', *physics_tendency.tracers.keys()]
-    tracers_tend_modal = {
-        k: modal_tend_map[k] if k in modal_tend_map else nodal_tend_map[k]
-        for k in ordered_keys
-    }
+            tracers_tend_modal[tracer_name] = dynamics.coords.horizontal.to_modal(tracer_tend_nd)
 
     return State(
         vor_tend_modal,
