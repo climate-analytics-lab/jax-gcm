@@ -256,6 +256,12 @@ Three kinds live there today:
   member: the end state of a year at the member's release defaults, the
   starting point for a run of that member's release preset
   (`+configuration=<preset> init=from_state init.file=hf://bundles/<grid>_<levels>/init_states/<member>_v31_warm.msgpack`).
+  A state holds the precision its year ran at, and a run must match it
+  ({doc}`checkpoint_compatibility`): the MAM4 JAM members' are float32, and the M7
+  member's, with its regression-fixture state, is float64, its core's
+  default. M7 production runs are float32, and start from
+  `echam-jam-m7-t63-l47_v31_warm_f32.msgpack`, the float64 state cast to
+  float32 and nothing else ({doc}`jam_m7_configuration`, "Precision").
   Each ECHAM member's ends a 365-day year of its release preset on the
   physics of the revision it was written at, started from the member's previous hosted state
   (the JAM members' second such year or later: the first carries the spin-up
@@ -267,7 +273,7 @@ Three kinds live there today:
   changes of {doc}`jam_aerosol_retune`, "The structural refit"); the four
   1M and 2M states predate the MACv2 natural aerosol background that the
   pin `d1b5e09e` added to those members' presets, and are kept for
-  3.1 by maintainer decision (2026-11-22; the current pin, `d2342a34`,
+  3.1 by maintainer decision (2026-11-22; the pin `d2342a34`
   restores them over the #1208 warm states written in place at `6c46242b`): the regression bands are drawn
   from these same states, and rerunning them would move the pin and with it
   every band. Before that the
