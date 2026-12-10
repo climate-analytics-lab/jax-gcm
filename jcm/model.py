@@ -269,6 +269,7 @@ def _op_split_trajectory(
     initial_time: jdt.Datetime | None = None,
     initial_step: Any = None,
     dt_seconds: int = 0,
+    physics: Physics | None = None,
     saved_state_fields_fn: Callable[[Any], dict] | None = None,
     select_physics: Callable[[Any], Any] | None = None,
 ) -> Callable[[Any], tuple[Any, Any, Any, Any]]:
@@ -428,7 +429,8 @@ def _op_split_trajectory(
                     else new
                 ),
                 diag_sum,
-                select_physics(_without_unsaved_carry_slots(physics_state_next)),
+                select_physics(
+                    _without_unsaved_carry_slots(physics_state_next, physics)),
             )
             obs = observe_fn(physics_state_next, obs_x) if have_observers else None
             if have_snapshots:
@@ -484,9 +486,10 @@ def _op_split_trajectory(
                                         ).astype(diag_sum[name].dtype)
                            for name in realigned},
                     }
-            preds = post_process_fn(x_next, ps_next).replace(
+            preds = Predictions(
                 dynamics=averaged_dynamics,
                 physics=diag_sum,
+                times=None,
             )
             # The traced clock holds whole seconds, so an odd-length interval's
             # half-second midpoint is floored here. The exact label (exact to
@@ -549,7 +552,8 @@ def _op_split_trajectory(
                 lambda x: (jnp.zeros_like(x, dtype=float)
                            if jnp.issubdtype(x.dtype, jnp.inexact)
                            else jnp.zeros_like(x)),
-                select_physics(_without_unsaved_carry_slots(empty_diagnostics)),
+                select_physics(_without_unsaved_carry_slots(
+                    empty_diagnostics, physics)),
             )
             outer_step_fn = _averaged_outer_step()
             outer_step = lambda c, xs: outer_step_fn(
@@ -599,12 +603,14 @@ def _op_split_trajectory(
 _UNSAVED_CARRY_SLOTS = ("_sampler_state", POST_PHYSICS_STATE_KEY)
 
 
-def _without_unsaved_carry_slots(physics_state):
-    """``physics_state`` without the carry slots that are never saved."""
+def _without_unsaved_carry_slots(physics_state, physics: Physics | None = None):
+    """``physics_state`` without carry slots or sub-struct fields never saved."""
     if isinstance(physics_state, dict) and any(
             k in physics_state for k in _UNSAVED_CARRY_SLOTS):
-        return {k: v for k, v in physics_state.items()
-                if k not in _UNSAVED_CARRY_SLOTS}
+        physics_state = {k: v for k, v in physics_state.items()
+                         if k not in _UNSAVED_CARRY_SLOTS}
+    if physics is not None:
+        physics_state = physics.strip_unsaved_diagnostics(physics_state)
     return physics_state
 
 
@@ -1341,7 +1347,8 @@ class Model:
         # observer channel, and the cloud schemes' post-physics anchor only
         # for the next step's physics; saving either would duplicate the
         # dynamics fields in every frame. Both stay in the carry.
-        physics_state = _without_unsaved_carry_slots(physics_state)
+        physics_state = _without_unsaved_carry_slots(
+            physics_state, self.physics)
         if not output_averages:
             # Averaged mode discards this payload (the running mean replaces
             # it), so only the snapshot frame is re-diagnosed.
@@ -1488,6 +1495,7 @@ class Model:
                 initial_time=initial_time,
                 initial_step=initial_step,
                 dt_seconds=int(self.dt_si.m),
+                physics=self.physics,
                 saved_state_fields_fn=self._saved_state_fields,
                 select_physics=select_physics,
             )

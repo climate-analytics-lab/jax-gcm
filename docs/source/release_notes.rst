@@ -473,6 +473,34 @@ Performance
   and restart files are unchanged, and so is ``to_xarray``. See
   :doc:`design/chunked_run_io_overlap`.
 
+- **Column physics and the semi-Lagrangian transport keep the column axis
+  contiguous and last** (#1210). The TTE-TKE solver sweeps its eight
+  tridiagonal systems as one ``(nlev, 8, ncols)`` array; Tiedtke-Nordeng,
+  the 2M cloud bounds and cirrus, Hines and Lott-Miller replace most
+  per-column gathers, scatters and column-leading scans with masked
+  reductions and level scans; the state's spectral transforms run as one
+  stacked call; internal carry fields that are never written (per-band
+  aerosol optics, the ``*noa`` fractions) are dropped before the output
+  accumulation. The semi-Lagrangian mass fixers correct every tracer in one
+  batched pass, take their low-order solution from dinosaur's fused
+  transport (neuralgcm/dinosaur#153) instead of a second interpolation, and
+  run the local fixer on the corrector stage only. Those transport changes
+  move the numerics, not only the speed: in a 30-day float32 ``t63-echam-jam``
+  (M7) A/B from the v3.1 warm state, two members a side, no global-mean
+  burden, AOD, LWP, IWP or precipitation moves by 1 % in days 5–10 and no
+  TOA flux by more than 0.15 W/m² (outgoing longwave +0.14 W/m², 2.8 noise
+  standard errors); the 30-day means agree within 1.1 standard errors. On
+  one A100-80GB, run back to back on the same card, that configuration takes
+  25.1 s per simulated day against 35.7 s on ``dev`` (1.4x).
+  ``dycore.sl_max_lat_shift`` and ``dycore.sl_max_vertical_shift`` set the
+  stencil windows of the semi-Lagrangian interpolation, which limit the
+  displacement per step on every backend and size the interpolation matmul
+  on TPU and sharded meshes; the defaults follow the time step and the
+  number of levels. On a TPU v5e chip ``t63-echam-rrtmgp-2m`` runs in the
+  chip's 16 GiB at 12.8 s per simulated day (measured before the merge of
+  3.1 ``dev``). See
+  :doc:`design/tracer_mass_conservation`.
+
 Dependencies
 ^^^^^^^^^^^^
 
@@ -485,6 +513,13 @@ Dependencies
   ``RRTMGP.compute_heating_rate_zc``, which 0.8.0 (already the floor since
   3.1.0) provides, and refuses to start on an older checkout with a message
   that names the release.
+
+- **dinosaur with the fused semi-Lagrangian transport is required**
+  (neuralgcm/dinosaur#153): the tracer mass fixer takes its low-order
+  solution from dinosaur's transport, and the local fixer runs on the
+  corrector stage only. No release carries it yet, so ``requirements.txt``
+  pins dinosaur ``main`` at ``236b42a9``; the pin becomes ``dinosaur>1.5.1``
+  with the next release (and a wheel cannot be published to PyPI until then).
 
 - **jax 0.12.1 is allowed again** (``jax>=0.10``, #1226). The nine fast
   tests it failed were fragile tests, not model changes. Five controls relied

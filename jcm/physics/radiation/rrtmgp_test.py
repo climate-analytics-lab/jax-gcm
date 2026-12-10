@@ -2746,6 +2746,17 @@ class TestRRTMGPLibraryPerformanceOptions(_RRTMGPTermFixture):
             ("all_gpts", 16, True)
         }
 
+    def test_tpu_backend_lowers_default_gpt_chunk_unless_explicit(self, monkeypatch):
+        from jcm.physics.radiation.rrtmgp import DEFAULT_TPU_GPT_CHUNK
+
+        monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+        assert self._library_options_seen(monkeypatch) == {
+            ("all_gpts", DEFAULT_TPU_GPT_CHUNK, True)
+        }
+        assert self._library_options_seen(monkeypatch, gpt_chunk=16) == {
+            ("all_gpts", 16, True)
+        }
+
     def test_placements_agree(self):
         term, state, diagnostics, forcing = self._term_and_inputs()
         diagnostics, state = self._seed_aerosol_and_cloud(diagnostics, state)
