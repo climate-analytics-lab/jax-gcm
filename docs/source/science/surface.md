@@ -79,8 +79,8 @@ returned to that level as heat: ``ΔT = −(v + Δt·Δv/2)·Δv/c_p`` for the d
 tendency ``Δv``, the exact kinetic-energy loss of the forward-Euler update the
 wind receives, so the layer's ``c_p T + K`` is unchanged by the drag to
 round-off (``speedy_surface_flux.py::drag_heating``). SPEEDY's ``suflux.f90``
-does not heat: without it the drag removes 1.38 W/m² of kinetic energy at T31
-that nothing returns (10-day January ledger of ``speedy-t31``). The heating is
+does not heat: without it the drag removes 1.30 W/m² of kinetic energy at T31
+that nothing returns (20-day January ledger of ``speedy-t31``). The heating is
 the dissipation heating ECHAM's vertical diffusion applies (``vdiff.f90``'s
 ``zdis``; ported in ``tte_tke/vertical_diffusion.py``), confined here to the
 one level SPEEDY's drag acts on. `science` — a deliberate deviation from

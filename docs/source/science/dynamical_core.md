@@ -285,18 +285,18 @@ separate finite-volume physics grid (pg2; Hannah et al. 2021). Both use hybrid
   horizontal diffusion's kinetic-energy dissipation to the temperature in
   ``spegrd.F90``'s call of ``difcor``, which also corrects its T and q
   diffusion towards pressure surfaces, as SPEEDY's orographic correction
-  does). Without it the host loses 1.50 W/m² of kinetic energy to
-  the diffusion at T31L8 (0.70 divergence, 0.80 vorticity; 10-day January
-  ledger, ``speedy-t31`` at a 30-minute step), half the energy-conservation
+  does). Without it the host loses 1.42 W/m² of kinetic energy to
+  the diffusion at T31L8 (0.65 divergence, 0.77 vorticity; 20-day January
+  ledger, ``speedy-t31`` at a 30-minute step), 40 % of the energy-conservation
   error of the host. A deliberate deviation from SPEEDY for energy
   conservation; the ECHAM hosts keep ECHAM's ``hdiff``.
 - `science` — the orographic correction of the T and q diffusion is SPEEDY's,
   ported for fidelity. Its effect on the energy budget: without it the
-  temperature diffusion removes 0.71 W/m² and the humidity diffusion 0.10
+  temperature diffusion removes 0.72 W/m² and the humidity diffusion 0.11
   (diffusing raw fields on σ surfaces moves heat and moisture from high to
-  low surface pressure, where it weighs more); with it they add 0.14 and 0.15.
+  low surface pressure, where it weighs more); with it they add 0.15 and 0.12.
   SPEEDY's corrections slightly over-correct both fields, and the humidity
-  one makes the diffusion a water source of about 0.005 mm/day.
+  one makes the diffusion a water source of about 0.004 mm/day.
 - `science` — ECHAM's ``hdiff`` damhih branch (a thousandfold diffusion at
   wavenumbers whose advective Courant number exceeds one, ``mo_hdiff.f90``)
   is not ported: it guards ECHAM's Eulerian leapfrog advection, and the
@@ -356,13 +356,18 @@ is unreconciled (see {doc}`../design/pyses_cam_se_dycore`). Its precision seam
 is float64 dynamics driving float32 physics by default
 (``physics_dtype=float32``; ``ComposablePhysics`` pins tendency dtypes to the
 working state), which the canonical ``pyses_ne30l47``/``l95`` configurations
-rely on. The SPEEDY host's global energy budget closes to +0.40 W/m² (the
+rely on. The SPEEDY host's global energy budget closes to +0.37 W/m² (the
 atmosphere gains that much more than its boundary fluxes deliver; 20-day
-January ledger at T31L8, against −3.48 without the two choices above and the
+January ledger at T31L8, against −3.47 without the two choices above and the
 surface-drag heating of {doc}`surface`): the orographically corrected T
-and q diffusion +0.29, the Eulerian dynamics step and the global-mean
+and q diffusion +0.27, the Eulerian dynamics step and the global-mean
 surface-pressure filter together +0.08, and the spectral projection of the
-physics tendency +0.03. No global energy fixer closes the remainder.
+physics tendency +0.03. No global energy fixer closes the remainder. That
+profile is not SPEEDY's own hyperdiffusion: ``DiffusionFilter.default`` damps
+divergence with ∇² at 2 h and vorticity, humidity and temperature with ∇⁴ at
+12–24 h, where SPEEDY applies ∇⁸ at 2.4 h to all of them (humidity with the
+divergence coefficients) plus a ∇² stratospheric term and a 30-day drag on the
+top level's zonal-mean flow (#1272).
 
 **Code pointers.**
 - ``jcm/dycore/base.py`` — ``DynamicalCore`` protocol (``initial_state``,

@@ -264,7 +264,12 @@ class DiffusionFilter:
 
     @classmethod
     def default(cls):
-        """SPEEDY defaults (temp 24h, vor_q 12h, div 2h); uniform order."""
+        """Uniform default (temp 24h del4, vor_q 12h del4, div 2h del2).
+
+        This is the profile the SPEEDY host runs, but not SPEEDY's own
+        hyperdiffusion, which is del8 at 2.4 h on every field plus a del2
+        stratospheric term and a zonal-mean drag (issue #1272).
+        """
         return cls(
             div_timescale=2 * 60 * 60,
             div_order=1,
