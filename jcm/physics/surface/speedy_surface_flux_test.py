@@ -11,6 +11,7 @@ import pytest
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.test_util import check_vjp, check_jvp
 
 from jcm.testing import check_gradients
@@ -949,3 +950,238 @@ class TestSlabLand(unittest.TestCase):
         self.assertLess(float(jnp.max(jnp.abs(out.land_model.stl_anom - expected))), 1e-6)
         self.assertGreater(float(jnp.max(jnp.abs(out.land_model.stl_anom
                                                  - bulk.land_model.stl_anom))), 0.0)
+
+
+class TestSlimLand(unittest.TestCase):
+    """SLIM's land under SPEEDY's surface exchange (``land_model="slim"``)."""
+
+    LATS = (10.0, 45.0, 70.0)
+
+    def _case(self, *, t_soil=290.0, water=100.0, snow=0.0, ice=None, precip=0.0,
+              glacier=0.0, ta=288.0, rsds=500.0, alb_l=0.2, lats=None, **kwargs):
+        """Block inputs with SLIM's land at uniform properties (``uniform_properties``)."""
+        from jcm.physics.surface.slim import slim_land as sl
+        from jcm.physics.surface.slim.slim_term import SlimLandData
+        from jcm.physics.surface.slim.slim_term_test import uniform_properties
+        from jcm.physics.surface.speedy_surface_flux import SlimLandInputs
+
+        lats = lats or self.LATS
+        # ``ta`` is the lowest level's; the column cools upward, so the near-surface
+        # extrapolation is off SPEEDY's stable/unstable switch (ta[-1] == ta_ref).
+        profile = ta + jnp.linspace(-30.0, 0.0, KX)
+        args = build_block_inputs(lats, ta=profile, rsds=rsds, fmask=1.0, **kwargs)
+        xy = (1, len(lats))
+        pd = args["physics_data"]
+        args["physics_data"] = pd.copy(
+            mod_radcon=pd.mod_radcon.copy(alb_l=jnp.full(xy, alb_l)))
+        props = uniform_properties(xy, bucketdepth=200.0)
+        props["glc_mask"] = jnp.full(xy, glacier)
+        params = sl.SlimParameters()
+        t_col = (jnp.asarray(t_soil) * jnp.ones((sl.NSOIL,) + xy)
+                 if jnp.ndim(t_soil) == 0 else jnp.asarray(t_soil))
+        _, _, _, max_water = sl.soil_layer_geometry(params)
+        state = SlimLandData.zeros(xy).copy(
+            soil_temperature=t_col,
+            soil_ice=sl.seed_soil_ice(t_col, max_water) if ice is None else ice,
+            water=jnp.full(xy, water), snow=jnp.full(xy, snow))
+        return args, SlimLandInputs(state, props, params, jnp.full(xy, precip))
+
+    def _run(self, args, slim):
+        from jcm.physics.surface.speedy_surface_flux import get_surface_fluxes_slim
+        return get_surface_fluxes_slim(**args, slim=slim)
+
+    @staticmethod
+    def _soil_energy(slim, data):
+        """``Σ c_v·dz·T − L_f·Σ ice`` of a SLIM column [J/m2]."""
+        from jcm.physics.surface.slim import slim_land as sl
+        props, p = slim.props, slim.params
+        z, dz, zh, _ = sl.soil_layer_geometry(p)
+        _, cv, _ = sl.soil_thermal_properties(
+            props["soil_tk_1d"], props["soil_cv_1d"], props["glc_tk_1d"],
+            props["glc_cv_1d"], props["glc_mask"], z, zh)
+        dzc = dz.reshape((-1, 1, 1))
+        return (jnp.sum(cv * dzc * data.soil_temperature, axis=0)
+                - c.alhf * jnp.sum(data.soil_ice, axis=0))
+
+    def _cases(self):
+        """Warm and dry; a snowpack in sunshine (melting); a freezing soil under snow fall."""
+        from jcm.physics.surface.slim import NSOIL
+        cold = 272.0 + jnp.linspace(0.0, 2.0, NSOIL)[:, None, None] * jnp.ones((1, 1, 3))
+        return {
+            "warm": dict(t_soil=295.0, water=150.0),
+            "dry": dict(t_soil=300.0, water=5.0, rsds=800.0),
+            "melting": dict(t_soil=273.0, snow=500.0, rsds=700.0, ta=278.0),
+            "freezing": dict(t_soil=cold, snow=200.0, rsds=0.0, ta=262.0, precip=2.0e-4),
+            "rain": dict(t_soil=285.0, water=190.0, precip=3.0e-4, ta=285.0),
+        }
+
+    def test_land_energy_budget_closes_to_round_off(self):
+        """``ΔE_soil/Δt = R_n − SH − (L_v + s·L_f)·E − L_f·melt``, and with the snow's latent
+        deficit ``−L_f·S`` the land changes by exactly the atmosphere-facing ``hfluxn``.
+        """
+        from jcm.physics.speedy.physical_constants import alhc
+        from jcm.physics.surface.slim import slim_land as sl
+        with jax.enable_x64(True):
+            for name, kw in self._cases().items():
+                with self.subTest(name):
+                    args, slim = self._case(**kw)
+                    dt = float(args["physics_data"].dt_seconds)
+                    _, data, by_type, new = self._run(args, slim)
+                    land = by_type.land
+                    e0, e1 = self._soil_energy(slim, slim.state), self._soil_energy(slim, new)
+                    s_on = sl.snow_indicator(slim.state.snow, slim.props["glc_mask"], slim.params)
+                    latent = (alhc + s_on * c.alhf / 1000.0) * land.evap
+                    rn = (args["physics_data"].shortwave_rad.rsds * 0.8
+                          + args["physics_data"].surface_flux.rlds - land.rlus)
+                    # The conversion heat of the snowfall goes to the air, not the soil.
+                    turbulent = land.shf - c.alhf * new.snowfall
+                    np.testing.assert_allclose(
+                        (e1 - e0) / dt, rn - turbulent - latent - new.melt_heat_flux,
+                        rtol=0, atol=1e-8)
+                    np.testing.assert_allclose(
+                        (e1 - c.alhf * new.snow - e0 + c.alhf * slim.state.snow) / dt,
+                        land.hfluxn, rtol=0, atol=1e-8)
+                    # The atmosphere-facing balance is SPEEDY's: R_n − SH − L_v·E.
+                    np.testing.assert_allclose(land.hfluxn, rn - land.shf - alhc * land.evap,
+                                               rtol=1e-12)
+                    # The surface is the top soil layer.
+                    np.testing.assert_allclose(data.surface_flux.tskin,
+                                               new.soil_temperature[0], rtol=1e-12)
+
+    def test_bucket_water_budget_closes(self):
+        """``ΔW + ΔS = (rain + snowfall − E − runoff + glacier_supply)·Δt``, and the
+        precipitation the land takes is the atmosphere's.
+        """
+        with jax.enable_x64(True):
+            cases = {**self._cases(),
+                     "overflow": dict(t_soil=290.0, water=199.9, precip=1.0e-2, ta=290.0),
+                     "glacier": dict(t_soil=273.0, snow=1.0, glacier=1.0, rsds=800.0, ta=280.0)}
+            for name, kw in cases.items():
+                with self.subTest(name):
+                    args, slim = self._case(**kw)
+                    dt = float(args["physics_data"].dt_seconds)
+                    _, _, by_type, new = self._run(args, slim)
+                    np.testing.assert_allclose(new.rain + new.snowfall, slim.precipitation,
+                                               rtol=1e-12)
+                    np.testing.assert_allclose(new.evaporation, by_type.land.evap / 1000.0,
+                                               rtol=1e-12)
+                    change = (new.water + new.snow - slim.state.water - slim.state.snow) / dt
+                    np.testing.assert_allclose(
+                        change, new.rain + new.snowfall - new.evaporation - new.runoff
+                        + new.glacier_supply, rtol=0, atol=1e-12)
+            args, slim = self._case(**cases["overflow"])
+            self.assertGreater(float(jnp.min(self._run(args, slim)[3].runoff)), 0.0)
+
+    def test_precipitation_is_split_by_clm5s_ramp(self):
+        """All snow at or below 0 °C, all rain at or above 2 °C (glacier: −2 °C and 0 °C)."""
+        from jcm.physics.surface.speedy_surface_flux import snowfall_fraction
+        t = c.tmelt + jnp.array([-1.0, 0.0, 0.5, 1.0, 2.0, 3.0])
+        np.testing.assert_allclose(snowfall_fraction(t, jnp.zeros(6)),
+                                   [1.0, 1.0, 0.75, 0.5, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(snowfall_fraction(t - 2.0, jnp.ones(6)),
+                                   [1.0, 1.0, 0.75, 0.5, 0.0, 0.0], atol=1e-6)
+
+    def test_snowfall_conversion_heats_the_air(self):
+        """Turning SPEEDY's rain into snow releases ``L_f·snowfall`` into the lowest level,
+        and nothing when it falls as rain.
+        """
+        with jax.enable_x64(True):
+            kw = dict(t_soil=268.0, snow=50.0, rsds=0.0, ta=262.0)
+            args, slim = self._case(**kw)
+            _, _, dry, _ = self._run(args, slim)
+            args, slim = self._case(**kw, precip=1.0e-4)
+            _, _, wet, new = self._run(args, slim)
+            np.testing.assert_allclose(new.snowfall, 1.0e-4, rtol=1e-12)
+            np.testing.assert_allclose(wet.land.shf - dry.land.shf, c.alhf * 1.0e-4,
+                                       rtol=1e-9)
+
+    def test_evaporation_is_slims_resistance_form(self):
+        """``E = ρ·C_h|U|·factor·(q_s − q_a)`` with SLIM's ``factor = β/(1 + C_h|U|·r_evap)``;
+        an empty bucket stops evaporating, and a step cannot take more water than it holds.
+        """
+        with jax.enable_x64(True):
+            args, slim = self._case(t_soil=295.0, water=60.0)
+            _, _, by_type, new = self._run(args, slim)
+            beta = 60.0 / (0.75 * 200.0)
+            np.testing.assert_allclose(new.beta, beta, rtol=1e-12)
+            factor = np.asarray(new.evaporation_factor)
+            self.assertTrue(np.all((factor > 0.0) & (factor < beta)))
+            self.assertTrue(np.all(np.asarray(by_type.land.evap) > 0.0))
+            args, slim = self._case(t_soil=295.0, water=0.0)
+            np.testing.assert_allclose(self._run(args, slim)[3].evaporation, 0.0, atol=1e-15)
+            args, slim = self._case(t_soil=310.0, water=1.0e-3, rsds=900.0)
+            dt = float(args["physics_data"].dt_seconds)
+            _, _, _, tiny = self._run(args, slim)
+            self.assertTrue(np.all(np.asarray(tiny.evaporation) * dt <= 1.0e-3 * (1 + 1e-6)))
+
+    def test_snow_melt_holds_the_surface_at_the_freezing_point(self):
+        """A sunlit snowpack melts instead of warming; a thin one melts away and warms."""
+        with jax.enable_x64(True):
+            args, slim = self._case(t_soil=273.15, snow=500.0, rsds=800.0, ta=280.0)
+            _, data, _, new = self._run(args, slim)
+            np.testing.assert_allclose(new.soil_temperature[0], c.tmelt, atol=1e-9)
+            self.assertTrue(np.all(np.asarray(new.snow_melt) > 0.0))
+            np.testing.assert_allclose(new.melt_heat_flux, c.alhf * new.snow_melt, rtol=1e-12)
+            args, slim = self._case(t_soil=273.15, snow=1.0e-3, rsds=800.0, ta=280.0)
+            dt = float(args["physics_data"].dt_seconds)
+            _, _, _, thin = self._run(args, slim)
+            np.testing.assert_allclose(thin.snow_melt * dt, 1.0e-3, rtol=1e-9)
+            self.assertTrue(np.all(np.asarray(thin.soil_temperature[0]) > c.tmelt))
+
+    def test_columns_are_independent_of_the_block_shape(self):
+        """The land is broadcasting-native: a block of columns gives each column's value."""
+        from jcm.physics.surface.slim.slim_term import SlimLandData
+        with jax.enable_x64(True):
+            kw = dict(t_soil=280.0, snow=20.0, precip=1.0e-4, ta=275.0)
+            args, slim = self._case(**kw)
+            _, block, _, block_new = self._run(args, slim)
+            for i, lat in enumerate(self.LATS):
+                args1, slim1 = self._case(**kw, lats=(lat,))
+                _, one, _, one_new = self._run(args1, slim1)
+                np.testing.assert_allclose(block.surface_flux.shf[:, i],
+                                           one.surface_flux.shf[:, 0], rtol=1e-12)
+                for name in ("soil_temperature", "water", "snow", "evaporation", "snow_melt"):
+                    np.testing.assert_allclose(
+                        np.asarray(getattr(block_new, name))[..., i],
+                        np.asarray(getattr(one_new, name))[..., 0], rtol=1e-12,
+                        err_msg=name)
+            self.assertIsInstance(block_new, SlimLandData)
+
+    def test_gradients(self):
+        """AD through the soil solve, the bucket β, melt, the precipitation split and the
+        exchange, against a central difference.
+        """
+        with jax.enable_x64(True):
+            args, slim = self._case(t_soil=276.0, water=80.0, snow=30.0, precip=1.0e-4,
+                                    ta=274.0, rsds=600.0)
+
+            def f(t_soil, water, snow, precip, ta):
+                state = slim.state.copy(soil_temperature=t_soil, water=water, snow=snow)
+                a = {**args, "state": args["state"].copy(temperature=ta)}
+                _, data, _, new = self._run(a, slim._replace(state=state, precipitation=precip))
+                return (data.surface_flux.shf, data.surface_flux.evap, new.soil_temperature,
+                        new.water, new.snow)
+
+            check_gradients(f, (slim.state.soil_temperature, slim.state.water,
+                                slim.state.snow, slim.precipitation,
+                                args["state"].temperature), rtol=1e-4)
+
+    def test_aquaplanet_keeps_the_land_state(self):
+        """Without land fluxes the SLIM state is carried unchanged."""
+        args, slim = self._case()
+        args["terrain"] = args["terrain"].copy(lfluxland=False)
+        _, _, _, new = self._run(args, slim)
+        np.testing.assert_array_equal(new.soil_temperature, slim.state.soil_temperature)
+        np.testing.assert_array_equal(new.water, slim.state.water)
+
+    def test_slim_excludes_the_slab_and_prescribed_fluxes(self):
+        from jcm.physics.speedy.speedy_terms import SpeedySurfaceFlux
+        from jcm.physics.surface.speedy_surface_flux import _surface_fluxes
+        args, slim = self._case()
+        with self.assertRaises(ValueError):
+            from jcm.physics.speedy.params import LandModelParameters
+            _surface_fluxes(**args, slim=slim, land_params=LandModelParameters.default())
+        with self.assertRaises(ValueError):
+            SpeedySurfaceFlux(land_model="slim", prescribed_fluxes=True)
+        with self.assertRaises(ValueError):
+            SpeedySurfaceFlux(land_model="bucket")

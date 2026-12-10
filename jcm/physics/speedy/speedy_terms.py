@@ -45,6 +45,17 @@ from jcm.physics.speedy.params import (
 
 import jax.numpy as jnp
 import jcm.constants as physical_constants
+from jcm.physics.surface.slim import slim_land
+from jcm.physics.surface.slim.properties import MONTHLY_FIELDS as SLIM_MONTHLY_FIELDS
+from jcm.physics.surface.slim.slim_land import SPEEDY_SLIM_ALBEDO_MODES, SlimParameters
+from jcm.physics.surface.slim.slim_term import (
+    MISSING_PROPERTIES_MESSAGE as SLIM_MISSING_PROPERTIES_MESSAGE,
+    SLIM_LAND_KEY,
+    SLIM_OUTPUT_ATTRS,
+    SlimLandData,
+    column_properties as slim_column_properties,
+    resolve_state as slim_resolve_state,
+)
 from jcm.physics_interface import PhysicsState, PhysicsTendency
 from jcm.forcing import ForcingData
 from jcm.terrain import TerrainData
@@ -134,6 +145,66 @@ def _params_with(**overrides) -> Parameters:
         surface_flux=overrides.get("surface_flux", p.surface_flux),
         vertical_diffusion=overrides.get("vertical_diffusion", p.vertical_diffusion),
     )
+
+
+#: The lands :class:`SpeedySurfaceFlux` runs (``land_model``).
+SPEEDY_LAND_MODELS = ("slab", "prescribed", "slim")
+
+
+def _slim_land_state(diagnostics: dict, forcing: ForcingData, shape,
+                     params: SlimParameters):
+    """SLIM's properties and carried state (seeded where unset) on the grid.
+
+    The carry is the previous step's ``slim_land`` diagnostics slot, which
+    :class:`SpeedySurfaceFlux` writes; it is absent on the shape probe and
+    on a first step, and then seeded from the forcing like a cold start.
+    """
+    props = slim_column_properties(forcing, shape, params)
+    carry = diagnostics.get(SLIM_LAND_KEY)
+    if carry is None:
+        carry = SlimLandData.zeros(shape)
+    return props, slim_resolve_state(carry, forcing, props, shape, params)
+
+
+def _with_slim_probe_properties(forcing: ForcingData) -> ForcingData:
+    """Give the shape probe SLIM properties, so it traces the SLIM path."""
+    if forcing.slim_properties is not None:
+        return forcing
+    shape = jnp.shape(forcing.stl_am)
+    props = {name: jnp.ones(shape) for name in SLIM_MONTHLY_FIELDS}
+    props["glc_mask"] = jnp.zeros(shape)
+    return forcing.copy(slim_properties=props)
+
+
+def _hold_land_albedo(data: PhysicsData, held, terrain) -> PhysicsData:
+    """Keep the land albedo the held shortwave was computed with.
+
+    SPEEDY computes its shortwave every ``nstrad`` steps and holds ``rsds``
+    between them; the land balance absorbs ``rsds·(1 − alb_l)``. With the
+    SLIM land the albedo follows the snow bucket every step, so between
+    shortwave steps it is held at the value the radiation reflected with
+    (the previous step's, carried in ``mod_radcon``): the land then absorbs
+    exactly what the radiation let through, and the coupled energy budget
+    closes. The slab's albedo follows the daily forcing and is left as the
+    reference has it.
+    """
+    mod = data.mod_radcon
+    alb_l = jnp.where(data.shortwave_rad.compute_shortwave, mod.alb_l,
+                      jnp.asarray(held, mod.alb_l.dtype))
+    albsfc = mod.alb_s + terrain.fmask * (alb_l - mod.alb_s)
+    return data.copy(mod_radcon=mod.copy(alb_l=alb_l, albsfc=albsfc))
+
+
+def _check_land_model(land_model, slim_params):
+    """Validate a SPEEDY ``land_model`` and return SLIM's constants (or None)."""
+    if land_model not in SPEEDY_LAND_MODELS:
+        raise ValueError(
+            f"The SPEEDY land_model must be one of {SPEEDY_LAND_MODELS}, got {land_model!r}")
+    if land_model != "slim":
+        return None
+    slim_params = slim_params or SlimParameters.default()
+    slim_land.check_albedo_mode(slim_params, SPEEDY_SLIM_ALBEDO_MODES)
+    return slim_params
 
 
 # ---------------------------------------------------------------------------
@@ -276,15 +347,47 @@ class SpeedyForcing(SpeedyTermBase):
 
     name: ClassVar[str] = "speedy_forcing"
     category: ClassVar[str] = "forcing"
+    # The SLIM land's carry (land_model="slim", written by SpeedySurfaceFlux
+    # later in the step): the albedo reads the previous step's snow bucket, a
+    # deliberate cross-step read.
+    optional_requires: ClassVar[tuple[str, ...]] = ("slim_land",)
 
     def __init__(
         self, mod_radcon_params: ModRadConParameters | None = None,
+        land_model: str = "slab",
+        slim_params: SlimParameters | None = None,
     ):
-        """Initialize SpeedyForcing."""
+        """Initialize SpeedyForcing.
+
+        Args:
+            mod_radcon_params: SPEEDY radiation/convection shared parameters.
+            land_model: The land :class:`SpeedySurfaceFlux` runs. With
+                ``"slim"`` the land albedo follows SLIM's snow bucket (the
+                previous step's, seeded from the forcing on a first step):
+                SLIM's own snow-masked albedo maps
+                (``slim_params.albedo = "slim"``, the default) or SPEEDY's
+                ``alb0 + cover·(albsn − alb0)`` with the bucket's snow cover
+                (``"speedy"``). The land albedo changes only on the steps
+                SPEEDY computes its shortwave (every ``nstrad``), so the
+                land absorbs the held ``rsds`` at the albedo the radiation
+                reflected it with. Otherwise the snow cover is the
+                prescribed ``snowc_am``.
+            slim_params: SLIM's constants (read only by ``"slim"``); the same
+                values the surface term holds.
+
+        """
         super().__init__()
         self.mod_radcon_params = nnx.Param(
             mod_radcon_params or ModRadConParameters.default()
         )
+        slim_params = _check_land_model(land_model, slim_params)
+        self.land_model = land_model
+        self.slim_params = None if slim_params is None else nnx.Param(slim_params)
+
+    def augment_probe_forcing(self, forcing):
+        """Give the shape probe SLIM properties when the land is SLIM."""
+        return (_with_slim_probe_properties(forcing) if self.land_model == "slim"
+                else forcing)
 
     def __call__(self, state, diagnostics, forcing, terrain):
         data = self._build_data(diagnostics)
@@ -293,9 +396,23 @@ class SpeedyForcing(SpeedyTermBase):
         )
 
         from jcm.physics.forcing.speedy_forcing import set_forcing
+        routine = set_forcing
+        held_land_albedo = data.mod_radcon.alb_l
+        if self.land_model == "slim":
+            slim_p = self.slim_params.get_value()
+            props, slim_state = _slim_land_state(
+                diagnostics, forcing, state.temperature.shape[1:], slim_p)
+            cover = slim_land.snow_cover(slim_state.snow, props["snowmask"],
+                                         props["glc_mask"])
+            albedo = (slim_land.broadband_land_albedo(props, slim_state.snow)
+                      if slim_p.albedo == "slim" else None)
+            routine = functools.partial(set_forcing, land_snow_cover=cover,
+                                        land_albedo=albedo)
         tend, data = _call_legacy_speedy(
-            set_forcing, state, data, params, forcing, terrain,
+            routine, state, data, params, forcing, terrain,
         )
+        if self.land_model == "slim":
+            data = _hold_land_albedo(data, held_land_albedo, terrain)
 
         diagnostics = _diagnostics_from_data(diagnostics, data)
         # Downstream terms read the current-step forcing slice off this
@@ -566,13 +683,18 @@ class SpeedySurfaceFlux(SpeedyTermBase):
     category: ClassVar[str] = "surface"
     # Literal string (== SURFACE_EXCHANGE_KEY) so the requires-audit's AST
     # walk can evaluate the tuple.
-    provides: ClassVar[tuple[str, ...]] = ("surface_exchange",)
+    # "slim_land" is the SLIM land's carry, written only with land_model="slim".
+    provides: ClassVar[tuple[str, ...]] = ("surface_exchange", "slim_land")
     # SPEEDY's near-surface wind is fwind0 x the lowest-level wind: it has
     # no surface-layer profile to reduce to 10 m (#911). Its flux tiles are
     # the sea and land fluxes its grid mean is merged from.
-    output_attrs: ClassVar = surface_exchange_output_attrs(
-        "lowest_level", tile_names=SPEEDY_TILE_NAMES,
-        air_reference="speedy_surface_layer")
+    output_attrs: ClassVar = {
+        **surface_exchange_output_attrs(
+            "lowest_level", tile_names=SPEEDY_TILE_NAMES,
+            air_reference="speedy_surface_layer"),
+        # The SLIM land's carry, published only with land_model="slim".
+        **SLIM_OUTPUT_ATTRS,
+    }
 
     def __init__(
         self,
@@ -581,6 +703,7 @@ class SpeedySurfaceFlux(SpeedyTermBase):
         prescribed_fluxes: bool = False,
         land_model: str = "slab",
         land_params: LandModelParameters | None = None,
+        slim_params: SlimParameters | None = None,
     ):
         """Initialize SpeedySurfaceFlux.
 
@@ -600,8 +723,16 @@ class SpeedySurfaceFlux(SpeedyTermBase):
                 only place the choice is made: :func:`speedy_physics` and the
                 ``speedy`` Hydra presets pass nothing and inherit it, so the
                 Python and CLI doors cannot differ. See
-                docs/source/design/speedy_retune.md.
+                docs/source/design/speedy_retune.md. ``"slim"`` runs SLIM
+                (``jcm.physics.surface.slim``): the land's surface is SLIM's
+                top soil layer, its evaporation SLIM's bucket and resistance
+                form, and its buckets take this step's precipitation
+                (:func:`jcm.physics.surface.speedy_surface_flux.
+                get_surface_fluxes_slim`); it needs SLIM's surface properties
+                (``forcing.slim_file``) and :class:`SpeedyForcing` built
+                with the same land, whose albedo then follows the snow bucket.
             land_params: The slab land's parameters (read only by ``"slab"``).
+            slim_params: SLIM's constants (read only by ``"slim"``).
 
         """
         super().__init__()
@@ -614,11 +745,14 @@ class SpeedySurfaceFlux(SpeedyTermBase):
             mod_radcon_params or ModRadConParameters.default()
         )
         self.prescribed_fluxes = prescribed_fluxes
-        if land_model not in ("prescribed", "slab"):
+        slim_params = _check_land_model(land_model, slim_params)
+        if land_model == "slim" and prescribed_fluxes:
             raise ValueError(
-                f"SpeedySurfaceFlux land_model must be 'prescribed' or 'slab', got {land_model!r}")
+                "SpeedySurfaceFlux: land_model='slim' runs interactively; prescribed "
+                "fluxes would hand the atmosphere an evaporation the buckets did not lose.")
         self.land_model = land_model
         self.land_params = nnx.Param(land_params or LandModelParameters.default())
+        self.slim_params = None if slim_params is None else nnx.Param(slim_params)
 
     def stable_time_step_minutes(self, coords) -> float | None:
         """Forward-Euler stability limit of the explicit surface drag.
@@ -646,6 +780,16 @@ class SpeedySurfaceFlux(SpeedyTermBase):
             return None
         return stable_time_step_from_geometry(dsigma_bottom, truncation)
 
+    def withheld_output_keys(self) -> tuple[str, ...]:
+        """Keep SLIM's roughness length out of the output.
+
+        ``SlimLandData`` carries the land's momentum roughness for the ECHAM
+        host's surface layer; SPEEDY's exchange coefficients do not read it,
+        so on this host it would be a field that describes nothing the model
+        does.
+        """
+        return (f"{SLIM_LAND_KEY}.roughness_length_momentum",) if self.land_model == "slim" else ()
+
     def augment_probe_forcing(self, forcing):
         """Seed the shape probe's ``prescribed_*`` fields with zeros.
 
@@ -655,6 +799,8 @@ class SpeedySurfaceFlux(SpeedyTermBase):
         the abstract trace matches a live step; the real run's validation
         lives in :meth:`validate_forcing`.
         """
+        if self.land_model == "slim":
+            return _with_slim_probe_properties(forcing)
         if not self.prescribed_fluxes:
             return forcing
         zeros = jnp.zeros_like(forcing.stl_am)
@@ -671,8 +817,12 @@ class SpeedySurfaceFlux(SpeedyTermBase):
 
     def validate_forcing(self, forcing, run_window=None):
         """Fail loudly at run start if forced mode lacks its forcing fields
-        or a date-aligned archive does not cover the run window.
+        or a date-aligned archive does not cover the run window, or the SLIM
+        land its surface properties.
         """
+        if (self.land_model == "slim" and forcing is not None
+                and forcing.slim_properties is None):
+            raise ValueError(SLIM_MISSING_PROPERTIES_MESSAGE)
         if not self.prescribed_fluxes:
             return
         check_prescribed_flux_forcing(
@@ -690,8 +840,27 @@ class SpeedySurfaceFlux(SpeedyTermBase):
 
         from jcm.physics.surface.speedy_surface_flux import (
             PrescribedFluxes,
+            SlimLandInputs,
             get_surface_fluxes_by_type,
+            get_surface_fluxes_slim,
         )
+        if self.land_model == "slim":
+            slim_p = self.slim_params.get_value()
+            props, slim_state = _slim_land_state(
+                diagnostics, forcing_2d, state.temperature.shape[1:], slim_p)
+            # The precipitation SPEEDY's convection and condensation delivered
+            # this step [g m-2 s-1 -> kg m-2 s-1].
+            precipitation = (data.convection.precnv + data.condensation.precls) / 1000.0
+            routine = functools.partial(
+                get_surface_fluxes_slim,
+                slim=SlimLandInputs(slim_state, props, slim_p, precipitation))
+            tend, data, by_type, slim_out = _call_legacy_speedy(
+                routine, state, data, params, forcing_2d, terrain)
+            diagnostics = _diagnostics_from_data(diagnostics, data)
+            diagnostics[SLIM_LAND_KEY] = slim_out
+            diagnostics[SURFACE_EXCHANGE_KEY] = self._publish_surface_exchange(
+                state, data, by_type, terrain.fmask)
+            return tend, diagnostics
         routine = get_surface_fluxes_by_type
         if self.land_model == "slab":
             routine = functools.partial(
@@ -905,7 +1074,8 @@ class SpeedyVerticalDiffusion(SpeedyTermBase):
 
 def speedy_physics(parameters: Parameters | None = None, checkpoint_terms: bool = True,
                    diagnose_omega: bool = False, land_model: str | None = None,
-                   land_params: LandModelParameters | None = None):
+                   land_params: LandModelParameters | None = None,
+                   slim_params: SlimParameters | None = None):
     """Create a ComposablePhysics with the standard SPEEDY term ordering.
 
     Args:
@@ -917,11 +1087,14 @@ def speedy_physics(parameters: Parameters | None = None, checkpoint_terms: bool 
             ``DinosaurDycore(compute_omega=True)`` (Model construction
             fails with a pointed error otherwise; the CLI enables the
             provider automatically).
-        land_model: ``"slab"`` (SPEEDY's slab land) or ``"prescribed"`` (the
-            land temperature is the climatology). ``None`` takes
-            :class:`SpeedySurfaceFlux`'s default, the slab, which is also
-            what the ``speedy`` Hydra preset runs.
+        land_model: ``"slab"`` (SPEEDY's slab land), ``"prescribed"`` (the
+            land temperature is the climatology) or ``"slim"`` (SLIM's soil
+            column and buckets; needs ``ForcingData.slim_properties``).
+            ``None`` takes :class:`SpeedySurfaceFlux`'s default, the slab,
+            which is also what the ``speedy`` Hydra preset runs.
         land_params: The slab land's parameters (``"slab"`` only).
+        slim_params: SLIM's constants (``"slim"`` only), held by both the
+            forcing term (the albedo) and the surface term.
 
     Returns:
         A ComposablePhysics instance with all SPEEDY terms.
@@ -941,6 +1114,8 @@ def speedy_physics(parameters: Parameters | None = None, checkpoint_terms: bool 
             SpeedyFlags(),
             SpeedyForcing(
                 mod_radcon_params=p.mod_radcon,
+                **({} if land_model is None else {"land_model": land_model}),
+                slim_params=slim_params,
             ),
             SpeedyHumidity(),
             SpeedyConvection(convection_params=p.convection),
@@ -958,6 +1133,7 @@ def speedy_physics(parameters: Parameters | None = None, checkpoint_terms: bool 
                 # one place it is made (the Hydra presets rely on it too).
                 **({} if land_model is None else {"land_model": land_model}),
                 land_params=land_params,
+                slim_params=slim_params,
             ),
             SpeedyUpwardLongwaveRadiation(mod_radcon_params=p.mod_radcon),
             SpeedyVerticalDiffusion(vdiff_params=p.vertical_diffusion),

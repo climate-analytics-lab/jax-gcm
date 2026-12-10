@@ -109,6 +109,9 @@ import jcm.constants as c
 from jcm.physics.speedy.physical_constants import alhc
 from jcm.physics.speedy.speedy_coords import PBL_TOP_SIGMA, interp_to_sigma
 from jcm.physics.clouds.speedy_humidity import get_qsat, rel_hum_to_spec_hum
+from jcm.physics.surface.slim import slim_land
+from jcm.physics.surface.slim.slim_land import SlimParameters
+from jcm.physics.surface.slim.slim_term import SlimLandData
 
 #: Saline freezing point [K] (SPEEDY ``sstfr``): the ice-surface temperature
 #: cap used when the forcing prescribes no ``sea_ice_temperature``.
@@ -193,6 +196,7 @@ class NearSurfaceAir(NamedTuple):
     q_land: jnp.ndarray    # specific humidity [g/kg]
     q_sea: jnp.ndarray
     rho_wind: jnp.ndarray  # density * wind speed incl. gustiness [kg/m2/s]
+    rho: jnp.ndarray       # near-surface air density p0*psa/(rd*t0) [kg/m3]
 
 
 def _clipped_excess(excess, dtheta, astab):
@@ -379,6 +383,198 @@ def _land_fluxes(
     return SurfaceTypeFluxes(ustr, vstr, shf, evap, rlus, hfluxn), tskin
 
 
+class SlimLandInputs(NamedTuple):
+    """SLIM's land under the SPEEDY host for one step (``land_model="slim"``).
+
+    ``state`` is the carried :class:`~jcm.physics.surface.slim.SlimLandData`,
+    already seeded where unset (:func:`~jcm.physics.surface.slim.slim_term.
+    resolve_state`), shaped ``(NSOIL, *horiz)`` / ``(*horiz)``; ``props`` the
+    step's SLIM surface properties (``column_properties``), ``params`` SLIM's
+    constants and ``precipitation`` the rain and snow reaching the surface
+    this step [kg m-2 s-1], which the land splits itself
+    (:func:`snowfall_fraction`).
+    """
+
+    state: SlimLandData
+    props: dict
+    params: SlimParameters
+    precipitation: jnp.ndarray
+
+
+#: CLM5's rain/snow repartition (``atm2lndMod.F90::repartition_rain_snow``,
+#: defaults ``precip_repartition_{nonglc,glc}_all_{snow,rain}_t``) [degC]:
+#: all snow at or below the first temperature, all rain at or above the
+#: second, linear between; glaciers 2 K colder.
+SNOWFALL_RAMP_C = (0.0, 2.0)
+SNOWFALL_RAMP_GLACIER_C = (-2.0, 0.0)
+
+
+def snowfall_fraction(t_air, glacier):
+    """Return the share of the precipitation that reaches the land as snow.
+
+    SPEEDY's atmosphere has no ice phase, so its precipitation carries no
+    rain/snow split; the land makes it as CLM5 repartitions the
+    atmosphere's precipitation (``repartition_rain_snow``): a linear ramp in
+    the near-surface air temperature, all snow at 0 °C and below, all rain at
+    2 °C and above (−2 °C and 0 °C over glacier).
+    """
+    g = jnp.asarray(glacier) > 0.5
+    t = t_air - c.tmelt
+    snow_t = jnp.where(g, SNOWFALL_RAMP_GLACIER_C[0], SNOWFALL_RAMP_C[0])
+    rain_t = jnp.where(g, SNOWFALL_RAMP_GLACIER_C[1], SNOWFALL_RAMP_C[1])
+    return jnp.clip((rain_t - t) / (rain_t - snow_t), 0.0, 1.0)
+
+
+def _slim_land_fluxes(
+    air: NearSurfaceAir,
+    sfp: SurfaceFluxParameters,
+    terrain: TerrainData,
+    physics_data: PhysicsData,
+    esbc,
+    rsds,
+    rlds,
+    slim: SlimLandInputs,
+) -> tuple[SurfaceTypeFluxes, jnp.ndarray, SlimLandData]:
+    """Land fluxes on SLIM's soil column, and SLIM's step.
+
+    The surface is SLIM's top soil layer (``mml_main.F90``: the top layer's
+    temperature closes the surface energy balance). The balance is SPEEDY's
+    skin energy balance (:func:`_land_fluxes`'s Newton step on the land
+    tile's net heat flux, the atmosphere held fixed, every flux linear in the
+    surface temperature) with its ground term ``clambda·(T_s − stl_am)``
+    replaced by the top row of SLIM's soil tridiagonal eliminated from the
+    bottom, ``den·ΔT₁ = num + F`` (:func:`~jcm.physics.surface.slim.
+    slim_land.eliminate_soil_column`). That is SLIM's own surface solve
+    (its ``f0 + df0·ΔT`` added to the top row) with SPEEDY's exchange
+    coefficients::
+
+        ΔT₁ = (num + F₀) / (den + dF/dT),      F = R_n − SH − LH
+
+    SPEEDY's skin first guess (the daytime excess ``ctday·…`` over a daily
+    land temperature) and its ``lskineb`` switch do not apply: the top layer
+    resolves the diurnal cycle, and the balance must close for the column
+    to conserve energy.
+
+    Evaporation is SLIM's ``E = ρ(q_s − q_a)·β_eff/(r_evap + r_a)`` with
+    ``r_a = 1/(C_h|U|)`` from SPEEDY's stability-corrected land exchange,
+    i.e. SPEEDY's bulk formula with ``csat = cair =`` the factor of
+    :func:`~jcm.physics.surface.slim.slim_land.evaporation_factor`, limited
+    so a step cannot take more than the buckets hold. Dew is allowed, as in
+    SLIM. Where there is snow the land pays the latent heat of sublimation.
+
+    Snow melt is SLIM's: the energy that would lift the provisional surface
+    above the freezing point, up to the snow present, charged against the
+    balance's capacity ``den + dF/dT``. The column is completed from
+    ``ΔT₁`` and its water freezes or thaws (``phase_change``); the buckets
+    then take the rain, the snow, the melt and the evaporation
+    (``update_buckets``).
+
+    The precipitation is split by :func:`snowfall_fraction`. SPEEDY's
+    condensation released only the latent heat of vaporisation, so turning
+    rain into snow releases ``L_f·snowfall``; as CLM5 does
+    (``eflx_sh_precip_conversion``), it goes to the atmosphere as sensible
+    heat. With it the land and the atmosphere close one energy budget: the
+    land's ``Σ c_v·dz·T − L_f·(Σ ice + S)`` changes by exactly the
+    atmosphere-facing ``hfluxn`` (``R_n − SH − alhc·E``), save the latent
+    deficit of snow that runs off above the cap or a glacier supplies.
+
+    Returns the land fluxes (``hfluxn`` atmosphere-facing, as SPEEDY's),
+    the new surface temperature, and the new :class:`SlimLandData`.
+    """
+    p = slim.params
+    st = slim.state
+    props = slim.props
+    dt = physics_data.dt_seconds
+    alb_l = physics_data.mod_radcon.alb_l
+    glacier = props["glc_mask"]
+
+    z, dz, zh, max_water = slim_land.soil_layer_geometry(p)
+    _, cv, tkh = slim_land.soil_thermal_properties(
+        props["soil_tk_1d"], props["soil_cv_1d"], props["glc_tk_1d"],
+        props["glc_cv_1d"], glacier, z, zh)
+    t_soil0 = st.soil_temperature
+    t0 = t_soil0[0]
+
+    rho_wind = air.rho_wind * _stability_factor(t0, air.t2_land, sfp)
+    forog = get_orog_land_sfc_drag(terrain.phis0, sfp.hdrag)
+    cdldv = sfp.cdl * air.rho_wind * forog
+    ustr = -cdldv * air.u_bottom
+    vstr = -cdldv * air.v_bottom
+
+    chl_rw = sfp.chl * rho_wind                  # ρ·C_h|U| [kg m-2 s-1]
+    chlcp = sfp.chl * c.cpd
+    exchange_velocity = chl_rw / air.rho         # C_h|U| [m/s]
+
+    # SLIM's evaporation factor from the step-start buckets, limited to the
+    # water and snow present (glaciers never run out).
+    snow_on = slim_land.snow_indicator(st.snow, glacier, p)
+    beta = slim_land.bucket_beta(st.water, props["bucketdepth"], p)
+    factor = slim_land.evaporation_factor(
+        beta, snow_on, exchange_velocity, props["evap_res"], p)
+    qsat0 = get_qsat(t0, air.psa, 1.0)
+    potential = 1.0e-3 * chl_rw * (qsat0 - air.q_land)      # kg m-2 s-1
+    available = jnp.where(glacier > 0.5, jnp.inf, st.water + st.snow)
+    factor = slim_land.cap_evaporation_factor(factor, potential, available, dt)
+
+    # Rain and snow reaching the land, and the fusion heat of the conversion.
+    snowfall = snowfall_fraction(air.t_land, glacier) * slim.precipitation
+    rain = slim.precipitation - snowfall
+    conversion_heat = c.alhf * snowfall                        # W/m2, to the air
+    # Latent heat per gram evaporated: vaporisation, plus fusion where the
+    # water leaves the snow (SLIM's L_s over snow).
+    latent = alhc + snow_on * (1.0e-3 * c.alhf)                # J/g
+
+    # The turbulent sensible heat the surface loses; the conversion heat is
+    # the precipitation's, released to the air without passing through the
+    # surface (the snow bucket carries the matching latent deficit).
+    shf0 = chlcp * rho_wind * (t0 - air.t_land)
+    evap0 = chl_rw * factor * (qsat0 - air.q_land)             # g m-2 s-1
+    tsk3 = t0 ** 3.0
+    drls = 4.0 * esbc * tsk3
+    rlus0 = esbc * tsk3 * t0
+    absorbed = rsds * (1.0 - alb_l) + rlds
+    net0 = absorbed - rlus0 - shf0 - latent * evap0
+    dqsat = get_qsat(t0 + 1.0, air.psa, 1.0) - qsat0
+    dnet = drls + chl_rw * (c.cpd + latent * factor * dqsat)   # -dF/dT [W m-2 K-1]
+
+    den, num, e, f = slim_land.eliminate_soil_column(t_soil0, cv, tkh, z, dz, dt)
+    capacity = den + dnet
+    dt_free = (num + net0) / capacity
+    melt_heat = slim_land.melt_energy(t0 + dt_free, capacity, st.snow, glacier, dt, p)
+    dts = dt_free - melt_heat / capacity
+    tskin = t0 + dts
+
+    shf = shf0 + chlcp * rho_wind * dts + conversion_heat
+    evap = evap0 + chl_rw * factor * dqsat * dts
+    rlus = rlus0 + drls * dts
+    hfluxn = absorbed - (rlus + shf + alhc * evap)
+
+    t_soil = slim_land.complete_soil_column(t_soil0, dts, e, f)
+    dzc = dz.reshape((-1,) + (1,) * (t_soil.ndim - 1))
+    ground = jnp.sum(cv[1:] * dzc[1:] * (t_soil[1:] - t_soil0[1:]), axis=0) / dt
+    t_soil, soil_ice, phase_heat = slim_land.phase_change(
+        t_soil, st.soil_ice, cv, dz, max_water, dt)
+
+    melt = melt_heat / c.alhf                                  # kg m-2 s-1
+    evaporation = 1.0e-3 * evap                                # kg m-2 s-1
+    buckets = slim_land.update_buckets(
+        st.water, st.snow, rain, snowfall, melt, evaporation, props["bucketdepth"],
+        glacier, dt, p)
+    new = st.copy(
+        soil_temperature=t_soil, soil_ice=soil_ice,
+        water=buckets["water"], snow=buckets["snow"],
+        beta=beta, evaporation_factor=factor, evaporation=evaporation,
+        snow_evaporation=buckets["snow_evaporation"],
+        water_evaporation=buckets["water_evaporation"],
+        rain=rain, snowfall=snowfall, snow_melt=melt, melt_heat_flux=melt_heat,
+        runoff=buckets["runoff"], glacier_supply=buckets["glacier_supply"],
+        phase_change_heat_flux=phase_heat, soil_heat_flux=ground,
+        bucket_capacity=props["bucketdepth"],
+        roughness_length_momentum=p.momentum_roughness_fraction * props["roughness"],
+    )
+    return SurfaceTypeFluxes(ustr, vstr, shf, evap, rlus, hfluxn), tskin, new
+
+
 def _sea_fluxes(
     air: NearSurfaceAir,
     sfp: SurfaceFluxParameters,
@@ -473,8 +669,8 @@ def _extrapolate_to_surface(
     t1_land, t1_sea = blend(t1_land, t2_land), blend(t1_sea, t2_sea)
 
     t0 = t1_sea + terrain.fmask * (t1_land - t1_sea)
-    rho_wind = ((c.p0 * psa / (c.rd * t0))
-                * jnp.sqrt(u_wind ** 2 + v_wind ** 2 + sfp.vgust ** 2))
+    rho = c.p0 * psa / (c.rd * t0)
+    rho_wind = rho * jnp.sqrt(u_wind ** 2 + v_wind ** 2 + sfp.vgust ** 2)
 
     rh_bottom = physics_data.humidity.rh[-1]
     q_bottom = state.specific_humidity[-1]
@@ -486,6 +682,7 @@ def _extrapolate_to_surface(
         q_land=_near_surface_humidity(t1_land, psa, rh_bottom, q_bottom, sfp),
         q_sea=_near_surface_humidity(t1_sea, psa, rh_bottom, q_bottom, sfp),
         rho_wind=rho_wind,
+        rho=rho,
     )
     return air, t0
 
@@ -523,6 +720,46 @@ def get_surface_fluxes_by_type(
 ) -> tuple[PhysicsTendency, PhysicsData, SurfaceFluxesByType | None]:
     """Surface fluxes, their lowest-level tendencies and the per-type fluxes.
 
+    The prescribed or slab land; :func:`get_surface_fluxes_slim` runs the
+    SLIM land. See :func:`_surface_fluxes` for the arguments and returns.
+    """
+    tendencies, physics_data, by_type, _ = _surface_fluxes(
+        state, physics_data, parameters, forcing, terrain,
+        prescribed=prescribed, land_params=land_params)
+    return tendencies, physics_data, by_type
+
+
+@jit
+def get_surface_fluxes_slim(
+    state: PhysicsState,
+    physics_data: PhysicsData,
+    parameters: Parameters,
+    forcing: ForcingData,
+    terrain: TerrainData,
+    slim: SlimLandInputs,
+) -> tuple[PhysicsTendency, PhysicsData, SurfaceFluxesByType, SlimLandData]:
+    """Surface fluxes over SLIM's land (``land_model="slim"``), and its step.
+
+    :func:`_surface_fluxes` with the land tile on SLIM's soil column and
+    buckets (:func:`_slim_land_fluxes`); the fourth return is the new SLIM
+    carry. SLIM runs interactively only: a coupler's prescribed fluxes would
+    hand the atmosphere an evaporation the buckets did not lose.
+    """
+    return _surface_fluxes(state, physics_data, parameters, forcing, terrain, slim=slim)
+
+
+def _surface_fluxes(
+    state: PhysicsState,
+    physics_data: PhysicsData,
+    parameters: Parameters,
+    forcing: ForcingData,
+    terrain: TerrainData,
+    prescribed: PrescribedFluxes | None = None,
+    land_params: LandModelParameters | None = None,
+    slim: SlimLandInputs | None = None,
+):
+    """Surface fluxes, their lowest-level tendencies and the per-type fluxes.
+
     Args:
         state: Atmospheric state; the lowest level supplies the bulk-formula
             air properties.
@@ -549,16 +786,23 @@ def get_surface_fluxes_by_type(
             carried anomaly ``physics_data.land_model.stl_anom``, and the
             anomaly is stepped with this step's land-tile net heat flux
             (:func:`step_slab_land`).
+        slim: SLIM's land (:class:`SlimLandInputs`), or ``None``. With it the
+            land tile's surface is SLIM's top soil layer and the step
+            advances SLIM's column and buckets (:func:`_slim_land_fluxes`);
+            exclusive with ``prescribed`` and ``land_params``.
 
     Returns:
         The wind, temperature and humidity tendencies applied to the lowest
-        model level; ``physics_data`` with ``surface_flux`` updated; and the
+        model level; ``physics_data`` with ``surface_flux`` updated; the
         sea and land fluxes the grid mean was merged from
-        (:class:`SurfaceFluxesByType`). In forced mode the last is ``None``:
-        the delivered fluxes are then the coupler's grid means, which no
-        per-type split reproduces.
+        (:class:`SurfaceFluxesByType`; in forced mode ``None``: the delivered
+        fluxes are then the coupler's grid means, which no per-type split
+        reproduces); and the new SLIM carry (``None`` without SLIM).
 
     """
+    if slim is not None and (prescribed is not None or land_params is not None):
+        raise ValueError("The SLIM land runs interactively and on its own: "
+                         "slim excludes prescribed fluxes and the slab land.")
     sfp = parameters.surface_flux
     esbc = parameters.mod_radcon.emisfc * c.sbc
     rsds = physics_data.shortwave_rad.rsds
@@ -579,13 +823,30 @@ def get_surface_fluxes_by_type(
     stl_land = forcing.stl_am
     if land_params is not None:
         stl_land = stl_land + physics_data.land_model.stl_anom.astype(stl_land.dtype)
-    land_fluxes = lambda: _land_fluxes(
-        air, sfp, forcing, terrain, physics_data, esbc, rsds, rlds, stl_land)
-    no_land = jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype),
-                           jax.eval_shape(land_fluxes))
-    land, tskin = jax.lax.cond(
-        terrain.lfluxland, lambda _: land_fluxes(), lambda _: no_land, operand=None,
+
+    def land_fluxes():
+        if slim is not None:
+            return _slim_land_fluxes(
+                air, sfp, terrain, physics_data, esbc, rsds, rlds, slim)
+        return (*_land_fluxes(
+            air, sfp, forcing, terrain, physics_data, esbc, rsds, rlds, stl_land), None)
+
+    shapes = jax.eval_shape(land_fluxes)
+    zeros = lambda leaf: jnp.zeros(leaf.shape, leaf.dtype)
+
+    def no_land():
+        # Without land fluxes (an aquaplanet's lfluxland off) SLIM's state
+        # is carried unchanged.
+        kept = None if slim is None else jax.tree.map(
+            lambda leaf, ref: jnp.asarray(leaf).astype(ref.dtype), slim.state, shapes[2])
+        return (*jax.tree.map(zeros, shapes[:2]), kept)
+
+    land, tskin, slim_out = jax.lax.cond(
+        terrain.lfluxland, lambda _: land_fluxes(), lambda _: no_land(), operand=None,
     )
+    if slim is not None:
+        # The land's surface temperature is SLIM's top soil layer.
+        stl_land = slim_out.soil_temperature[0].astype(stl_land.dtype)
     sea, tsea = _sea_fluxes(air, sfp, forcing, physics_data, esbc, rsds, rlds)
 
     merged = jax.tree.map(lambda over_land, over_sea:
@@ -668,7 +929,7 @@ def get_surface_fluxes_by_type(
         lowest(state.specific_humidity, merged.evap * rps * grdsig),
     )
 
-    return physics_tendencies, physics_data, by_type
+    return physics_tendencies, physics_data, by_type, slim_out
 
 
 def step_slab_land(stl_anom, hfluxn_land, fmask, alb0, dt_seconds,
