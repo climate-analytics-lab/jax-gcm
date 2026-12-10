@@ -702,6 +702,48 @@ def generate_subcolumns_batch(
     return jnp.concatenate([(u_top < cf[0])[jnp.newaxis], rest], axis=0)
 
 
+def maximum_random_log_probability(cloud_fraction, masks):
+    """Log probability of each maximum-random subcolumn, ``(ngpt, nc)``.
+
+    The rank is uniform on an interval conditioned on the cloud decisions
+    already made below. A cloudy layer truncates that interval; a clear
+    layer resets the next rank to Uniform(cf, 1), exactly as the sampler.
+    Masks are held fixed when differentiating this probability. Combined
+    with per-gpoint fluxes this supplies the likelihood-ratio contribution
+    missing from the usual pathwise derivative through the hard sampler.
+
+    This estimator concerns an expectation over cloud draws, not the
+    derivative of one fixed realization. At changes of the ordering of
+    equal cloud fractions the expected response may itself have a kink.
+    """
+    cf = cloud_fraction.astype(jnp.float32)[:, jnp.newaxis, :]
+    shape = masks.shape[1:]
+    zero = jnp.zeros(shape, dtype=cf.dtype)
+    one = jnp.ones(shape, dtype=cf.dtype)
+
+    def step(carry, inputs):
+        low, high, logp = carry
+        fraction, cloudy = inputs
+        # An impossible pattern can have zero-width conditioning intervals.
+        # Keep its arithmetic finite; its probability is zero and the sampler
+        # never selects it. Supported patterns use the exact interval width.
+        width = jnp.maximum(high-low, jnp.finfo(cf.dtype).tiny)
+        upper = jnp.minimum(high, fraction)
+        selected = jnp.where(cloudy, upper-low,
+                             high-jnp.maximum(low, fraction))
+        selected = jnp.clip(selected, 0., width)
+        # log(interval) - log(width), rather than log(interval / width):
+        # the latter's division VJP forms 1/width**2 and can overflow even
+        # for impossible patterns whose probability and cotangent are zero.
+        logp = logp + (jnp.log(jnp.maximum(selected, jnp.finfo(cf.dtype).tiny))
+                       - jnp.log(width))
+        return (jnp.where(cloudy, low, fraction),
+                jnp.where(cloudy, upper, one), logp), None
+
+    (_, _, logp), _ = lax.scan(step, (zero, one, zero), (cf, masks), reverse=True)
+    return logp
+
+
 def column_key(
     base_key: jax.Array,
     *,
