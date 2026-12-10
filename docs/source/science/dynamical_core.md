@@ -153,7 +153,9 @@ humidity are diffused as SPEEDY diffuses them, corrected for orography
 dycore adds the physics-supplied correction ``c`` to the field, diffuses
 ``x + c`` and removes ``c``
 (``DinosaurDycore.step(..., diffusion_correction=c)``). The correction is
-SPEEDY's: ``tcorh = γ·Φ_s/(1000 g)`` with γ = 6 K/km and ``tcorv =
+SPEEDY's: ``tcorh = γ·Φ_s/(1000 g)`` with γ = 6 K/km and ``Φ_s`` the
+surface geopotential truncated at the model's resolution (SPEEDY's ``phis0``,
+``TerrainData.phis0``), ``tcorv =
 σ^(Rγ/1000g)``; ``qcorh = 0.7·(q_sat(T_s + tcorh, 1000 hPa) − q_sat(T_s,
 p_s))`` with ``p_s`` the standard-atmosphere pressure of the ground and
 ``qcorv = σ³``; zero at the top level for ``T`` and the top two for ``q``
@@ -173,8 +175,8 @@ the winds) is returned as a uniform increment, so diffusion plus heating
 leaves the global ``∫(c_p T + K) dp/g`` unchanged to round-off. The
 temperature is diffused before the heating is added, so the heat is not
 itself diffused. Unset, ``frictional_heating`` follows the physics
-(``Physics.preferred_frictional_heating``): the SPEEDY terms ask for it, the
-ECHAM hosts and Held–Suarez do not.
+(``Physics.preferred_frictional_heating``): SPEEDY's forcing term asks for it,
+so every SPEEDY host has it; the ECHAM hosts and Held–Suarez do not.
 
 **Vertical coordinate: built-in and user hybrid tables.** A ``hybrid`` grid is
 ECHAM's own L47 or L95 half-level table (``jcm/physics/echam/echam_levels.py::
@@ -356,8 +358,8 @@ is float64 dynamics driving float32 physics by default
 working state), which the canonical ``pyses_ne30l47``/``l95`` configurations
 rely on. The SPEEDY host's global energy budget closes to +0.40 W/m² (the
 atmosphere gains that much more than its boundary fluxes deliver; 20-day
-January ledger at T31L8, against −3.48 without the three closures above and
-the surface-drag heating of {doc}`surface`): the orographically corrected T
+January ledger at T31L8, against −3.48 without the two choices above and the
+surface-drag heating of {doc}`surface`): the orographically corrected T
 and q diffusion +0.29, the Eulerian dynamics step and the global-mean
 surface-pressure filter together +0.08, and the spectral projection of the
 physics tendency +0.03. No global energy fixer closes the remainder.

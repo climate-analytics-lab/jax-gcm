@@ -234,18 +234,6 @@ class SpeedyTermBase(PhysicsTerm):
         """
         return "eulerian"
 
-    def preferred_frictional_heating(self) -> bool:
-        """SPEEDY's host returns the hyperdiffusion's kinetic-energy loss as heat.
-
-        SPEEDY's Fortran does not: its momentum hyperdiffusion removes about
-        1.5 W m-2 of kinetic energy at T31 that nothing returns, one of the
-        leaks that break the host's energy closure. The dycore's frictional
-        heating (CAM's closure, :meth:`jcm.dycore.dinosaur.dycore.DinosaurDycore.resolve_frictional_heating`)
-        is a deliberate deviation for energy conservation; see
-        docs/source/science/dynamics.md.
-        """
-        return True
-
     def cache_coords(self, coords):
         speedy_coords = SpeedyCoords.from_coordinate_system(coords)
         self._speedy_coords = nnx.Variable(speedy_coords)
@@ -315,6 +303,22 @@ class SpeedyForcing(SpeedyTermBase):
         diagnostics["_forcing_2d"] = forcing
         return tend, diagnostics
 
+    def preferred_frictional_heating(self) -> bool:
+        """Ask the dycore to return the hyperdiffusion's kinetic-energy loss as heat.
+
+        SPEEDY's Fortran does not: its momentum hyperdiffusion removes about
+        1.5 W m-2 of kinetic energy at T31 that nothing returns, one of the
+        leaks that break the host's energy closure. The dycore's frictional
+        heating (CAM's closure,
+        :meth:`jcm.dycore.dinosaur.dycore.DinosaurDycore.resolve_frictional_heating`)
+        is a deliberate deviation for energy conservation; see
+        docs/source/science/dynamical_core.md. It is asked for here, by the
+        term that sets SPEEDY's forcing and so defines a SPEEDY host, rather
+        than by every SPEEDY term, so that borrowing one SPEEDY scheme into
+        another host does not change that host's dycore.
+        """
+        return True
+
     def diffusion_correction(self, diagnostics, forcing, terrain):
         """SPEEDY's orographic corrections to the diffusion of T and q.
 
@@ -323,22 +327,26 @@ class SpeedyForcing(SpeedyTermBase):
         surface temperature is the one this step's surface fluxes saw
         (``surface_flux.tsfc``: the ice-blended sea temperature and, with the
         slab land, the land temperature with its anomaly, as SPEEDY's
-        ``sst_am``/``stl_am`` carry them); a composition without SPEEDY's
-        surface fluxes falls back to the forcing's climatologies.
+        ``sst_am``/``stl_am`` carry them). Every SPEEDY term carries the
+        ``surface_flux`` record, zero until SPEEDY's surface fluxes fill it,
+        so where it is not positive (a composition without them) the
+        forcing's ``fmask``-blend of ``stl_am`` and the SST is used instead.
         """
         from jcm.physics.forcing.speedy_forcing import diffusion_correction
 
         nodal_shape = tuple(self._nodal_shape)
+        climatology = forcing.sea_surface_temperature + terrain.fmask * (
+            forcing.stl_am - forcing.sea_surface_temperature)
+        climatology = jnp.reshape(climatology, nodal_shape)
         surface_flux = diagnostics.get("_surface_flux")
+        tsfc = climatology
         if surface_flux is not None:
-            tsfc = surface_flux.tsfc
-        else:
-            tsfc = forcing.sea_surface_temperature + terrain.fmask * (
-                forcing.stl_am - forcing.sea_surface_temperature)
-        tsfc = jnp.reshape(tsfc, nodal_shape)
-        orog = jnp.reshape(terrain.orog, nodal_shape).astype(tsfc.dtype)
+            published = jnp.reshape(surface_flux.tsfc, nodal_shape).astype(
+                climatology.dtype)
+            tsfc = jnp.where(published > 0.0, published, climatology)
+        phis0 = jnp.reshape(terrain.phis0, nodal_shape).astype(tsfc.dtype)
         fsg = jnp.asarray(self._speedy_coords.get_value().fsg, dtype=tsfc.dtype)
-        return diffusion_correction(tsfc, orog, fsg)
+        return diffusion_correction(tsfc, phis0, fsg)
 
 
 class SpeedyHumidity(SpeedyTermBase):

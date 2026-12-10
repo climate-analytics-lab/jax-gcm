@@ -912,9 +912,14 @@ class DinosaurDycore(DynamicalCore):
         is unchanged by diffusion plus heating to round-off.
         """
         grid = self.coords.horizontal
+        # The wind increment comes from the modal increment (the transform is
+        # linear), not from differencing two gridpoint winds: the diffusion
+        # barely touches the energetic large scales, so that difference would
+        # cancel to float32 noise. dK = du.(u0 + du/2) is then exact.
         u0, v0 = vor_div_to_uv_nodal(grid, before.vorticity, before.divergence)
-        u1, v1 = vor_div_to_uv_nodal(grid, after.vorticity, after.divergence)
-        dk = 0.5 * ((u1 - u0) * (u1 + u0) + (v1 - v0) * (v1 + v0))
+        du, dv = vor_div_to_uv_nodal(grid, after.vorticity - before.vorticity,
+                                     after.divergence - before.divergence)
+        dk = du * (u0 + 0.5 * du) + dv * (v0 + 0.5 * dv)
         heat_modal = grid.to_modal(-dk / self._cp)
         weight = (self._nodal_tracer_column_weight(after)
                   * jnp.asarray(grid.quadrature_weights))
