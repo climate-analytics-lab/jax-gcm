@@ -180,24 +180,31 @@ def get_coords(
         **partition_specs,
     )
 
-# Function to take a field in grid space and truncate it to a given wavenumber
 def spectral_truncation(grid: HorizontalGridTypes, grid_field):
-    """grid_field: field in grid space
-    trunc: truncation level, # of wavenumbers to keep
+    """Truncate a gridpoint field to total wavenumber ``total_wavenumbers - 2``.
+
+    SPEEDY's ``spectral_truncation`` (``boundaries.f90``, which makes ``phis0``
+    from ``phi0``): every coefficient whose total wavenumber exceeds the
+    model's truncation is zeroed. On dinosaur's real modal basis the second
+    axis is the total wavenumber ``l`` (the first interleaves the zonal
+    wavenumbers ``0, 1, -1, 2, -2, ...``), so the cut is on that axis alone;
+    ``|m| <= l`` is the basis' own triangle. The truncation is two below the
+    basis' ``total_wavenumbers`` (T31 on the T31 grid, whose basis carries
+    33 total wavenumbers).
+
+    Args:
+        grid: dinosaur horizontal grid.
+        grid_field: gridpoint field, shape ``grid.nodal_shape``.
+
+    Returns:
+        The truncated gridpoint field.
+
     """
     spectral_field = grid.to_modal(grid_field)
-    nx,mx = spectral_field.shape
-    n_indices, m_indices = jnp.meshgrid(jnp.arange(nx), jnp.arange(mx), indexing='ij')
-    total_wavenumber = m_indices + n_indices
-
-    # the spectral resolution is total wavenumbers - 2
-    truncation_number = (grid.total_wavenumbers - 2)
-
+    total_wavenumber = jnp.arange(spectral_field.shape[-1])
+    truncation_number = grid.total_wavenumbers - 2
     spectral_field = jnp.where(total_wavenumber > truncation_number, 0.0, spectral_field)
-
-    truncated_grid_field = grid.to_nodal(spectral_field)
-
-    return truncated_grid_field
+    return grid.to_nodal(spectral_field)
 
 def validate_ds(ds, expected_structure):
     """Validate that an xarray Dataset has the expected variables and dimensions.
