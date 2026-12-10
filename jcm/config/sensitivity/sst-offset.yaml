@@ -1,0 +1,36 @@
+# Response of the top-of-atmosphere longwave flux, column water vapour and
+# precipitation to a uniform sea-surface-temperature offset. The cleanest
+# control to check a multi-step tangent against: the forcing enters the
+# surface scheme only, the response is large and smooth, and the sign of every
+# objective is known (warmer SST: more OLR, water vapour and rain).
+#
+# Intended host: an ECHAM configuration warm-started from a hosted state, e.g.
+#   python -m jcm.main +configuration=t63-echam-2m run=sensitivity \
+#       sensitivity=sst-offset init=from_state init.file=<warm state> \
+#       run.start_time=2000-12-31
+#
+# WHY these choices:
+# * forcing_offset on `sea_surface_temperature`: a uniform K offset of the
+#   prescribed SST at every record, theta = 0 unperturbed.
+# * Global and tropical (20S-20N) OLR: the tropical mean carries the
+#   convective response and has a larger signal-to-noise than the global one.
+# * Precipitation is the sum of the large-scale and convective fluxes (mm/day).
+# * step 0.1 K: a 0.1 K SST change moves a global mean by ~0.1-1 % of its
+#   value, above float32 rounding of a difference of two runs, and well inside
+#   the linear range of the response.
+defaults:
+  - default
+  - _self_
+
+control:
+  kind: forcing_offset
+  field: sea_surface_temperature
+
+objectives:
+  - {name: olr_global, kind: carry_mean, path: radiation.toa_lw_up}
+  - {name: olr_tropics, kind: carry_mean, path: radiation.toa_lw_up, box: [-20, 20, 0, 360]}
+  - {name: cwv_global, kind: column_water_vapour}
+  - {name: precip_global, kind: precipitation}
+
+finite_difference:
+  step: 0.1

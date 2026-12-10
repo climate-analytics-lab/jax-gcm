@@ -1,0 +1,40 @@
+# Response of precipitation and OLR to the Tiedtke-Nordeng convective CAPE
+# adjustment time `tau` (ECHAM cmftau; term `tiedtke_convection`, an nnx.Param
+# of ConvectionParameters). A tunable of the kind users calibrate, entering
+# the closure of the mass-flux scheme directly.
+#
+# Intended host: an ECHAM configuration with Tiedtke-Nordeng convection, e.g.
+#   python -m jcm.main +configuration=t63-echam-2m run=sensitivity \
+#       sensitivity=convection-parameter init=from_state init.file=<warm state>
+#
+# WHY these choices:
+# * relative: true. `tau` is in seconds, and what a calibration varies is a
+#   fraction of it, so theta is a multiplier of the base value and the
+#   derivative is per unit fractional change.
+# * Convective precipitation is reported next to the total: it is the part
+#   that responds first and the total is the part that matters, and the
+#   difference shows whether the large-scale scheme compensates.
+# * step 0.01 (1 %): a longer adjustment time lowers the convective mass flux
+#   linearly (the closure is mass_flux = CAPE / (tau * ...)), so 1 % is inside
+#   the linear range and gives a precipitation change well above float32
+#   rounding.
+defaults:
+  - default
+  - _self_
+
+control:
+  kind: parameter
+  term: tiedtke_convection
+  field: tau
+  relative: true
+
+objectives:
+  - {name: precip_global, kind: precipitation}
+  - name: precip_convective
+    kind: carry_mean
+    path: [convection.precip_conv, convection.precip_conv_snow]
+    scale: 86400.0
+  - {name: olr_global, kind: carry_mean, path: radiation.toa_lw_up}
+
+finite_difference:
+  step: 0.01
