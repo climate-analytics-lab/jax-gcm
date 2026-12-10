@@ -392,10 +392,12 @@ top level's zonal-mean flow (#1272).
   / ``default`` constructors; ``_ECHAM_LMIDATM_ORDERS``; ``diffuse_zonal_mean``;
   ``frictional_heating``.
 - ``jcm/dycore/dinosaur/dycore.py`` — ``resolve_frictional_heating``,
-  ``_add_frictional_heating``, ``_modal_diffusion_correction``; the
-  ``diffusion_correction`` argument of ``step``.
+  ``_add_frictional_heating``, ``_modal_diffusion_correction``, ``step``
+  (which takes the physics' diffusion correction).
 - ``jcm/physics/forcing/speedy_forcing.py`` — ``diffusion_correction`` (SPEEDY's
-  ``tcorh``/``tcorv``/``qcorh``/``qcorv``), supplied by ``SpeedyForcing``.
+  orographic correction of the T and q diffusion).
+- ``jcm/physics/speedy/speedy_terms.py`` — ``SpeedyForcing`` (supplies that
+  correction and asks the dycore for the frictional heating).
 - ``jcm/config/run/longrun.yaml`` — ECHAM upper sponge.
 
 **Validation evidence.** ``jcm/dycore/dinosaur/dycore_test.py``,
