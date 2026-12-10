@@ -263,11 +263,13 @@ Keeping it that way, when writing a module:
 
 ## Process-global JAX config: `jax_enable_x64`
 
-Two dependencies turn float64 on for the whole process:
+Three dependencies turn float64 on for the whole process:
 
 * `import mam4_jax` does it at import time, and `Mam4JaxMicrophysics.__init__`
   does it again explicitly (default-on via `MAM4_JAX_ENABLE_X64`, so the
   dycore state built afterwards inherits the precision the MAM4 core needs);
+* `M7JaxMicrophysics.__init__` does it the same way from its own variable,
+  `M7_JAX_ENABLE_X64` (also default-on); it does not read MAM4's;
 * the pySES CAM-SE backend does it when its first grid/dycore is built.
 
 A test that leaves the flag on runs every later test in the same process (or
@@ -295,7 +297,8 @@ Two deliberate exceptions:
   around its own `import mam4_jax`, so importing the adapter, wherever it
   happens, cannot change anyone's dtype.
   Constructing the adapter still sets the precision it needs; set
-  `MAM4_JAX_ENABLE_X64=0` to force a float32 core.
+  `MAM4_JAX_ENABLE_X64=0` (`M7_JAX_ENABLE_X64=0` for the M7 adapter) to force
+  a float32 core.
 
 The default CI jobs never see the mam4 side of this: they install
 `pip install -e .` with no extras, so those tests skip there. The pin is what

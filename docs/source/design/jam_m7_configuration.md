@@ -244,9 +244,64 @@ scheme's diagnostics) work unchanged on the M7 population.
 
 `m7-jax` passes its full test suite on jax 0.10.2, the line jcm validates
 on, so the extra does not need a newer jax. The core runs in
-float64 by default, as `mam4-jax` does; a `core_dtype="float32"` forward-only
-option runs it in float32 under a scoped `jax.enable_x64(False)` with boundary
-casts.
+float64 by default, as `mam4-jax` does, and that default reaches the whole
+model: building the core sets the process's `jax_enable_x64` from
+`M7_JAX_ENABLE_X64` (default `1`; `ModalMicrophysicsTerm.configure_core_execution`),
+so the dynamical core and every other term run in float64 with it. The core
+reads only its own variable, never MAM4's `MAM4_JAX_ENABLE_X64`.
+`M7_JAX_ENABLE_X64=0` runs the whole model in float32. A
+`core_dtype="float32"` forward-only option (`M7_JAX_CORE_DTYPE=float32`)
+instead runs only the core in float32, under a scoped
+`jax.enable_x64(False)` with boundary casts, inside a float64 host.
+
+**Production runs are float32 throughout.** Every launcher sets
+`M7_JAX_ENABLE_X64=0` beside `MAM4_JAX_ENABLE_X64=0`
+(`tools/release_validation/launch.py`, `tools/benchmark.py --f32` and the
+Derecho and Kubernetes run skills), and a run's provenance records both. The
+preset's levers were fitted in float64 ({doc}`jam_aerosol_retune`), and the
+v3.1 release year, its hosted warm state and the member's regression fixture
+are float64 too. A checkpoint's precision is not converted on load
+({doc}`checkpoint_compatibility`), so a float32 run cannot start from them.
+The data mirror therefore also hosts
+`echam-jam-m7-t63-l47_v31_warm_f32.msgpack`, the warm state with every float64
+array cast to float32 and nothing else changed (its provenance record names
+the source by hash). It is the float32 warm start, and the float32 arms below
+start from it.
+
+A 30-day ensemble A/B puts float32 within weather noise of float64. All
+members run the M7 preset from the hosted v3.1 warm state on 2000-12-31 at
+jax-gcm `0b3bbe59` on an A100, in 5-day chunks. There are four float64
+members, the control and three noise twins with gravity raised by 1, 2 and
+3 ppm, and two float32 members, a control and one twin. A difference is given
+in standard errors of the float64 ensemble, σ₆₄·√(1/4 + 1/2):
+
+| global mean | days 5–10, f32 − f64 | 30 days, f32 − f64 |
+|---|---|---|
+| SO₄, BC, OC, sea-salt burden | ≤ 0.2 % (≤ 1.4 SE) | ≤ 1.3 % (≤ 0.6 SE) |
+| dust burden | −8 % (−1.6 SE) | −12 % (−0.4 SE) |
+| AOD (550 nm) | −0.2 % (−0.8 SE) | −1.1 % (−0.3 SE) |
+| LWP / IWP | +0.2 % / 0.0 % | +1.3 % (+1.1 SE) / −0.1 % |
+| precipitation | −0.1 % (−0.5 SE) | +0.4 % (+0.5 SE) |
+| TOA SW up / LW up | +0.12 / −0.24 W m⁻² (+1.6 / −4.3 SE) | +0.32 / −0.14 W m⁻² (+0.9 / −0.4 SE) |
+| net TOA | +0.12 W m⁻² (+2.1 SE) | −0.18 W m⁻² (−0.5 SE) |
+
+The climate-impact gate asks for a global-mean burden, AOD, water path or
+precipitation to move by 1 %, or a TOA flux by 0.5 W m⁻², by at least three
+times the weather noise in days 5–10. Nothing does: only dust moves by 1 %,
+at 1.6 SE, and the one resolved difference, −0.24 W m⁻² of outgoing
+longwave, is half the flux threshold and gone from the 30-day mean. A run
+with a float64 host and only the core in float32 passes the gate too. Its
+largest days-5–10 moves are LWP −1.1 % (−1.7 SE) and TOA SW up
+−0.36 W m⁻² (−3.7 SE, a single member's SE being σ₆₄·√(1/4 + 1)).
+
+Dust needs the ensemble. A single dust storm doubles a member's 30-day dust
+burden (members' days 20–25 range from 7 to 78 mg m⁻²), so one
+control/treatment pair reads weather as a precision effect.
+
+A float32 window from a float32 cast of the regression fixture's state stays
+inside the member's float64 release bands, using at most 41 % of any band's
+half-width (temperature). In 30-day benchmarks (2026-12) float32 ran 2.2×
+faster than float64 on an A100-80GB and 5.4× faster on an RTX PRO 6000.
 
 ## HAM-faithful variants
 

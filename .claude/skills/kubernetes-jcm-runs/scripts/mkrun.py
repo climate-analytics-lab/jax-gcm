@@ -381,7 +381,9 @@ def build(a, resolved) -> dict:
         setup=extra_pip_setup(S),
         python_env=("PYTHONPATH="
                     + ":".join(f"/work/{d}" for d in ("jax-rrtmgp", "mam4-jax"))
-                    + f" MAM4_JAX_ENABLE_X64={'0' if a.f32 else '1'}"),
+                    + "".join(f" {v}={'0' if a.f32 else '1'}"
+                              for v in ("MAM4_JAX_ENABLE_X64",
+                                        "M7_JAX_ENABLE_X64"))),
         retries=a.retries, gpus=a.gpus, cpu=a.cpu, memory=a.memory,
         gpu_product=a.gpu_product)
 

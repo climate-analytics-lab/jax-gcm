@@ -275,6 +275,7 @@ cd "$REPO"
 export PYTHONPATH=$REPO
 export JAX_PLATFORMS=cuda,cpu
 export MAM4_JAX_ENABLE_X64=0
+export M7_JAX_ENABLE_X64=0
 export XLA_PYTHON_CLIENT_MEM_FRACTION={frac}
 echo "host: $(hostname -f)"; nvidia-smi -L | head -{a.gpus}
 echo "jcm: $(git -C $REPO rev-parse --short HEAD)"

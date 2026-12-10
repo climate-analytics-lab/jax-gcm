@@ -230,7 +230,7 @@ exit $BENCH_RC
                         "env": [
                             {"name": "NODE_NAME", "valueFrom": {
                                 "fieldRef": {"fieldPath": "spec.nodeName"}}},
-                            # f32 for the MAM4 core is set by --f32 on the
+                            # f32 for the JAM cores is set by --f32 on the
                             # harness, which exports it; kept here as the
                             # default for anything else in the image.
                             {"name": "JAX_PLATFORMS", "value": "cuda,cpu"},
