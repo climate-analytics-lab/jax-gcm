@@ -237,6 +237,7 @@ def echam_physics(
     hines_launch_level: int | None = None,
     hines_launch_pressure_hpa: float | None = None,
     checkpoint_terms: bool = True,
+    detach_terms: tuple[str, ...] = (),
     radiation_scheme: str | PhysicsTerm = "rrtmgp",
     emulator_weights_file: str | None = "auto",
     radiation_compute_cre: bool = True,
@@ -480,6 +481,10 @@ def echam_physics(
             ``"both"``.
         checkpoint_terms: Whether to checkpoint each term's compute
             (memory-saving for long backward passes).
+        detach_terms: Names (``term.name``) of terms to detach from the
+            derivative: forward unchanged, zero derivative through the term
+            (see :class:`~jcm.physics.composable_physics.ComposablePhysics`).
+            Validated against the composed terms.
         radiation_scheme: ``"rrtmgp"`` (default; the RRTMGP correlated-k
             scheme), ``"emulated"`` (the neural-network emulator of RRTMGP,
             the fast option), or a radiation ``PhysicsTerm`` instance, which
@@ -1580,4 +1585,5 @@ def echam_physics(
         ],
         checkpoint_terms=checkpoint_terms,
         vectorize_columns=True,
+        detach_terms=tuple(detach_terms),
     )

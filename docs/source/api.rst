@@ -38,4 +38,6 @@ Library homes for the science the Hydra runner only adapts (see :mod:`jcm.runner
    jcm.nudging
    jcm.diagnostics
    jcm.single_column_model
+   jcm.sensitivity
+   jcm.sensitivity_check
    jcm.diffusion.DiffusionFilter

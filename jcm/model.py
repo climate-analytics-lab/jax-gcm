@@ -1167,10 +1167,40 @@ class Model:
             sim_time=sim_time,
         )
 
-    def _get_op_split_step_fn(self, forcing: ForcingData):
+    def step_function(self, forcing: ForcingData, *, physics=None):
+        """Return the operator-split single step ``step(state, carry, date)``.
+
+        Public name for the function one model step applies:
+        ``(state, carry, date) -> (state_next, carry_next)``, where ``date`` is
+        a :class:`jcm.date.DateData` and ``forcing`` is time-sliced at it.
+
+        Parameters
+        ----------
+        forcing : ForcingData
+            Boundary conditions; may hold traced arrays (a differentiable
+            control on the forcing).
+        physics : ComposablePhysics, optional
+            A structurally identical physics object used for this step function
+            only, in place of ``self.physics``. It is how traced parameters are
+            bound: :meth:`jcm.sensitivity.ParameterBinding.bind` returns a fresh
+            object graph carrying the traced values, and fresh term objects
+            are what keep the per-term ``jax.checkpoint`` trace cache from
+            reusing an earlier trace. ``None`` uses ``self.physics``.
+
+        Returns
+        -------
+        callable
+            ``step(state, carry, date) -> (state_next, carry_next)``.
+
+        """
+        return self._get_op_split_step_fn(forcing, physics=physics)
+
+    def _get_op_split_step_fn(self, forcing: ForcingData, physics=None):
         """Build the operator-split single-step function (Lie split a).
 
         One call: ``(state, physics_state) -> (state_next, physics_state_next)``.
+        ``physics`` substitutes a structurally identical physics object for this
+        step function only (default ``self.physics``).
 
         Order: ``state → gridpoint projection → physics_tendency → dycore.step``
         (which itself does the forward-Euler add, the dynamics step, and the
@@ -1188,6 +1218,7 @@ class Model:
         # the float64 scan carry ("carry input/output types differ"). Casting
         # here only ever upcasts (x64 path) or is a no-op (non-x64, where forcing
         # and state share float32), so the selection time axis is unaffected.
+        step_physics = self.physics if physics is None else physics
         work_dtype = jnp.zeros(()).dtype
         forcing = jax.tree_util.tree_map(
             lambda x: x.astype(work_dtype)
@@ -1216,7 +1247,7 @@ class Model:
                                      "_dycore_fields": extra}
             call = partial(
                 compute_physics_step_gridpoint,
-                physics=self.physics, time_step=self.dt_si.m,
+                physics=step_physics, time_step=self.dt_si.m,
             )
             # Scope the physics call as a whole. It ENCLOSES the per-term
             # scopes, so under the innermost-wins attribution rule it retains
@@ -1274,7 +1305,7 @@ class Model:
                 # the gridpoint-only default cannot reproduce.
                 with profiling.scope(profiling.BRIDGE_TO_PHYSICS):
                     new_physics_state = record_post_physics_anchor(
-                        self.physics, new_physics_state, physics_state_grid,
+                        step_physics, new_physics_state, physics_state_grid,
                         physics_tendency, self.dt_si.m,
                         after_physics_state_fn=partial(
                             self.dycore.after_physics_state, state),

@@ -422,6 +422,7 @@ def build_physics(cfg: DictConfig, coords=None):
         physics:
           checkpoint_terms: true
           vectorize_columns: true
+          detach_terms: []     # term names cut from the derivative (optional)
           terms:
             tiedtke_convection:
               _target_: jcm.physics.convection.tiedtke_nordeng.TiedtkeConvection
@@ -508,6 +509,7 @@ def build_physics(cfg: DictConfig, coords=None):
         terms=terms,
         checkpoint_terms=physics_cfg.get("checkpoint_terms", True),
         vectorize_columns=physics_cfg.get("vectorize_columns", False),
+        detach_terms=tuple(physics_cfg.get("detach_terms", None) or ()),
     )
     return physics
 
@@ -1833,6 +1835,9 @@ def run(cfg: DictConfig, model: Model | None = None):
     * ``scm`` — load a state time series, slice the column nearest to
       ``cfg.run.column.{lat_deg,lon_deg}``, and run :class:`SingleColumnModel`
       for tracer evolution at that column.
+    * ``sensitivity`` — the sensitivity check (:mod:`jcm.sensitivity_check`):
+      a multi-step tangent against an ensemble finite difference, configured
+      by the ``sensitivity`` config group.
     """
     # Apply the verbosity knob before anything can log. ``run()`` is the only
     # place jcm sets a level, deliberately: it is the CLI's own entry point,
@@ -1877,8 +1882,11 @@ def run(cfg: DictConfig, model: Model | None = None):
         return _run_prescribed(cfg, model)
     if mode == "scm":
         return _run_scm(cfg, model)
+    if mode == "sensitivity":
+        return _run_sensitivity(cfg, model)
     raise ValueError(
-        f"Unknown run.mode={mode!r}; expected 'full', 'prescribed' or 'scm'."
+        f"Unknown run.mode={mode!r}; expected 'full', 'prescribed', 'scm' or "
+        "'sensitivity'."
     )
 
 
@@ -2241,7 +2249,7 @@ def warn_on_config_traps(cfg: DictConfig, physics, forcing,
             )
 
 
-def build_run_forcing(cfg: DictConfig, model: Model):
+def build_run_forcing(cfg: DictConfig, model: Model, *, run_window=None):
     """Build the run's :class:`~jcm.forcing.ForcingData` and run its guards.
 
     The one sequence every full-mode door shares (:func:`_run_full` and
@@ -2249,13 +2257,21 @@ def build_run_forcing(cfg: DictConfig, model: Model):
     nudging target when ``nudging.enabled`` (host-resident, numpy leaves; see
     :func:`_maybe_attach_nudging_target`), then the emulator-GHG guard, the
     run-window coverage check and the config-trap warnings.
+
+    ``run_window`` is the ``(start, end)`` in seconds since 1970 that the
+    coverage check applies to; ``None`` (the full-mode runs) is the configured
+    ``run.start_time`` .. ``run.total_time`` window
+    (:func:`configured_run_window`). A mode whose length is not
+    ``run.total_time`` passes its own (:func:`_sensitivity_run_window`).
     """
     dycore = getattr(model, "dycore", None)
     forcing = build_forcing(cfg, model.coords, dycore=dycore)
     forcing = _maybe_attach_nudging_target(forcing, cfg, model)
     guard_emulator_ghg_forcing(model.physics, forcing)
-    validate_run_forcing(model.physics, forcing,
-                         run_window=configured_run_window(cfg, model))
+    validate_run_forcing(
+        model.physics, forcing,
+        run_window=(configured_run_window(cfg, model) if run_window is None
+                    else run_window))
     warn_on_config_traps(cfg, model.physics, forcing, coords=model.coords,
                          dycore=dycore)
     return forcing
@@ -2677,6 +2693,138 @@ def _run_prescribed(cfg: DictConfig, time_step_model: Model | None = None):
     validate_run_forcing(physics, forcing,
                          run_window=model._run_window_seconds(times))
     return model.run(states, forcing=forcing, times=times)
+
+
+def _sensitivity_output_path(cfg: DictConfig) -> Path:
+    """Where the sensitivity check writes its dataset (``run.output``)."""
+    from hydra.core.hydra_config import HydraConfig
+
+    name = cfg.run.get("output", "sensitivity_check.nc")
+    if HydraConfig.initialized():
+        return resolve_output_path(cfg, HydraConfig.get())
+    return Path(name)
+
+
+def _sensitivity_steps(horizons_days, dt: int) -> list[int]:
+    """Convert ``horizons_days`` to whole numbers of ``dt``-second steps."""
+    steps = []
+    for day in horizons_days or []:
+        n = float(day) * 86400.0 / dt
+        if abs(n - round(n)) > 1e-6 or round(n) < 1:
+            raise ValueError(
+                f"horizon {day} days is not a whole number of {dt} s steps.")
+        steps.append(int(round(n)))
+    if not steps:
+        raise ValueError("sensitivity.horizons_days is empty.")
+    return steps
+
+
+def _sensitivity_run_window(model: Model, steps):
+    """``[start, start + longest horizon]`` in seconds since 1970 (or ``None``).
+
+    The sensitivity mode integrates through :class:`jcm.sensitivity.Rollout`,
+    never :meth:`Model.run`, so the run length is the longest horizon and
+    ``run.total_time`` plays no part; the forcing coverage check is made over
+    this window, which is what the integration reads.
+    """
+    from jcm.model import _run_window_seconds
+    return _run_window_seconds(model.start_time, max(steps) * int(model.dt_si.m))
+
+
+def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
+    """Run the sensitivity check configured by ``cfg.sensitivity``.
+
+    A translation layer only: the config keys become calls to
+    :mod:`jcm.sensitivity_check` (the control, the objectives, the
+    initial-condition ensemble and the comparison itself live there). The
+    model, forcing and initial state are those every full-mode run uses
+    (``init`` supplies a warm start), the horizons are ``horizons_days``
+    converted to steps, and ``run.save_interval`` / ``run.chunk_days`` /
+    ``run.total_time`` play no part: the horizons set the length.
+
+    The result dataset is written to ``run.output`` (in the Hydra run
+    directory under the CLI) and the summary table logged before the
+    acceptance test, so a failing run still leaves its data. Returns the
+    :class:`jcm.sensitivity_check.SensitivityCheckResult`.
+
+    Raises:
+        ValueError: if ``cfg.sensitivity`` is incomplete or names something the
+            model does not have, or if ``acceptance.enforce`` is true and any
+            objective/horizon pair is resolved but not informative or has a
+            non-finite tangent.
+
+    """
+    from jcm import sensitivity as S
+    from jcm import sensitivity_check as sc
+
+    scfg = OmegaConf.to_container(cfg.get("sensitivity"), resolve=True) \
+        if cfg.get("sensitivity") is not None else None
+    if not scfg or not scfg.get("control", {}).get("kind"):
+        raise ValueError(
+            "run.mode=sensitivity needs the sensitivity config group with a "
+            "control: e.g. sensitivity=sst-offset (see jcm/config/sensitivity/), "
+            "or set sensitivity.control.kind and sensitivity.objectives.")
+    fd_cfg = scfg.get("finite_difference", {})
+    acc = scfg.get("acceptance", {})
+    fixed = scfg.get("fixed_meteorology", {}) or {}
+
+    if model is None:
+        model = build_model(cfg)
+    dt = int(model.dt_si.m)
+    steps = _sensitivity_steps(scfg.get("horizons_days"), dt)
+    forcing = build_run_forcing(
+        cfg, model, run_window=_sensitivity_run_window(model, steps))
+    if forcing is None:
+        # The aquaplanet fallback ``Model.run`` applies to a configuration that
+        # builds no forcing (the ``forcing=default`` group).
+        from jcm.forcing import default_forcing
+        forcing = default_forcing(model.coords.horizontal)
+    init_kwargs = initial_state_kwargs(cfg, model)
+    state, carry = model.bootstrap_state(init_kwargs.get("initial_state"))
+    carry = init_kwargs.get("initial_physics_state", carry)
+
+    grid = sc.grid_geometry(model.coords)
+    objective = sc.objectives_from_specs(model, grid, scfg.get("objectives") or [])
+    sc.validate_objective(objective, state, carry)
+    binding = S.split_parameters(model.physics)
+    control = sc.build_control(scfg["control"], grid, binding.values)
+
+    rollout_kwargs = {}
+    if fixed.get("keep_terms") is not None:
+        physics, detach_state, detach_carry = S.fixed_meteorology(
+            model, keep_terms=fixed["keep_terms"],
+            keep_tracers=fixed.get("keep_tracers") or ())
+        rollout_kwargs = {"physics": physics, "detach_state": detach_state,
+                          "detach_carry": detach_carry}
+    sc.require_live_control(
+        scfg["control"],
+        rollout_kwargs.get("physics", model.physics).detach_terms)
+    rollout = S.Rollout(model, forcing, controls=control.fn,
+                        objective=objective, **rollout_kwargs)
+    logger.info("sensitivity check: %s; horizons %s steps (dt %d s)",
+                control.description, steps, dt)
+
+    result = sc.run_check(
+        rollout, state, carry, control.theta, control.direction,
+        horizons_steps=steps, fd_step=float(fd_cfg.get("step", 0.01)),
+        members=int(fd_cfg.get("members", 4)),
+        amplitude=float(fd_cfg.get("amplitude", 1e-6)),
+        seed=int(fd_cfg.get("seed", 0)),
+        factor=float(acc.get("factor", 2.0)),
+        noise_multiple=float(acc.get("noise_multiple", 3.0)))
+
+    output_path = _sensitivity_output_path(cfg)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    result.to_dataset().to_netcdf(output_path)
+    logger.info("sensitivity check (%s) written to %s\n%s",
+                   control.description, output_path, result.summary())
+    failures = result.failures()
+    if acc.get("enforce", False) and failures:
+        listing = "; ".join(f"{name} at day {day:g}" for name, day in failures)
+        raise ValueError(
+            "sensitivity check failed (acceptance.enforce): the tangent is "
+            f"resolved but not informative, or non-finite, for: {listing}.")
+    return result
 
 
 #: Nearest-column selection; the science lives in
@@ -3975,7 +4123,8 @@ def save_predictions(predictions, output_path: Path,
     """Persist a run's outputs.
 
     ``run_chunked`` already writes one netCDF per chunk and returns the
-    list of health-check reports. Skip the final dump in that case (the
+    list of health-check reports; the sensitivity check writes its own
+    dataset and returns its result object. Skip the final dump in that case (the
     list of dicts has no ``to_xarray`` method, and the per-chunk files
     are the actual data).
 
@@ -3988,6 +4137,13 @@ def save_predictions(predictions, output_path: Path,
     the output (``run_chunked`` writes the same per chunk).
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    from jcm.sensitivity_check import SensitivityCheckResult
+
+    if isinstance(predictions, SensitivityCheckResult):
+        # ``_run_sensitivity`` wrote its dataset before the acceptance test.
+        logger.info("Sensitivity check: dataset already written to %s",
+                    output_path)
+        return
     if isinstance(predictions, list):
         logger.info(
             "Chunked run: per-chunk netCDFs already written; skipping "

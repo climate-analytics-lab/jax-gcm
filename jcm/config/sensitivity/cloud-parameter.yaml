@@ -1,0 +1,44 @@
+# Response of cloud cover, liquid water path and the TOA net shortwave flux to
+# the critical relative humidity aloft `crt` of the Sundqvist diagnostic cloud
+# fraction (ECHAM mo_cover; term `sundqvist_cloud_fraction`, an nnx.Param of
+# CloudParameters). The cloud-cover calibration lever.
+#
+# Intended host: an ECHAM configuration with the Sundqvist cover, e.g.
+#   python -m jcm.main +configuration=t63-echam-2m run=sensitivity \
+#       sensitivity=cloud-parameter init=from_state init.file=<warm state> \
+#       run.start_time=2000-12-31
+#
+# WHY these choices:
+# * relative: true. `crt` is a dimensionless relative humidity near 0.7-0.9;
+#   a fractional change is the natural unit of a tuning step.
+# * Cloud cover is the direct response; liquid water path (the `qc` burden,
+#   g m-2) follows through condensation; the TOA net shortwave
+#   (downward minus upward) is the radiative consequence. TOA fluxes are those
+#   of the last radiation solve, a staircase every radiation interval.
+# * step 0.1 (10 %) with 8 members: the response is steady and resolved at
+#   every horizon on t63-echam-2m (per unit fractional change: cover -0.09,
+#   liquid water path -19 g m-2, net TOA shortwave +18 W m-2, 12 of 12
+#   objective-horizon pairs); at 1 % with 4 members weather divergence leaves
+#   4 of 12 resolved. Cover is a clipped, nearly piecewise-linear function of
+#   `crt` (a softplus surrogate smooths the clip), so the response stays
+#   close to linear over 10 %.
+defaults:
+  - default
+  - _self_
+
+control:
+  kind: parameter
+  term: sundqvist_cloud_fraction
+  field: crt
+  relative: true
+
+objectives:
+  - {name: cloud_cover_global, kind: carry_mean, path: clouds.total_cloud_cover}
+  - {name: lwp_global, kind: tracer_burden, tracers: [qc], scale: 1000.0}
+  - name: toa_sw_net_global
+    kind: carry_mean
+    path: [radiation.toa_sw_down, -radiation.toa_sw_up]
+
+finite_difference:
+  step: 0.1
+  members: 8
