@@ -78,10 +78,12 @@ from typing import NamedTuple, Tuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 import tree_math
 
 import jcm.constants as c
+from jcm.guarded_math import guarded_sqrt
 
 # 8-azimuth case uses cos(45°) projections; precompute as a Python float
 # so it folds into XLA constants. ``math`` rather than ``jnp``: a jnp op at
@@ -89,6 +91,16 @@ import jcm.constants as c
 # Python float is cast to the working dtype at use, so float32 physics sees the
 # same correctly-rounded value the jnp.cos form produced.
 _COS_PI_4 = math.cos(math.pi / 4)
+
+#: Squared RMS wind [m^2/s^2] at or below which a wave spectrum is dead for the
+#: derivative: (1e-6 m/s)^2, a millionth of the ~1 m/s launch RMS wind, whose
+#: momentum flux is 1e-12 of the launched flux. Its RMS wind is held constant.
+_SPECTRUM_VARIANCE_HOLD = 1.0e-12
+
+#: Heating rate [W/kg] at or below which the gravity-wave diffusion coefficient
+#: (a cube root of the heating) is a constant in the derivative: 1e-12 W/kg is
+#: ~1e-9 of the 1e-3 W/kg heating of a strongly dissipating upper level.
+_HEATING_HOLD = 1.0e-12
 
 
 @tree_math.struct
@@ -269,25 +281,44 @@ def _rms_total_and_per_azimuth_8(squared_amplitude: jnp.ndarray
 
 
 def _sqrt_dead_spectrum(x: jnp.ndarray) -> jnp.ndarray:
-    """``sqrt(x)`` of a squared amplitude, with a zero derivative where ``x == 0``.
+    """``sqrt(x)`` of a squared amplitude, with a held derivative on a dead spectrum.
 
-    The squared amplitudes are non-negative by construction, and they are
-    exactly 0 only where the spectrum has died: there ``_hines_integral_slope1``
-    holds the integral at 0 (its ``maximum(., 0)``, and its zero where
-    ``cutoff_wavenumber <= min_wavenumber``), so the derivative of ``x``
-    itself is 0. A plain ``sqrt`` multiplies that 0 by its infinite slope at
-    0, which makes the reverse-mode cotangent NaN. Forming the root on a safe
-    operand at exactly 0 (the double-where) gives the dead level the
-    plateau's zero derivative and leaves every value, NaN included, that of
-    ``sqrt``.
+    The squared amplitudes are non-negative by construction. Where the
+    spectrum has died ``_hines_integral_slope1`` holds the integral at 0 (its
+    ``maximum(., 0)``, and its zero where ``cutoff_wavenumber <=
+    min_wavenumber``), so ``x`` is exactly 0 with a zero derivative; a plain
+    ``sqrt`` multiplies that 0 by its infinite slope at 0 and the reverse-mode
+    cotangent is NaN. Just above 0 the slope ``0.5 / sqrt(x)`` is finite but
+    unbounded (5e22 at the smallest float32 subnormal), and a filtered
+    spectrum that has not died exactly (a variance of 1e-30 to 1e-12 m^2/s^2
+    after the critical-level filtering of a strong jet) multiplies it by the
+    amplitude chain ``sigfac * spectral_amplitude * integral'`` and overflows.
+    Below ``_SPECTRUM_VARIANCE_HOLD`` the spectrum is therefore dead for the
+    scheme and its RMS wind is a constant in the derivative
+    (:func:`jcm.guarded_math.guarded_sqrt`).
+
+    A negative ``x`` (a launch cutoff below ``min_vertical_wavenumber``, a
+    mis-set parameter) keeps ``sqrt``'s NaN as a loud failure instead of being
+    clipped to a silent zero.
     """
-    dead = x == 0.0
-    return jnp.where(dead, 0.0, jnp.sqrt(jnp.where(dead, 1.0, x)))
+    return jnp.where(x < 0.0, jnp.nan, guarded_sqrt(x, hold=_SPECTRUM_VARIANCE_HOLD))
 
 
-# ---------------------------------------------------------------------------
-# Helper: Hines integral I_alpha (slope = 1)
-# ---------------------------------------------------------------------------
+def _heating_cube_root(heating: jnp.ndarray, diffusing: jnp.ndarray) -> jnp.ndarray:
+    """Cube root of the heating on the levels that diffuse, 1 elsewhere.
+
+    The value is ``cbrt(heating)`` where ``diffusing`` and ``1`` elsewhere
+    (the diffusion coefficient is masked there). Above ``_HEATING_HOLD`` the
+    root differentiates as usual; at and below it (the cube root's slope is
+    3e19 at 1e-30 W/kg) its derivative is held at 0.
+    """
+    heating_diffusing = jnp.where(diffusing, heating, 1.0)
+    live = diffusing & (heating > _HEATING_HOLD)
+    return jnp.where(
+        live,
+        jnp.cbrt(jnp.where(live, heating, 1.0)),
+        jnp.cbrt(jax.lax.stop_gradient(heating_diffusing)))
+
 
 def _hines_integral_slope1(
     azimuth_wind: jnp.ndarray,
@@ -340,7 +371,13 @@ def _hines_integral_slope1(
     # lanes (the double-where): a ``where`` discards the unselected value but
     # not its derivative, and a zero cotangent times log's infinite slope at
     # 0 is NaN.
-    inv_q2 = 1.0 / (q_alpha * q_alpha + 1e-300)
+    # ``inv_q2`` is formed only where the Taylor series' 1/q^2 form is selected.
+    # ``zero_q`` lanes take the ``q -> 0`` limit instead: there ``1 / q^2``
+    # overflows (``q^2`` underflows below ``sqrt(tiny)``, 1.1e-19 in float32),
+    # and the zero cotangent of the discarded lane would meet it as NaN (the
+    # double-where). The limit and the series agree to rounding below it.
+    zero_q = jnp.abs(q_alpha) < max(1e-30, float(np.sqrt(np.finfo(q_alpha.dtype).tiny)))
+    inv_q2 = 1.0 / jnp.where(zero_q, 1.0, q_alpha * q_alpha + 1e-300)
     analytic_lane = ~(use_taylor | zeroed)
     one_m_qm = 1.0 - jnp.where(analytic_lane, qm, 0.5)
     one_m_qmm = 1.0 - jnp.where(analytic_lane, qmm, 0.5)
@@ -354,7 +391,7 @@ def _hines_integral_slope1(
     poly_qm = qm * qm * (0.5 + qm * (one_third + qm * (0.25 + qm * 0.2)))
     poly_qmm = qmm * qmm * (0.5 + qmm * (one_third + qmm * (0.25 + qmm * 0.2)))
     taylor = jnp.where(
-        jnp.abs(q_alpha) < 1e-30,
+        zero_q,
         0.5 * (cutoff_wavenumber ** 2 - min_wavenumber ** 2),
         (poly_qm - poly_qmm) * inv_q2,
     )
@@ -710,10 +747,10 @@ def _hines_extro_column(
     # makes every ``diffco`` gradient NaN, so masked levels take the root of
     # 1 instead. Unmasked levels see their own heating: the value is the same.
     diffusing = spectrum_alive & (heatng_raw > 0.0)
-    heating_diffusing = jnp.where(diffusing, heatng_raw, 1.0)
+    heating_root = _heating_cube_root(heatng_raw, diffusing)
     diffco = jnp.where(
         diffusing,
-        f_diff * jnp.cbrt(heating_diffusing)
+        f_diff * heating_root
         / jnp.maximum(cutoff_eff, 1e-30) ** (4.0 / 3.0),
         0.0,
     )
