@@ -616,3 +616,14 @@ def test_fixed_meteorology_and_bind_carry_the_source_coordinate_cache(setup):
     finally:
         m.physics._column_state_sharding = None
         m.physics._column_surface_sharding = None
+
+
+def test_monitor_examines_each_leaf_in_its_own_precision():
+    """A float64 tangent beyond the float32 range is finite, and reported so."""
+    with jax.enable_x64(True):
+        tree = (jnp.asarray([1.0e40, -3.0e40, jnp.inf], jnp.float64),
+                jnp.asarray([2.0, jnp.nan], jnp.float32))
+        m = np.asarray(S._monitor(tree))
+    assert m.dtype == np.float64
+    np.testing.assert_allclose(m[0], [3.0e40, np.sqrt(5.0e80), 1.0], rtol=1e-12)
+    np.testing.assert_allclose(m[1], [2.0, 2.0, 1.0], rtol=1e-6)

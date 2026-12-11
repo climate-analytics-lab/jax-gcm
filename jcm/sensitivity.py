@@ -536,20 +536,23 @@ def _monitor(tree) -> jax.Array:
     """``(n_float_leaves, 3)``: max|x|, RMS and non-finite count per float leaf.
 
     Max and RMS are over the finite entries; the RMS is scaled by the max so the
-    squares cannot overflow.
+    squares cannot overflow. Each leaf is examined in its own precision, and
+    the result has the widest float type among the leaves, so a float64
+    tangent beyond the float32 range is counted as finite and its size is
+    reported, not rounded to infinity.
     """
     rows = []
     for v in jax.tree_util.tree_leaves(tree):
         if not _is_float(v):
             continue
-        a = jnp.abs(v).astype(jnp.float32).ravel()
+        a = jnp.abs(v).ravel()
         fin = jnp.isfinite(a)
         af = jnp.where(fin, a, 0.0)
         m = jnp.max(af, initial=0.0)
         safe = jnp.where(m > 0, m, 1.0)
         nfin = jnp.maximum(jnp.sum(fin), 1)
         rms = jnp.where(m > 0, m * jnp.sqrt(jnp.sum((af / safe) ** 2) / nfin), 0.0)
-        rows.append(jnp.stack([m, rms, jnp.sum(~fin).astype(jnp.float32)]))
+        rows.append(jnp.stack([m, rms, jnp.sum(~fin).astype(a.dtype)]))
     if not rows:
         return jnp.zeros((0, 3), jnp.float32)
     return jnp.stack(rows)
