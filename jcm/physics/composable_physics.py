@@ -1914,10 +1914,13 @@ def _call_detached(term, state, diagnostics, forcing, terrain):
     Inputs: every float ``jax.Array`` leaf of ``(state, diagnostics, forcing,
     terrain)`` is ``stop_gradient``-ed; integer/bool leaves and non-array
     entries (``_dt_seconds``, ``_band_config``, static plumbing) are left
-    alone. The tendency returned is therefore derivative-free. A diagnostic
-    leaf the term PRODUCES or MODIFIES is derivative-free for the same reason,
-    including a state, forcing or terrain leaf it stores verbatim under a
-    diagnostic key: only the INPUT ``diagnostics`` are carried diagnostics.
+    alone. Outputs: the tendency, and every diagnostic leaf the term PRODUCES
+    or MODIFIES, are ``stop_gradient``-ed as well, which cuts the paths that
+    do not come in through the four arguments: the term's own parameters (a
+    traced value bound into its ``nnx.Param``) and anything else it closes
+    over. A state, forcing or terrain leaf it stores verbatim under a
+    diagnostic key is a produced diagnostic: only the INPUT ``diagnostics``
+    are carried diagnostics.
     A leaf of the input ``diagnostics`` it PASSES THROUGH comes back as the very
     ``stop_gradient`` object it was given, and is swapped for the original
     input leaf, which restores the identity derivative of the carried
@@ -1952,10 +1955,12 @@ def _call_detached(term, state, diagnostics, forcing, terrain):
     )
     tend, out_diagnostics = term(*cut_args)
 
-    def restore(x):
-        return originals.get(id(x), x)
+    def restore_or_cut(x):
+        original = originals.get(id(x))
+        return cut(x) if original is None else original
 
-    return tend, jax.tree_util.tree_map(restore, out_diagnostics)
+    return (jax.tree_util.tree_map(cut, tend),
+            jax.tree_util.tree_map(restore_or_cut, out_diagnostics))
 
 
 def _add_band_config(self_band_config, self_explicit, other_band_config, other_explicit):

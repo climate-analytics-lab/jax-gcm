@@ -83,9 +83,10 @@ A derivative cut is made on a *whole term*:
 `ComposablePhysics(detach_terms=...)` (the Hydra key `physics.detach_terms`)
 or `physics.with_detached_terms(*names)`. For a detached term the forward
 values are bit-identical. The derivative of every tendency it returns, and of
-every diagnostic it produces or modifies, with respect to all of its inputs is
-zero, while a diagnostic it passes through unchanged keeps its identity
-derivative. Only the input `diagnostics` can be passed through: a state,
+every diagnostic it produces or modifies, is zero: with respect to all of its
+inputs, and with respect to its own parameters, so a control placed on a
+parameter of a detached term has a zero derivative. A diagnostic it passes
+through unchanged keeps its identity derivative. Only the input `diagnostics` can be passed through: a state,
 forcing or terrain leaf that a term stores verbatim under a diagnostic key is a
 produced diagnostic, so its derivative is cut. A derived composition
 (`with_detached_terms`, `replace`, `remove`, a bound parameter set) carries the

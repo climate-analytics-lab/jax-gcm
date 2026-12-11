@@ -2796,6 +2796,9 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
             keep_tracers=fixed.get("keep_tracers") or ())
         rollout_kwargs = {"physics": physics, "detach_state": detach_state,
                           "detach_carry": detach_carry}
+    sc.require_live_control(
+        scfg["control"],
+        rollout_kwargs.get("physics", model.physics).detach_terms)
     rollout = S.Rollout(model, forcing, controls=control.fn,
                         objective=objective, **rollout_kwargs)
     logger.info("sensitivity check: %s; horizons %s steps (dt %d s)",

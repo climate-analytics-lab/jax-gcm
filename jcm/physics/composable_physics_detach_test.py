@@ -171,6 +171,35 @@ class TestDetachSemantics(unittest.TestCase):
         np.testing.assert_allclose(g, 2.0 * t, rtol=1e-6)
         np.testing.assert_allclose(jnp.sum(g * v), jnp.sum(d_tend_u), rtol=1e-5)
 
+    def test_parameter_of_a_detached_term_has_no_derivative(self):
+        """A traced value bound into a detached term's ``nnx.Param`` is cut too."""
+        from jcm.sensitivity import split_parameters
+
+        t = _state().temperature
+        _, carry = _run(_physics(), t)
+
+        def outputs(k, detach):
+            binding = split_parameters(_physics(detach))
+            values = {**binding.values,
+                      "toy_a": {**binding.values["toy_a"], "k": k}}
+            tend, diag = _run(binding.bind(values), t, prev=carry)
+            return tend.u_wind, diag["a"]
+
+        k = jnp.array(0.5)
+        for detach, live in (((), True), (("toy_a",), False)):
+            value, tangent = jax.jvp(
+                lambda x, d=detach: outputs(x, d), (k,), (jnp.ones_like(k),))
+            grad = jax.grad(lambda x, d=detach: jnp.sum(outputs(x, d)[0]))(k)
+            for x, y in zip(value, outputs(k, ()), strict=True):
+                np.testing.assert_array_equal(x, y)
+            if live:
+                self.assertGreater(float(jnp.max(jnp.abs(tangent[1]))), 1.0)
+                self.assertGreater(abs(float(grad)), 1.0)
+            else:
+                for leaf in tangent:
+                    np.testing.assert_array_equal(leaf, 0.0)
+                self.assertEqual(float(grad), 0.0)
+
     def test_columns_host(self):
         self._check(vectorize=True, checkpoint=False)
 

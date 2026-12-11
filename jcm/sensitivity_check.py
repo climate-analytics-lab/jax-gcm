@@ -57,6 +57,7 @@ __all__ = [
     "Grid", "grid_geometry", "resolve_path", "carry_mean", "tracer_burden",
     "column_water_vapour", "precipitation_rate", "objectives_from_specs",
     "validate_objective", "perturb_initial_state", "Control", "build_control",
+    "require_live_control",
     "Verdict", "verdict", "SensitivityCheckResult", "run_check",
     "OBJECTIVE_KINDS", "CONTROL_KINDS",
 ]
@@ -670,6 +671,36 @@ def build_control(spec: Mapping, grid: Grid, binding_values: Mapping
     theta = jnp.asarray(base, jnp.float32)
     return Control(S.parameter_control(term, field, attribute=attribute), theta,
                    jnp.ones_like(theta), f"parameter {term}.{field}")
+
+
+def require_live_control(spec: Mapping, detach_terms) -> None:
+    """Refuse a parameter control whose term is cut from the derivative.
+
+    A detached term's outputs carry no derivative with respect to its own
+    parameters (:func:`jcm.physics.composable_physics.ComposablePhysics`
+    ``detach_terms``), so the tangent of such a control is identically zero
+    and the check would report every pair as a wrong gradient.
+
+    Parameters
+    ----------
+    spec : Mapping
+        The ``sensitivity.control`` configuration.
+    detach_terms : iterable of str
+        Names of the terms the rollout's physics detaches.
+
+    Raises
+    ------
+    ValueError
+        If ``spec`` is a parameter control on one of ``detach_terms``.
+
+    """
+    term = spec.get("term")
+    if spec.get("kind") == "parameter" and term in tuple(detach_terms):
+        raise ValueError(
+            f"control.term={term!r} is cut from the derivative (it is in "
+            "physics.detach_terms, or missing from "
+            "sensitivity.fixed_meteorology.keep_terms), so the tangent with "
+            "respect to its parameters is identically zero. Keep the term.")
 
 
 # ---------------------------------------------------------------------------

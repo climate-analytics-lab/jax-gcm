@@ -737,3 +737,11 @@ def test_seasalt_scale_is_a_differentiable_parameter_of_the_term():
     out, _ = S.parameter_scale(ctl.term, ctl.field,
                                mask=np.ones(8, np.float32))(1.01, values, None)
     assert np.shape(S.get_parameter(out, ctl.term, ctl.field)) == (8,)
+
+
+def test_parameter_control_on_a_detached_term_is_refused():
+    spec = {"kind": "parameter", "term": "toy_a", "field": "k"}
+    sc.require_live_control(spec, ("toy_b",))
+    sc.require_live_control({"kind": "forcing_offset", "field": "sst"}, ("toy_a",))
+    with pytest.raises(ValueError, match="identically zero"):
+        sc.require_live_control(spec, ("toy_a", "toy_b"))
