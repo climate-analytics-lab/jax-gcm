@@ -31,15 +31,17 @@ import jax.numpy as jnp
 def stable_quotient(numerator, denominator):
     """``numerator / denominator`` with the derivative evaluated without ``denominator**-2``.
 
-    The value is the plain quotient, bit for bit. The derivative is the true
-    derivative of that quotient, not a surrogate:
-    ``d(n/d) = (dn - (n/d)·dd) / d``. JAX versions before 0.12.1 differentiate
-    a bare ``n / d`` using ``-n · d**-2``, and in float32 ``d**-2`` is
-    ``inf`` for every ``d`` below ``2**-63 ≈ 1.08e-19`` (the square underflows)
-    although ``n / d`` itself is representable; a zero cotangent multiplying
-    that ``inf`` is ``nan``. This form needs only ``1/d``, which is finite for
-    any ``d`` a mass total can hold above the guard that keeps the
-    denominator positive.
+    The value is the plain quotient. The derivative is the true derivative of
+    that quotient, not a surrogate: ``d(n/d) = (dn - (n/d)·dd) / d``, which
+    needs only ``1/d``. In float32 ``d**-2`` is ``inf`` for every ``d`` below
+    ``2**-63 ≈ 1.08e-19`` (the square underflows) although ``n / d`` itself is
+    representable, and a zero cotangent multiplying that ``inf`` is ``nan``.
+
+    ``import jcm`` gives the plain ``/`` operator this same derivative on
+    every supported JAX (:mod:`jcm._jax_division_rule`), so inside jcm the two
+    spellings differentiate alike. This function states the rule at the call
+    site, for the mass-fixer quotients whose denominators are the smallest
+    the model forms, and does not depend on the installed rule.
 
     The caller still guards the denominator against zero (a double
     ``jnp.where``); this function does not mask anything, so its value and
