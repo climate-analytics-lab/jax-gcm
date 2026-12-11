@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import tree_math
 
 import jcm.constants as c
+from jcm.guarded_math import clamped_divide, guarded_power
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +274,28 @@ GAS_FLOOR = 1e-15
 # detectable path; it exists to keep the derivative finite at zero cloud.
 CLOUD_PATH_FLOOR = 1e-12
 
+# Mixing ratio [kg/kg] and cloud path [kg/m^2] below which the fourth-root
+# features are constants in the derivative. The slope of ``x ** 0.25`` grows as
+# ``x ** -0.75``, 4e10 at the gas floor and 2.5e8 at the path floor, large
+# enough to overflow float32 within a few chained operations of a differentiated
+# rollout. 1e-12 kg/kg is about a millionth of the stratospheric water vapour the
+# model carries (2-4e-6 kg/kg); 1e-9 kg/m^2 (1e-6 g/m^2) is below the 2e-6 g/m^2 width of
+# RRTMGP's cloud presence gate, so no radiatively active cloud lies in the held
+# band.
+GAS_HOLD = 1e-12
+
+# Droplet-number enhancement [1] at and below which the fill radius is a constant
+# in the derivative; a ratio of droplet numbers under 1e-3 is not a physical
+# enhancement.
+_CDNC_FACTOR_HOLD = 1e-3
+CLOUD_PATH_HOLD = 1e-9
+
+# Aerosol optical depth below which the AOD-weighted mean single-scattering
+# albedo and asymmetry factor are constants in the derivative: the weights
+# vanish with the optical depth, and 1e-8 is far below any radiatively
+# relevant extinction in one layer.
+AEROSOL_AOD_HOLD = 1e-8
+
 
 def _band_features(
     aod: jnp.ndarray,
@@ -307,10 +330,11 @@ def _band_features(
         # AOD-weighted means: SSA and asymmetry are intensive, so summing
         # them across bands would be meaningless.
         total = jnp.sum(aod, axis=0)
-        weight = jnp.maximum(total, 1e-30)
         return [total,
-                jnp.sum(ssa * aod, axis=0) / weight,
-                jnp.sum(asy * aod, axis=0) / weight]
+                clamped_divide(jnp.sum(ssa * aod, axis=0), total,
+                               floor=1e-30, hold=AEROSOL_AOD_HOLD),
+                clamped_divide(jnp.sum(asy * aod, axis=0), total,
+                               floor=1e-30, hold=AEROSOL_AOD_HOLD)]
     raise ValueError(
         f"Unknown band_mode {band_mode!r}; expected 'per_band', "
         "'broadband' or 'none'."
@@ -353,7 +377,7 @@ def _cloud_path_feature(path: jnp.ndarray) -> jnp.ndarray:
     gradient and NaNs it. The floor is far below any radiatively meaningful
     path, so the forward function is unchanged to float32 precision.
     """
-    return jnp.maximum(path, CLOUD_PATH_FLOOR) ** 0.25
+    return guarded_power(path, 0.25, floor=CLOUD_PATH_FLOOR, hold=CLOUD_PATH_HOLD)
 
 
 def apply_input_scaling(x: jnp.ndarray, scaling: InputScaling) -> jnp.ndarray:
@@ -418,7 +442,11 @@ def emulator_radius_features(
     (``tools/radiation_emulator/generate_training_data.py``), so stored
     features and runtime features have one definition.
     """
-    fill_liq = 11.0 * cdnc_factor ** (-1.0 / 3.0)
+    # ``cdnc_factor`` is a droplet-number enhancement >= 1 (1 = clean); the
+    # derivative is held below ``_CDNC_FACTOR_HOLD`` where a negative
+    # fractional power would otherwise overflow.
+    fill_liq = 11.0 * guarded_power(
+        cdnc_factor, -1.0 / 3.0, hold=_CDNC_FACTOR_HOLD)
     return (
         jnp.where(cloud_water_in_cloud > 0.0, r_eff_liq_um, fill_liq),
         jnp.where(cloud_ice_in_cloud > 0.0, r_eff_ice_um,
@@ -471,8 +499,8 @@ def preprocess_sw_inputs(
 
     """
     log_p = jnp.log(jnp.maximum(pressure, 1.0))
-    h2o_t = jnp.maximum(h2o, GAS_FLOOR) ** 0.25
-    o3_t = jnp.maximum(o3, GAS_FLOOR) ** 0.25
+    h2o_t = guarded_power(h2o, 0.25, floor=GAS_FLOOR, hold=GAS_HOLD)
+    o3_t = guarded_power(o3, 0.25, floor=GAS_FLOOR, hold=GAS_HOLD)
 
     mu0 = jnp.broadcast_to(cos_zenith, temperature.shape)
 
@@ -537,8 +565,8 @@ def preprocess_lw_inputs(
 
     """
     log_p = jnp.log(jnp.maximum(pressure, 1.0))
-    h2o_t = jnp.maximum(h2o, GAS_FLOOR) ** 0.25
-    o3_t = jnp.maximum(o3, GAS_FLOOR) ** 0.25
+    h2o_t = guarded_power(h2o, 0.25, floor=GAS_FLOOR, hold=GAS_HOLD)
+    o3_t = guarded_power(o3, 0.25, floor=GAS_FLOOR, hold=GAS_HOLD)
     co2 = jnp.broadcast_to(jnp.asarray(co2_vmr), temperature.shape)
 
     # Resolved effective radii; see :func:`preprocess_sw_inputs`. Ice radius

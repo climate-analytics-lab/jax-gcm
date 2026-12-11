@@ -7,6 +7,7 @@ from jcm.forcing import ForcingData
 from jcm.physics.speedy.params import Parameters
 from jcm.physics.speedy.physical_constants import epssw, epsilon
 import jcm.constants as c
+from jcm.guarded_math import masked_divide
 from jcm.physics_interface import PhysicsTendency, PhysicsState
 from jcm.utils import cast_like
 from jcm.physics.speedy.physics_data import PhysicsData
@@ -34,6 +35,12 @@ from jcm.physics.speedy.smoothing import (
 #     ``clsmax - clfact*cloudc`` competition below, spuriously suppresses the
 #     stratocumulus deck.
 _GSE_SIGMA_TOP, _GSE_SIGMA_BOT = PBL_TOP_SIGMA, 0.95
+
+# Geopotential difference [m2 s-2] between the two sigma levels of the
+# static-stability gradient at and below which that gradient is a constant in
+# the derivative: 1e-2 m2 s-2 is an interval 1 mm thick, far thinner than the
+# ~1e3 m it spans on any grid.
+_GSE_DPHI_HOLD = 1.0e-2
 _CLOUDC_REF_SIGMAS = (0.34, 0.51, 0.685)  # free-troposphere layer centres
 
 @jit
@@ -528,9 +535,14 @@ def clouds(operand):
     se_bot = interp_to_sigma(se, fsg, _GSE_SIGMA_BOT)
     ph_top = interp_to_sigma(phig, fsg, _GSE_SIGMA_TOP)
     ph_bot = interp_to_sigma(phig, fsg, _GSE_SIGMA_BOT)
-    # Safety check to prevent division by zero (can happen during initialization)
+    # Static-stability gradient over the sigma interval. A zero geopotential
+    # difference (initialisation) gives 0; the derivative is held while the
+    # interval is thinner than ``_GSE_DPHI_HOLD``, where the quotient is not a
+    # stability but a ratio of two roundings. Written on ``|dphi|`` with the
+    # sign carried by the numerator, which is the same quotient bit for bit.
     dphi = ph_top - ph_bot
-    gse = jnp.where(jnp.abs(dphi) > 1e-10, (se_top - se_bot)/dphi, 0.0)
+    gse = masked_divide((se_top - se_bot) * jnp.sign(dphi), jnp.abs(dphi),
+                        floor=1e-10, hold=_GSE_DPHI_HOLD, fill=0.0)
 
     humidity = physics_data.humidity
     conv = physics_data.convection

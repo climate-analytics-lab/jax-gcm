@@ -803,5 +803,112 @@ class TestJITCompatibility(unittest.TestCase):
         self.assertEqual(hr.shape, (nlev,))
 
 
+class TestFeatureDerivatives(unittest.TestCase):
+    """The fourth-root and AOD-weighted features have finite derivatives."""
+
+    DEGENERATE = (0.0, 1e-38, 1e-30, 1e-25, 1e-12, 1e-9, 1e-3)
+
+    @staticmethod
+    def _all_finite(fn, *args):
+        ones = tuple(jnp.ones_like(a) for a in args)
+        _, tangent = jax.jit(lambda *a: jax.jvp(fn, a, ones))(*args)
+        out, vjp = jax.vjp(fn, *args)
+        cotangent = jax.jit(vjp)(jax.tree_util.tree_map(jnp.ones_like, out))
+        for leaf in jax.tree_util.tree_leaves((tangent, cotangent)):
+            if not bool(np.isfinite(np.asarray(leaf)).all()):
+                return False
+        return True
+
+    def test_cloud_path_feature(self):
+        feature = nn_emulator._cloud_path_feature
+        for v in self.DEGENERATE:
+            x = jnp.full((4,), v, jnp.float32)
+            self.assertTrue(self._all_finite(feature, x), v)
+            np.testing.assert_array_equal(
+                np.asarray(jax.jit(feature)(x)),
+                np.asarray(jax.jit(
+                    lambda p: jnp.maximum(p, nn_emulator.CLOUD_PATH_FLOOR) ** 0.25)(x)))
+        # Held at and below the hold, live above it, with the true slope.
+        held = jax.jvp(feature, (jnp.float32(1e-10),), (jnp.float32(1.0),))[1]
+        self.assertEqual(float(held), 0.0)
+        live = jax.jvp(feature, (jnp.float32(1e-3),), (jnp.float32(1.0),))[1]
+        np.testing.assert_allclose(float(live), 0.25 * 1e-3 ** -0.75, rtol=1e-4)
+        # The unheld expression's slope at the floor is what the hold removes.
+        plain = jax.jvp(lambda p: jnp.maximum(p, nn_emulator.CLOUD_PATH_FLOOR) ** 0.25,
+                        (jnp.float32(2e-12),), (jnp.float32(1.0),))[1]
+        self.assertGreater(float(plain), 1e7)
+
+    def test_gas_features_in_preprocessing(self):
+        nlev = 6
+        scaling = InputScaling(x_max=jnp.ones(10) * 1000.0)
+
+        def sw(h2o, o3):
+            return preprocess_sw_inputs(
+                temperature=jnp.full(nlev, 250.0),
+                pressure=jnp.linspace(100.0, 101325.0, nlev),
+                h2o=h2o, o3=o3,
+                cloud_water=jnp.zeros(nlev), cloud_ice=jnp.zeros(nlev),
+                cloud_fraction=jnp.zeros(nlev), cos_zenith=jnp.array(0.5),
+                scaling=scaling,
+                r_eff_liq_um=jnp.full(nlev, 11.0),
+                r_eff_ice_um=jnp.full(nlev, 40.0))
+
+        for v in self.DEGENERATE:
+            h2o = jnp.full((nlev,), v, jnp.float32)
+            o3 = jnp.full((nlev,), v, jnp.float32)
+            self.assertTrue(self._all_finite(sw, h2o, o3), v)
+
+        # The gas features are fourth roots of the mixing ratio floored at
+        # GAS_FLOOR; their derivative is held at and below GAS_HOLD (including
+        # the band between the two) and the root's own above it. The input
+        # scaling divides the feature by x_max = 1000.
+        for gas in (0, 1):
+            for v in (3e-15, 1e-13, nn_emulator.GAS_HOLD, 1e-9, 1e-3):
+                x = jnp.full((nlev,), v, jnp.float32)
+                args = [x, x]
+                args[1 - gas] = jnp.full((nlev,), 1e-3, jnp.float32)
+                value = sw(*args)
+                tangent_dir = [jnp.zeros_like(x), jnp.zeros_like(x)]
+                tangent_dir[gas] = jnp.ones_like(x)
+                tangent = jax.jvp(sw, tuple(args), tuple(tangent_dir))[1]
+                # Only the gas's own feature responds to it.
+                responding = np.nonzero(np.abs(np.asarray(tangent)).max(axis=0))[0]
+                if v <= nn_emulator.GAS_HOLD:
+                    self.assertEqual(responding.size, 0, (gas, v))
+                    cotangent = jax.vjp(sw, *args)[1](jnp.ones_like(value))[gas]
+                    np.testing.assert_array_equal(np.asarray(cotangent), 0.0)
+                else:
+                    self.assertEqual(responding.size, 1, (gas, v))
+                    np.testing.assert_allclose(
+                        np.asarray(tangent)[:, responding[0]],
+                        0.25 * v ** -0.75 / 1000.0, rtol=1e-4)
+
+    def test_broadband_aerosol_means(self):
+        feature = nn_emulator._band_features
+        for v in self.DEGENERATE:
+            aod = jnp.full((3, 4), v, jnp.float32)
+            ssa = jnp.full((3, 4), 0.9, jnp.float32)
+            asy = jnp.full((3, 4), 0.7, jnp.float32)
+
+            def fn(aod, ssa, asy):
+                return tuple(feature(aod, ssa, asy, "broadband"))
+
+            self.assertTrue(self._all_finite(fn, aod, ssa, asy), v)
+            def plain(aod, ssa, asy):
+                total = jnp.sum(aod, axis=0)
+                weight = jnp.maximum(total, 1e-30)
+                return (total, jnp.sum(ssa * aod, axis=0) / weight,
+                        jnp.sum(asy * aod, axis=0) / weight)
+
+            for got, want in zip(jax.jit(fn)(aod, ssa, asy),
+                                 jax.jit(plain)(aod, ssa, asy)):
+                np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+        held = jax.jvp(
+            lambda a: feature(a, jnp.full((3, 4), 0.9), jnp.full((3, 4), 0.7), "broadband")[1],
+            (jnp.full((3, 4), 1e-30, jnp.float32),),
+            (jnp.ones((3, 4), jnp.float32),))[1]
+        np.testing.assert_array_equal(np.asarray(held), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

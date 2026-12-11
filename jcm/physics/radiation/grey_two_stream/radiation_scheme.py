@@ -8,6 +8,7 @@ coordinating shortwave and longwave radiation computations.
 import jax.numpy as jnp
 import numpy as np
 
+from jcm.guarded_math import masked_divide
 from jcm.physics.chemistry.simple_chemistry import ppmv_to_mole_fraction
 from jcm.physics.coords_util import column_lat_lon
 from typing import Tuple, Optional
@@ -96,40 +97,38 @@ def combine_optical_properties(
     aerosol_scattering = aerosol_optical_depth * aerosol_ssa
     total_scattering = cloud_scattering + aerosol_scattering
     
-    # Safe-denominator double-``where``: a bare ``where(tau>0, scat/tau, 0)``
-    # still evaluates ``scat/tau`` in the masked (tau==0) cells — a clear,
-    # aerosol-free layer — so its reverse-mode derivative is ``∝ 1/tau = inf``
-    # and ``where``'s VJP forms ``0 (mask) * inf = nan``, poisoning the gradient
-    # of any upstream cloud/aerosol parameter even though the forward is finite
-    # (issue #558). Feeding the division a floored-to-1 denominator in exactly
-    # those cells keeps the differentiated branch finite; the outer ``where``
-    # still selects 0 there, so the forward is unchanged.
-    safe_tau = total_tau_with_aerosol > 0
-    denom_tau = jnp.where(safe_tau, total_tau_with_aerosol, 1.0)
-    combined_ssa = jnp.where(safe_tau, total_scattering / denom_tau, 0.0)
+    # Mean single-scattering albedo, scattering over extinction. The value is
+    # the quotient wherever the layer has any optical depth and 0 in an empty
+    # one; the derivative is held (the albedo of an empty layer is a constant)
+    # below ``_EMPTY_OPTICAL_DEPTH``, where it would otherwise carry a
+    # ``1 / tau`` factor that overflows within a few operations.
+    combined_ssa = masked_divide(
+        total_scattering, total_tau_with_aerosol,
+        hold=_EMPTY_OPTICAL_DEPTH, fill=0.0)
 
     # Combine asymmetry factor (weighted by scattering optical depth)
     cloud_g_weighted = cloud_scattering * cloud_optics.asymmetry_factor
     aerosol_g_weighted = aerosol_scattering * aerosol_asymmetry
 
-    # Same safe-denominator guard: ``total_scattering`` is 0 in every
-    # cloud-free, aerosol-free layer (the common case), so the unguarded
-    # divide poisoned the gradient at long rollout as columns evolved into
-    # clear states. Issue #558.
-    safe_scat = total_scattering > 0
-    denom_scat = jnp.where(safe_scat, total_scattering, 1.0)
-    combined_g = jnp.where(
-        safe_scat,
-        (cloud_g_weighted + aerosol_g_weighted) / denom_scat,
-        0.0
-    )
-    
+    # Scattering-weighted asymmetry factor. ``total_scattering`` is 0 in every
+    # cloud-free, aerosol-free layer (the common case); its derivative is held
+    # below ``_EMPTY_OPTICAL_DEPTH`` like the albedo's.
+    combined_g = masked_divide(
+        cloud_g_weighted + aerosol_g_weighted, total_scattering,
+        hold=_EMPTY_OPTICAL_DEPTH, fill=0.0)
+
     return OpticalProperties(
         optical_depth=total_tau_with_aerosol,
         single_scatter_albedo=combined_ssa,
         asymmetry_factor=combined_g
     )
 
+
+# Optical depth (and scattering optical depth) below which a layer is empty for
+# the derivative of its intensive optical properties (single-scattering albedo,
+# asymmetry factor): 1e-8 is far below any radiatively relevant extinction in
+# one layer, so the albedo and asymmetry of such a layer are held constant.
+_EMPTY_OPTICAL_DEPTH = 1.0e-8
 
 # Reference wavelength (um) of the broadband aerosol AOD the grey scheme reads.
 _AOD_REFERENCE_WAVELENGTH_UM = 0.55
