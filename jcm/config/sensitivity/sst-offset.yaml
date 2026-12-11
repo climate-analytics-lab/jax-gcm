@@ -1,8 +1,10 @@
 # Response of the top-of-atmosphere longwave flux, column water vapour and
 # precipitation to a uniform sea-surface-temperature offset. The cleanest
 # control to check a multi-step tangent against: the forcing enters the
-# surface scheme only, the response is large and smooth, and the sign of every
-# objective is known (warmer SST: more OLR, water vapour and rain).
+# surface scheme only and the response is large and smooth. Column water
+# vapour and precipitation rise with SST at every horizon; the OLR response is
+# the cloud response and has no fixed sign (the tropical mean falls over the
+# first days as convective cloud deepens).
 #
 # Intended host: an ECHAM configuration warm-started from a hosted state, e.g.
 #   python -m jcm.main +configuration=t63-echam-2m run=sensitivity \
@@ -15,9 +17,11 @@
 # * Global and tropical (20S-20N) OLR: the tropical mean carries the
 #   convective response and has a larger signal-to-noise than the global one.
 # * Precipitation is the sum of the large-scale and convective fluxes (mm/day).
-# * step 0.1 K: a 0.1 K SST change moves a global mean by ~0.1-1 % of its
-#   value, above float32 rounding of a difference of two runs, and well inside
-#   the linear range of the response.
+# * step 1 K with 8 members: the response is linear to there (column water
+#   vapour per K agrees with a 0.1 K step to within 6 % at every horizon on
+#   t63-echam-2m), and the ensemble standard error then resolves 14 of the 16
+#   objective-horizon pairs. At 0.1 K with 4 members weather divergence
+#   resolves 6: only the water vapour, and the first day of the others.
 defaults:
   - default
   - _self_
@@ -33,4 +37,5 @@ objectives:
   - {name: precip_global, kind: precipitation}
 
 finite_difference:
-  step: 0.1
+  step: 1.0
+  members: 8

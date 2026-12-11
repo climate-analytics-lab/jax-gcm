@@ -49,7 +49,7 @@ Conventions
   within the term, the attribute name. A parameter held in a plain
   ``nnx.Variable`` (e.g. the SPEEDY and ECHAM surface terms' ``surface_params`` /
   ``params``) is part of the model's static structure and is NOT reachable
-  here.
+  here (tracked in #1275).
 """
 from __future__ import annotations
 

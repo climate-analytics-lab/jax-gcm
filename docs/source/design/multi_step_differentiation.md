@@ -43,7 +43,9 @@ and `theta` is any pytree. The ready-made constructors are
 `forcing_scale`, `forcing_scale_entries` (the entries of a dict-valued forcing
 such as the anthropogenic emissions) and `combine_controls`. A parameter is
 addressed by term name and field name; a parameter held in a plain
-`nnx.Variable` is part of the model's static structure and is not reachable.
+`nnx.Variable` is part of the model's static structure and is not reachable
+(the SPEEDY and ECHAM surface terms hold theirs this way; converting them is
+tracked in #1275).
 
 **Avoiding trap 1.** A parameter enters a `Rollout` only through
 `ParameterBinding.bind(values)`, which returns a *fresh* physics object graph
