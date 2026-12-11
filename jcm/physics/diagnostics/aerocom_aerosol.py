@@ -52,9 +52,22 @@ Conventions, stated once
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 
 import jcm.constants as c
+from jcm.guarded_math import guarded_log, held_below
+
+# Aerosol optical depth [-] below which the Angstrom exponent is zero, and
+# below which it is held constant in the derivative (a column that scatters
+# less than 1e-8 of the light has no measurable spectral slope).
+_AOD_FLOOR = 1.0e-30
+_AOD_HOLD = 1.0e-8
+
+# Geometric diameter [m] at and below which a mode's size is that of an empty
+# mode, a constant in the derivative of the lognormal cut-off fraction (0.1 nm
+# is below any aerosol particle).
+DIAMETER_HOLD = 1.0e-10
 
 # Heights [m above ground level] of the ``ec355aer_<h>m`` fields.
 EC355_HEIGHTS_M: tuple[int, ...] = (20, 200, 500, 1000, 2000, 3500, 6000, 10000)
@@ -251,7 +264,6 @@ def pm_surface_mass(state, diagnostics, spec, jam, sigmas, cut_m, level=-1):
     Same arithmetic as the PM1/PM10 of ``AerocomDiagnostics._aerosol_group``
     (see the module docstring), evaluated on a single level.
     """
-    import jax
     total = None
     for m, mode in enumerate(spec.modes):
         mass = _mode_dry_mass(state, diagnostics, spec, mode)
@@ -264,6 +276,7 @@ def pm_surface_mass(state, diagnostics, spec, jam, sigmas, cut_m, level=-1):
         mass = mass[level]
         valid = (d_g_mass > 0.0) & (mass > 0.0)
         d_safe = jnp.where(valid, d_g_mass, 1.0)
+        d_safe = held_below(d_safe, DIAMETER_HOLD)
         z = jnp.log(cut_m / d_safe) / (jnp.sqrt(2.0) * jnp.log(sg))
         frac = 0.5 * (1.0 + jax.scipy.special.erf(z))
         mm = jnp.where(valid, mass * frac, 0.0)
@@ -310,14 +323,13 @@ def aerosol_surface_group(term, state, diagnostics, p_half) -> dict:
     od440 = diagnostics.get("od440aer", zero2)
     od670 = diagnostics.get("od670aer", zero2)
     from math import log
-    # Aerosol-free columns have od = 0. The logs are taken of inputs masked
-    # to 1 where the exponent is undefined (the double-where pattern), and
-    # the exponent is a difference of logs rather than the log of a ratio: a
-    # masked branch still receives a cotangent in reverse mode, and a floored
-    # ratio's square underflows in float32 (JAX_gotchas.md).
-    both = (od440 > 1e-30) & (od670 > 1e-30)
-    log_od440 = jnp.log(jnp.where(both, od440, 1.0))
-    log_od670 = jnp.log(jnp.where(both, od670, 1.0))
+    # Aerosol-free columns have od = 0. The logs hold their derivative below
+    # ``_AOD_HOLD`` (``guarded_log``), and the exponent is a difference of logs
+    # rather than the log of a ratio: a floored ratio's derivative carries
+    # 1/od, which overflows in float32 (JAX_gotchas.md).
+    both = (od440 > _AOD_FLOOR) & (od670 > _AOD_FLOOR)
+    log_od440 = guarded_log(od440, floor=_AOD_FLOOR, hold=_AOD_HOLD)
+    log_od670 = guarded_log(od670, floor=_AOD_FLOOR, hold=_AOD_HOLD)
     out["aerocom_ang440670aer"] = jnp.where(
         both, -(log_od440 - log_od670) / log(440.0 / 670.0), 0.0)
 

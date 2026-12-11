@@ -6,6 +6,7 @@ The updraft's saturation adjustment is ECHAM's ``cuadjtq`` with ``kcall = 1``
 """
 
 import unittest
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -746,6 +747,85 @@ class TestAscentEndsAtTheFirstFailure(unittest.TestCase):
                                       np.asarray(land.precip_formation))
         self.assertFalse(np.array_equal(np.asarray(sea.precip_formation),
                                         np.asarray(land.precip_formation)))
+
+
+class TestUpdraftDerivativesAtWeakPlumes(unittest.TestCase):
+    """Held, finite float32 derivatives for every plume strength.
+
+    The plume's in-cloud properties divide by its mass flux; where the flux is
+    below ``PLUME_FLUX_HOLD`` those reciprocals are constants for the
+    derivative (the value keeps ECHAM's ``cmfcmin`` floor). The cloud-base
+    flux ``mfb`` is the tangent direction.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from jcm.physics.convection.tiedtke_nordeng.tiedtke_nordeng import (
+            ConvectionParameters, saturation_mixing_ratio,
+        )
+        from jcm.physics.convection.tiedtke_nordeng.updraft import (
+            calculate_updraft,
+        )
+        nlev = 20
+        pressure = jnp.linspace(10_000.0, 100_000.0, nlev, dtype=jnp.float32)
+        temperature = jnp.concatenate([
+            jnp.full(5, 220.0), jnp.linspace(235.0, 300.0, 15)
+        ]).astype(jnp.float32)
+        humidity = (0.9 * saturation_mixing_ratio(pressure, temperature)
+                    ).astype(jnp.float32)
+        thickness = jnp.full(nlev, 1000.0, jnp.float32)
+        rho = pressure / (287.0 * temperature)
+        cfg = ConvectionParameters.default()
+
+        def run(mfb):
+            s = calculate_updraft(temperature, humidity, pressure, thickness,
+                                  rho, kbase=nlev - 2, ktop=1, ktype=1,
+                                  mass_flux_base=mfb, config=cfg)
+            return s.tu, s.qu, s.lu, s.mfu, s.pdmfup, s.entr, s.detr, s.uu
+
+        # One compiled forward and one compiled reverse program serve every
+        # flux scale: the flux is an argument, not a constant.
+        cls.forward = staticmethod(jax.jit(lambda m: jax.jvp(
+            run, (m,), (jnp.ones_like(m),))))
+
+        # ``seed`` weights each output's cotangent (1 selects it).
+        def pull(m, seed):
+            out, vjp = jax.vjp(run, m)
+            cot = tuple(w * jnp.ones_like(o) for w, o in zip(seed, out))
+            return out, vjp(cot)[0]
+        cls.reverse = staticmethod(jax.jit(pull))
+
+    def test_updraft_jvp_and_vjp_are_finite_at_every_flux_scale(self):
+        from jcm.physics.convection.tiedtke_nordeng.types import PLUME_FLUX_HOLD
+        for mfb in (0.0, 1e-38, 1e-30, 1e-25, 1e-15, 1e-10, PLUME_FLUX_HOLD,
+                    1e-6, 0.1):
+            m = jnp.float32(mfb)
+            _, tangent = self.forward(m)
+            _, cot = self.reverse(m, (1.0,) * 8)
+            for leaf in jax.tree.leaves((tangent, cot)):
+                self.assertTrue(np.all(np.isfinite(np.asarray(leaf))), mfb)
+
+    def test_plume_properties_are_held_below_the_flux_threshold(self):
+        # A plume whose flux lies between ``cmfcmin`` (1e-10) and
+        # ``PLUME_FLUX_HOLD`` (1e-8) keeps its plain value but has a held
+        # derivative: the temperature, humidity, condensate and entrainment
+        # rates it carries are constants for both AD modes, where the plain
+        # quotient would pass a 1e5 to 1e6-sized response to the flux.
+        from jcm.physics.convection.tiedtke_nordeng.types import PLUME_FLUX_HOLD
+        for mfb in (1e-10, 1e-9):
+            m = jnp.float32(mfb)
+            out, tangent = self.forward(m)
+            self.assertLess(float(jnp.max(out[3])), PLUME_FLUX_HOLD)
+            for idx in (0, 1, 2, 5, 6):  # tu, qu, lu, entr, detr
+                self.assertTrue(np.all(np.asarray(tangent[idx]) == 0.0),
+                                (mfb, idx))
+            # Reverse mode, seeded on the same five properties.
+            _, cot = self.reverse(m, (1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0))
+            self.assertEqual(float(cot), 0.0, mfb)
+
+        # Above the threshold the response is the true, non-zero one.
+        _, tangent = self.forward(jnp.float32(1e-6))
+        self.assertGreater(float(jnp.max(jnp.abs(tangent[0]))), 0.0)
 
 
 if __name__ == "__main__":

@@ -39,3 +39,15 @@ Library homes for the science the Hydra runner only adapts (see :mod:`jcm.runner
    jcm.diagnostics
    jcm.single_column_model
    jcm.diffusion.DiffusionFilter
+
+Numerics for scheme authors
+---------------------------
+
+Singular operations whose derivative stays finite at an empty reservoir
+(see :doc:`design/finite_derivatives`).
+
+.. autosummary::
+   :toctree: generated
+   :recursive:
+
+   jcm.guarded_math

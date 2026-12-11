@@ -33,7 +33,7 @@ from jcm.testing import check_gradients
 from .closure import (
     closure_constants, geopotential_above_surface, interior_closure, louis_stability,
     lowest_level_height_above_surface, mixing_length, pbl_extension,
-    surface_tke_boundary,
+    surface_tke_boundary, tke_source_update,
 )
 from .moist_buoyancy import interior_buoyancy_and_shear, richardson_number
 from .vertical_diffusion_types import VDiffParameters, VDiffState
@@ -539,3 +539,142 @@ class TestImplicitSolve:
         for name, value in got.items():
             _close(value, ref["echam_" + name])
         _close(heating, ref["echam_zcpten"])
+
+
+class TestDerivativesAtDegenerateInputs:
+    """Float32 ``jvp``/``vjp`` of the closure's singular operations stay finite.
+
+    Each case sits where a square root, a quotient or a fractional power meets
+    a value that is ordinary in a model column: a neutral interface, a laminar
+    layer, a surface tile that exchanges nothing.
+    """
+
+    @staticmethod
+    def _both(f, args):
+        """All-ones tangent through ``jvp`` and all-ones cotangent through ``vjp``."""
+        jf = jax.jit(f)
+        _, tan = jax.jvp(jf, args, tuple(jnp.ones_like(a) for a in args))
+        out, vjp = jax.vjp(jf, *args)
+        cot = vjp(jnp.ones_like(out))
+        return np.asarray(out), np.asarray(tan), cot
+
+    def test_louis_functions_at_a_neutral_interface(self):
+        params = VDiffParameters.default()
+        # ``shape`` ~ 1/(27 φ⁴): at these geopotentials ``|Ri|·shape`` is a
+        # float32 subnormal or zero for the smallest |Ri| below.
+        pgeom1 = jnp.array([3.0e5, 2.0e5, 1.0e5, 5.0e4], jnp.float32)
+        zmix = jnp.full(3, 30.0, jnp.float32)
+        for ri in (0.0, -1e-38, -1e-30, -1e-25, -1e-20, -1e-17, -1e-10, -0.3, 1e-30, 0.3):
+            ri_a = jnp.full(3, ri, jnp.float32)
+            f = lambda r, z: jnp.stack(louis_stability(r, z, pgeom1, params))  # noqa: E731
+            _, tan, cot = self._both(f, (ri_a, zmix))
+            assert np.all(np.isfinite(tan)), ri
+            assert all(np.all(np.isfinite(np.asarray(x))) for x in cot), ri
+
+    def test_louis_value_is_the_plain_expression(self):
+        params = VDiffParameters.default()
+        k = closure_constants(params)
+        pgeom1 = jnp.array([3.0e5, 2.0e5, 1.0e5, 5.0e4], jnp.float32)
+        zmix = jnp.asarray([10.0, 30.0, 80.0], jnp.float32)
+        ri = jnp.asarray([-1e-30, -0.05, -1.0], jnp.float32)
+        cb, cc, g = params.louis_cb, params.louis_cc, c.grav
+        shape = (((pgeom1[:-1] / pgeom1[1:]) ** (1.0 / 3.0) - 1.0)
+                 / (pgeom1[:-1] - pgeom1[1:])) ** 3 / pgeom1[1:]
+        ucf = 1.0 / (1.0 + 3.0 * cb * cc * g * g * zmix * zmix
+                     * jnp.sqrt(jnp.abs(ri) * shape))
+        sm_plain = k.smn * (1.0 - 2.0 * cb * ri * ucf) * zmix
+        sm, _ = jax.jit(louis_stability, static_argnames=())(ri, zmix, pgeom1, params)
+        np.testing.assert_array_equal(np.asarray(sm), np.asarray(sm_plain))
+
+    def test_louis_slope_of_the_old_root_overflows_here(self):
+        """Negative control: the bare root's slope is infinite at an underflowed argument."""
+        pgeom1 = jnp.array([3.0e5, 2.0e5, 1.0e5, 5.0e4], jnp.float32)
+        shape = (((pgeom1[:-1] / pgeom1[1:]) ** (1.0 / 3.0) - 1.0)
+                 / (pgeom1[:-1] - pgeom1[1:])) ** 3 / pgeom1[1:]
+        g = jax.jit(jax.grad(lambda r: jnp.sum(jnp.sqrt(jnp.abs(r) * shape))))(
+            jnp.full(3, -1e-30, jnp.float32))
+        assert not np.all(np.isfinite(np.asarray(g)))
+
+    def test_tke_source_update_of_a_laminar_layer(self):
+        params = VDiffParameters.default(totte_min=1.0e-10)
+        zero = jnp.zeros(3, jnp.float32)
+        for tke in (0.0, 1e-38, 1e-30, 1e-10, 1e-4, 0.5):
+            tke_a = jnp.full(3, tke, jnp.float32)
+            f = lambda e, sh, bu: tke_source_update(  # noqa: E731
+                e, sh, bu, jnp.full(3, 20.0, jnp.float32), jnp.full(3, 30.0, jnp.float32),
+                jnp.full(3, 50.0, jnp.float32), 1800.0, params)
+            out, tan, cot = self._both(f, (tke_a, zero + 1e-4, zero))
+            assert np.all(np.isfinite(out)) and np.all(np.isfinite(tan)), tke
+            assert all(np.all(np.isfinite(np.asarray(x))) for x in cot), tke
+
+    @staticmethod
+    def _plain_surface_tke(params, momentum_exchange, heat_exchange, wind_speed,
+                           thv_surface, thv_air, fraction, pbl_geopotential,
+                           lowest_geopotential):
+        """Evaluate the surface TKE as one expression, without the derivative guards."""
+        ustf = 1.0 / closure_constants(params).smn ** 2
+        wstf = params.surface_tke_convective_factor
+        wind_tile = wind_speed[..., None]
+        sqrt_du2 = jnp.sqrt(jnp.maximum(wind_tile ** 2, 1.0))
+        thv_air = thv_air[..., None]
+        ustar2 = momentum_exchange * sqrt_du2
+        dthv = jnp.maximum(0.0, thv_surface - thv_air)
+        wst = dthv * sqrt_du2 / (0.5 * (thv_air + thv_surface))
+        ch = heat_exchange / sqrt_du2
+        active = wst > 1.0e-10
+        flux = jnp.where(active, wst, 1.0) * ch
+        convs2 = jnp.where(active, (flux * pbl_geopotential[..., None]) ** (2.0 / 3.0), 0.0)
+        monin = ustar2 * jnp.sqrt(ustar2) / (c.karman_const * c.grav * flux)
+        stabf = jnp.where(active, jnp.minimum(
+            3.0 * ustf, (lowest_geopotential[..., None] / (c.grav * monin)) ** (2.0 / 3.0)), 0.0)
+        return jnp.sum(fraction * ((ustf + stabf) * ustar2 + wstf * convs2), axis=-1)
+
+    def _surface_args(self, cm, ch, wind, dthv):
+        shape = (2, 3)
+        f = lambda v: jnp.full(shape, v, jnp.float32)  # noqa: E731
+        thv_air = jnp.full(2, 300.0, jnp.float32)
+        return (f(cm), f(ch), jnp.full(2, wind, jnp.float32), f(300.0 + dthv), thv_air,
+                jnp.full(shape, 1 / 3, jnp.float32), jnp.full(2, 8000.0, jnp.float32),
+                jnp.full(2, 300.0, jnp.float32))
+
+    def test_surface_tke_boundary_degenerate_tiles(self):
+        params = VDiffParameters.default()
+        cases = [(1e-3, 1e-3, 5.0, 2.0),       # ordinary convective tile
+                 (1e-3, 1e-3, 5.0, -2.0),      # stable tile (inactive)
+                 (1e-3, 1e-3, 0.0, 0.0),       # calm, neutral
+                 (1e-3, 0.0, 5.0, 2.0),        # no heat exchange, convective
+                 (1e-3, 0.0, 5.0, -2.0),
+                 (0.0, 1e-3, 5.0, 2.0),        # no momentum exchange
+                 (0.0, 0.0, 0.0, 0.0)]
+        for cm, ch, wind, dthv in cases:
+            args = self._surface_args(cm, ch, wind, dthv)
+
+            def f(cm_, ch_, w_, ts_, ta_, fr_, pbl_, low_):
+                return surface_tke_boundary(
+                    momentum_exchange=cm_, heat_exchange=ch_, wind_speed=w_,
+                    thv_surface=ts_, thv_air=ta_, fraction=fr_, pbl_geopotential=pbl_,
+                    lowest_geopotential=low_, params=params)
+            _, tan, cot = self._both(f, args)
+            assert np.all(np.isfinite(tan)), (cm, ch, wind, dthv)
+            assert all(np.all(np.isfinite(np.asarray(x))) for x in cot), (cm, ch, wind, dthv)
+
+    def test_surface_tke_boundary_value_is_the_plain_expression(self):
+        params = VDiffParameters.default()
+        for cm, ch, wind, dthv in [(1e-3, 1e-3, 5.0, 2.0), (2e-3, 5e-4, 0.5, 0.5),
+                                   (1e-3, 1e-3, 5.0, -2.0), (1e-3, 1e-3, 3.0, 1e-12),
+                                   (1e-3, 0.0, 5.0, 2.0)]:
+            cm_, ch_, w_, ts_, ta_, fr_, pbl_, low_ = self._surface_args(cm, ch, wind, dthv)
+            got = surface_tke_boundary(
+                momentum_exchange=cm_, heat_exchange=ch_, wind_speed=w_, thv_surface=ts_,
+                thv_air=ta_, fraction=fr_, pbl_geopotential=pbl_, lowest_geopotential=low_,
+                params=params)
+            want = self._plain_surface_tke(params, cm_, ch_, w_, ts_, ta_, fr_, pbl_, low_)
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+    def test_the_plain_surface_tke_has_a_nonfinite_gradient_without_heat_exchange(self):
+        """Negative control for the guarded form above."""
+        params = VDiffParameters.default()
+        args = self._surface_args(1e-3, 0.0, 5.0, 2.0)
+        g = jax.grad(lambda ch: jnp.sum(self._plain_surface_tke(
+            params, args[0], ch, args[2], args[3], args[4], args[5], args[6], args[7])))(args[1])
+        assert not np.all(np.isfinite(np.asarray(g)))

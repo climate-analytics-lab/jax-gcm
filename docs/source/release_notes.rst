@@ -334,6 +334,32 @@ New capabilities
   it converts ``geopotential`` to ``zg`` with the model's own ``c.grav``, and
   it no longer leaves a partly written file behind.
 
+- **Gradients through the column physics stay finite at empty reservoirs.** A
+  gradient through ECHAM-2M, JAM, RRTMGP-driven or COSP-diagnosed physics no
+  longer contains an ``inf`` or ``nan`` local derivative at a state with an
+  empty reservoir (an aerosol mode nothing has been emitted into, a clear cell,
+  a laminar layer, a calm column). The two terms not yet covered are the
+  external microphysics cores: the M7 core of ``t63-echam-jam``, whose
+  derivatives are held inside the ``m7-jax`` package from the release after the
+  pinned 0.2.0 (#1278), and the MAM4 core of ``t63-echam-jam-mam4``, whose
+  tangent becomes non-finite in near-empty cells a few steps into a cold start
+  (#1279). Every other term of both hosts is covered. An intensive property of a reservoir
+  below a named, physically motivated threshold (its single-scattering albedo,
+  its effective radius, its activated fraction, a plume's static energy) is a
+  constant in the derivative; the model's values are unchanged except where the
+  previous float32 value was itself wrong (HAM's rational ``erf⁻¹`` near zero,
+  the Hines ``q -> 0`` limit lane in float32, and a NaN turbulent kinetic
+  energy, which now propagates instead of being read as zero), and each
+  threshold is listed in the model description and in
+  ``docs/source/design/finite_derivatives.md``. ``import jcm`` also gives
+  ``x / y`` the derivative rule of jax 0.12.1 on every supported jax, which
+  removes the float32 overflow of the older rule below ``|y| = 1e-19``.
+  Scheme authors get the same guards as ``jcm.guarded_math``
+  (``clamped_divide``, ``masked_divide``, ``guarded_sqrt``, ``guarded_hypot``,
+  ``guarded_power``, ``guarded_log``), each returning the plain floored or
+  masked expression with a derivative that is the true one above its ``hold``
+  and zero at and below it.
+
 Bug fixes
 ^^^^^^^^^
 

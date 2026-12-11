@@ -113,6 +113,15 @@ frontogenesis source (ESCOMP/CAM ``cam_cesm2_2_rel``: ``gw_common.F90`` +
   never operate this scheme with a lid layer as thin as ECHAM L47 (``ρ→0`` drives
   ~123 K/day heating there); every masked division, square root and logarithm
   keeps its safe operand inside ``jnp.where`` for finite reverse-mode gradients.
+- `differentiability` — a wave spectrum's RMS wind, the gravity-wave diffusion
+  coefficient (a cube root of the heating) and the launch direction of the
+  simple scheme are constants in the derivative while their reservoir is below
+  a named threshold ({doc}`../design/finite_derivatives`); the values are
+  those of the reference. Hines holds a spectrum with a squared RMS wind of at
+  most 1e-12 m² s⁻² (a millionth of the ~1 m/s launch wind, carrying 1e-12 of
+  the launched momentum flux) and a heating of at most 1e-12 W/kg (1e-9 of a
+  strongly dissipating upper level); the simple scheme holds the launch
+  direction at a surface wind of at most 1e-3 m/s.
 - `compute` — the upper sponge is applied as a physics tendency in grid-point
   space on the zonal anomalies, after the physics rather than after the
   dynamics as ``uspnge`` is; the tendency is chosen so that one step reproduces

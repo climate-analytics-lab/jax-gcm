@@ -392,6 +392,27 @@ class TestConservativeDowndraftUptake(unittest.TestCase):
                 np.asarray(getattr(off, field)),
                 np.asarray(getattr(on, field)), rtol=1e-12, atol=1e-18)
 
+    def test_floor_source_slope_is_the_floors_and_not_a_tie_at_zero(self):
+        """``precip_floor_source`` is differentiated only where the floor binds.
+
+        With the floor binding (ECHAM's own behaviour) the water it creates
+        falls one-for-one with the downdraft's uptake, ``-1`` per unit
+        ``pdmfdp``. With the conservative bound, or with the uptake exactly
+        balancing the rain (the pre-floor flux is 0 and a plain ``maximum``
+        passes half its slope), it is zero for every perturbation and so is
+        its slope.
+        """
+        def created(conservative):
+            return jax.grad(
+                lambda u: self._run(u, conservative)[0].precip_floor_source)
+
+        binding = jnp.float32(-4.0e-3)         # beyond the 2e-3 of rain
+        balanced = jnp.float32(-2.0e-3)        # exactly the rain generated
+        np.testing.assert_allclose(float(created(False)(binding)), -1.0)
+        self.assertEqual(float(created(False)(balanced)), 0.0)
+        self.assertEqual(float(created(True)(binding)), 0.0)
+        self.assertEqual(float(created(True)(balanced)), 0.0)
+
     def test_bounded_uptake_releases_less_latent_heat(self):
         """Clipping the uptake is physical: less evaporative cooling."""
         excess = 2.0e-3
@@ -676,6 +697,141 @@ class TestSubCloudEvaporationCoefficient(unittest.TestCase):
             jnp.asarray(ECHAM_CEVAPCU_COEFFICIENT))
         self.assertTrue(np.isfinite(float(slope)))
         self.assertLess(float(slope), 0.0)
+
+
+class TestDerivativesAtEmptyReservoirs(unittest.TestCase):
+    """Finite forward and reverse derivatives where the rain reservoir is empty.
+
+    The sub-cloud rain flux, the surface precipitation and the shaft's
+    cover are legitimately zero or vanishingly small: a weakly precipitating
+    plume, a plume that evaporates before the surface. Their derivatives are
+    held (a constant) below ``_RAIN_FLUX_HOLD`` instead of carrying the
+    reciprocal of a near-empty flux, which overflows in float32 a few
+    operations later.
+    """
+
+    def _flux_function(self, use_updraft_cover):
+        pressure = jnp.array([2.0e4, 4.0e4, 6.0e4, 8.0e4, 1.0e5])
+        dp_lev = jnp.full((5,), 2.0e4)
+        mfu = jnp.array([0.0, 0.05, 0.05, 0.0, 0.0])
+        tu = jnp.array([0.0, 282.0, 286.0, 0.0, 0.0])
+
+        def fluxes(pdmfup, temperature, humidity):
+            return convective_precip_fluxes(
+                temperature, humidity, pressure, dp_lev, 2, pdmfup,
+                jnp.zeros((5,)), 1800.0, updraft_temperature=tu,
+                updraft_mass_flux=mfu, ktype=jnp.array(1),
+                updraft_velocity=2.0, use_updraft_cover=use_updraft_cover,
+                updraft_layer_mass=dp_lev / 9.80665,
+                conservative_downdraft=False)
+        return fluxes
+
+    def test_precip_fluxes_have_finite_derivatives_at_every_rain_scale(self):
+        """All-ones tangent and cotangent, float32, jitted, from 0 to 2e-3."""
+        from jcm.physics.convection.tiedtke_nordeng.flux_tendencies import (
+            _RAIN_FLUX_HOLD,
+        )
+        temperature = jnp.array([278.0, 282.0, 286.0, 290.0, 294.0])
+        humidity = jnp.full((5,), 1.0e-3)
+        for use_cover in (False, True):
+            fluxes = self._flux_function(use_cover)
+            jvp = jax.jit(lambda *a: jax.jvp(
+                fluxes, a, tuple(jnp.ones_like(x) for x in a)))
+            vjp = jax.jit(lambda *a: jax.vjp(fluxes, *a))
+            # ``2e-20`` is above the 1e-20 floor of the evaporation-fraction
+            # ratios and below float32's 1.08e-19 squared-denominator bound.
+            for rain in (0.0, 1e-38, 1e-30, 1e-25, 2e-20, 1e-15,
+                         _RAIN_FLUX_HOLD, 1e-8, 2e-3):
+                pdmfup = jnp.array([0.0, rain, rain, 0.0, 0.0], jnp.float32)
+                args = (pdmfup, temperature, humidity)
+                out, tangent = jvp(*args)
+                _, pull = vjp(*args)
+                cotangent = pull(jax.tree.map(jnp.ones_like, out))
+                for leaf in jax.tree.leaves((tangent, cotangent)):
+                    self.assertTrue(
+                        np.all(np.isfinite(np.asarray(leaf))),
+                        f"cover={use_cover} rain={rain}")
+
+    def test_reciprocal_flux_expressions_keep_their_values(self):
+        """The held quotients return the plain floored/masked values bit for bit."""
+        from jcm.guarded_math import masked_divide
+        from jcm.physics.convection.tiedtke_nordeng.flux_tendencies import (
+            _RAIN_FLUX_HOLD,
+        )
+        flux = jnp.array([0.0, 1e-38, 1e-21, 1e-20, 2e-20, 1e-15, _RAIN_FLUX_HOLD,
+                          1e-8, 1e-3], jnp.float32)
+        plain = jnp.where(flux > 1e-20, 1.0 / jnp.where(flux > 1e-20, flux, 1.0), 0.0)
+        np.testing.assert_array_equal(
+            np.asarray(masked_divide(1.0, flux, floor=1e-20, hold=_RAIN_FLUX_HOLD)),
+            np.asarray(plain))
+        # The plain form's tangent overflows at 2e-20; the held form's does not.
+        tangent = lambda f: jax.jvp(f, (flux,), (jnp.ones_like(flux),))[1]
+        self.assertFalse(np.all(np.isfinite(np.asarray(tangent(
+            lambda x: jnp.where(x > 1e-20, 1.0 / jnp.where(x > 1e-20, x, 1.0), 0.0))))))
+        self.assertTrue(np.all(np.isfinite(np.asarray(tangent(
+            lambda x: masked_divide(1.0, x, floor=1e-20, hold=_RAIN_FLUX_HOLD))))))
+
+    def test_taper_ratio_is_finite_when_the_subcloud_column_is_empty(self):
+        """``subcloud_taper`` with the cloud base at the surface interface."""
+        from jcm.physics.convection.tiedtke_nordeng.flux_tendencies import (
+            subcloud_taper,
+        )
+        flux = jnp.array([0.0, 1.0, 2.0, 3.0])
+        for gap in (0.0, 1e-38, 1e-30, 1e-25, 1e-3, 1e2):
+            def taper(ps, f):
+                paph = jnp.stack([ps - 3e4, ps - 2e4, ps - 1e4, ps - gap, ps])
+                return subcloud_taper(f, 3, jnp.array(1), paph)
+            args = (jnp.float32(1e5), flux)
+            _, tangent = jax.jit(lambda *a: jax.jvp(
+                taper, a, tuple(jnp.ones_like(x) for x in a)))(*args)
+            _, pull = jax.jit(lambda *a: jax.vjp(taper, *a))(*args)
+            cotangent = pull(jnp.ones(4))
+            for leaf in jax.tree.leaves((tangent, cotangent)):
+                self.assertTrue(np.all(np.isfinite(np.asarray(leaf))), gap)
+
+
+    def test_taper_ratio_derivative_is_held_below_the_subcloud_mass_threshold(self):
+        """The taper's mass ratio holds its derivative for a trace sub-cloud mass.
+
+        ``zzp = (ps - p_half) / (ps - p_base)``: with the sub-cloud mass
+        ``ps - p_base`` at or below ``_TAPER_MASS_HOLD`` the ratio keeps its
+        value and is a constant for both AD modes; above it the response to
+        the base pressure is the ratio's own, ``(ps - p_half) / (ps - p_base)**2``.
+        The pressures are those of a 100 Pa column, so that a milli-pascal
+        sub-cloud mass is representable in float32.
+        """
+        from jcm.physics.convection.tiedtke_nordeng.flux_tendencies import (
+            _TAPER_MASS_HOLD, subcloud_taper,
+        )
+        flux = jnp.array([1.0, 2.0, 3.0, 4.0], jnp.float32)
+        ps = 100.0
+        for thickness, held in ((4e-4, True), (_TAPER_MASS_HOLD / 2, True), (20.0, False)):
+            # Interfaces 0..4; the cloud base is interface 2, and the layer
+            # below it is split in two equal halves.
+            def taper(p_base, thickness=thickness):
+                paph = jnp.stack([
+                    jnp.float32(ps - 4.0 * thickness - 10.0),
+                    jnp.float32(ps - 3.0 * thickness - 5.0),
+                    p_base, jnp.float32(ps - 0.5 * thickness),
+                    jnp.float32(ps)])
+                return subcloud_taper(flux, 2, jnp.array(1), paph)
+
+            p_base = jnp.float32(ps - thickness)
+            sub = float(ps) - float(p_base)
+            lower = float(ps) - float(jnp.float32(ps - 0.5 * thickness))
+            self.assertEqual(held, sub <= _TAPER_MASS_HOLD)
+            # The value is the plain taper: flux at the base times the ratio.
+            np.testing.assert_allclose(
+                float(taper(p_base)[3]), 3.0 * lower / sub, rtol=1e-5)
+            tangent = jax.jvp(taper, (p_base,), (jnp.float32(1.0),))[1]
+            cotangent = jax.grad(lambda b: taper(b)[3])(p_base)
+            if held:
+                self.assertTrue(np.all(np.asarray(tangent) == 0.0))
+                self.assertEqual(float(cotangent), 0.0)
+            else:
+                expected = 3.0 * lower / sub ** 2
+                np.testing.assert_allclose(float(tangent[3]), expected, rtol=1e-4)
+                np.testing.assert_allclose(float(cotangent), expected, rtol=1e-4)
 
 
 if __name__ == "__main__":

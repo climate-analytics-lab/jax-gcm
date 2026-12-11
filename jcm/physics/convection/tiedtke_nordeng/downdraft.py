@@ -20,6 +20,7 @@ from jax import lax
 from typing import NamedTuple, Tuple
 
 import jcm.constants as c
+from jcm.guarded_math import clamped_divide
 from jcm.physics.convection.tiedtke_nordeng.cuadjtq import (
     cuadjtq,
     cuadjtq_newton_evap,
@@ -29,6 +30,7 @@ from .tiedtke_nordeng import (
     ConvectionParameters
 )
 from .half_levels import HalfLevelEnvironment
+from .types import PLUME_FLUX_HOLD
 
 
 class DowndraftState(NamedTuple):
@@ -351,10 +353,16 @@ def calculate_downdraft(
             # top interface minus the detrained downdraft air.
             s_a = cpcu_a * carry.td[a] + geoh_a
             s_e = cpcu_a * tenh_a + geoh_a
-            div = jnp.minimum(-cmfcmin_, mfd_new)
-            s_new = (mfd_a * s_a + zdmfen * s_e - zdmfde * s_a) / div
-            q_new = (mfd_a * carry.qd[a] + zdmfen * qenh_a
-                     - zdmfde * carry.qd[a]) / div
+            # ECHAM divides by ``MIN(-cmfcmin, pmfd)``: the downdraft flux
+            # is negative, and its magnitude is floored at ``cmfcmin``. The
+            # quotient is of the sign-flipped numerator over that magnitude,
+            # whose derivative is held where the descent carries no flux.
+            def over_flux(numerator):
+                return clamped_divide(-numerator, -mfd_new, floor=cmfcmin_,
+                                      hold=PLUME_FLUX_HOLD)
+            s_new = over_flux(mfd_a * s_a + zdmfen * s_e - zdmfde * s_a)
+            q_new = over_flux(mfd_a * carry.qd[a] + zdmfen * qenh_a
+                              - zdmfde * carry.qd[a])
             td_new = jnp.clip((s_new - geoh_j) / cpcu_j, 100.0, 400.0)
             # Evaporate rain into the descending air toward saturation
             # (cuadjtq kcall = 2 at the interface pressure, line 272).
@@ -368,13 +376,13 @@ def calculate_downdraft(
             zdmfdp = -mfd_fin * zcond
             ud_new = jnp.where(
                 keep,
-                (mfd_a * carry.ud[a] + zdmfen * u_a - zdmfde * carry.ud[a])
-                / div,
+                over_flux(mfd_a * carry.ud[a] + zdmfen * u_a
+                          - zdmfde * carry.ud[a]),
                 carry.ud[j])
             vd_new = jnp.where(
                 keep,
-                (mfd_a * carry.vd[a] + zdmfen * v_a - zdmfde * carry.vd[a])
-                / div,
+                over_flux(mfd_a * carry.vd[a] + zdmfen * v_a
+                          - zdmfde * carry.vd[a]),
                 carry.vd[j])
             new = carry._replace(
                 td=carry.td.at[j].set(td_adj),

@@ -477,6 +477,19 @@ cover it reports is the adjacent-layer Geleyn-Hollingsworth product
   with the step as the response does. AD itself is unaffected: jvp and vjp
   agree to float32 reduction order, which is the check the harness applies.
 
+- `differentiability` — the optical-depth-weighted means of the cloud and
+  aerosol optics (the combined single-scattering albedo and asymmetry factor,
+  the AOD-weighted aerosol means, the grey two-stream scheme's included), the effective radius of ice, and the
+  emulator's fourth-root features are constants in the derivative while their
+  reservoir is empty ({doc}`../design/finite_derivatives`); the values are
+  the reference formulation's. A layer is optically empty below an optical
+  depth (and scattering optical depth) of 1e-8, ice below 1e-9 g m⁻³, the
+  emulator's gas features below 1e-12 kg/kg and its cloud paths below
+  1e-9 kg m⁻² (under the 2e-6 g m⁻² width of RRTMGP's cloud-presence gate, so no
+  radiatively active cloud is held), and its fill radius below a droplet-number
+  enhancement of 1e-3. The AeroCom/COSP diagnostics' layer optical depth holds
+  below a particle radius of 1 µm (under the 2.5 µm the radiation clamps to).
+
 **Status & known limitations.**
 - **The packaged NN emulator was trained on exponential overlap.** Its training
   labels are RRTMGP fluxes under the exponential rule at 2 km, the default when
@@ -725,6 +738,13 @@ fractions tabulated once in ``radset``, and a CO₂ absorptivity fixed at
   the LW CRE reads 5 W m⁻² weak against that product, in part for the same
   reason and in part for free-troposphere cover that is still low, and the
   surface downward shortwave is within 1 W m⁻² of CERES.
+
+- `differentiability` — the static-stability gradient of the stratocumulus
+  cloud scheme, a quotient of the dry static energy difference over the geopotential
+  difference between its two sigma levels, is a constant in the derivative where
+  that geopotential difference is at most 1e-2 m² s⁻² (an interval a millimetre
+  thick, against the ~1e3 m it spans on any grid); its value is SPEEDY's
+  ({doc}`../design/finite_derivatives`).
 
 **Code pointers.** ``jcm/physics/radiation/speedy_shortwave.py``
 (``solar``, ``shortwave_rad_fluxes`` — which also builds the longwave layer

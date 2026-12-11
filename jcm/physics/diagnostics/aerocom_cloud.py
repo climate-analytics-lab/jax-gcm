@@ -37,6 +37,7 @@ The frame is the physics-internal one: TOA-first, vertical on axis 0
 import jax.numpy as jnp
 
 import jcm.constants as c
+from jcm.guarded_math import masked_divide
 from jcm.physics.convection import record as convection_record
 
 # The helpers of ``aerocom`` are imported inside the functions: that module
@@ -59,6 +60,13 @@ _P_LTS_LOWER = 100000.0
 _P_THETA = 100000.0
 
 
+# Condensate mixing ratio [kg/kg] below which the liquid share is a constant in
+# the derivative: the ratio of two vanishing reservoirs carries a ``1 / total``
+# factor, and 1e-12 kg/kg is a thousandth of the faintest cloud water the
+# AeroCom cloud products report.
+_LIQUID_FRACTION_HOLD = 1.0e-12
+
+
 def liquid_fraction(qc: jnp.ndarray, qi: jnp.ndarray) -> jnp.ndarray:
     """Liquid share of the cloud condensate, ``qc / (qc + qi)`` [1].
 
@@ -69,8 +77,8 @@ def liquid_fraction(qc: jnp.ndarray, qi: jnp.ndarray) -> jnp.ndarray:
     """
     from jcm.physics.diagnostics.aerocom import _MIN_CONDENSATE
     total = qc + qi
-    has_cond = total > _MIN_CONDENSATE
-    return jnp.where(has_cond, qc / jnp.where(has_cond, total, 1.0), 0.0)
+    return masked_divide(qc, total, floor=_MIN_CONDENSATE,
+                         hold=_LIQUID_FRACTION_HOLD, fill=0.0)
 
 
 def liquid_cloud_layers(

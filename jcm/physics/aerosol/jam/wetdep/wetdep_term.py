@@ -91,6 +91,8 @@ import tree_math
 from flax import nnx
 from jax.scipy.special import ndtr, ndtri
 
+from jcm.guarded_math import masked_divide
+
 from jcm.physics.aerosol.jam.cloud_borne_store import (
     CARRY_KEY,
     LIQUID_SHARE_KEY,
@@ -138,7 +140,12 @@ from jcm.physics.convection import record as convection_record
 from jcm.physics.convection.tracer_transport import release_scavenged
 from jcm.physics.physics_term import PhysicsTendency, PhysicsTerm
 
-_EPS = 1.0e-30
+# In-updraft condensate [kg/kg] at and below which the convective in-cloud
+# scavenging rate is zero (an updraft carrying no condensate), and below which
+# the rate (ratio of the conversion rate to the condensate) is held constant in
+# the derivative: the HAMMOZ ``zmin`` pool floor (``_LEDGER_POOL_MIN``).
+_CONV_CONDENSATE_MIN = 1.0e-12
+_CONV_CONDENSATE_HOLD = 1.0e-10
 # Physical floors for the re-injection budget's divisions. Values below
 # these are dynamically negligible (a 1e-15 1/s removal rate is a ~30 Myr
 # timescale; 1e-12 kg/m²/s is ~1e-4 mm/day), and a *physical* floor — not a
@@ -146,6 +153,14 @@ _EPS = 1.0e-30
 # underflow window in float32 (the double-where NaN class).
 _RATE_FLOOR = 1.0e-15   # [1/s]
 _FLUX_FLOOR = 1.0e-12   # [kg/m²/s]
+# Precipitation flux below which the evaporating fraction of the incoming
+# precipitation is held constant in the derivative (1e-10 kg/m²/s is ~1e-5
+# mm/day, and a float32 cumulative sum of O(1e-5) layer terms carries a
+# rounding residue of ~6e-13 about zero).
+_FLUX_HOLD = 1.0e-10    # [kg/m²/s]
+# Total scavenging rate below which the removal shares of the rate families
+# are held constant in the derivative (a 1e-10 1/s rate is a ~300 yr timescale).
+_RATE_HOLD = 1.0e-10    # [1/s]
 
 
 @tree_math.struct
@@ -608,9 +623,31 @@ def conv_in_cloud_rate(
     local_form = jnp.maximum(precip_formation, 0.0) / (
         air_density * layer_thickness
     )
-    qcond = jnp.maximum(conv_condensate, _EPS)
-    rate = params.conv_scav_ratio * local_form / qcond
-    return jnp.where(conv_condensate > 1.0e-12, rate, 0.0)
+    return masked_divide(
+        params.conv_scav_ratio * local_form, conv_condensate,
+        floor=_CONV_CONDENSATE_MIN, hold=_CONV_CONDENSATE_HOLD)
+
+
+def evaporating_fraction(evaporated_mass, flux_in):
+    """Fraction of the precipitation entering a layer that evaporates in it.
+
+    ``clip(evaporated_mass / flux_in, 0, 1)`` where the incoming flux exceeds
+    ``_FLUX_FLOOR`` and zero elsewhere; its derivative is held where the flux
+    is at or below ``_FLUX_HOLD``.
+    """
+    return jnp.clip(
+        masked_divide(evaporated_mass, flux_in, floor=_FLUX_FLOOR, hold=_FLUX_HOLD),
+        0.0, 1.0)
+
+
+def removal_share(rate_family, total_rate):
+    """Share of the total scavenging rate carried by one rate family.
+
+    ``rate_family / total_rate`` where the total exceeds ``_RATE_FLOOR`` and
+    zero elsewhere; its derivative is held where the total is at or below
+    ``_RATE_HOLD``.
+    """
+    return masked_divide(rate_family, total_rate, floor=_RATE_FLOOR, hold=_RATE_HOLD)
 
 
 def reinjection_budget(
@@ -971,11 +1008,7 @@ class WetScavenging(PhysicsTerm):
         )
         # Fraction of the precip entering a layer that evaporates within it,
         # guarded on a physical flux floor (see _FLUX_FLOOR note above).
-        evap_fraction = jnp.where(
-            flux_in > _FLUX_FLOOR,
-            jnp.clip(p_evap * dm / jnp.maximum(flux_in, _FLUX_FLOOR), 0.0, 1.0),
-            0.0,
-        )
+        evap_fraction = evaporating_fraction(p_evap * dm, flux_in)
 
         # Convective precipitation (Tiedtke). Zero-precip fallback keeps the
         # term composable without a convection scheme (see module docstring).
@@ -1463,10 +1496,8 @@ class WetScavenging(PhysicsTerm):
         # releases them where the carrier evaporates, with impaction
         # joining the incoming carrier and in-cloud scavenging the newly
         # formed one (see its docstring).
-        rate_safe = jnp.maximum(rate_arr, _RATE_FLOOR)
-        live = rate_arr > _RATE_FLOOR
-        share_below = jnp.where(live, below_arr / rate_safe, 0.0)
-        share_form = jnp.where(live, form_arr / rate_safe, 0.0)
+        share_below = removal_share(below_arr, rate_arr)
+        share_form = removal_share(form_arr, rate_arr)
         removed_flux = -dq_stack * dm[jnp.newaxis]
         reinjected, _surface = reinjection_budget(
             removed_flux * share_below, removed_flux * share_form,
@@ -1477,7 +1508,7 @@ class WetScavenging(PhysicsTerm):
         # releases the below-cloud deposit (``zdxtevapbc``) of the
         # convective call; the in-plume removal of the transport term is
         # released there, so each kilogram is released once.
-        share_conv = jnp.where(live, conv_arr / rate_safe, 0.0)
+        share_conv = removal_share(conv_arr, rate_arr)
         reinjected_conv, _conv_surface = release_scavenged(
             removed_flux * share_conv, conv_evap_fraction,
         )

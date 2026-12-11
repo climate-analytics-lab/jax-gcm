@@ -52,12 +52,24 @@ import dataclasses
 
 import jax.numpy as jnp
 
+from jcm.guarded_math import clamped_divide, masked_divide
 from jcm.physics.aerosol.jam.population import ModalAerosolSpec
 from jcm.physics.clouds.lohmann_2m.types import HeterogeneousFreezingAerosol
 
 # ``zeps = EPSILON(1.0_dp)`` of mo_ham_freezing.f90 (line 49): the empty-class
 # threshold of the ratios and the guard of the fraction denominators.
 ZEPS = 2.220446049250313e-16
+
+# Class mass [kg/kg] (volume-weighted, 1000/density, for the immersion path)
+# below which a species' share of the class is held constant in the
+# derivative: a class holding less than ~1e-15 kg/kg is under a thousand
+# particles per m3.
+_CLASS_MASS_HOLD = 1.0e-15
+
+# Droplet or insoluble-aerosol number concentration [m-3] below which the
+# fraction of it carrying dust or BC is held constant in the derivative (one
+# particle per 1e3 m3 of air).
+_POPULATION_HOLD = 1.0e-3
 
 
 @dataclasses.dataclass(frozen=True)
@@ -115,8 +127,7 @@ def _ratio_pow(spec, short, species, masses, volume):
 
     num = w(species) * masses[(species, short)]
     den = sum(w(sp) * masses[(sp, short)] for sp in mode.species)
-    ok_den = den > ZEPS
-    ratio = jnp.where(ok_den, num / jnp.where(ok_den, den, 1.0), 0.0)
+    ratio = masked_divide(num, den, floor=ZEPS, hold=_CLASS_MASS_HOLD)
     ok = ratio >= ZEPS
     return jnp.where(ok, jnp.where(ok, ratio, 1.0) ** (2.0 / 3.0), 0.0)
 
@@ -124,13 +135,13 @@ def _ratio_pow(spec, short, species, masses, volume):
 def _fraction(n, total):
     """``MIN(n/(total + zeps), 1)`` with a derivative that stays finite.
 
-    Where the quotient is clipped at 1 its derivative is discarded, so the
-    quotient runs on a benign denominator there (a clipped ``n/zeps`` would
-    otherwise send ``n/zeps**2`` through reverse mode).
+    Where the quotient is clipped at 1 its derivative is discarded, and the
+    derivative of the quotient is held constant for a near-empty ``total``.
     """
     den = total + ZEPS
     below = n < den
-    return jnp.where(below, n / jnp.where(below, den, 1.0), 1.0)
+    return jnp.where(
+        below, clamped_divide(n, den, floor=ZEPS, hold=_POPULATION_HOLD), 1.0)
 
 
 def ham_freezing_aerosol(

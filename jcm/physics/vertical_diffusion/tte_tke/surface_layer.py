@@ -505,7 +505,11 @@ def wind_10m_reduction(
     zrat = reference_height / jnp.maximum(z_ref, reference_height)[:, None]
     cbn = jnp.log1p(jnp.expm1(jnp.clip(bn, 0.0, 30.0)) * zrat)
     cbs = -(bn - bm) * zrat
-    cbu = -jnp.log1p(jnp.expm1(jnp.clip(bn - bm, -30.0, 30.0)) * zrat)
+    # Mask before log1p: where the stable branch is selected, a small ``f_m``
+    # makes ``expm1(bn - bm) * zrat`` reach -1 (``zrat = 1`` at and below the
+    # diagnostic height) and ``log1p(-1)`` is singular on the discarded branch.
+    unstable_delta = jnp.where(f_m < 1.0, 0.0, bn - bm)
+    cbu = -jnp.log1p(jnp.expm1(jnp.clip(unstable_delta, -30.0, 30.0)) * zrat)
     merge = jnp.where(f_m < 1.0, cbs, cbu)
     # Math-safety clip only: the log profile cannot amplify the wind between
     # 10 m and the lowest level, nor reverse it.

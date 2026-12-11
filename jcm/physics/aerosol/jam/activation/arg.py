@@ -26,7 +26,7 @@ from __future__ import annotations
 import jax.numpy as jnp
 from jax.scipy.special import erf
 
-from jcm.filters import stable_quotient
+from jcm.guarded_math import clamped_divide, guarded_sqrt
 
 # Constants are read through the module alias and never bound with
 # ``from jcm.constants import grav``: a from-import captures the float at
@@ -48,6 +48,16 @@ _P_REF = 101325.0
 # ``k = (5.69 + 0.017·(T − T_ref))·1e-5 cal/cm/s/K``, as a fraction of the
 # 273 K value ``c.air_thermal_conductivity``.
 _KA_SLOPE = 0.017 / 5.69
+
+
+# 1/Smax^2 [-] at and below which the population holds no activating aerosol: a
+# peak supersaturation above 100 (10^4 %) belongs to no real population, so
+# Smax is a constant in the derivative there.
+_INV_SMAX2_HOLD = 1.0e-4
+
+# Activating number concentration [m-3] at and below which the activated fraction is
+# a constant in the derivative: one particle per 1e3 m3 of air.
+_POPULATION_HOLD = 1.0e-3
 
 
 def vapor_diffusivity(temperature: jnp.ndarray, pressure: jnp.ndarray) -> jnp.ndarray:
@@ -250,7 +260,7 @@ def arg_activation(
         + g_co * (sm ** 2 / (eta + 3.0 * zeta)) ** 0.75
     )
     inv_smax2 = jnp.sum(can_activate * term / sm ** 2, axis=0)
-    s_max = 1.0 / jnp.sqrt(jnp.maximum(inv_smax2, _TINY))
+    s_max = 1.0 / guarded_sqrt(jnp.maximum(inv_smax2, _TINY), hold=_INV_SMAX2_HOLD)
 
     # Activated fraction per mode and total. The mass fraction is the same
     # log-normal integral evaluated against the mass distribution, whose
@@ -272,25 +282,18 @@ def arg_activation(
     n_act = jnp.sum(can_activate * number_vol * f_act, axis=0)
 
     n_total = jnp.sum(can_activate * number_vol, axis=0)
-    # `n_act / max(n_total, _TINY)` has an overflowing reverse-mode
-    # denominator at N_total = 0 (#971). A first fix raised the floor to
-    # `_N_MIN` (1e-12 m⁻³, matching `n_s` above) -- correct for `n_s`
-    # (there, flooring a genuinely tiny number concentration only changes
-    # an ALREADY-unphysical `s_max`, since the population is so dilute the
-    # closed-form supersaturation is enormous either way), but WRONG here:
-    # for a single dilute mode this fraction is just `f_act` (`n_act =
-    # n_total * f_act`, so `n_total` cancels for ANY `n_total > 0`), and
-    # `f_act -> 1` continuously as `N -> 0` is this scheme's correct
-    # physical answer at vanishing population (negligible competition for
-    # water vapour) -- flooring `n_total` to `_N_MIN` instead returns
-    # `n_total/_N_MIN < 1`, silently diluting a fully-activated population
-    # (e.g. N=1e-13 m⁻³ read back as 10% activated instead of 100%; caught
-    # in review, PR #1113). `stable_quotient` keeps the reverse pass finite
-    # without needing `n_total**2`, so the ORIGINAL `_TINY` floor (1e-30)
-    # is kept for the value -- bit-identical to pre-#1109, and already
-    # effectively zero for any physical N -- while only the gradient
-    # computation changes.
-    activated_fraction = stable_quotient(n_act, jnp.maximum(n_total, _TINY))
+    # The activated fraction of a population. The value keeps the ``_TINY``
+    # floor (1e-30) on ``n_total``: for a single dilute mode the fraction is
+    # just `f_act` (`n_act = n_total * f_act`, so `n_total` cancels for ANY
+    # `n_total > 0`), and `f_act -> 1` continuously as `N -> 0` is this
+    # scheme's correct physical answer at vanishing population (negligible
+    # competition for water vapour); a floor of `_N_MIN` would dilute a
+    # fully-activated population (N=1e-13 m⁻³ read as 10 % activated). The
+    # derivative is held below `_POPULATION_HOLD`: the fraction of a
+    # population that small is an intensive constant, and its true slope
+    # (`f_act / n_total`) is 1e30 at the floor.
+    activated_fraction = clamped_divide(
+        n_act, n_total, floor=_TINY, hold=_POPULATION_HOLD)
     return n_act, activated_fraction, s_max, can_activate * f_act, (
         can_activate * f_mass
     )

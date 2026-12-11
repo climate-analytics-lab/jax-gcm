@@ -33,6 +33,7 @@ import jax.numpy as jnp
 import tree_math
 from flax import nnx
 
+from jcm.guarded_math import guarded_sqrt
 from jcm.physics.aerosol.jam.activation.arg import arg_activation
 from jcm.physics.aerosol.jam.microphysics.mam4_data import MAM4_SPEC
 from jcm.physics.aerosol.jam.population import ModalAerosolSpec
@@ -149,19 +150,13 @@ class ArgActivation(PhysicsTerm):
             w = diagnostics["updraft_velocity"]
         elif "vertical_diffusion" in diagnostics:
             tke = diagnostics["vertical_diffusion"].tke
-            # Double-where on the root's argument, as
-            # ``closure.py::_sqrt_nonnegative`` guards the same root in the
-            # TKE closure. Zero TKE is a laminar layer's value, and there
+            # Zero TKE is a laminar layer's value, and there
             # ``sqrt(maximum(x, 0))`` is not protected: ``maximum`` ties at 0
             # and hands half of ``sqrt'(0) = inf`` back, which makes the
-            # derivative with respect to TKE and to ``tke_factor`` NaN. The
-            # value is the same (0 either way, and ``w_min`` floors it
-            # below), and the derivative reported at 0 is 0, which is the
-            # reference derivative there: ``w_min`` is the active floor.
-            w_sq = params.tke_factor * tke
-            turbulent = w_sq > 0.0
-            w = jnp.where(
-                turbulent, jnp.sqrt(jnp.where(turbulent, w_sq, 1.0)), 0.0)
+            # derivative with respect to TKE and to ``tke_factor`` NaN.
+            # ``guarded_sqrt`` returns the same value (0, which ``w_min``
+            # floors) and a derivative of 0 at and below 0.
+            w = guarded_sqrt(params.tke_factor * tke)
         else:
             w = jnp.full(shape, params.updraft_default)
         w = jnp.asarray(w)

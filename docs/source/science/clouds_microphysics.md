@@ -703,6 +703,22 @@ soluble-aerosol number from a CCN climatology with a floor of 10⁷ kg⁻¹.
   finite at zero aerosol, TKE, radius or liquid and outside the gate. ECHAM's
   caps on the frozen mass and number are kinks, kept as written.
 
+- `differentiability` — an intensive quantity of the cloud and precipitation
+  schemes (an effective radius, an in-cloud value, a mean particle mass, a
+  number per unit mass, a Brownian diffusivity, a turbulent updraft) is a
+  constant in the derivative while its reservoir is below the scheme's own
+  presence threshold, through ``jcm.guarded_math`` ({doc}`../design/finite_derivatives`). The value is ECHAM's.
+  Liquid is present above 1e-12 kg/kg (``cqtmin``, ECHAM's total-water minimum),
+  ice above 1e-9 g m⁻³ (``cqtmin`` at 1 kg m⁻³; the Levkov ice-to-snow law
+  holds an ice content, not a number), a population above 1 m⁻³ (1 cm⁻³ for the
+  KK2000 law), a crystal-radius law's base below
+  1e-9 (an effective radius under 1 µm), a layer is laminar at or below
+  ``ztkemin`` = 1e-10 m² s⁻² (the turbulent updraft of the cloud utilities and of
+  Lohmann deposition freezing), a level carries no precipitation below a flux of
+  1e-9 kg m⁻² s⁻¹ (the precipitation-cover scheme's own minimum flux), a cover is
+  empty below 1e-6 (the in-cloud conversion's hold), and an insoluble aerosol
+  mode has no particles below a wet radius of 1 nm.
+
 **Status & known limitations (stated openly).**
 - **Mixed-phase heterogeneous freezing** acts in cells with liquid between
   ``cthomi`` and ``tmelt`` (ECHAM's gate ``ll_mxphase_frz``, lines 1541–1545).

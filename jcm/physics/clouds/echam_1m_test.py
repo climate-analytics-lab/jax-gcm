@@ -2064,3 +2064,101 @@ class TestLargeScaleVerticalVelocityWiring:
         term(state, diagnostics, SimpleNamespace(glacier_fraction=None), None)
 
         assert captured["lonacc_mask"] is None
+
+
+# ---------------------------------------------------------------------------
+# Derivatives of a cell whose cover is far below the cover hold
+# ---------------------------------------------------------------------------
+
+#: Covers from empty to overcast, spanning the cover hold (1e-6).
+_COVERS = (0.0, 1e-38, 1e-30, 1e-20, 1e-12, 1e-8, 1e-6, 1e-3, 0.5)
+
+
+def _sweep_derivatives_by_cover(hold):
+    """Value, tangent and cotangent of the jitted float32 sweep at each cover.
+
+    The tangent and cotangent are those of every leaf of the sweep's outputs
+    for an all-ones perturbation of the state, increments and cover. The cover
+    is traced, so each of the three functions compiles once. With ``hold``
+    False the in-cloud rate laws are evaluated on the actual in-cloud value
+    in the differentiated path (the unprotected expression, the negative
+    control).
+    """
+    import jcm.physics.clouds.echam_1m as echam_1m_mod
+
+    original = echam_1m_mod._constant_below_cover
+    if not hold:
+        echam_1m_mod._constant_below_cover = (
+            lambda rate_law, cover, in_cloud, *rest: rate_law(in_cloud, *rest))
+    try:
+        with jax.enable_x64(False):
+            col = tuple(jnp.asarray(a, jnp.float32) for a in mixed_column())
+            t, q, dtemp, dq, qc, qi, cf0, p, dp, rho, dz, n = col
+
+            def sweep(t, q, dtemp, dq, qc, qi, cf):
+                zeros = jnp.zeros_like(qc)
+                out = cloud_microphysics_column_sweep(
+                    t, q, qc, qi, dtemp, dq, zeros, zeros, cf, p, dp, rho, dz, n,
+                    jnp.float32(DT))
+                return jax.tree_util.tree_leaves(out)
+
+            def tangent(*a):
+                return jax.jvp(sweep, a, tuple(jnp.ones_like(x) for x in a))[1]
+
+            def cotangent(*a):
+                out, pullback = jax.vjp(sweep, *a)
+                return pullback([jnp.ones_like(o) for o in out])
+
+            value, jvp, vjp = jax.jit(sweep), jax.jit(tangent), jax.jit(cotangent)
+            results = {}
+            for cover in _COVERS:
+                cf = jnp.where(cf0 > 0.0, jnp.float32(cover), cf0)
+                a = (t, q, dtemp, dq, qc, qi, cf)
+                results[cover] = tuple(
+                    [np.asarray(x) for x in f(*a)] for f in (value, jvp, vjp))
+    finally:
+        echam_1m_mod._constant_below_cover = original
+    return results
+
+
+_DERIVATIVES_BY_COVER = {}
+
+
+def _derivatives_by_cover(hold):
+    if hold not in _DERIVATIVES_BY_COVER:
+        _DERIVATIVES_BY_COVER[hold] = _sweep_derivatives_by_cover(hold)
+    return _DERIVATIVES_BY_COVER[hold]
+
+
+def _all_finite(leaves):
+    return all(bool(np.all(np.isfinite(x))) for x in leaves)
+
+
+@pytest.mark.slow  # six jit compiles of the full column sweep, ~145 s
+class TestVanishingCoverDerivatives:
+    """A cell with finite condensate and a cover far below 1e-6 stays differentiable."""
+
+    def test_tangent_and_cotangent_are_finite_at_every_cover(self):
+        results = _derivatives_by_cover(True)
+        for cover, (_, tangent, cotangent) in results.items():
+            assert _all_finite(tangent), f"non-finite tangent at cover {cover}"
+            assert _all_finite(cotangent), f"non-finite cotangent at cover {cover}"
+
+    def test_unprotected_rate_laws_overflow_and_values_agree(self):
+        """Negative control: the plain rate laws give a non-finite tangent at a
+        tiny cover (so the finiteness test above can fail), and the protected
+        sweep returns the same values as the plain one at every cover.
+        """
+        held = _derivatives_by_cover(True)
+        plain = _derivatives_by_cover(False)
+        assert not _all_finite(plain[1e-20][1])
+        for cover in _COVERS:
+            for got, want in zip(held[cover][0], plain[cover][0]):
+                np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+    def test_derivative_is_unchanged_above_the_cover_hold(self):
+        held = _derivatives_by_cover(True)
+        plain = _derivatives_by_cover(False)
+        for cover in (1e-3, 0.5):
+            for got, want in zip(held[cover][1], plain[cover][1]):
+                np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
