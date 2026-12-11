@@ -62,8 +62,10 @@ from __future__ import annotations
 
 import jax.numpy as jnp
 
+from jcm.guarded_math import masked_divide
 from jcm.physics.aerosol.jam.activation.ham_activation import (
     LL_CRCUT_STRAT,
+    POPULATION_HOLD,
     ZEPS,
     ham_logtail,
     mode_col,
@@ -81,10 +83,47 @@ ZEPS_MASS = 1.0e-30
 # own stance on keeping this reference held to HAM's exact literals).
 _PI = 3.14159265358979323846
 
+# Below this ``xie**2`` the factor ``q = -log1p(-x2)/x2`` of
+# :func:`ham_m7_invertlogtail` is 1 to float32 resolution (``1 - x2/2``), and
+# the quotient itself would meet a subnormal ``x2``.
+_X2_RESOLVED = 1.0e-30
 
-def _safe(mask, num, den):
-    """``num/den`` where ``mask``, ``0`` elsewhere (see ham_activation.py)."""
-    return jnp.where(mask, num / jnp.where(mask, den, 1.0), 0.0)
+
+def _inverse_erf_rational(xie):
+    """Rational approximation to ``erf^-1`` of ``xie`` for ``|xie| < 1``.
+
+    The expression of mo_ham_tools.f90:356-363, evaluated without the
+    cancellation its direct form has near ``xie = 0``; arguments with
+    ``|xie| >= 1`` return a finite value that callers discard.
+    """
+    a_rcp = (3.0 * _PI * (4.0 - _PI)) / (8.0 * (_PI - 3.0))
+    small = jnp.abs(xie) < 1.0
+    negative_small = small & (xie < 0.0)
+
+    # ``y = sqrt(-b + sqrt(b**2 - c))`` (the Fortran's own form) subtracts two
+    # numbers that agree to ``x2`` relative digits: below |xie| ~ 5e-4 the
+    # float32 difference is exactly zero, so the value is lost and the square
+    # root's slope is infinite. The identical quantity is
+    # ``-c / (b + sqrt(b**2 - c))`` when ``b > 0``, with ``c = a*log(1-x2)`` and
+    # ``log(1-x2) = -x2*q``; ``q = -log1p(-x2)/x2`` is smooth and equal to 1 at
+    # zero, so ``y = xie * sqrt(a*q / (b + s))`` carries its own sign and
+    # is analytic through ``xie = 0``. For ``b <= 0`` (``x2`` within 1e-4 of 1)
+    # the original difference does not cancel and is kept.
+    x2 = jnp.where(small, xie * xie, 0.0)
+    log1mx2 = jnp.log1p(-x2)  # x2 < 1 strictly inside `small`
+    b = 2.0 / _PI * a_rcp + 0.5 * log1mx2
+    c = log1mx2 * a_rcp
+    s = jnp.sqrt(b * b - c)  # c <= 0, so the argument is >= b*b > 0 for any b != 0
+    b_positive = b > 0.0
+    x2_resolved = x2 > _X2_RESOLVED
+    q = jnp.where(
+        x2_resolved, -log1mx2 / jnp.where(x2_resolved, x2, 1.0), 1.0)
+    y_sq_cancelling = a_rcp * q / jnp.where(b_positive, b + s, 1.0)
+    y_cancelling = jnp.where(small, xie, 0.0) * jnp.sqrt(y_sq_cancelling)
+    y_direct = jnp.where(negative_small, -1.0, 1.0) * jnp.sqrt(
+        jnp.where(b_positive, 1.0, s - b))
+    y = jnp.where(b_positive, y_cancelling, y_direct)
+    return y
 
 
 def ham_m7_invertlogtail(count_median_radius, xie, sigmaln):
@@ -108,19 +147,11 @@ def ham_m7_invertlogtail(count_median_radius, xie, sigmaln):
         the inputs.
 
     """
-    a_rcp = (3.0 * _PI * (4.0 - _PI)) / (8.0 * (_PI - 3.0))
     pre_fact = jnp.sqrt(2.0) * sigmaln
 
     small = jnp.abs(xie) < 1.0
     huge_tail = xie >= 1.0
-    negative_small = small & (xie < 0.0)
-
-    x2 = jnp.where(small, xie * xie, 0.0)
-    log1mx2 = jnp.log(jnp.where(small, 1.0 - x2, 1.0))  # x2 < 1 strictly inside `small`
-    b = 2.0 / _PI * a_rcp + 0.5 * log1mx2
-    c = log1mx2 * a_rcp
-    y = jnp.sqrt(jnp.where(small, -b + jnp.sqrt(b * b - c), 1.0))
-    y = jnp.where(negative_small, -y, y)
+    y = _inverse_erf_rational(xie)
 
     critical_radius = jnp.exp(pre_fact * y) * count_median_radius
     critical_radius = jnp.where(small, critical_radius, 0.0)
@@ -144,8 +175,17 @@ def water_phase_xie(cdnc_incloud, air_density, na, frac):
 
     """
     ok = (cdnc_incloud > ZEPS_MASS) & (na > ZEPS)
-    ratio = _safe(ok, cdnc_incloud * air_density * frac, na)
+    ratio = jnp.where(
+        ok, masked_divide(cdnc_incloud * air_density * frac, na, hold=POPULATION_HOLD), 0.0)
     return jnp.where(ok, 1.0 - 2.0 * jnp.clip(ratio, 0.0, 1.0), 1.0)
+
+
+def _ratio_to_population(numer, population):
+    """Return ``numer / population`` where ``population > ZEPS``, else 0.
+
+    The derivative is held where the population is below ``POPULATION_HOLD``.
+    """
+    return masked_divide(numer, population, floor=ZEPS, hold=POPULATION_HOLD, fill=0.0)
 
 
 def ice_phase_xie(icnc_incloud, n_ks, n_as, n_cs, mode_short):
@@ -165,13 +205,13 @@ def ice_phase_xie(icnc_incloud, n_ks, n_as, n_cs, mode_short):
 
     """
     if mode_short == "cs":
-        ratio = _safe(n_cs > ZEPS, icnc_incloud, n_cs)
+        ratio = _ratio_to_population(icnc_incloud, n_cs)
     elif mode_short == "as":
         numer = jnp.maximum(icnc_incloud - n_cs, 0.0)
-        ratio = _safe(n_as > ZEPS, numer, n_as)
+        ratio = _ratio_to_population(numer, n_as)
     elif mode_short == "ks":
         numer = jnp.maximum(icnc_incloud - n_cs - n_as, 0.0)
-        ratio = _safe(n_ks > ZEPS, numer, n_ks)
+        ratio = _ratio_to_population(numer, n_ks)
     else:
         raise ValueError(f"ice_phase_xie is only defined for ks/as/cs, got {mode_short!r}")
     ratio = jnp.clip(ratio, 0.0, 1.0)

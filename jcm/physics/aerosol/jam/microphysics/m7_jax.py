@@ -519,4 +519,12 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
             [[(mass_mmr18[i], d, k) for i, d, k in comps] for comps in self._class_components],
             tiny_vol=_TINY_M7_VOL,
         )
+        # The core's radii and densities are intensive properties of each
+        # mode; their derivative with respect to a near-empty mode's own mass
+        # and number is held at zero (value unchanged).
+        volume_m = [sum(mass_mmr18[i] / d for i, d, _ in comps)
+                    for comps in self._class_components]
+        dry_m = self.hold_near_empty_modes(dry_m, volume_m, number_mmr7)
+        wet_m = self.hold_near_empty_modes(wet_m, volume_m, number_mmr7)
+        rho_m = self.hold_near_empty_modes(rho_m, volume_m, number_mmr7)
         return self.build_jam_state(dry_m, wet_m, rho_m, kappa_m, mass_m, number_mmr7)

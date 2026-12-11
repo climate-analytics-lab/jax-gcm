@@ -17,8 +17,14 @@ import jax.numpy as jnp
 
 import jcm.constants as c
 
+from jcm.guarded_math import clamped_divide, masked_divide
 from jcm.physics.aerosol.jam.jam_state import JamAerosolState
-from jcm.physics.aerosol.jam.microphysics.base import ModalMicrophysicsTerm
+from jcm.physics.aerosol.jam.microphysics.base import (
+    _HOLD_NUM,
+    _HOLD_SIZE_VOL,
+    _HOLD_VOL,
+    ModalMicrophysicsTerm,
+)
 from jcm.physics.aerosol.jam.microphysics.mam4_data import MAM4_SPEC
 from jcm.physics.aerosol.jam.population import ModalAerosolSpec
 from jcm.physics.aerosol.jam.tracer_layout import mass_name, number_name
@@ -90,16 +96,18 @@ def equilibrium_modal_state(
 
         # Volume-weighted κ and the DRY material density (guarded); the
         # wet density follows once the growth factor is known.
-        safe_vol = jnp.maximum(total_vol, _TINY_VOL)
-        rho_dry = jnp.where(
-            total_vol > _TINY_VOL, total_mass / safe_vol, default_density)
-        kappa = jnp.where(total_vol > _TINY_VOL, vol_kappa / safe_vol, 0.0)
+        rho_dry = masked_divide(
+            total_mass, total_vol, floor=_TINY_VOL, hold=_HOLD_SIZE_VOL,
+            fill=default_density)
+        kappa = masked_divide(
+            vol_kappa, total_vol, floor=_TINY_VOL, hold=_HOLD_VOL, fill=0.0)
 
         # Number-median dry diameter from total volume of a log-normal mode:
         #   V = N (π/6) Dg³ exp(9/2 ln²σ)   →   Dg = (V / (N k))^(1/3)
         ln_sigma = jnp.log(mode.geom_std_dev)
         k = (jnp.pi / 6.0) * jnp.exp(4.5 * ln_sigma ** 2)
-        dg_cubed = total_vol / (number * k)
+        dg_cubed = clamped_divide(
+            total_vol, number * k, floor=_TINY_NUM * k, hold=_HOLD_NUM * k)
         dg = jnp.cbrt(jnp.maximum(dg_cubed, mode.dgnum_lo ** 3))
         dg = jnp.clip(dg, mode.dgnum_lo, mode.dgnum_hi)
         # Empty mode → fall back to the mode's reference diameter.

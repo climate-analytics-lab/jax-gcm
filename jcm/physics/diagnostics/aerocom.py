@@ -51,12 +51,14 @@ import numpy as np
 
 import jcm.constants as c
 from jcm.forcing import ForcingData
+from jcm.guarded_math import guarded_sqrt, masked_divide
 from jcm.physics.diagnostics.aerocom_aerosol import (
     OUTPUT_ATTRS as _AEROSOL_OUTPUT_ATTRS,
     PROVIDES as _AEROSOL_PROVIDES,
     height_above_ground,
     aerosol_mmr_group,
     aerosol_surface_group,
+    DIAMETER_HOLD as _DIAMETER_HOLD,
 )
 from jcm.physics.diagnostics.aerocom_cloud import (
     OUTPUT_ATTRS as _CLOUD_OUTPUT_ATTRS,
@@ -95,6 +97,14 @@ _MIN_REFF_M = 1e-9
 # physical floor, never on zero (CLAUDE.md). 1e-19 covers both dtypes and
 # is still ~11 orders below any physically meaningful condensate.
 _MIN_CONDENSATE = 1e-19
+
+# Condensate [kg/kg] below which a layer's liquid fraction is held constant in
+# the derivative (ECHAM's ``cqtmin`` scale, 1e-12 kg/kg).
+_CONDENSATE_HOLD = 1e-12
+
+# Surface downwelling shortwave [W m-2] at and below which the surface albedo
+# is held constant in the derivative (night; the reflected flux is as small).
+_SW_DOWN_HOLD = 1e-3
 
 # Densities used for the geometric-optics optical depth.
 _RHO_WATER = 1000.0  # kg/m^3
@@ -316,6 +326,7 @@ def _lognormal_number_above(
     d_g = 2.0 * r_dry
     valid = (d_g > 0.0) & (number > 0.0)
     d_safe = jnp.where(valid, d_g, 1.0)
+    d_safe = jnp.where(d_safe > _DIAMETER_HOLD, d_safe, jax.lax.stop_gradient(d_safe))
     ln_sigma = jnp.log(sigma_g)
     z = jnp.log(diameter_threshold / d_safe) / (jnp.sqrt(2.0) * ln_sigma)
     frac = 0.5 * jax.scipy.special.erfc(z)
@@ -889,8 +900,8 @@ class AerocomDiagnostics(PhysicsTerm):
         # the division VJP would emit NaN into any gradient taken through
         # these diagnostics — and they are natural calibration observables.
         total = qc + qi
-        has_cond = total > _MIN_CONDENSATE
-        phase3d = jnp.where(has_cond, qc / jnp.where(has_cond, total, 1.0), 0.0)
+        phase3d = masked_divide(
+            qc, total, floor=_MIN_CONDENSATE, hold=_CONDENSATE_HOLD)
 
         cf = clouds.cloud_fraction
         top = cloud_top_sample(
@@ -953,8 +964,7 @@ class AerocomDiagnostics(PhysicsTerm):
         sfc_down = getattr(rad, "surface_sw_down", None) if rad is not None else None
         sfc_up = getattr(rad, "surface_sw_up", None) if rad is not None else None
         if sfc_down is not None and sfc_up is not None:
-            lit = sfc_down > 0.0
-            albedo = jnp.where(lit, sfc_up / jnp.where(lit, sfc_down, 1.0), 0.0)
+            albedo = masked_divide(sfc_up, sfc_down, hold=_SW_DOWN_HOLD)
         else:
             albedo = zero
         out["aerocom_albedo"] = albedo
@@ -1219,31 +1229,13 @@ class AerocomDiagnostics(PhysicsTerm):
             else:
                 nlev = temperature.shape[0]
                 tke = tke.reshape(-1, nlev).T if tke.shape[0] != nlev                     else tke.reshape(nlev, -1)
-                # Double-``where`` around the root, for the same reason
-                # ``closure.py::_sqrt_nonnegative`` carries one:
-                # ``sqrt(maximum(x, 0))`` is the one floor shape that does
-                # not protect the derivative. At TKE = 0 the two arguments
-                # of ``maximum`` tie, JAX splits the derivative 0.5/0.5
-                # between them, and multiplying that by ``sqrt'(0) = inf``
-                # returns ``+inf`` in reverse mode and ``nan`` in forward
-                # mode — for every column of the group, since the whole
-                # dict is differentiated together. A *positive* floor would
-                # be safe (below it ``maximum`` passes a zero derivative),
-                # but 0 is the physically right floor for a turbulent
-                # kinetic energy, so the guard is the double-``where``.
-                # A laminar layer, a cold start and a zero-initialised
-                # vdiff carry all sit exactly at TKE = 0, so this is an
-                # ordinary state rather than a corner.
-                #
-                # Forward-identical — ``sqrt(max(0, 0)) == 0`` is what the
-                # outer ``where`` selects — and the derivative reported at 0
-                # becomes 0, the only finite choice at a square root's
-                # endpoint.
-                positive_tke = tke > 0.0
-                w_act = 0.7 * jnp.where(
-                    positive_tke,
-                    jnp.sqrt(2.0 * jnp.where(positive_tke, tke, 1.0)),
-                    0.0)
+                # ``sqrt(maximum(x, 0))`` does not protect the derivative at
+                # TKE = 0 (``maximum`` ties and passes half of ``sqrt'(0) =
+                # inf``), and a laminar layer, a cold start and a
+                # zero-initialised vdiff carry all sit exactly there.
+                # ``guarded_sqrt`` returns the same value and a derivative of
+                # 0 at and below 0 (the only finite choice at the endpoint).
+                w_act = 0.7 * guarded_sqrt(2.0 * tke)
                 cf = clouds.cloud_fraction
                 cloudy = cf > THRES_CLD
                 # Lowest cloudy level, TOA-first: flip, argmax, unflip.
@@ -1535,6 +1527,8 @@ class AerocomDiagnostics(PhysicsTerm):
                 d_g_mass = d_g_mass * jnp.sqrt(rho_p / 1000.0)
                 valid = (d_g_mass > 0.0) & (mass_pp[m] > 0.0)
                 d_safe = jnp.where(valid, d_g_mass, 1.0)
+                d_safe = jnp.where(
+                    d_safe > _DIAMETER_HOLD, d_safe, jax.lax.stop_gradient(d_safe))
                 z = jnp.log(d_thresh / d_safe) / (jnp.sqrt(2.0) * jnp.log(sg))
                 frac_below = 0.5 * (1.0 + jax.scipy.special.erf(z))
                 mm = jnp.where(valid, mass_pp[m] * frac_below, 0.0)

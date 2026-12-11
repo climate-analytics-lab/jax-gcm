@@ -318,3 +318,35 @@ class EndToEndTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiquidFractionDerivativeTest(unittest.TestCase):
+    """The liquid share of a near-empty cloud has a held derivative."""
+
+    def test_finite_and_equal_to_the_plain_quotient(self):
+        from jcm.physics.diagnostics.aerocom import _MIN_CONDENSATE
+
+        def plain(qc, qi):
+            total = qc + qi
+            has = total > _MIN_CONDENSATE
+            return jnp.where(has, qc / jnp.where(has, total, 1.0), 0.0)
+
+        for v in (0.0, 1e-38, 1e-30, 1e-25, 1e-19, 1e-12, 1e-6):
+            qc = jnp.full((4,), v, jnp.float32)
+            qi = jnp.full((4,), 2 * v, jnp.float32)
+            np.testing.assert_array_equal(
+                np.asarray(jax.jit(mm.liquid_fraction)(qc, qi)),
+                np.asarray(jax.jit(plain)(qc, qi)))
+            ones = (jnp.ones_like(qc), jnp.ones_like(qi))
+            _, tangent = jax.jit(
+                lambda a, b: jax.jvp(mm.liquid_fraction, (a, b), ones))(qc, qi)
+            out, vjp = jax.vjp(mm.liquid_fraction, qc, qi)
+            cot = jax.jit(vjp)(jnp.ones_like(out))
+            for leaf in (tangent, *cot):
+                self.assertTrue(bool(jnp.isfinite(leaf).all()), v)
+            if 3 * v <= 1e-12:  # total condensate at the hold
+                self.assertEqual(float(jnp.abs(tangent).max()), 0.0, v)
+        # Above the hold the derivative is the quotient's: d/dqc = qi/total^2.
+        qc, qi = jnp.float32(1e-6), jnp.float32(3e-6)
+        d = jax.grad(mm.liquid_fraction)(qc, qi)
+        np.testing.assert_allclose(float(d), 3e-6 / (4e-6) ** 2, rtol=1e-4)
