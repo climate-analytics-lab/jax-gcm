@@ -104,6 +104,7 @@ import jax.numpy as jnp
 import tree_math
 from flax import nnx
 
+from jcm.guarded_math import clamped_divide
 from jcm.physics.convection import record as convection_record
 from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics_interface import PhysicsTendency, working_tracers
@@ -113,6 +114,17 @@ from jcm.physics_interface import PhysicsTendency, working_tracers
 #: physical floor keeps the guarded-division VJPs out of the float32
 #: squared-underflow window.
 _MF_FLOOR = 1.0e-10
+#: Mass flux [kg m-2 s-1] at or below which the plume's concentration is a
+#: constant in the derivative: the reciprocal flux that forms it carries no
+#: derivative there (1e-5 of the smallest cloud-base flux the Tiedtke-Nordeng
+#: closure sets, 1e-3 of the 1 % of the base flux below which its ascent test
+#: ends a plume). The value keeps the floor ``_MF_FLOOR``.
+_MF_HOLD = 1.0e-8
+
+
+def _reciprocal_flux(mass_flux):
+    """``1 / max(mass_flux, _MF_FLOOR)`` with its derivative held at ``_MF_HOLD``."""
+    return clamped_divide(1.0, mass_flux, floor=_MF_FLOOR, hold=_MF_HOLD)
 
 #: In-plume condensate below which a level holds no cloud [kg/kg] —
 #: HAMMOZ ``prep_wetdep_hydro``'s ``zmin`` (mo_hammoz_wetdep.f90:409).
@@ -347,7 +359,7 @@ def convective_tracer_tendency(
         x_b = act_b + inact_b + fresh_b
         det_k = (d_in[jnp.newaxis] * x_b + d_env[jnp.newaxis] * q_k)
         live = (m_k > _MF_FLOOR)[jnp.newaxis]
-        inv = 1.0 / jnp.maximum(m_k, _MF_FLOOR)
+        inv = _reciprocal_flux(m_k)
         keep = ((m_below_k - d_in) * inv)[jnp.newaxis]
         ent = ((e_k - d_env) * inv)[jnp.newaxis]
         # A layer the plume does not leave through its top resets the
@@ -400,7 +412,7 @@ def convective_tracer_tendency(
         d_env = d_k - d_in
         det_k = d_in[jnp.newaxis] * q_dn_above + d_env[jnp.newaxis] * q_k
         live = (m_out_k > _MF_FLOOR)[jnp.newaxis]
-        inv = 1.0 / jnp.maximum(m_out_k, _MF_FLOOR)
+        inv = _reciprocal_flux(m_out_k)
         q_out = jnp.where(
             live,
             ((m_in_k - d_in) * inv)[jnp.newaxis] * q_dn_above

@@ -306,5 +306,213 @@ class TestBettsMillerTermAndGradients(unittest.TestCase):
         self.assertGreaterEqual(float(jnp.min(diag["betts_miller_precip"])), -1e-9)
 
 
+class TestDerivativesAtDegenerateColumns(unittest.TestCase):
+    """Finite float32 derivatives through the scheme's held quotients.
+
+    Columns at the edge of every branch: no CAPE, a vanishing precipitation,
+    an empty reference-humidity integral, a vanishing boundary-layer
+    moistening. The values are the scheme's; only derivatives are held.
+    """
+
+    def test_every_flavor_has_finite_derivatives_near_the_cape_threshold(self):
+        phalf, pfull, sig = _grid()
+        warms = (-8.0, -2.0, -0.5, -0.05, 0.0, 0.05, 0.5, 2.0)
+        for flavor in ShallowScheme:
+            for do_taucape in (False, True):
+                P = BettsMillerParameters(shallow=flavor, do_taucape=do_taucape)
+
+                def f(t, qq, P=P):
+                    return betts_miller_column(t, qq, pfull, phalf, DT, P)
+
+                # One compiled forward and one compiled reverse program per
+                # configuration serve every column of the sweep.
+                fwd = jax.jit(lambda a, b, f=f: jax.jvp(
+                    f, (a, b), (jnp.ones_like(a), jnp.ones_like(b))))
+
+                def rev(a, b, f=f):
+                    out, pull = jax.vjp(f, a, b)
+                    return pull(jax.tree.map(jnp.ones_like, out))
+                rev = jax.jit(rev)
+                for warm in warms:
+                    T = (295.0 - 55.0 * (1.0 - sig) + warm * sig ** 4
+                         ).astype(jnp.float32)
+                    q = (0.7 * saturation_specific_humidity(T, pfull)
+                         ).astype(jnp.float32)
+                    _, tangent = fwd(T, q)
+                    cot = rev(T, q)
+                    for leaf in jax.tree.leaves((tangent, cot)):
+                        self.assertTrue(
+                            bool(jnp.all(jnp.isfinite(leaf))),
+                            (flavor, do_taucape, warm))
+
+    def test_relaxation_time_is_constant_for_a_milli_joule_of_cape(self):
+        # The CAPE-scaled relaxation time keeps its value at every CAPE but
+        # holds its derivative at and below ``_CAPE_HOLD`` (1e-3 J/kg), the
+        # band between the forward floor (1e-10) and the hold included.
+        from jcm.physics.convection.betts_miller import betts_miller as bm
+        P = BettsMillerParameters(do_taucape=True)
+
+        def plain(cape):
+            return max(np.sqrt(P.capetaubm) * P.tau_bm
+                       / np.sqrt(max(cape, 1e-10)), P.tau_min)
+
+        def tau_of(cape):
+            return bm._cape_relaxation_time(cape, P)
+
+        for cape in (0.0, 1e-12, 1e-10, 3e-8, 5e-4, bm._CAPE_HOLD):
+            x = jnp.float32(cape)
+            np.testing.assert_allclose(float(tau_of(x)), plain(cape),
+                                       rtol=1e-5)
+            self.assertEqual(float(jax.jvp(tau_of, (x,), (jnp.float32(1.0),))[1]),
+                             0.0, cape)
+            self.assertEqual(float(jax.grad(tau_of)(x)), 0.0, cape)
+
+        # Above the hold: the analytic derivative of the plain expression.
+        for cape in (2e-3, 0.5, 40.0):
+            x = jnp.float32(cape)
+            expected = -plain(cape) / (2.0 * cape)
+            np.testing.assert_allclose(float(jax.grad(tau_of)(x)), expected,
+                                       rtol=1e-5)
+
+    def test_deep_energy_match_ratios_are_constant_below_the_precip_hold(self):
+        # ``precip_t / precip`` (and its inverse) rescale the increments only
+        # where both precipitations are positive; with the denominator below
+        # ``_PRECIP_HOLD`` the ratio is a constant for the derivative.
+        from jcm.physics.convection.betts_miller import betts_miller as bm
+        kx = 4
+        tdel = jnp.full((kx,), 0.3, jnp.float32)
+        qdel = jnp.full((kx,), -2e-4, jnp.float32)
+        ones = jnp.ones((kx,), jnp.float32)
+        cloud = jnp.ones((kx,), bool)
+        dp = jnp.full((kx,), 2e4, jnp.float32)
+        P = BettsMillerParameters()
+
+        def run(precip, precip_t):
+            return bm._energy_correction(
+                tdel, qdel, precip, precip_t, ones, ones, ones, ones, cloud,
+                dp, 7200.0, DT, P)
+
+        def tangent_of_precips(precip, precip_t):
+            tangents = []
+            for direction in ((1.0, 0.0), (0.0, 1.0)):
+                _, tang = jax.jvp(
+                    run, (jnp.float32(precip), jnp.float32(precip_t)),
+                    tuple(jnp.float32(d) for d in direction))
+                tangents.append(tang[:2])   # the increments, not the precip
+            return tangents
+
+        def grads(precip, precip_t):
+            out = []
+            for k in (0, 1):  # out_tdel, out_qdel
+                out.append(jax.jacrev(lambda a, b, k=k: run(a, b)[k],
+                                      (0, 1))(jnp.float32(precip),
+                                              jnp.float32(precip_t)))
+            return out
+
+        # Moistening precipitation exceeds the heating one: the q increments
+        # are scaled by precip_t / precip; and the reverse: the t increments.
+        for precip, precip_t in ((5e-13, 1e-13), (1e-13, 5e-13)):
+            for tang in tangent_of_precips(precip, precip_t):
+                for leaf in jax.tree.leaves(tang):
+                    self.assertTrue(np.all(np.asarray(leaf) == 0.0),
+                                    (precip, precip_t))
+            for pair in grads(precip, precip_t):
+                for leaf in pair:
+                    self.assertTrue(np.all(np.asarray(leaf) == 0.0),
+                                    (precip, precip_t))
+
+        # Above the hold: the analytic derivative of the plain ratio.
+        precip, precip_t = 2e-3, 1e-3
+        (d_precip, d_precip_t) = tangent_of_precips(precip, precip_t)
+        np.testing.assert_allclose(np.asarray(d_precip[1]),
+                                   -np.asarray(qdel) * precip_t / precip ** 2,
+                                   rtol=1e-5)
+        np.testing.assert_allclose(np.asarray(d_precip_t[1]),
+                                   np.asarray(qdel) / precip, rtol=1e-5)
+
+    def test_changeqref_scaling_is_constant_for_an_empty_reference_humidity(
+            self):
+        # ``deltaq / qrefint`` holds its derivative where the cloud's integral
+        # of the reference humidity is below ``_QREFINT_HOLD``.
+        from jcm.physics.convection.betts_miller import betts_miller as bm
+        kx = 4
+        cloud = jnp.ones((kx,), bool)
+        dp = jnp.full((kx,), 2e4, jnp.float32)
+        tdel = jnp.full((kx,), 0.1, jnp.float32)
+        qdel = jnp.full((kx,), -3e-4, jnp.float32)
+        t_ref = jnp.ones((kx,), jnp.float32)
+        P = BettsMillerParameters(shallow=ShallowScheme.CHANGEQREF)
+        tau = 7200.0
+
+        def run(qd, qr):
+            return bm._shallow_branch(tdel, qd, t_ref, qr, t_ref, t_ref,
+                                      cloud, dp, tau, DT, P)[1]
+
+        # qrefint = 4 * 2e4 * q_ref: empty at 1e-16, live at 1e-3.
+        for q_ref_value, empty in ((1e-16, True), (1e-3, False)):
+            qr = jnp.full((kx,), q_ref_value, jnp.float32)
+            deltaq = float(jnp.sum(qdel * tau / DT * dp))
+            qrefint = float(jnp.sum(qr * dp))
+            frac = -deltaq / qrefint * DT / tau          # plain quotient value
+            _, tang_q = jax.jvp(run, (qdel, qr),
+                                (jnp.ones_like(qdel), jnp.zeros_like(qr)))
+            _, tang_r = jax.jvp(run, (qdel, qr),
+                                (jnp.zeros_like(qdel), jnp.ones_like(qr)))
+            cot_q = jax.jacrev(run, 0)(qdel, qr)
+            cot_r = jax.jacrev(run, 1)(qdel, qr)
+            if empty:
+                # new_qdel = qdel + frac * q_ref with frac held.
+                np.testing.assert_array_equal(np.asarray(tang_q),
+                                              np.ones(kx, np.float32))
+                np.testing.assert_allclose(np.asarray(tang_r), frac,
+                                           rtol=1e-5)
+                np.testing.assert_array_equal(np.asarray(cot_q),
+                                              np.eye(kx, dtype=np.float32))
+                np.testing.assert_allclose(np.asarray(cot_r),
+                                           frac * np.eye(kx), rtol=1e-5)
+            else:
+                self.assertFalse(np.allclose(np.asarray(tang_q), 1.0))
+
+    def test_shallower_trim_fraction_is_constant_for_a_trace_boundary_layer(
+            self):
+        # ``frac = below / |boundary moistening|`` holds its derivative where
+        # the boundary layer moistens by less than ``_BOUNDARY_MOISTENING_HOLD``.
+        from jcm.physics.convection.betts_miller import betts_miller as bm
+        kx = 3
+        cloud = jnp.ones((kx,), bool)
+        dp = jnp.full((kx,), 1e4, jnp.float32)
+        tdel = jnp.full((kx,), 0.1, jnp.float32)
+        # Level 0 moistens by 1e-10 kg/m^2 (lp = -qdel dp / g < 0); levels
+        # 1 and 2 dry by 2.5e-11 each, so the full column still moistens, level 1
+        # is the first whose suffix is non-negative and level 0 is the trimmed
+        # boundary layer (kept fraction one half).
+        unit = c.grav / 1e4
+        qdel = jnp.asarray([1e-10 * unit, -2.5e-11 * unit, -2.5e-11 * unit],
+                           jnp.float32)
+
+        def run(qd):
+            return bm._do_shallower(tdel, qd, cloud, dp)[1]
+
+        lp = np.asarray(-qdel) * 1e4 / c.grav
+        frac = lp[1:].sum() / (-lp[0])
+        _, tang = jax.jvp(run, (qdel,), (jnp.ones_like(qdel),))
+        # new_qdel = qdel * scale with scale held: the response is the scale.
+        np.testing.assert_allclose(np.asarray(tang),
+                                   np.array([frac, 1.0, 1.0]), rtol=1e-4)
+        jac = jax.jacrev(run)(qdel)
+        np.testing.assert_allclose(np.asarray(jac),
+                                   np.diag([frac, 1.0, 1.0]), rtol=1e-4,
+                                   atol=1e-7)
+
+    def test_held_quotients_keep_their_values(self):
+        """A non-negative denominator: the held quotient is the masked one."""
+        from jcm.guarded_math import masked_divide
+        x = jnp.array([0.0, 1e-30, 1e-12, 1e-9, 1e-3, 2.0], jnp.float32)
+        plain = jnp.where(x > 0.0, 1.0 / jnp.where(x > 0.0, x, 1.0), 0.0)
+        np.testing.assert_array_equal(
+            np.asarray(masked_divide(1.0, x, hold=1e-12, fill=0.0)),
+            np.asarray(plain))
+
+
 if __name__ == "__main__":
     unittest.main()

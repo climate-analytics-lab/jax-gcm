@@ -16,6 +16,7 @@ from jax import lax
 from typing import Tuple
 
 import jcm.constants as c
+from jcm.guarded_math import clamped_divide, guarded_sqrt, held_below, masked_divide
 from jcm.physics.thermodynamics import moist_isobaric_heat_capacity
 from .tiedtke_nordeng import ConvectionParameters, ConvectionTendencies
 from .updraft import UpdatedraftState, column_environment
@@ -31,6 +32,16 @@ from .types import ECHAM_CEVAPCU_COEFFICIENT
 _UPDRAFT_VELOCITY_FLOOR = 0.01
 #: Floor guarding the sub-cloud-taper mass-ratio denominator [Pa or kg/m²].
 _MASS_EPS = 1.0e-30
+#: Sub-cloud mass [Pa or kg/m²] at or below which the taper's mass ratio is a
+#: constant in the derivative: far below the mass of the thinnest model layer
+#: (~1 Pa at the model top, 1e2 Pa near the surface), where the sub-cloud
+#: column is a single layer's roundoff.
+_TAPER_MASS_HOLD = 1.0e-3
+#: Precipitation flux [kg m-2 s-1] at or below which the sub-cloud rain flux
+#: and the shaft's rain are empty for the derivative of their intensive
+#: properties (the fraction evaporated, the flux per unit shaft area): 1e-12
+#: kg m-2 s-1 is ~3e-5 mm per year of rain.
+_RAIN_FLUX_HOLD = 1.0e-12
 #: A rain shaft only exists where the updraft area is positive; below this the
 #: column carries no plume there and the sub-cloud evaporation is switched off
 #: (its safe-cover substitution keeps the discarded lane's VJP finite).
@@ -103,7 +114,8 @@ def updraft_area_cover(
     # Air mass below each layer's TOP interface (the layer itself included).
     mass_below = jnp.cumsum(layer_weight[::-1], axis=0)[::-1]
     mass_below_base = jnp.take_along_axis(mass_below, take, axis=0)[0]
-    zzp = mass_below / jnp.maximum(mass_below_base, _MASS_EPS)
+    zzp = clamped_divide(mass_below, mass_below_base, floor=_MASS_EPS,
+                         hold=_TAPER_MASS_HOLD)
     zzp = jnp.where(ktype == 3, zzp * zzp, zzp)
     sub_cloud = (idx > kbase) & (kbase >= 0)
     mfu_eff = jnp.where(sub_cloud, mfu_base * zzp, mass_flux_up)
@@ -134,7 +146,8 @@ def subcloud_taper(
     kb = jnp.asarray(kbase)[jnp.newaxis]
     ps = pressure_half[-1:]
     p_base = jnp.take_along_axis(pressure_half, kb, axis=0)
-    zzp = (ps - pressure_half[:-1]) / jnp.maximum(ps - p_base, _MASS_EPS)
+    zzp = clamped_divide(ps - pressure_half[:-1], ps - p_base,
+                         floor=_MASS_EPS, hold=_TAPER_MASS_HOLD)
     zzp = jnp.where(jnp.asarray(ktype)[jnp.newaxis] == 3, zzp * zzp, zzp)
     flux_base = jnp.take_along_axis(flux, kb, axis=0)
     return jnp.where(levels > kb, flux_base * zzp, flux)
@@ -471,7 +484,19 @@ def convective_precip_fluxes(
     # floor is a no-op and ``floor_source`` reads ~0; with it off this
     # reproduces ECHAM's created-water bug bit-for-bit, returned so the
     # column budget can still be closed by hand (#912).
-    floor_source = jnp.maximum(-prfl, 0.0) + jnp.maximum(-psfl, 0.0)
+    #
+    # With ``conservative_downdraft`` the pre-floor flux is zero up to
+    # rounding, so a plain ``maximum(-flux, 0)`` would pass ``0.5`` or ``1`` or
+    # ``0`` times the flux's whole tangent (a tie at exactly 0, or the sign
+    # of a rounding residue) to a quantity that is zero for every
+    # perturbation. The water the floor creates is therefore differentiated
+    # only where it exceeds ``_RAIN_FLUX_HOLD``, and its value is the plain
+    # floor's (a NaN flux stays NaN).
+    def _created_water(flux):
+        created = jnp.where(~(flux >= 0.0), -flux, 0.0)
+        return held_below(created, _RAIN_FLUX_HOLD)
+
+    floor_source = _created_water(prfl) + _created_water(psfl)
     prfl = jnp.maximum(prfl, 0.0)
     psfl = jnp.maximum(psfl, 0.0)
     prain = jnp.sum(jnp.maximum(pdmfup, 0.0))
@@ -494,10 +519,15 @@ def convective_precip_fluxes(
         # NaN-gradient guard, jax-gcm#558/#559).
         cov_safe = jnp.where(has_shaft, cov_k, 1.0)
         zrfl = zpsubcl
+        # The root is of the rain flux per unit shaft area; its slope
+        # ``0.5/sqrt(x)`` is held where that flux is empty
+        # (``_RAIN_FLUX_HOLD``) while the value keeps ECHAM's floor.
         zrnew = (
             jnp.maximum(
                 0.0,
-                jnp.sqrt(jnp.maximum(jnp.maximum(zrfl, 0.0) / cov_safe, 1.0e-30))
+                guarded_sqrt(
+                    jnp.maximum(jnp.maximum(zrfl, 0.0) / cov_safe, 1.0e-30),
+                    hold=_RAIN_FLUX_HOLD)
                 - cevap_k * dp_k * jnp.maximum(qs_k - q_k, 0.0),
             ) ** 2
         ) * cov_safe
@@ -521,8 +551,10 @@ def convective_precip_fluxes(
     # scale with a precipitation flux of at most 1e-20 (exactly zero without
     # precipitation), so the factor is zeroed there instead: the
     # safe-denominator form keeps the reverse pass off ``0·inf``.
-    has_rain = zrsum > 1e-20
-    inv = jnp.where(has_rain, 1.0 / jnp.where(has_rain, zrsum, 1.0), 0.0)
+    # ``inv`` is the reciprocal of the surface precipitation flux: held (a
+    # constant) where that flux is empty (``_RAIN_FLUX_HOLD``), which is also
+    # where the fraction it forms with the depletion is meaningless.
+    inv = masked_divide(1.0, zrsum, floor=1e-20, hold=_RAIN_FLUX_HOLD)
     rain_sfc = jnp.maximum(prfl + zdpevap_tot * prfl * inv, 0.0)
     snow_sfc = jnp.maximum(psfl + zdpevap_tot * psfl * inv, 0.0)
 
@@ -554,9 +586,8 @@ def convective_precip_fluxes(
     # where that flux exceeds ``zmin`` and clips it to [0, 1]
     # (mo_hammoz_wetdep.f90:462-469).
     zdpevap = -zdrfl_per_level
-    has_sav = zpsubcl_sav > 1e-20
-    evap_lev = jnp.where(
-        has_sav, zdpevap * zrsum / jnp.where(has_sav, zpsubcl_sav, 1.0), 0.0)
+    evap_lev = masked_divide(zdpevap * zrsum, zpsubcl_sav, floor=1e-20,
+                             hold=_RAIN_FLUX_HOLD)
     zfprec = rain_lev + snow_lev
     has_prec = zfprec > 1e-10
     evap_fraction = jnp.where(
