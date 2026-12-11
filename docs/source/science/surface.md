@@ -218,6 +218,13 @@ refactored Fortran, not a choice). `compute` —
 stepping every physics step rather than daily costs nothing and keeps the carry a
 plain per-step state.
 
+- `differentiability` — the near-surface wind speed is a constant in the
+  derivative at a calm wind ({doc}`../design/finite_derivatives`), where the
+  Euclidean norm is a cone with no derivative: SPEEDY's terms hold the speed
+  ``hypot(u, v)`` while its square is at most 1e-12 m² s⁻² (a micrometre per
+  second), and the slab land's flux speed, which carries SPEEDY's gust term, is
+  held at an exactly zero argument. The values are SPEEDY's.
+
 **Code pointers.** ``jcm/physics/surface/speedy_surface_flux.py``
 (``step_slab_land``, ``get_surface_fluxes(land_params=...)``);
 ``jcm/physics/speedy/params.py`` (``LandModelParameters``);
@@ -547,6 +554,13 @@ its cost on ``speedy-t31`` is measured in
 {doc}`../design/land_skin_energy_balance` ("On the SPEEDY host").
 SLIM excludes SPEEDY's forced-flux mode (a coupler's evaporation would not be
 the buckets').
+
+- `differentiability` — the scale that limits one step's evaporation to the
+  water the land holds, ``available / demand``, is a constant in the derivative
+  while the demand (factor × potential rate × Δt) is below 1e-9 kg m⁻² (a
+  thousandth of a micrometre of water, which cannot exhaust a bucket); the value
+  is SLIM's, and the unlimited supply of a glacier stays out of the discarded
+  quotient ({doc}`../design/finite_derivatives`).
 
 **Status & known limitations.** The dataset's bucket capacity and soil
 properties are uniform, and its fields do not vary by month. SLIM has no vegetation

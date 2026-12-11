@@ -95,6 +95,41 @@ See {doc}`../design/jam_carbon_aging`.
   core inside a float64 host. Gas tracers into the core are ``h2so4`` / ``soag`` only (SO₂/DMS
   oxidation is jcm-side).
 
+- `differentiability` — an intensive property of an empty reservoir (a mode's
+  radii, density and volume-weighted κ; a single-scattering albedo or asymmetry
+  factor; an activated, scavenged or freezing-class fraction; a species share;
+  an effective diameter; the Ångström exponent) is a constant in the derivative
+  while its reservoir is below a named threshold, through
+  ``jcm.guarded_math`` ({doc}`../design/finite_derivatives`). The value is
+  the reference formulation's at every state. The thresholds are the scale at
+  which the scheme itself treats the reservoir as absent: mode volume
+  1e-24 m³ kg⁻¹ (about thirty 1.5 nm particles per kg of air, below any
+  nucleation-mode population that takes part in growth or deposition) for the
+  microphysics cores' diagnosed radii, diameters and dry density, 1e-18 m³ kg⁻¹
+  (about 1.5e-15 kg/kg of material, six orders below a clean-air accumulation
+  mode) for the volume-weighted κ and the optics' mixing, and mode number
+  1e-3 kg⁻¹ (a thousand times M7's existence threshold); k-weighted volume 1e-26 m³ kg⁻¹ (that volume times the smallest
+  imaginary index, 1e-8); layer or column optical depth 1e-8 for the albedo,
+  asymmetry factor and Ångström exponent of the online optics, MACv2-SP,
+  MACv2 natural and the AeroCom diagnostics; radius 1e-10 m (M7's existence
+  radius) for optics and the AeroCom size cut; activating population 1e-3 m⁻³ (one particle per 1e3 m³ of air) for
+  every activated, scavenged and freezing-class fraction, 1 m⁻³ for the ARG
+  balance's number, an updraft-PDF weight of 1e-12 s m⁻¹, and 1/S²ₘₐₓ = 1e-4
+  (a peak supersaturation of 100); in-cloud condensate or precipitation pool
+  1e-10 kg/kg (HAMMOZ's ``zmin``), flux 1e-10 kg m⁻² s⁻¹, and total
+  scavenging rate 1e-10 s⁻¹ for the removal shares and evaporated fractions;
+  cloud-borne partition 1e-9 and cloud-borne sulfate 1e-15 kg/kg;
+  freezing-class mass 1e-15 kg/kg; the dust emission's number integral
+  ``Σ F/D³`` 1e-5 kg m⁻² s⁻¹ cm⁻³ (the integral of 1e-17 kg m⁻² s⁻¹ of 1 µm dust)
+  and mean particle volume 1e-15 cm³ (a 0.1 µm particle) for its
+  number-conserving diameter; AeroCom liquid fraction 1e-12 kg/kg. The M7
+  core (``m7-jax``) holds the derivatives of its own kernels inside the
+  package; at the pinned release its condensation sink, coagulation kernels and
+  internal quotients still return non-finite derivatives in near-empty modes
+  (#1278). The MAM4 core (``mam4-jax``) returns a non-finite tangent in cells
+  whose modes hold next to nothing, reached a few steps into a cold start of
+  ``t63-echam-jam-mam4`` (#1279).
+
 **Status & known limitations.** Every shipped MAM4 configuration (``echam-jam``
 and its AeroCom/ACI variants; ``echam-jam-m7`` pins ``m7_jax`` instead) pins
 ``jam_microphysics: mam4_jax`` (requiring ``jcm[mam4]``, MAM4-JAX 0.5.1), the
@@ -558,6 +593,19 @@ no aerosol is held in ice cloud at all.
   1e-12 start perturbation flip such cells, and those flips were measured
   to set the noise floor of a 1-hour finite difference of global sulfate.
 
+- `differentiability` / `compute` — ``ham_m7_invertlogtail`` is
+  ``mo_ham_tools.f90`` lines 325-419 with the rational ``erf⁻¹`` of its header
+  (lines 356-363). The Fortran's ``y = sqrt(-b + sqrt(b² - c))`` subtracts two
+  numbers that agree to ``x²`` relative digits, which float32 cannot resolve for
+  ``|xie|`` below about 5e-4 (the radius is lost and the root's slope is
+  infinite). jcm evaluates the identical quantity as
+  ``y = xie·sqrt(a·q / (b + s))`` with ``q = -log1p(-x²)/x²`` and
+  ``s = sqrt(b² - c)`` wherever ``b > 0``, and keeps the direct form for
+  ``b <= 0`` (``x²`` within 1e-4 of 1), where it does not cancel. The inversion
+  is then accurate to about 1e-7 relative in float32 at every ``|xie| < 1``, odd
+  in ``xie`` and analytic through zero with slope ``sqrt(π)/2``; ``xie >= 1``
+  returns HAM's 500 µm critical radius.
+
 **Status & known limitations.** HAM's in-cloud scavenged fraction is nucleation
 *plus* impaction. This reservoir carries the nucleation half; the impaction of
 the interstitial aerosol by droplets and crystals is the next section. The
@@ -1007,6 +1055,18 @@ re-evaporation ledger).
   velocities. This replaced an earlier ocean-only law applied over deserts and
   vegetation; see {doc}`../design/jam_soa_dust` for the source, reference
   comparisons and measured limitations.
+
+- `differentiability` — ``gaussian_injection_weights`` (the vertical profile of
+  an emission injected at a height with a Gaussian width) normalises in the log
+  domain: the column maximum of the exponent ``-z²/2`` is subtracted, as a
+  constant in the derivative since the weights do not depend on it, before the
+  exponential and the sum. The normaliser is then at least the thickness of the
+  level nearest the injection height, and the weights' derivative is bounded by
+  one over a layer thickness; the plain Gaussian sums to 1e-38..1e-19 over high
+  terrain, where the derivative of the quotient overflows float32. The weights
+  are the plain Gaussian's. When the Gaussian underflows in every layer (an
+  injection height far outside the column) the whole emission goes to the level
+  nearest that height, a test made on the unshifted sum.
 
 **Code pointers (JAM).**
 - ``jcm/physics/aerosol/jam/jam_terms.py`` — ``jam_aerosol_physics`` (the ordered

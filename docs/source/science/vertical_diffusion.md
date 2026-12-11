@@ -171,6 +171,18 @@ handed over at l.1099-1102.
   the mixing length jumps when the extension moves a level (see
   {doc}`../design/surrogate_gradients`).
 
+- `differentiability` — the square root of the Louis stability correction on
+  the unstable side of the interior closure is a constant in the derivative
+  below a named argument ({doc}`../design/finite_derivatives`), and the values
+  are ECHAM's. The root of ``|Ri|·shape`` is held at 1e-30 (``shape`` is
+  1e-14..1e-22 at the model's heights, so a neutral interface sits in the
+  float32 subnormals, and the root multiplies a coefficient of at most 1e8, so
+  the correction differs from 1 by under 1e-7 there). The surface TKE boundary evaluates
+  its fractional powers of the exchange coefficient and friction velocity on a
+  safe argument where either is zero, and the 10 m wind's stable-branch
+  reduction is masked where the unstable branch is in use, as the 2 m
+  reductions are.
+
 **Code pointers.**
 - ``jcm/physics/vertical_diffusion/tte_tke/closure.py`` — ``interior_closure``,
   ``pbl_extension``, ``mixing_length``, ``louis_stability``,
