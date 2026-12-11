@@ -7,7 +7,40 @@ import jax
 import jax.numpy as jnp
 
 import jcm.constants as c
+from jcm.guarded_math import guarded_power, guarded_sqrt
 from .lohmann_2m_params import CloudParams2M
+
+# Presence thresholds below which a reservoir is empty for the radius laws, so
+# the intensive radius of a cell with no cloud is a constant in the derivative
+# (``jcm.guarded_math``). Static numerical statements, not tunable physics.
+#: In-cloud liquid mixing ratio [kg/kg] below which a cell holds no droplets;
+#: the ``cqtmin`` default (ECHAM's own "cloud present" total-water minimum).
+LIQUID_PRESENT_HOLD = 1.0e-12
+#: In-cloud ice content [g/m3] below which a cell holds no crystals: ``cqtmin``
+#: at an air density of 1 kg/m3 (1e-12 kg/kg * 1 kg/m3 * 1e3 g/kg).
+ICE_PRESENT_HOLD_GM3 = 1.0e-9
+#: Radius-law base of :func:`eff_ice_crystal_radius`
+#: (``pxice / (fact_PK * N)``, the g-cm units of the Pruppacher & Klett fit)
+#: below which the effective radius is under 1 micron, smaller than any
+#: crystal the scheme carries: the crystal population is empty.
+ICE_RADIUS_BASE_HOLD = 1.0e-9
+#: Turbulent kinetic energy [m2/s2] at or below which a layer is laminar for
+#: the turbulent updraft: ECHAM's ``ztkemin`` (``VDiffParameters.totte_min``),
+#: the floor of every TKE the vertical-diffusion closure carries.
+TKE_LAMINAR_HOLD = 1.0e-10
+#: Falling-hydrometeor mass flux [kg/m2/s] below which a level carries no
+#: precipitation for the intensive ratios formed from it (number per unit
+#: mass): the scheme's own physical minimum flux (``_min_flux`` of the
+#: precipitation-cover and melting routines), 0.03 mm of water per year.
+FALLING_FLUX_HOLD = 1.0e-9
+#: Cloud or precipitation cover fraction below which the in-cloud value of a
+#: grid-mean amount (amount / cover) is held constant in the derivative: one
+#: part per million of the grid box, the hold of
+#: :func:`jcm.physics.thermodynamics.grid_mean_to_in_cloud`.
+COVER_FRACTION_HOLD = 1.0e-6
+#: Droplet / crystal number [1/m3] below which the population is empty: less
+#: than one particle per cubic metre.
+NUMBER_PRESENT_HOLD = 1.0
 
 
 def moist_isobaric_heat_capacity(specific_humidity: jnp.ndarray) -> jnp.ndarray:
@@ -260,9 +293,14 @@ def eff_ice_crystal_radius(
     # negligible ``d_epsilon`` (NOT ``eps`` ≈ 1e-7, which would inflate the
     # effective radius of small-but-nonzero ice — see the ``eps``/``d_epsilon``
     # note on CloudParams2M). Issue #558.
+    # Below ``ICE_RADIUS_BASE_HOLD`` the radius is a constant in the
+    # derivative: ``base**(1/pow_PK)`` has a slope that grows without bound as
+    # the base empties, and every consumer clips the radius to >= ``ceffmin``
+    # there anyway.
     return 0.5e4 * jnp.where(
         pxice > 0.0,
-        jnp.maximum(base, params.d_epsilon) ** (1.0 / params.pow_PK),
+        guarded_power(base, 1.0 / params.pow_PK, floor=params.d_epsilon,
+                      hold=ICE_RADIUS_BASE_HOLD),
         0.0,
     )
 
@@ -763,11 +801,11 @@ def turbulent_updraft_velocity(
     nlev = tke.shape[0]
     is_lowest_level = (jnp.arange(nlev) == nlev - 1).reshape(
         (nlev,) + (1,) * (tke.ndim - 1))
-    # Double-where on the root: at TKE = 0 (laminar layers, a cold start)
-    # sqrt has an infinite derivative.
-    positive_tke = tke > 0.0
-    turbulent = 100.0 * params.fact_tke * jnp.where(
-        positive_tke, jnp.sqrt(jnp.where(positive_tke, tke, 1.0)), 0.0)
+    # The root's slope is infinite at TKE = 0 (laminar layers, a cold start)
+    # and huge just above it; a layer at or below ``TKE_LAMINAR_HOLD`` is a
+    # constant in the derivative.
+    turbulent = 100.0 * params.fact_tke * guarded_sqrt(
+        tke, hold=TKE_LAMINAR_HOLD)
     return jnp.where(is_lowest_level, 0.0, turbulent)
 
 def air_dynamic_viscosity(temperature: jnp.ndarray) -> jnp.ndarray:
@@ -1116,6 +1154,7 @@ def prescribed_droplet_number(
 
 def safe_cbrt_quotient(
     numerator: jnp.ndarray, denominator: jnp.ndarray, valid: jnp.ndarray,
+    *, numerator_hold=0.0, denominator_hold=0.0,
 ) -> jnp.ndarray:
     """``numerator**(1/3) / denominator**(1/3)``, reverse-mode safe (#1130).
 
@@ -1146,10 +1185,24 @@ def safe_cbrt_quotient(
     ``numerator != 0`` re-check (the right floor and underflow threshold are
     scheme-specific), fold both into ``valid``, and apply the forward-value
     ``jnp.where`` themselves.
+
+    ``numerator_hold`` / ``denominator_hold`` are the amounts below which the
+    reservoir (the liquid volume, the droplet number) is empty for the caller's
+    scheme: a cube root of a near-empty reservoir has a slope that overflows
+    float32 within a few operations (``x**(-2/3)`` is 1e16 at 1e-25), so below
+    its hold each root is a constant in the derivative
+    (:func:`jcm.guarded_math.guarded_power` without a floor). The value is
+    unchanged. The
+    default 0 holds only the exactly empty reservoir.
     """
     safe_numerator = jnp.where(valid, numerator, 1.0)
     safe_denominator = jnp.where(valid, denominator, 1.0)
-    return safe_numerator ** (1.0 / 3.0) / safe_denominator ** (1.0 / 3.0)
+    # The denominator enters as ``den ** (-1/3)`` and is multiplied in, the
+    # form XLA compiles ``a ** (1/3) / b ** (1/3)`` to (it rewrites the
+    # quotient of two powers of the same exponent that way), so the jitted
+    # value is the unguarded expression's to the last bit.
+    return (guarded_power(safe_numerator, 1.0 / 3.0, hold=numerator_hold)
+            * guarded_power(safe_denominator, -1.0 / 3.0, hold=denominator_hold))
 
 
 def eff_liquid_droplet_radius(
@@ -1231,7 +1284,9 @@ def eff_liquid_droplet_radius(
     # visible, not silently masked.
     has_liquid = jnp.logical_and(has_liquid, numerator != 0.0)
     liq_eff_radius = 1.0e6 * breadth * safe_cbrt_quotient(
-        numerator, denominator, has_liquid)
+        numerator, denominator, has_liquid,
+        numerator_hold=(3.0 / (4.0 * pi * c.rhow)) * LIQUID_PRESENT_HOLD * air_density,
+        denominator_hold=NUMBER_PRESENT_HOLD)
     return jnp.where(has_liquid, liq_eff_radius, 0.0)
 
 def threshold_vert_vel(

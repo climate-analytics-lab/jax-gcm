@@ -39,12 +39,16 @@ import math
 
 import jax
 import jax.numpy as jnp
+from jax import lax
 from typing import NamedTuple, Optional
 from flax import struct
 
 import jcm.constants as c
 from jcm.physics.thermodynamics import grid_mean_to_in_cloud
+from jcm.guarded_math import guarded_power, masked_divide
 from jcm.physics.clouds.cloud_utils import (
+    COVER_FRACTION_HOLD,
+    ICE_PRESENT_HOLD_GM3,
     moist_isobaric_heat_capacity,
     prescribed_droplet_number,
     sundqvist_condensation,
@@ -605,6 +609,35 @@ def contact_freezing_radius(zxlb, zfrho, liquid_cutoff):
 # Precipitation formation rates
 # ---------------------------------------------------------------------------
 
+#: In-cloud condensate [kg/kg] the live (differentiated) path of a held cell is
+#: evaluated at: a typical stratiform in-cloud content, so that every power and
+#: exponential of the rate laws has an ordinary derivative there.
+_HELD_CELL_IN_CLOUD = 1.0e-4
+
+
+def _constant_below_cover(rate_law, cover, in_cloud, *rest):
+    """``rate_law(in_cloud, *rest)`` as a constant in the derivative below the cover hold.
+
+    The in-cloud condensate of a cell whose cover is at or below
+    ``COVER_FRACTION_HOLD`` is a grid-mean amount over a vanishing cover (up to
+    1e20 kg/kg for a cover of 1e-20). Its own derivative is already held by
+    :func:`~jcm.physics.thermodynamics.grid_mean_to_in_cloud`, but the rate
+    laws are steep powers of it (``x**3.7``): their slope overflows float32
+    and meets that zero tangent as ``0 * inf``. The value is the rate law on
+    the actual arguments, computed under ``stop_gradient``; the differentiated
+    path evaluates it at ``_HELD_CELL_IN_CLOUD`` instead and is discarded by the
+    outer select, so no overflowing slope is ever formed. The grid-mean
+    consequence of the cell is weighted by its (vanishing) cover, so holding
+    its intensive rate is the same statement as the cover hold.
+    """
+    held = cover <= COVER_FRACTION_HOLD
+    benign = jnp.where(held, _HELD_CELL_IN_CLOUD, in_cloud)
+    live = rate_law(benign, *rest)
+    constant = lax.stop_gradient(rate_law(lax.stop_gradient(in_cloud),
+                                          *jax.tree_util.tree_map(lax.stop_gradient, rest)))
+    return jax.tree_util.tree_map(lambda v, w: jnp.where(held, v, w), constant, live)
+
+
 def _beheng_depletion(zxlb, air_density, droplet_number_m3, dt, ccraut):
     """In-cloud liquid autoconverted over ``dt``, Beheng (1994) implicit (F:969-993).
 
@@ -651,6 +684,12 @@ def autoconversion_beheng(
     depletion = _beheng_depletion(
         qc_in_cloud, air_density, droplet_number * air_density, dt, config.ccraut)
     return depletion / dt * cloud_fraction
+
+
+#: Droplet number [cm^-3] below which the KK2000 rate holds its ``N**-1.79``
+#: factor constant in the derivative: the fit is not valid below ~1 cm^-3 (the
+#: 2-moment scheme floors the same base there).
+_KK2000_NUMBER_HOLD_CM3 = 1.0
 
 
 def _kk2000_gate(qc_in_cloud, threshold, width):
@@ -700,7 +739,9 @@ def autoconversion_kk2000(
                         config.smooth_ccraut)
     rate = jnp.where(
         has_qc,
-        gate * 1350.0 * qc_safe ** 2.47 * (nc_cm3 + config.epsilon) ** (-1.79),
+        gate * 1350.0 * qc_safe ** 2.47
+        * guarded_power(nc_cm3 + config.epsilon, -1.79,
+                        hold=_KK2000_NUMBER_HOLD_CM3),
         0.0,
     )
     return rate * cloud_fraction
@@ -730,7 +771,10 @@ def _levkov_depletion(zxib, air_density, dt, config, return_radius=False):
     integrated implicitly: ``zxib·(1 − 1/(1 + ccsaut/zdt2·dt·zxib))``. With
     ``return_radius`` the pair ``(zsaut, zrieff)``.
     """
-    ztmp3 = (zxib * air_density * 1000.0) ** 0.216
+    # In-cloud ice content [g/m3]; below ``ICE_PRESENT_HOLD_GM3`` the radius
+    # is a constant in the derivative (it is clipped to ``ceffmin`` there).
+    ztmp3 = guarded_power(zxib * air_density * 1000.0, 0.216,
+                          hold=ICE_PRESENT_HOLD_GM3)
     zrieff = jnp.minimum(jnp.maximum(83.8 * ztmp3, config.ceffmin), config.ceffmax)
     zrih = jnp.log10(jnp.sqrt(5113188.0 + 2809.0 * zrieff * zrieff * zrieff) - 2261.0)
     zqrho_033 = (1.3 / air_density) ** 0.33
@@ -941,6 +985,11 @@ def _sweep_level(carry, inputs: LevelInputs, config: MicrophysicsParameters, dt)
            "zxiflux_in": zxiflux}
     (tm1, qm1, dtemp, dq, xlp, xip, paclc, p, dp, rho, dz, cdnc, cdnc_aut,
      pcair, zauloc_off, top, bottom) = inputs
+    # A cover at or below ``COVER_FRACTION_HOLD`` is an empty cloud: its
+    # in-cloud condensate (grid-mean amount over cover) is up to 1e20 times the
+    # grid mean, so a unit cover perturbation would carry 1e20-sized tangents
+    # through every rate. The value is the input; its derivative is held.
+    paclc = jnp.where(paclc <= COVER_FRACTION_HOLD, lax.stop_gradient(paclc), paclc)
 
     # ---- 1.3 / 2: density factors, lookup at ptm1, latent heats ----
     zqrho = 1.3 / rho
@@ -982,7 +1031,23 @@ def _sweep_level(carry, inputs: LevelInputs, config: MicrophysicsParameters, dt)
     # underflow to ~1e-25) would otherwise overflow the reverse-mode rule of
     # the division to 0·inf in float32 where the value is not used.
     inv_used = has_pre & ((zrfl > 0.0) | (zsfl > 0.0))
-    zclcpre_inv = jnp.where(inv_used, 1.0 / jnp.where(inv_used, zclcpre, 1.0), 0.0)
+    # The reciprocal of a precipitation cover below ``COVER_FRACTION_HOLD`` is
+    # a constant in the derivative (its slope is ``-1/cover**2``).
+    zclcpre_inv = jnp.where(
+        inv_used,
+        masked_divide(1.0, zclcpre, hold=COVER_FRACTION_HOLD),
+        0.0)
+    # Below that cover the precipitation is an empty plume: its in-cloud rain
+    # and snow contents (flux over cover, up to 1e20 times the grid-mean flux)
+    # and the cover itself are constants in the derivative. Left live, the
+    # cotangent of a flux is multiplied by ``zclcpre_inv`` at every level it
+    # falls through and overflows within a few levels.
+    precip_cover_held = zclcpre <= COVER_FRACTION_HOLD
+    zrfl_content = jnp.where(precip_cover_held, lax.stop_gradient(zrfl * zclcpre_inv),
+                        zrfl * zclcpre_inv)
+    zsfl_content = jnp.where(precip_cover_held, lax.stop_gradient(zsfl * zclcpre_inv),
+                        zsfl * zclcpre_inv)
+    zclcpre = jnp.where(precip_cover_held, lax.stop_gradient(zclcpre), zclcpre)
 
     # 3.2 Lin et al. (1983), over ice saturation from the mixed table (F:451-506).
     zesi = jnp.minimum(ua_m1 * zpapm1_inv, 0.5)
@@ -993,12 +1058,12 @@ def _sweep_level(carry, inputs: LevelInputs, config: MicrophysicsParameters, dt)
     zcoeff = 3.0e6 * 2.0 * jnp.pi * (zsusati / (rho * (zb1 + zb2)))
     snow_on = has_pre & (zsfl > config.cqtmin)
     s_tmp1 = jnp.sqrt(zqrho_sqrt)
-    s_tmp2 = _safe_pow(zsfl * zclcpre_inv / config.cvtfall, 1.0 / 1.16, snow_on)
+    s_tmp2 = _safe_pow(zsfl_content / config.cvtfall, 1.0 / 1.16, snow_on)
     s_tmp2 = _safe_pow(s_tmp2 / (jnp.pi * config.crhosno * config.cn0s), 0.5,
                        snow_on)
     s_tmp3 = _safe_pow(s_tmp2, 1.3125, snow_on)
     zcfac4c = 0.78 * s_tmp2 + 232.19 * s_tmp1 * s_tmp3
-    zzeps = jnp.maximum(-_ZXSEC * zsfl * zclcpre_inv, zcoeff * zcfac4c * zdpg)
+    zzeps = jnp.maximum(-_ZXSEC * zsfl_content, zcoeff * zcfac4c * zdpg)
     zsub = -(zzeps / zdpg) * dt * zclcpre
     zsub = jnp.minimum(zsub, jnp.maximum(_ZXSEC * (zqsi - qm1), 0.0))
     zsub = jnp.maximum(zsub, 0.0)
@@ -1016,10 +1081,10 @@ def _sweep_level(carry, inputs: LevelInputs, config: MicrophysicsParameters, dt)
     zptm1_inv = 1.0 / tm1
     zast = c.alhc * (c.alhc * zptm1_inv / c.rv - 1.0) * zptm1_inv / 0.024
     zbst = tm1 / (zdv * zesat)
-    r_tmp2 = _safe_pow(zrfl * zclcpre_inv, 0.61, rain_on)
+    r_tmp2 = _safe_pow(zrfl_content, 0.61, rain_on)
     zzepr = 870.0 * zsusatw * r_tmp2 * zqrho_sqrt / jnp.sqrt(1.3)
     zzepr = zzepr / (zast + zbst)
-    zzepr = jnp.maximum(-_ZXSEC * zrfl * zclcpre_inv, zzepr * zdpg)
+    zzepr = jnp.maximum(-_ZXSEC * zrfl_content, zzepr * zdpg)
     zevp = -(zzepr / zdpg) * dt * zclcpre
     zevp = jnp.minimum(zevp, jnp.maximum(_ZXSEC * (zqsw - qm1), 0.0))
     zevp = jnp.maximum(zevp, 0.0)
@@ -1058,8 +1123,7 @@ def _sweep_level(carry, inputs: LevelInputs, config: MicrophysicsParameters, dt)
 
     # ---- 4. In-cloud condensate; clear cells evaporate all (F:661-685) ----
     locc = paclc > 0.0
-    cf_safe = jnp.where(locc, paclc, 1.0)
-    zclcauxi = jnp.where(locc, 1.0 / cf_safe, 0.0)
+    zclcauxi = masked_divide(1.0, paclc, hold=COVER_FRACTION_HOLD)
     zxip1c = xip + zqsed - zimlt
     zxlp1c = xlp + zimlt
     zxievap = jnp.where(locc, 0.0, jnp.maximum(0.0, zxip1c))
@@ -1144,6 +1208,12 @@ def _sweep_level(carry, inputs: LevelInputs, config: MicrophysicsParameters, dt)
     zclcaux = jnp.where(promote, 1.0, paclc)
     zxib = jnp.where(promote, zdepos, zxib)
     zxlb = jnp.where(promote, zcond, zxlb)
+    # The in-cloud amounts of a held cover are constants in the derivative:
+    # ``zclcauxi`` (up to 1e20) would otherwise scale the condensation
+    # tangents into the rate laws.
+    held_cover = zclcaux <= COVER_FRACTION_HOLD
+    zxib = jnp.where(held_cover, lax.stop_gradient(zxib), zxib)
+    zxlb = jnp.where(held_cover, lax.stop_gradient(zxlb), zxlb)
     ztp1tmp = ztp1 + zlvdcp * zcnd + zlsdcp * zdep
     loc.update(zclcaux=zclcaux, zxlb_55=zxlb, zxib_55=zxib, ztp1tmp=ztp1tmp)
 
@@ -1180,8 +1250,8 @@ def _sweep_level(carry, inputs: LevelInputs, config: MicrophysicsParameters, dt)
     zauloc = jnp.where(zauloc_off, 0.0, zauloc)
     # Rain and snow water contents of the incoming fluxes (Marshall-Palmer),
     # after melting and before evaporation (F:934-948).
-    zxrp1 = _safe_pow(zrfl * zclcpre_inv / (12.45 * zqrho_sqrt), 8.0 / 9.0, has_pre)
-    zxsp1 = _safe_pow(zsfl * zclcpre_inv / config.cvtfall, 1.0 / 1.16, has_pre)
+    zxrp1 = _safe_pow(zrfl_content / (12.45 * zqrho_sqrt), 8.0 / 9.0, has_pre)
+    zxsp1 = _safe_pow(zsfl_content / config.cvtfall, 1.0 / 1.16, has_pre)
     loc.update(zauloc=zauloc, zxrp1=zxrp1, zxsp1=zxsp1)
 
     active = (zclcaux > 0.0) & ((zxlb > config.cqtmin) | (zxib > config.cqtmin))
@@ -1193,7 +1263,9 @@ def _sweep_level(carry, inputs: LevelInputs, config: MicrophysicsParameters, dt)
                                      cdnc_aut / rho, dt, config)
         zraut = jnp.minimum(rate * dt, zxlb)
     else:
-        zraut = _beheng_depletion(zxlb, rho, cdnc_aut, dt, config.ccraut)
+        zraut = _constant_below_cover(
+            lambda x, n: _beheng_depletion(x, rho, n, dt, config.ccraut),
+            zclcaux, zxlb, cdnc_aut)
     zraut = jnp.where(active, zraut, 0.0)
     zxlb_w = zxlb - zraut
     zrac1 = jnp.where(active, zxlb_w * (1.0 - jnp.exp(-config.ccracl * zxrp1 * dt)), 0.0)
@@ -1207,7 +1279,9 @@ def _sweep_level(carry, inputs: LevelInputs, config: MicrophysicsParameters, dt)
 
     # 7.2 Cold phase: aggregation, accretion of ice and riming by snow
     # (F:1026-1100). The effective radius uses the ice before zsaut.
-    zsaut, zrieff = _levkov_depletion(zxib, rho, dt, config, return_radius=True)
+    zsaut, zrieff = _constant_below_cover(
+        lambda x: _levkov_depletion(x, rho, dt, config, return_radius=True),
+        zclcaux, zxib)
     zsaut = jnp.where(active, zsaut, 0.0)
     zxib_w = zxib - zsaut
     zxsp2 = zauloc * rho * zsaut

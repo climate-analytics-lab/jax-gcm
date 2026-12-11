@@ -107,6 +107,10 @@ def _taug(b: jnp.ndarray, y: jnp.ndarray, x0: jnp.ndarray) -> jnp.ndarray:
     the same well-behaved range the real search uses).
     """
     active = y > x0
+    # ``x0`` enters ``log(.../(1-x0)^2)`` outside the select; it is replaced by
+    # a regular value where the branch is discarded, so a ``x0`` that rounds
+    # to 1 never differentiates the pole.
+    x0 = jnp.where(active, x0, 0.0)
     x_safe = jnp.where(active, jnp.minimum(y, 0.999), jnp.minimum(x0 + 1.0e-3, 0.999))
     f1 = _SIX1 * jnp.log((1.0 + x_safe + x_safe * x_safe) / (1.0 - x_safe) ** 2)
     f10 = _SIX1 * jnp.log((1.0 + x0 + x0 * x0) / (1.0 - x0) ** 2)

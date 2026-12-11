@@ -170,6 +170,7 @@ from flax import nnx
 
 import jcm.constants as c
 from jcm.forcing import ForcingData
+from jcm.guarded_math import clamped_divide
 from jcm.physics.clouds.cloud_data import condensate_masked_cover
 from jcm.physics.convection import record as convection_record
 from jcm.physics.diagnostics.aerocom import _post_physics_tracer
@@ -200,6 +201,13 @@ def _post_micro_condensate(clouds, diagnostics):
             clouds.qi if qi is None else qi)
 
 
+# Cloud-particle effective radius [m] at and below which the layer optical depth
+# is a constant in the derivative: 1 um is below the smallest cloud droplet or
+# ice crystal radius the radiation clamps to (2.5 um), so a smaller value is the
+# radius of an empty layer rather than of a particle.
+_CLOUD_RADIUS_HOLD_M = 1.0e-6
+
+
 def _layer_optical_depth(r_eff_liq_um, r_eff_ice_um, pressure_half, qc, qi):
     """Gridbox-mean 0.67 um layer cloud optical depth for the MODIS optics.
 
@@ -212,10 +220,15 @@ def _layer_optical_depth(r_eff_liq_um, r_eff_ice_um, pressure_half, qc, qi):
     ~1e-12 and the layer has no cloudy sub-column.
     """
     dm = jnp.diff(pressure_half, axis=0) / c.grav
-    r_liq = jnp.maximum(r_eff_liq_um * 1e-6, 1e-9)
-    r_ice = jnp.maximum(r_eff_ice_um * 1e-6, 1e-9)
-    tau_liq = 1.5 * qc * dm / (1000.0 * r_liq)
-    tau_ice = 1.5 * qi * dm / (917.0 * r_ice)
+    # The denominators are ``rho * r`` [kg m-2]; the floor is the 1e-9 m radius
+    # and the derivative is held below ``_CLOUD_RADIUS_HOLD_M``, under which the
+    # radius is no cloud particle's (the radius of an empty layer is 0).
+    tau_liq = clamped_divide(
+        1.5 * qc * dm, 1000.0 * (r_eff_liq_um * 1e-6),
+        floor=1000.0 * 1e-9, hold=1000.0 * _CLOUD_RADIUS_HOLD_M)
+    tau_ice = clamped_divide(
+        1.5 * qi * dm, 917.0 * (r_eff_ice_um * 1e-6),
+        floor=917.0 * 1e-9, hold=917.0 * _CLOUD_RADIUS_HOLD_M)
     return tau_liq + tau_ice
 
 

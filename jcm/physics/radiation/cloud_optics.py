@@ -19,13 +19,20 @@ import jcm.constants as c
 from jcm.physics.clouds.cloud_utils import (
     BREADTH_CONTINENTAL,
     BREADTH_MARITIME,
+    ICE_PRESENT_HOLD_GM3,
     continental_columns,
     eff_ice_crystal_radius,
     eff_liquid_droplet_radius,
     per_column,
     prescribed_droplet_number,
 )
+from jcm.guarded_math import guarded_power, masked_divide
 from jcm.physics.clouds.lohmann_2m_params import CloudParams2M
+
+# Optical depth below which a layer is optically empty for the combined
+# single-scattering albedo and asymmetry factor, which are optical-depth-weighted
+# means: their derivative is held there (``jcm.guarded_math.masked_divide``).
+_OPTICAL_DEPTH_HOLD = 1.0e-8
 
 # Wavelength (um) separating the UV/visible shortwave bands from the near-IR.
 # 0.69 um is the SW_BAND_LIMITS split (4000-14500 cm^-1 = near-IR); 0.7 sits
@@ -415,12 +422,15 @@ def effective_radius_ice(iwc_gm3: jnp.ndarray) -> jnp.ndarray:
         Effective radius (microns).
 
     """
-    # Double-where guard: d/dx x**0.216 is infinite at x = 0, so evaluate
-    # the power on a safe base and select afterwards. The zero-IWC value is
+    # d/dx x**0.216 is infinite at x = 0 and 1e8 at 1e-18, so the power is a
+    # constant in the derivative at and below ``ICE_PRESENT_HOLD_GM3`` (a cell
+    # with no crystals; the radius there is 1.2 um). The zero-IWC value is
     # inert downstream (zero ice path -> zero ice optical depth); 83.8 um
     # (the formula at 1 g/m3) simply keeps it finite and positive.
-    safe_iwc = jnp.where(iwc_gm3 > 0.0, iwc_gm3, 1.0)
-    return jnp.where(iwc_gm3 > 0.0, 83.8 * safe_iwc**0.216, 83.8)
+    return jnp.where(
+        iwc_gm3 > 0.0,
+        83.8 * guarded_power(iwc_gm3, 0.216, hold=ICE_PRESENT_HOLD_GM3),
+        83.8)
 
 
 @jax.jit
@@ -696,31 +706,21 @@ def cloud_optics(
         # inhomogeneity factor); the factor scales the final optical depth only.
         tau_total = tau_liq + tau_ice
 
-        # Combined single scattering albedo (weighted by tau). Safe-denominator
-        # double-``where``: a cloud-free layer has ``tau_total == 0``, and a bare
-        # ``.../tau_total`` there differentiates to ``inf`` so ``where``'s VJP
-        # forms ``0 * inf = nan`` — a backward-only cloud-parameter gradient
-        # poison that surfaces once a column evolves clear over a long rollout
-        # (issue #558). Floor the denominator to 1 in the masked cells; the outer
-        # ``where`` still returns the clear-sky value, so the forward is unchanged.
-        has_tau = tau_total > 0
-        denom_tau = jnp.where(has_tau, tau_total, 1.0)
-        ssa_combined = jnp.where(
-            has_tau,
-            (tau_liq * ssa_liq + tau_ice * ssa_ice) / denom_tau,
-            1.0
-        )
+        # Combined single scattering albedo (weighted by tau). The weight is
+        # zero in a cloud-free layer and a bare quotient there has an infinite
+        # derivative, so the quotient is masked.
+        # Below ``_OPTICAL_DEPTH_HOLD`` the layer is optically empty: the
+        # albedo is the clear-sky value and a constant in the derivative.
+        ssa_combined = masked_divide(
+            tau_liq * ssa_liq + tau_ice * ssa_ice, tau_total,
+            hold=_OPTICAL_DEPTH_HOLD, fill=1.0)
 
-        # Combined asymmetry factor (weighted by tau*ssa). Same guard: the
-        # scattering-weight denominator vanishes in any non-scattering layer.
+        # Combined asymmetry factor (weighted by tau*ssa); the scattering
+        # weight vanishes in any non-scattering layer.
         scat_weight = tau_total * ssa_combined
-        has_scat = scat_weight > 0
-        denom_scat = jnp.where(has_scat, scat_weight, 1.0)
-        g_combined = jnp.where(
-            has_scat,
-            (tau_liq * ssa_liq * g_liq + tau_ice * ssa_ice * g_ice) / denom_scat,
-            0.0
-        )
+        g_combined = masked_divide(
+            tau_liq * ssa_liq * g_liq + tau_ice * ssa_ice * g_ice, scat_weight,
+            hold=_OPTICAL_DEPTH_HOLD, fill=0.0)
 
         # Inhomogeneity scales the optical depth per phase (ECHAM ztau).
         tau_scaled = inhomogeneity_liquid * tau_liq + inhomogeneity_ice * tau_ice

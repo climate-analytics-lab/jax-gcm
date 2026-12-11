@@ -8,15 +8,20 @@ change).
 """
 
 import jax.numpy as jnp
+from jax import lax
 from math import pi
 
 import jcm.constants as c
 
+from jcm.guarded_math import guarded_sqrt, masked_divide
 from jcm.physics import thermodynamics
 from jcm.physics.surrogate_gradient import with_surrogate_gradient
 
 from ..lohmann_2m_params import CloudParams2M
 from ..cloud_utils import (
+    LIQUID_PRESENT_HOLD,
+    NUMBER_PRESENT_HOLD,
+    TKE_LAMINAR_HOLD,
     ice_volume_mean_radius_schumann,
     safe_cbrt_quotient,
     threshold_vert_vel,
@@ -556,6 +561,13 @@ def freezing_below_238K(
 # 1.2e-7), which would be comparable to the wet radii it guards.
 _ECHAM_EPS = 2.220446049250313e-16
 
+#: Wet radius [m] of an insoluble aerosol mode below which the mode holds no
+#: particles for the Brownian diffusivity: 1 nm, smaller than the smallest
+#: aerosol the HAM modes represent. The diffusivity goes as ``1/r**2`` (the
+#: Cunningham slip adds a ``1/r``), so its slope is 1e21 at r = 1e-15 m and
+#: grows as ``1/r**3`` towards ``_ECHAM_EPS``.
+_AEROSOL_RADIUS_HOLD = 1.0e-9
+
 # Lohmann & Diehl (2006) contact-freezing efficiency of montmorillonite dust,
 # ``MIN(1, MAX(0, -(0.1014*(T-tmelt) + 0.3277)))`` (F 2780). ECHAM disables
 # black-carbon contact freezing (``zfrzcntbc = 0``, F 2784); the commented
@@ -655,12 +667,19 @@ def het_mxphase_freezing(
     zetaair = 1.0e-5 * (1.718 + 0.0049 * (t - tmelt)
                         - 1.2e-5 * (t - tmelt) * (t - tmelt))
 
+    def brownian_diffusivity(r):
+        slip = 1.0 + 1.26 * 6.6e-8 / r * (c.p0s1_bg / pressure) * (t / tmelt)
+        return c.ak * t * slip / (6.0 * pi * zetaair * r)
+
     def diffusivity(r_wet):
         has = r_wet >= _ECHAM_EPS
-        r = jnp.where(has, r_wet, 1.0) + _ECHAM_EPS
-        slip = 1.0 + 1.26 * 6.6e-8 / r * (c.p0s1_bg / pressure) * (t / tmelt)
-        d = c.ak * t * slip / (6.0 * pi * zetaair * r)
-        return jnp.where(has, d, 0.0)
+        live = r_wet > _AEROSOL_RADIUS_HOLD
+        d_live = brownian_diffusivity(jnp.where(live, r_wet, 1.0) + _ECHAM_EPS)
+        # Between ``_ECHAM_EPS`` and the hold the value is ECHAM's and the
+        # derivative is zero: the diffusivity of a mode with no particles.
+        d_held = lax.stop_gradient(brownian_diffusivity(
+            jnp.where(has, lax.stop_gradient(r_wet), 1.0) + _ECHAM_EPS))
+        return jnp.where(live, d_live, jnp.where(has, d_held, 0.0))
 
     d_bc_ki = diffusivity(wet_radius_aitken)
     d_du_ai = diffusivity(wet_radius_accumulation)
@@ -689,6 +708,11 @@ def het_mxphase_freezing(
     # long as the denominator cannot be exactly 0, which ``liquid`` already
     # guarantees on the selected branch.
     safe_cdnc = jnp.where(liquid, droplet_number, 1.0)
+    # The liquid per droplet is the mean droplet mass: a population below
+    # ``NUMBER_PRESENT_HOLD`` per m3 is empty, whatever the floor on the
+    # number upstream is (the dynamic ``pcdnc_min`` goes to 0 with the liquid).
+    liquid_per_droplet = masked_divide(
+        safe_xlb, safe_cdnc, hold=NUMBER_PRESENT_HOLD)
     raw_numerator = 0.75 * safe_xlb * air_density
     # Double-where guard: a tiny-but-positive ``cloud_liquid`` can still
     # underflow ``raw_numerator`` to exactly 0.0 in float32 (jcm #866), whose
@@ -713,14 +737,18 @@ def het_mxphase_freezing(
     # (``zf1``). Selecting on ``valid`` gives 0.0 there instead, exactly as
     # a liquid-free cell gets.
     zradl = jnp.where(
-        valid, safe_cbrt_quotient(raw_numerator, denominator, valid), 0.0)
+        valid, safe_cbrt_quotient(
+            raw_numerator, denominator, valid,
+            numerator_hold=0.75 * LIQUID_PRESENT_HOLD * air_density,
+            denominator_hold=pi * c.rhow * NUMBER_PRESENT_HOLD),
+        0.0)
     zf1 = 4.0 * pi * zradl * droplet_number * inv_air_density
 
     # --- contact freezing (F 2780-2792) ------------------------------------
     zfrzcntdu = jnp.clip(
         -(_CONTACT_DUST_SLOPE * (t - tmelt) + _CONTACT_DUST_OFFSET), 0.0, 1.0)
     zfrzcntbc = 0.0   # ECHAM disables BC contact freezing (F 2784)
-    kernel = (safe_xlb / safe_cdnc * air_density * zf1
+    kernel = (liquid_per_droplet * air_density * zf1
               * (zfrzcntdu * (d_du_ai * dust_accumulation_fraction
                               + d_du_ci * dust_coarse_fraction)
                  + zfrzcntbc * d_bc_ki * bc_insoluble_fraction)
@@ -735,8 +763,7 @@ def het_mxphase_freezing(
     # --- immersion freezing (F 2794-2805) ----------------------------------
     znaimm = (params.immersion_coefficient_dust * dust_soluble_fraction
               + params.immersion_coefficient_bc * bc_soluble_fraction)
-    has_tke = tke > 0.0
-    sqrt_tke = jnp.where(has_tke, jnp.sqrt(jnp.where(has_tke, tke, 1.0)), 0.0)
+    sqrt_tke = guarded_sqrt(tke, hold=TKE_LAMINAR_HOLD)
     zomega = vertical_velocity - params.fact_tke * sqrt_tke * air_density * params.grav
     ztte = zomega / c.cpd * inv_air_density
     # exp(tmelt - T) is at most exp(35) inside the gate (T > cthomi); the
@@ -746,11 +773,18 @@ def het_mxphase_freezing(
     rate_imm = (-znaimm * air_density / c.rhow * jnp.exp(tmelt - t_gate)
                 * jnp.minimum(ztte, 0.0))
     zfrzimm = cloud_liquid * (-jnp.expm1(
-        -rate_imm * safe_xlb / safe_cdnc * timestep))
+        masked_divide(-rate_imm * safe_xlb, safe_cdnc, hold=NUMBER_PRESENT_HOLD)
+        * timestep))
 
     # --- frozen mass and number (F 2807-2821) ------------------------------
     frl = jnp.maximum(0.0, jnp.minimum(zfrzcnt + zfrzimm, cloud_liquid))
-    frln_raw = jnp.maximum(droplet_number * frl / (cloud_liquid + _ECHAM_EPS), 0.0)
+    # The frozen fraction of the droplets is a ratio of two liquid amounts: it
+    # is a constant in the derivative where the cell holds no liquid
+    # (``LIQUID_PRESENT_HOLD``, below the ``pxlb > cqtmin`` gate that admits
+    # the cell), where ``1/(pxlb + eps)`` reaches 5e15.
+    frln_raw = jnp.maximum(
+        masked_divide(droplet_number * frl, cloud_liquid + _ECHAM_EPS,
+                      hold=LIQUID_PRESENT_HOLD), 0.0)
 
     freezing_rate = jnp.where(mask, frl, freezing_rate)
     frln = jnp.where(

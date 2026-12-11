@@ -286,6 +286,73 @@ def test_het_mxphase_freezing_forward_value_matches_exactly_zero_liquid_at_under
         )
 
 
+@pytest.mark.parametrize("radius", [0.0, 1e-16, 1e-15, 1e-12, 1e-9, 2e-7])
+@pytest.mark.parametrize("tke", [0.0, 1e-30, 1e-12, 0.1])
+@pytest.mark.parametrize("liquid, droplets", [(1e-30, 1e-12), (1e-13, 0.5), (2e-4, 8e7)])
+def test_het_mxphase_freezing_derivatives_finite_for_empty_reservoirs(
+        radius, tke, liquid, droplets):
+    """``jvp`` and ``vjp`` (all-ones, float32, jit) are finite for empty modes, laminar
+    layers, a trace of liquid and an empty droplet population.
+
+    The aerosol diffusivity of a mode of radius ``r`` goes as ``1/r**2`` (slip adds a
+    ``1/r``): at ``_ECHAM_EPS`` < r < 1 nm its slope is 1e21 and grows as ``1/r**3``,
+    whose slope the diffusivity holds; ``sqrt(TKE)``, the liquid per droplet and the frozen
+    fraction hold below their presence thresholds.
+    """
+    from jcm.physics.clouds.lohmann_2m_params import CloudParams2M
+    p = CloudParams2M.default()
+    a = _het_args(
+        wet_radius_accumulation=jnp.full((4,), radius), wet_radius_coarse=jnp.full((4,), radius),
+        tke=jnp.full((4,), tke), cloud_liquid=jnp.full((4,), liquid),
+        droplet_number=jnp.full((4,), droplets), min_cdnc=jnp.full((4,), 1e-13),
+        temperature=jnp.array([266.0, 258.0, 252.0, 249.0]))
+    diff = {k: a.pop(k) for k in _DIFF}
+    f = _het(p)
+
+    def total(d):
+        return sum(jnp.sum(x) for x in f(d, a))
+
+    ones = jax.tree_util.tree_map(jnp.ones_like, diff)
+    _, tangent = jax.jit(lambda d, t: jax.jvp(total, (d,), (t,)))(diff, ones)
+    gradient = jax.jit(jax.grad(total))(diff)
+    assert bool(jnp.isfinite(tangent))
+    for k, v in gradient.items():
+        assert bool(jnp.all(jnp.isfinite(v))), k
+
+
+def test_aerosol_diffusivity_of_a_sub_nanometre_mode_is_held():
+    """Value ECHAM's, derivative zero between ``_ECHAM_EPS`` and 1 nm; the plain
+    expression's slope there is 1e21 and grows as ``1/r**2`` (negative control).
+    """
+    from jcm.physics.clouds.lohmann_2m import deposition_freezing as df
+    from jcm.physics.clouds.lohmann_2m_params import CloudParams2M
+    import jcm.constants as c
+    p = CloudParams2M.default()
+    a = _het_args(temperature=jnp.array([266.0, 258.0, 252.0, 249.0]),
+                  dust_accumulation_fraction=jnp.full((4,), 0.5))
+    diff = {k: a.pop(k) for k in _DIFF}
+    f = _het(p)
+
+    def frozen(r):
+        d = dict(diff, wet_radius_accumulation=jnp.full((4,), r),
+                 wet_radius_coarse=jnp.full((4,), 2e-7))
+        return jnp.sum(f(d, a)[2])
+
+    held = jax.jit(jax.grad(frozen))(jnp.float32(1e-15))
+    assert float(held) == 0.0
+    live = jax.jit(jax.grad(frozen))(jnp.float32(2e-7))
+    assert float(live) != 0.0
+
+    def plain_diffusivity(r):
+        t, tmelt = 258.0, p.tmelt
+        zetaair = 1.0e-5 * (1.718 + 0.0049 * (t - tmelt) - 1.2e-5 * (t - tmelt) ** 2)
+        r = r + df._ECHAM_EPS
+        slip = 1.0 + 1.26 * 6.6e-8 / r * (c.p0s1_bg / 6.0e4) * (t / tmelt)
+        return c.ak * t * slip / (6.0 * jnp.pi * zetaair * r)
+
+    assert abs(float(jax.jit(jax.grad(plain_diffusivity))(jnp.float32(1e-15)))) > 1e20
+
+
 # ---------------------------------------------------------------------------
 # the aerosol-free path is dev's
 # ---------------------------------------------------------------------------
