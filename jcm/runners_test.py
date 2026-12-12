@@ -525,6 +525,23 @@ class TestBuilders(unittest.TestCase):
             np.asarray(coords.vertical.boundaries),
             np.asarray(get_speedy_coords().vertical.boundaries))
 
+    def test_build_coords_speedy_explicit_half_levels(self):
+        # ``grid.sigma_half_levels`` replaces the built-in table; the layer
+        # count must agree with it and the table must run 0 -> 1.
+        cfg = _compose(["grid.layers=10",
+                        "grid.sigma_half_levels=[0,0.05,0.085,0.12,0.17,0.26,"
+                        "0.42,0.6,0.77,0.9,1]"])
+        coords = build_coords(cfg)
+        self.assertEqual(coords.vertical.layers, 10)
+        np.testing.assert_allclose(
+            np.asarray(coords.vertical.boundaries)[[1, 2, 5]],
+            [0.05, 0.085, 0.26], atol=1e-7)
+        with self.assertRaisesRegex(ValueError, "layers"):
+            build_coords(_compose(["grid.sigma_half_levels=[0,0.5,1]"]))
+        with self.assertRaisesRegex(ValueError, "strictly"):
+            build_coords(_compose(["grid.layers=2",
+                                   "grid.sigma_half_levels=[0,0.9,0.5]"]))
+
     def test_build_coords_sigma_family_is_equidistant(self):
         # ``vertical: sigma`` stays the equidistant family for physics that
         # does not depend on the spacing (Held-Suarez).

@@ -10,6 +10,11 @@
 # levels for the CLI.
 vertical: speedy
 layers: 8
+# Explicit sigma half-levels (top first, 0 -> 1, layers + 1 entries) in place of the built-in
+# table; null keeps SPEEDY's table for 7/8 layers and the Frierson stretch otherwise. The
+# physics assumes a ~100 hPa lowest layer (explicit surface drag, boundary-layer references
+# at sigma 0.835/0.99), so keep the 0.9-1.0 bottom layer when supplying a table.
+sigma_half_levels: null
 spectral_truncation: 31
 # SPMD device mesh (longitude, latitude, vertical); null = single device.
 # Use a longitude-only mesh, e.g. [4, 1, 1]; see

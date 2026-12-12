@@ -185,9 +185,30 @@ def build_coords(cfg: DictConfig):
             spmd_mesh=spmd_mesh,
         )
     if vertical == "speedy":
+        import jax.numpy as jnp
+
         from jcm.physics.speedy.physical_constants import compute_sigma_boundaries
+        # ``grid.sigma_half_levels`` names the half-level table itself (top
+        # first, 0 -> 1), for placements the built-in 7/8 tables and the
+        # Frierson stretch do not offer; ``grid.layers`` must agree with it so
+        # everything that reads the count (diffusion, output) sees one value.
+        explicit = grid.get("sigma_half_levels", None)
+        if explicit is not None:
+            half = [float(x) for x in explicit]
+            if len(half) != int(layers) + 1:
+                raise ValueError(
+                    f"grid.sigma_half_levels has {len(half)} entries, which is "
+                    f"{len(half) - 1} layers, but grid.layers={layers}.")
+            if half[0] != 0.0 or half[-1] != 1.0 or any(
+                    b <= a for a, b in zip(half[:-1], half[1:])):
+                raise ValueError(
+                    "grid.sigma_half_levels must increase strictly from 0 (model "
+                    f"top) to 1 (surface); got {half}.")
+            boundaries = jnp.asarray(half)
+        else:
+            boundaries = compute_sigma_boundaries(layers)
         return get_coords(
-            vertical_coords=compute_sigma_boundaries(layers),
+            vertical_coords=boundaries,
             spectral_truncation=truncation,
             spmd_mesh=spmd_mesh,
         )
