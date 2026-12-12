@@ -151,3 +151,51 @@ def test_power_without_a_floor_is_the_plain_power_at_every_base(jit):
     assert np.isinf(np.asarray(inverse)[0]) and np.asarray(inverse)[1] == 0.5
     with pytest.raises(ValueError):
         gm.guarded_power(base, 0.5)
+
+
+# ---------------------------------------------------------------------------
+# scale_derivative
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("scale", [0.0, 0.3, 1.0])
+def test_scale_derivative_value_is_bitwise_x_under_jit(scale):
+    x = jnp.asarray([0.1, -3.7e-5, 1.0 / 3.0, 123456.789], F32)
+    np.testing.assert_array_equal(gm.scale_derivative(x, scale), x)
+    np.testing.assert_array_equal(jax.jit(lambda a: gm.scale_derivative(a, scale))(x), x)
+    # Inside a larger program, where XLA fuses the expression with its use.
+    fused = jax.jit(lambda a: jnp.sin(gm.scale_derivative(a, scale)) * a)
+    np.testing.assert_array_equal(fused(x), jnp.sin(x) * x)
+
+
+@pytest.mark.parametrize("scale", [0.0, 0.3, 1.0])
+def test_scale_derivative_scales_both_modes(scale):
+    x = jnp.asarray([0.5, 2.0, -1.5], F32)
+    f = lambda a: jnp.sum(jnp.sin(gm.scale_derivative(a, scale)) ** 2)  # noqa: E731
+    exact = jax.grad(lambda a: jnp.sum(jnp.sin(a) ** 2))(x)
+    np.testing.assert_allclose(jax.grad(f)(x), scale * exact, rtol=1e-6, atol=0)
+    v = jnp.asarray([1.0, -2.0, 0.5], F32)
+    _, tangent = jax.jvp(lambda a: jnp.sin(gm.scale_derivative(a, scale)), (x,), (v,))
+    np.testing.assert_allclose(tangent, scale * jnp.cos(x) * v, rtol=1e-6, atol=0)
+
+
+def test_scale_derivative_identity_and_range():
+    x = jnp.ones(3)
+    assert gm.scale_derivative(x, 1.0) is x
+    for bad in (-0.1, 1.5):
+        with pytest.raises(ValueError):
+            gm.scale_derivative(x, bad)
+        with pytest.raises(ValueError):
+            gm.scale_derivative_tree({"a": x}, bad)
+
+
+def test_scale_derivative_tree_skips_none_and_non_floating():
+    tree = {"f": jnp.asarray([1.0, 2.0]), "i": jnp.asarray([1, 2]), "none": None,
+            "b": jnp.asarray([True, False])}
+    out = gm.scale_derivative_tree(tree, 0.5)
+    assert out["none"] is None
+    np.testing.assert_array_equal(out["i"], tree["i"])
+    np.testing.assert_array_equal(out["b"], tree["b"])
+    np.testing.assert_array_equal(out["f"], tree["f"])
+    g = jax.grad(lambda t: jnp.sum(gm.scale_derivative_tree(t, 0.5)["f"]))(
+        {**tree, "i": tree["i"].astype(F32), "b": tree["b"].astype(F32)})
+    np.testing.assert_allclose(g["f"], [0.5, 0.5])

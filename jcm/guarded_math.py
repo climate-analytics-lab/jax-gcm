@@ -39,6 +39,9 @@ arrays they are given.
 
 from __future__ import annotations
 
+import functools
+
+import jax
 import jax.numpy as jnp
 from jax import lax
 
@@ -260,3 +263,79 @@ def held_where(x, empty):
 
     """
     return jnp.where(empty, lax.stop_gradient(x), x)
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(1,))
+def _scaled_derivative(x, scale):
+    return x
+
+
+@_scaled_derivative.defjvp
+def _scaled_derivative_jvp(scale, primals, tangents):
+    (x,), (dx,) = primals, tangents
+    return x, dx * scale
+
+
+def scale_derivative(x, scale):
+    """``x`` itself, with its derivative multiplied by ``scale``.
+
+    A closure that feeds back on the state it was computed from can carry a
+    per-step linear gain above one even though the forward model is stable, so
+    a multi-step tangent or adjoint grows without bound. ``scale`` weights the
+    closure's own dependence on the trajectory state in the derivative, in
+    forward and reverse mode alike, and leaves every value alone: ``0`` takes
+    the closure at the frozen trajectory state (``stop_gradient``), ``1`` is
+    the exact derivative.
+
+    The value is ``x`` itself: a ``custom_jvp`` whose primal is the identity
+    does no arithmetic on ``x``, so the result is bitwise ``x`` eagerly and
+    under ``jit`` (the form ``sg(x) + scale * (x - sg(x))`` would not be, once
+    XLA fuses it). The tangent rule is linear, so reverse mode follows by
+    transposition.
+
+    Args:
+        x: Array or scalar.
+        scale: Python float in ``[0, 1]``. It selects a derivative rule at
+            trace time, so it is static and not itself differentiable.
+
+    Returns:
+        ``x``, unchanged in value. ``scale == 1`` returns the object ``x``
+        (no node in the graph) and ``scale == 0`` is ``stop_gradient(x)``.
+
+    Raises:
+        ValueError: ``scale`` is outside ``[0, 1]``.
+
+    """
+    scale = float(scale)
+    if not 0.0 <= scale <= 1.0:
+        raise ValueError(
+            f"scale ({scale}) must lie in [0, 1]: 0 freezes the derivative, "
+            "1 keeps it exact, and a value outside would amplify the "
+            "feedback the scale exists to bound.")
+    if scale == 1.0:
+        return x
+    if scale == 0.0:
+        return lax.stop_gradient(x)
+    return _scaled_derivative(x, scale)
+
+
+def scale_derivative_tree(tree, scale):
+    """:func:`scale_derivative` on every floating-point leaf of a pytree.
+
+    ``None`` entries (an absent optional field of a ``NamedTuple``) and
+    non-floating leaves (integer indices, booleans) are returned unchanged,
+    since they carry no derivative.
+
+    Args:
+        tree: Pytree of arrays.
+        scale: Python float in ``[0, 1]``.
+
+    Returns:
+        A tree of the same structure with the same values.
+
+    """
+    scale_derivative(0.0, scale)  # validate even when the tree is empty
+    return jax.tree_util.tree_map(
+        lambda leaf: scale_derivative(leaf, scale)
+        if jnp.issubdtype(jnp.asarray(leaf).dtype, jnp.floating) else leaf,
+        tree)
