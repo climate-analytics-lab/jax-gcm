@@ -1,0 +1,70 @@
+# Response of the subtropical stratocumulus deck (30S-10S, 100W-75W, the
+# south-east Pacific) to the sea-salt emission scale of the JAM aerosol
+# (term `jam_seasalt_emissions`, field `scale` of SeaSaltParameters, an
+# nnx.Param). The aerosol-cloud-radiation chain in its cleanest regime:
+# sea salt is the dominant aerosol there, and the deck is sensitive to
+# droplet number.
+#
+# Needs a JAM preset (the aerosol tracers and carry entries exist only there);
+# with another preset the check stops at start-up naming what is missing:
+#   python -m jcm.main +configuration=t63-echam-jam run=sensitivity \
+#       sensitivity=seasalt-emission-scale init=from_state init.file=<warm state> \
+#       run.start_time=2000-12-31
+#
+# WHY these choices:
+# * relative: true with `box`: the emission scale is a global scalar tunable;
+#   with a box it becomes a column field equal to the base value outside and
+#   base * theta inside, so the derivative is the response to a regional
+#   fractional change of the source.
+# * Objectives are box means: TOA upward shortwave (the radiative effect), the
+#   sea-salt column burden (accumulation + coarse, kg m-2, scaled to mg m-2),
+#   cloud droplet number burden (qnc x air density x thickness, m-2, scaled
+#   to 1e10 m-2) and liquid water path (g m-2).
+# * step 0.01 (1 %): an emission change of 1 % is a burden change of the same
+#   size and far inside the linear range of the activation.
+#
+# The commented `fixed_meteorology` block keeps the forward run unchanged but
+# lets the derivative flow only through the aerosol chain (the kept terms and
+# the transport of the kept tracers; every other term, the dycore state and the
+# meteorological carry slots are cut). Use it when the quantity wanted is the
+# aerosol response itself: it separates that response from the growth of
+# meteorological perturbations, which the full tangent carries as well.
+# Uncomment to enable. The radiation and cloud-microphysics terms are kept because the
+# TOA flux and liquid water path respond to the aerosol only through them;
+# a name that does not exist in the composed physics raises an error listing
+# the composition.
+#
+# fixed_meteorology:
+#   keep_terms:
+#     - reset_emission_fluxes
+#     - jam_seasalt_emissions
+#     - tracer_vertical_diffusion
+#     - convective_tracer_transport
+#     - jam_m7_jax_microphysics
+#     - jam_optics
+#     - ham_activation
+#     - jam_sedimentation
+#     - jam_dry_deposition
+#     - jam_wet_deposition
+#     - rrtmgp_radiation
+#     - lohmann_2m_microphysics
+#   keep_tracers: [m_ss_as, m_ss_cs, qc, qnc]
+defaults:
+  - default
+  - _self_
+
+control:
+  kind: parameter
+  term: jam_seasalt_emissions
+  field: scale
+  relative: true
+  box: [-30, -10, -100, -75]
+
+objectives:
+  - {name: toa_sw_up_box, kind: carry_mean, path: radiation.toa_sw_up, box: [-30, -10, -100, -75]}
+  - {name: seasalt_burden_box, kind: tracer_burden, tracers: [m_ss_as, m_ss_cs], box: [-30, -10, -100, -75], scale: 1.0e6}
+  - {name: droplet_number_box, kind: tracer_burden, tracers: [qnc], box: [-30, -10, -100, -75], scale: 1.0e-10}
+  - {name: lwp_box, kind: tracer_burden, tracers: [qc], box: [-30, -10, -100, -75], scale: 1000.0}
+
+finite_difference:
+  step: 0.01

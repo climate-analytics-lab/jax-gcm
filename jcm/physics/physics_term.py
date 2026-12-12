@@ -491,12 +491,13 @@ class PhysicsTerm(nnx.Module):
         caller may reuse in another expression — both are why ownership
         (not just radiation state) has to be cloned at all.
 
-        ``checkpoint_terms``/``vectorize_columns``/``dt_seconds`` go through
+        ``checkpoint_terms``/``vectorize_columns``/``dt_seconds``/
+        ``detach_terms`` go through
         :func:`~jcm.physics.composable_physics._resolve_add_settings` for
         the same reason as ``band_config``: a bare term contributes none of
-        these, so when ``other`` IS a composition its settings must be
-        forwarded, not silently dropped in favour of the constructor's own
-        defaults.
+        these, so when ``other`` IS a composition its settings (including
+        its detached term names) must be forwarded, not silently dropped in
+        favour of the constructor's own defaults.
         """
         # Late import: ComposablePhysics imports this module, and these
         # helpers are composable_physics-internal (leading underscore) but
