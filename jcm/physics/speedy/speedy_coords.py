@@ -44,18 +44,23 @@ def stratosphere_mask(fsg: jnp.ndarray) -> jnp.ndarray:
     return fsg < (STRATOSPHERE_SIGMA_THRESHOLD - _STRAT_EPS)
 
 
-def ozone_sigma_weight(fsg: jnp.ndarray) -> jnp.ndarray:
-    """SpeedyWeather.jl ozone distribution weight per layer (shape ``(kx,)``).
+def ozone_sigma_weight(fsg: jnp.ndarray, power=1.0) -> jnp.ndarray:
+    """Ozone distribution weight per layer (shape ``(kx,)``).
 
-    Returns ``50 * max(0, 1/5 - sigma)`` evaluated at the sigma midpoints
-    ``fsg``. This is the ozone vertical distribution used by SpeedyWeather's
-    shortwave scheme: it is non-zero only where ``sigma < 0.2`` (the
-    stratosphere) and increases toward the model top. It is multiplied by the
-    layer thickness ``dhs`` when applied so the total absorbed ozone flux is
-    the column integral of weight*dsigma. ``fsg`` is static, so this weight is a
-    compile-time constant.
+    Returns ``50 * max(0, 1/5 - sigma)**power`` evaluated at the sigma midpoints
+    ``fsg``; ``power = 1`` is the SpeedyWeather.jl distribution used by the
+    shortwave scheme. It is non-zero only where ``sigma < 0.2`` (the
+    stratosphere) and increases toward the model top, more steeply for
+    ``power > 1``. It is multiplied by the layer thickness ``dhs`` and
+    normalised when applied, so the exponent changes the vertical split of
+    the absorbed ozone flux and not its column total. ``fsg`` is static;
+    ``power`` is a differentiable parameter, so the base is masked to 1 where
+    the weight is zero: ``x**power`` at ``x = 0`` has an infinite ``log(x)``
+    derivative that would otherwise reach the gradient as 0 * inf = NaN.
     """
-    return 50.0 * jnp.maximum(0.0, 0.2 - fsg)
+    x = jnp.maximum(0.0, 0.2 - fsg)
+    inside = x > 0.0
+    return 50.0 * jnp.where(inside, jnp.where(inside, x, 1.0) ** power, 0.0)
 
 
 # SPEEDY's physics schemes were developed and tuned on the 8-level sigma grid,

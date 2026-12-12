@@ -40,7 +40,8 @@ def set_forcing(
     terrain: TerrainData=None
 ) -> tuple[PhysicsTendency, PhysicsData]:
     # 2. daily-mean radiative forcing
-    physics_data = get_zonal_average_fields(state, physics_data, forcing=forcing, terrain=terrain)
+    physics_data = get_zonal_average_fields(state, physics_data, forcing=forcing, terrain=terrain,
+                                           mod_radcon=parameters.mod_radcon)
 
     # total surface albedo
     fmask = terrain.fmask

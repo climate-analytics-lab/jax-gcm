@@ -5,6 +5,8 @@ import tree_math
 import jax.numpy as jnp
 from jax import tree_util
 
+from jcm.physics.speedy.physical_constants import epssw as _EPSSW_SPEEDY
+
 @tree_math.struct
 class ConvectionParameters:
     psmin: jnp.ndarray # Minimum (normalised) surface pressure for the occurrence of convection
@@ -126,6 +128,11 @@ class ShortwaveRadiationParameters:
     # sqrt(precip) corner), which keep their hard values at any width;
     # 0 = the reference derivative (see jcm.physics.speedy.smoothing).
     cover_smoothing: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
+    # Exponent of the vertical weight ``max(0, 0.2 - sigma)`` that spreads the stratospheric
+    # ozone absorption over the layers above sigma = 0.2 (SPEEDY-style 1.0; the weights are
+    # renormalised, so the column total is fixed). Above 1 moves absorption towards the top
+    # layer, below 1 towards the lower stratospheric layers. Read by the shortwave term only.
+    oz_weight_power: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(1.0))
 
     @classmethod
     def default(cls, cover_smoothing=0.0):
@@ -161,7 +168,8 @@ class ShortwaveRadiationParameters:
 @tree_math.struct
 class ModRadConParameters:
     # Every SPEEDY term that reads this record holds its own copy, and reads only its own. Of
-    # the longwave fields, the forcing term reads ``ablco2_ref``; the shortwave term ``epslw``;
+    # the longwave fields, the forcing term reads ``ablco2_ref`` and the ozone and polar-night
+    # fields (``epssw``, ``oz_*``, ``fs0``); the shortwave term ``epslw``;
     # the downward and upward longwave terms ``epslw``, ``emisfc`` and the band fractions; the
     # surface-flux term ``emisfc``. A value therefore has to be set in every holder:
     # ``speedy_physics()`` passes one record to all of them, and a YAML sets it through one
@@ -193,6 +201,21 @@ class ModRadConParameters:
     fbwv2_a: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.314))
     fbwv2_b: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(1.0e-5))
     fbwv2_t0: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(315.0))
+    # Stratospheric ozone absorption and polar-night cooling, which the forcing term turns into
+    # the per-latitude fields ``ozupp``, ``ozone`` and ``stratz`` (only that term reads these).
+    # SPEEDY hard-codes them; the defaults are its values. The absorbed share of the top-of-
+    # atmosphere insolation is ``epssw`` in total: ``oz_upper_factor * epssw`` in the upper
+    # stratosphere and ``oz_lower_factor * epssw * (1 + oz_seasonal_scale * coz1 * sin(lat) +
+    # oz_lat_coef * P2(sin(lat)))`` in the lower, with coz1 = max(0, cos(year phase)) the
+    # winter-hemisphere seasonal term and P2 the second Legendre polynomial.
+    epssw: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(_EPSSW_SPEEDY))
+    oz_upper_factor: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.5))
+    oz_lower_factor: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.4))
+    oz_lat_coef: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(1.8))
+    oz_seasonal_scale: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(1.0))
+    # Polar-night cooling of the top layer, ``max(fs0 - insolation, 0)`` [W m-2]: the longwave
+    # term's stratospheric-cooling source where the sun is low; 0 switches it off.
+    fs0: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(6.0))
 
     @classmethod
     def default(cls):
