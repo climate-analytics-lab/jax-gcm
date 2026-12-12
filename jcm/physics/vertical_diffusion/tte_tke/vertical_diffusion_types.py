@@ -4,16 +4,54 @@ This module defines the key data structures used in vertical diffusion
 calculations, following the ICON model structure.
 """
 
+import dataclasses
 from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
 import tree_math
+from flax import struct
 
 from jcm.physics.surface.echam.ocean import CHARNOCK_ALPHA_DEFAULT
 
 
-@tree_math.struct
+def _tree_math_struct_with_static_fields(cls):
+    """``tree_math.struct`` whose ``pytree_node=False`` fields are aux data.
+
+    ``tree_math.struct`` flattens every field into a leaf. A derivative switch
+    (``closure_state_derivative_scale``) selects a derivative rule at trace
+    time and must be neither a leaf a gradient or an optimiser can see nor a
+    tracer under ``jit``, so the fields declared with
+    ``flax.struct.field(pytree_node=False)`` are carried as static aux data,
+    exactly as flax's own struct dataclasses carry them, while the class keeps
+    the ``tree_math`` vector arithmetic over its leaves.
+    """
+    dataclass_cls = dataclasses.dataclass(cls)
+    fields = dataclasses.fields(dataclass_cls)
+    leaf_names = tuple(f.name for f in fields if f.metadata.get("pytree_node", True))
+    static_names = tuple(f.name for f in fields if not f.metadata.get("pytree_node", True))
+
+    def tree_flatten(self):
+        return (tuple(getattr(self, n) for n in leaf_names),
+                tuple(getattr(self, n) for n in static_names))
+
+    @classmethod
+    def tree_unflatten(klass, aux, children):
+        return klass(**dict(zip(leaf_names, children)), **dict(zip(static_names, aux)))
+
+    wrapped = type(cls.__name__, (tree_math.VectorMixin, dataclass_cls), {
+        "fields": property(lambda self: dataclasses.fields(self)),
+        "asdict": lambda self: {f.name: getattr(self, f.name) for f in dataclasses.fields(self)},
+        "astuple": lambda self: tuple(getattr(self, f.name) for f in dataclasses.fields(self)),
+        "replace": dataclasses.replace,
+        "tree_flatten": tree_flatten,
+        "tree_unflatten": tree_unflatten,
+        "__module__": cls.__module__,
+    })
+    return jax.tree_util.register_pytree_node_class(wrapped)
+
+
+@_tree_math_struct_with_static_fields
 class VDiffParameters:
     """Parameters for vertical diffusion scheme."""
 
@@ -122,6 +160,20 @@ class VDiffParameters:
     free_convection_coefficient: float   # cfreec
     free_convection_exponent: float      # cgam
 
+    # Weight of the interior closure's own dependence on the trajectory state
+    # in the derivative, in [0, 1] (static: it selects a derivative rule, it is
+    # not a tunable and not a leaf). The closure (buoyancy, shear, Richardson
+    # number, mixing length, km/kh and the conductances) is evaluated on the
+    # state it then diffuses, and a multi-step tangent through that feedback has
+    # a per-step gain above one, so derivatives of a long run grow without
+    # bound although the forward model is stable. 0 (the default) differentiates
+    # the closure at the frozen trajectory state: its parameters keep their
+    # derivative, and the implicit solve and the surface exchange stay
+    # differentiated through the live state. Forward values are the same for
+    # every setting; 1.0 is the exact derivative.
+    closure_state_derivative_scale: float = struct.field(
+        pytree_node=False, default=0.0)
+
     SCHEME_BUSINGER_DYER = 0
     SCHEME_ECHAM_LOUIS = 1
     # Documented string aliases → canonical int flag. Kept as a class
@@ -171,6 +223,9 @@ class VDiffParameters:
     def validate(self):
         """Reject a TKE floor that is not positive, when its value is known.
 
+        The static ``closure_state_derivative_scale`` is always checked to lie
+        in [0, 1].
+
         ``ztkemin`` must be positive: the closure reads a carried TKE of
         exactly 0 as an interface with no previous step (ECHAM's ``lstart``),
         so a floor of 0 would cold-start every floored interface on every
@@ -181,6 +236,12 @@ class VDiffParameters:
         zero tangent, whose ``totte_min`` is legitimately 0. A traced leaf
         carries no value to check and passes through.
         """
+        scale = self.closure_state_derivative_scale
+        if not 0.0 <= scale <= 1.0:
+            raise ValueError(
+                f"VDiffParameters.closure_state_derivative_scale = {scale!r} "
+                "must lie in [0, 1] (0 freezes the closure's state derivative, "
+                "1 keeps it exact).")
         totte_min = self.totte_min
         if isinstance(totte_min, jax.core.Tracer):
             return
@@ -210,7 +271,8 @@ class VDiffParameters:
                  surface_layer_fsl=0.4,
                  louis_cb=5.0, louis_cc=5.0,
                  free_convection_coefficient=1.0e-3,
-                 free_convection_exponent=1.25) -> 'VDiffParameters':
+                 free_convection_exponent=1.25,
+                 closure_state_derivative_scale=0.0) -> 'VDiffParameters':
         """Return default vertical diffusion parameters.
 
         ``surface_layer_scheme`` accepts either the int constant
@@ -251,6 +313,7 @@ class VDiffParameters:
             louis_cc=jnp.array(louis_cc),
             free_convection_coefficient=jnp.array(free_convection_coefficient),
             free_convection_exponent=jnp.array(free_convection_exponent),
+            closure_state_derivative_scale=float(closure_state_derivative_scale),
         )
         params.validate()
         return params
