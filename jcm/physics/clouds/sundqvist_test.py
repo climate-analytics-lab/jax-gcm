@@ -14,6 +14,8 @@ each surrogate, ``check_surrogate_gradient`` on the wrapped function,
 between surrogate and reference.
 """
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -23,6 +25,7 @@ import jcm.constants as c
 from jcm.physics import thermodynamics
 from jcm.physics.clouds import echam_saturation as es
 from jcm.physics.clouds.sundqvist import (
+    COVER_STATE_INPUTS,
     CloudParameters,
     SundqvistCloudFraction,
     _cover_exact,
@@ -749,7 +752,9 @@ class TestInversionSurrogate:
 class TestJaxTransformations:
 
     def test_jit_and_grad_through_the_cover(self):
-        params = _echam_t63()
+        # A test of the exact derivative: scale 1.0 keeps the state derivative
+        # that the default freezes.
+        params = _echam_t63(state_derivative_scale=1.0)
         t, ph, pf, geo = _l47_column(inversion_level=42)
         qi = np.zeros_like(t)
         q = jnp.asarray(0.95 * _qs_numpy(t, qi, pf))
@@ -769,7 +774,8 @@ class TestJaxTransformations:
         """A surrogate width of 0 selects the reference derivative, never a NaN."""
         fields = ({"smooth_b0": 0.0, "smooth_inv_thr": 0.0} if zero == "both"
                   else {zero: 0.0})
-        params = _echam_t63(**fields)
+        # Exact state derivative (scale 1.0): the surrogates are what keep it finite.
+        params = _echam_t63(state_derivative_scale=1.0, **fields)
         t, ph, pf, geo = _l47_column(inversion_level=42)
         qi = np.zeros_like(t)
         q = jnp.asarray(0.95 * _qs_numpy(t, qi, pf))
@@ -877,3 +883,77 @@ def test_formulation_matches_echam(monkeypatch, formula_variant, nn, prec):
     bad = np.abs(got - want) > tol
     names = ref.column_names("cover")
     assert not bad.any(), [names[j] for j in np.nonzero(bad.any(axis=0))[0]]
+
+
+class TestStateDerivativeScale:
+    """``state_derivative_scale`` weights the cover's derivative w.r.t. the state."""
+
+    SCALES = (0.0, 0.5, 1.0)
+
+    def _inputs(self):
+        t, ph, pf, geo = _l47_column(inversion_level=42)
+        qi = np.zeros_like(t)
+        # 0.672 = 0.96 csatsc: inside the surrogate ramp at the enhanced level.
+        q = 0.672 * _qs_numpy(t, qi, pf)
+        return (jnp.asarray(t), jnp.asarray(q), jnp.asarray(qi),
+                jnp.asarray(pf), jnp.asarray(ph[-1]), jnp.asarray(geo))
+
+    def _cover(self, args, scale):
+        return calculate_cloud_fraction(
+            *args, _echam_t63(state_derivative_scale=scale), L47_RANGE)
+
+    def test_default_is_frozen_and_static(self):
+        params = CloudParameters.default(truncation=63)
+        assert params.state_derivative_scale == 0.0
+        assert "state_derivative_scale" not in {
+            f.name for f in dataclasses.fields(params)
+            if f.metadata.get("pytree_node", True)}
+        assert COVER_STATE_INPUTS == (
+            "temperature", "cloud_ice", "pressure", "specific_humidity",
+            "surface_pressure", "geopotential")
+        for bad in (-0.1, 1.5):
+            with pytest.raises(ValueError):
+                _echam_t63(state_derivative_scale=bad)
+
+    def test_values_are_bit_identical_for_every_scale(self):
+        args = self._inputs()
+        ref = jax.tree_util.tree_leaves(jax.jit(lambda a: self._cover(a, 0.0))(args))
+        for scale in self.SCALES[1:]:
+            out = jax.tree_util.tree_leaves(
+                jax.jit(lambda a, s=scale: self._cover(a, s))(args))
+            for a, b in zip(ref, out):
+                assert np.array_equal(np.asarray(a), np.asarray(b))
+
+    def _total(self, scale, index):
+        def total(x):
+            args = list(self._inputs())
+            args[index] = x
+            return self._cover(tuple(args), scale)[0].sum()
+        return total
+
+    @pytest.mark.parametrize("index", range(len(COVER_STATE_INPUTS)))
+    def test_state_derivative_is_scaled(self, index):
+        x = self._inputs()[index]
+        if index == 2:    # cloud ice: perturb a nonzero point
+            x = x + 1e-6
+        g = {s: np.asarray(jax.grad(self._total(s, index))(x))
+             for s in self.SCALES}
+        assert np.all(g[0.0] == 0.0)
+        np.testing.assert_allclose(g[0.5], 0.5 * g[1.0], rtol=1e-6, atol=1e-30)
+
+    def test_exact_scale_is_the_unmodified_derivative(self):
+        x = self._inputs()[0]
+        total = self._total(1.0, 0)
+        assert np.any(np.asarray(jax.grad(total)(x)) != 0.0)
+        check_gradients(total, (x,), rtol=1e-2)
+
+    def test_parameter_derivative_is_unchanged_by_the_scale(self):
+        args = self._inputs()
+
+        def total(crt, scale):
+            params = _echam_t63(state_derivative_scale=scale).replace(crt=crt)
+            return calculate_cloud_fraction(*args, params, L47_RANGE)[0].sum()
+
+        g = [float(jax.grad(total)(_echam_t63().crt, s)) for s in self.SCALES]
+        assert g[0] != 0.0
+        assert g[0] == g[1] == g[2]
