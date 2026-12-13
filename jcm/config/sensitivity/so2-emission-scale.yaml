@@ -43,7 +43,10 @@
 #     - jam_sedimentation
 #     - jam_dry_deposition
 #     - jam_wet_deposition
-#   keep_tracers: [g_so2, m_so4_ns, m_so4_ks, m_so4_as, m_so4_cs]
+#   # Sulfate mass and the number of every soluble mode it nucleates into,
+#   # condenses on and grows through: a mass kept without its mode's number
+#   # is differentiated as growth of the same particles.
+#   keep_tracers: [g_so2, m_so4_ns, m_so4_ks, m_so4_as, m_so4_cs, n_ns, n_ks, n_as, n_cs]
 defaults:
   - default
   - _self_

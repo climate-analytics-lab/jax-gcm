@@ -134,7 +134,10 @@ the kept tracers, so the meteorology (winds, temperature, humidity, clouds) is a
 fixed background in the derivative. The tangent in this mode isolates the part
 that is the aerosol response from the part that is the growth of meteorological
 perturbations, which is what an aerosol-source control wants to read. A kept
-term still sees the meteorology through the forward values.
+term still sees the meteorology through the forward values. Keep the number
+tracer of every mode whose mass is kept: a modal mass differentiated at fixed
+number is the growth of the same particles, and on `t63-echam-jam` the
+droplet-number response to a sea-salt source then has the opposite sign.
 
 ## The growth monitor
 

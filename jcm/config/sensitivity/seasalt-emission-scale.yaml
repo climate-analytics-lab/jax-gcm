@@ -48,7 +48,11 @@
 #     - jam_wet_deposition
 #     - rrtmgp_radiation
 #     - lohmann_2m_microphysics
-#   keep_tracers: [m_ss_as, m_ss_cs, qc, qnc]
+#   # The emission adds mass AND number to the accumulation and coarse modes,
+#   # so both are kept: with the number tracers cut, the derivative is that of
+#   # more salt on the same particles, and the droplet number responds with
+#   # the opposite sign.
+#   keep_tracers: [m_ss_as, m_ss_cs, n_as, n_cs, qc, qnc]
 defaults:
   - default
   - _self_
