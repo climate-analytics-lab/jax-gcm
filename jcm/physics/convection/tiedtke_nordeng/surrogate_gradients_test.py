@@ -50,7 +50,9 @@ _ZERO_WIDTHS["cloud_base_interpolation"] = False
 _ZERO_WIDTHS["lfs_interpolation"] = False
 # Every surrogate selected, the ones that are off by default included.
 _ALL_SURROGATES = dict(
-    ascent_buoyancy_width=0.01, deep_convergence_width=2e-7,
+    ascent_condensate_width=1e-8, ascent_buoyancy_width=0.01,
+    deep_convergence_width=2e-7, sub_cloud_supply_width=2e-7,
+    cloud_base_excess_width=0.1,
     cloud_base_interpolation=True, lfs_interpolation=True)
 
 
