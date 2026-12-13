@@ -1,8 +1,12 @@
-"""Tests of ``sedimentation_ice``'s fall speed for the ice falling in from above.
+"""Tests of ``sedimentation_ice``'s fall speeds and of its derivative.
 
 ``CloudParams2M.sediment_inflow_at_own_speed`` selects which mean crystal mass
 sets the speed at which the incoming ice flux relaxes in a layer: the ice
-already in the layer (ECHAM's single speed) or the incoming flux's own.
+already in the layer (ECHAM's single speed) or the incoming flux's own;
+``sediment_mean_mass_cover_floor`` floors the cover in the resident mean mass.
+``sediment_surrogate_derivative`` keeps the selected form's value and gives it
+the two-population form's derivative. The slope tests use the exact
+derivative of each form (``_ECHAM`` and friends have the selector off).
 """
 
 import dataclasses
@@ -17,7 +21,8 @@ from jcm.physics.clouds.lohmann_2m.sedimentation_melt import sedimentation_ice
 from jcm.physics.clouds.lohmann_2m_params import CloudParams2M
 from jcm.testing import check_gradients
 
-_ECHAM = CloudParams2M.default()
+_DEFAULT = CloudParams2M.default()
+_ECHAM = dataclasses.replace(_DEFAULT, sediment_surrogate_derivative=False)
 _OWN = dataclasses.replace(_ECHAM, sediment_inflow_at_own_speed=True)
 _FLOOR = dataclasses.replace(_ECHAM, sediment_mean_mass_cover_floor=True)
 _BOTH = dataclasses.replace(_OWN, sediment_mean_mass_cover_floor=True)
@@ -141,3 +146,100 @@ def test_both_switches_gradients():
         return out[0], out[2], out[3]
     args = tuple(jnp.asarray(v, jnp.float32) for v in (3.0e-6, 0.004, 2.0e-6, 3.0e3))
     check_gradients(f, args, rtol=5e-2)
+
+
+# --- The surrogate derivative (default): ECHAM's value, the two-population slope
+
+# Degenerate and ordinary layers: a trace with no crystals under a flux
+# (12852 k46), a sub-clc_min cover (5249 k38, 10313 k21), a cloudy layer.
+_CASES = [
+    dict(resident_ice=1.0e-10, cover=0.0, icnc=0.0, flux=1.7e-5, flux_n=7.8e4),
+    dict(resident_ice=1.0e-6, cover=3.7e-4, icnc=3.5e6, flux=5.7e-6, flux_n=3.4e5),
+    dict(resident_ice=5.9e-8, cover=1.2e-3, icnc=1.66e5, flux=0.0, flux_n=0.0),
+    dict(resident_ice=3.0e-6, cover=0.5, icnc=2.0e5, flux=2.0e-6, flux_n=3.0e3),
+]
+_ARGS = ("ice_mmr_gridmean", "cloud_fraction", "icnc_in_cloud", "ice_flux", "ice_flux_n")
+
+
+def _fn(params, case, dtype):
+    """``sedimentation_ice`` as a function of the state-like inputs of one layer."""
+    base = _layer(**case, dtype=dtype)
+
+    def f(*xs):
+        x = {**base, **dict(zip(_ARGS, xs))}
+        return sedimentation_ice(**x, dt=jnp.asarray(_DT, dtype), params=params)
+
+    return f, tuple(base[k] for k in _ARGS)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("case", range(len(_CASES)))
+def test_surrogate_derivative_keeps_echams_value(case, dtype):
+    """With the selector on or off the outputs are ECHAM's, bit for bit, under jit."""
+    with jax.enable_x64(dtype == jnp.float64):
+        f_on, x = _fn(_DEFAULT, _CASES[case], dtype)
+        f_off, _ = _fn(_ECHAM, _CASES[case], dtype)
+        for a, b in zip(jax.jit(f_on)(*x), jax.jit(f_off)(*x)):
+            assert a.dtype == b.dtype
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+@pytest.mark.parametrize("case", range(len(_CASES)))
+def test_surrogate_derivative_is_the_two_population_forms(case):
+    """Forward and reverse derivatives are the both-switches form's; off, ECHAM's.
+
+    Reverse is compared with the both-switches form's reverse, not with
+    forward mode: with no incoming ice, ``falling_ice_fraction``'s forward and
+    reverse derivatives differ in every form, ECHAM's included.
+    """
+    f_on, x = _fn(_DEFAULT, _CASES[case], jnp.float32)
+    f_both, _ = _fn(dataclasses.replace(_BOTH, sediment_surrogate_derivative=False),
+                    _CASES[case], jnp.float32)
+    f_off, _ = _fn(_ECHAM, _CASES[case], jnp.float32)
+    for i in range(len(x)):
+        jon, jboth, joff = (jax.jacfwd(f, argnums=i)(*x) for f in (f_on, f_both, f_off))
+        ron, rboth = (jax.jacrev(f, argnums=i)(*x) for f in (f_on, f_both))
+        # same function differentiated; the custom rule's graph may round differently
+        for a, b, r, rb in zip(jon, jboth, ron, rboth):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=0)
+            np.testing.assert_allclose(np.asarray(r), np.asarray(rb), rtol=1e-5, atol=0)
+            assert np.all(np.isfinite(np.asarray(a)))
+    # off: the exact derivative of ECHAM's form, which differs in the degenerate layers
+    if case in (0, 1):
+        jon, joff = (jax.jacfwd(f, argnums=0)(*x) for f in (f_on, f_off))
+        assert not np.array_equal(np.asarray(jon[0]), np.asarray(joff[0]))
+
+
+def test_surrogate_derivative_bounds_the_degenerate_layer():
+    """The trace-ice layer: ECHAM's d(held ice)/d(resident) < -100, the default's |.| <= 1."""
+    slope = lambda p: float(jax.grad(  # noqa: E731
+        lambda q: _held_ice(p, resident_ice=q))(jnp.asarray(1.0e-10, jnp.float32)))
+    assert slope(_ECHAM) < -100.0
+    assert abs(slope(_DEFAULT)) <= 1.0
+
+
+def test_surrogate_derivative_with_one_forward_switch():
+    """One forward switch on: that form's value, the two-population form's derivative."""
+    one = dataclasses.replace(_OWN, sediment_surrogate_derivative=True)
+    f_one, x = _fn(one, _CASES[1], jnp.float32)
+    f_own, _ = _fn(_OWN, _CASES[1], jnp.float32)
+    f_both, _ = _fn(_BOTH, _CASES[1], jnp.float32)
+    for a, b in zip(f_one(*x), f_own(*x)):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    for a, b in zip(jax.jacfwd(f_one, argnums=1)(*x), jax.jacfwd(f_both, argnums=1)(*x)):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=0)
+
+
+def test_surrogate_derivative_gradients():
+    """AD against central differences of the two-population form, through the default."""
+    def f(q, cf, flux, flux_n):
+        x = _layer(resident_ice=q, cover=cf, icnc=2.0e5, flux=flux, flux_n=flux_n)
+        out = sedimentation_ice(**x, dt=jnp.asarray(_DT, jnp.float32),
+                                params=dataclasses.replace(_BOTH, sediment_surrogate_derivative=False))
+        return out[0], out[2], out[3]
+    args = tuple(jnp.asarray(v, jnp.float32) for v in (3.0e-6, 0.004, 2.0e-6, 3.0e3))
+    check_gradients(f, args, rtol=5e-2)
+    g = jax.grad(lambda q: sum(jnp.sum(o) for o in sedimentation_ice(
+        **_layer(resident_ice=q, cover=0.004, icnc=2.0e5, flux=2.0e-6, flux_n=3.0e3),
+        dt=jnp.asarray(_DT, jnp.float32), params=_DEFAULT)))(jnp.asarray(3.0e-6, jnp.float32))
+    assert np.isfinite(float(g))

@@ -7,9 +7,10 @@ is a pytree leaf visible to ``jax.grad`` when the struct is threaded
 through the scheme (the term holds it in an ``nnx.Param``). The
 genuinely *static* switches — ``nic_cirrus`` (cirrus-scheme selector),
 ``ldyn_cdnc_min`` (dynamic-vs-fixed CDNC floor), ``aerosol_free_freezing``
-(:class:`AerosolFreeFreezing`, #1149) and the two ice-sedimentation fall
+(:class:`AerosolFreeFreezing`, #1149), the two ice-sedimentation fall
 speed switches ``sediment_inflow_at_own_speed`` and
-``sediment_mean_mass_cover_floor`` — select
+``sediment_mean_mass_cover_floor`` and the derivative selector
+``sediment_surrogate_derivative`` — select
 code paths with ordinary Python ``if`` at trace time, so they are
 ``pytree_node=False`` aux data and must stay plain ``int``/``bool``/``enum``.
 
@@ -275,6 +276,14 @@ class CloudParams2M:
     # raw cover there. The number bookkeeping of the routine is unchanged.
     sediment_mean_mass_cover_floor: bool = struct.field(
         pytree_node=False, default=False)
+    # ``sediment_surrogate_derivative``: the value of ice sedimentation is
+    # the form the two switches above select (both False: ECHAM's), and its
+    # derivative is the two-population form's (both switches on), at the same
+    # inputs: the forward model is unchanged and the tangent has no gain from
+    # a degenerate layer (#1281). False: the exact derivative of the selected
+    # form. See ``lohmann_2m/sedimentation_melt.py::sedimentation_ice``.
+    sediment_surrogate_derivative: bool = struct.field(
+        pytree_node=False, default=True)
 
     # The truncation whose resolution defaults the parameters were built from
     # (metadata for the host's grid check; not read by the scheme). ``None`` is
