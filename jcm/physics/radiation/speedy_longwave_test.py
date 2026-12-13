@@ -557,3 +557,56 @@ class TestClearSkyLongwaveParameters(unittest.TestCase):
                          "ablco2_ref", "fbco2_a", "fbco2_b", "fbco2_t0",
                          "fbwv1_a", "fbwv1_b", "fbwv1_t0",
                          "fbwv2_a", "fbwv2_b", "fbwv2_t0"])
+
+
+class TestLatitudeStratosphere(unittest.TestCase):
+    """A per-column stratosphere top gives each column the answer of a uniform top."""
+
+    def test_columns_match_uniform_threshold_runs(self):
+        import dataclasses
+
+        from jcm.physics.radiation.speedy_longwave import (
+            get_downward_longwave_rad_fluxes, get_upward_longwave_rad_fluxes)
+        from jcm.physics.speedy.params import Parameters
+        from jcm.physics.speedy.physics_data import ModRadConData, PhysicsData, SurfaceFluxData
+        from jcm.physics.speedy.speedy_coords import (
+            SpeedyCoords, get_speedy_coords, stratosphere_sigma_top)
+        from jcm.forcing import ForcingData
+        from jcm.physics_interface import PhysicsState
+        from jcm.terrain import TerrainData
+
+        nlev, ix, il = 16, 96, 48
+        coords = get_speedy_coords(layers=nlev, nodal_shape=(ix, il))
+        sc = SpeedyCoords.from_coordinate_system(coords)
+        terrain = TerrainData.aquaplanet(coords)
+        rng = np.random.default_rng(1)
+        ta = jnp.asarray(200 + 100 * rng.random((nlev, ix, il)), jnp.float32)
+        tau2 = jnp.asarray(0.5 + 0.4 * rng.random((nlev, ix, il, 4)), jnp.float32)
+        mod = ModRadConData.zeros((ix, il), nlev, flux=jnp.zeros((ix, il, 4)),
+                                  st4a=jnp.zeros((nlev, ix, il, 2))).copy(
+            tau2=tau2, emis2=1 - tau2,
+            stratc=jnp.asarray(rng.random((ix, il, 2)), jnp.float32))
+        pd = PhysicsData.zeros((ix, il), nlev, mod_radcon=mod, speedy_coords=sc).copy(
+            surface_flux=SurfaceFluxData.zeros((ix, il)).copy(
+                tsfc=jnp.asarray(280 + 30 * rng.random((ix, il)), jnp.float32)))
+        state = PhysicsState.zeros((nlev, ix, il), temperature=ta)
+        forcing = ForcingData.ones((ix, il))
+
+        def run(strat_trop, strat_pol):
+            mrc = dataclasses.replace(
+                Parameters.default().mod_radcon,
+                strat_sigma_tropical=jnp.array(strat_trop), strat_sigma_polar=jnp.array(strat_pol),
+                lat_tropical_deg=jnp.array(20.0), lat_polar_deg=jnp.array(50.0))
+            params = dataclasses.replace(Parameters.default(), mod_radcon=mrc)
+            _, d1 = get_downward_longwave_rad_fluxes(state, pd, params, forcing, terrain)
+            _, d2 = get_upward_longwave_rad_fluxes(state, d1, params, forcing, terrain)
+            return d2.longwave_rad.dfabs, d2.longwave_rad.ftop
+
+        dfabs, ftop = run(0.085, 0.28)
+        tops = np.asarray(stratosphere_sigma_top(sc.radang, 0.085, 0.28, 20.0, 50.0))
+        for j in (0, 12, 20, 24, 35, 47):  # polar, mid-latitude, subtropical, tropical columns
+            ref_dfabs, ref_ftop = run(float(tops[j]), float(tops[j]))
+            np.testing.assert_allclose(np.asarray(dfabs)[:, :, j], np.asarray(ref_dfabs)[:, :, j], rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(np.asarray(ftop)[:, j], np.asarray(ref_ftop)[:, j], rtol=1e-5, atol=1e-4)
+        # the profile really changes the column set: polar and tropical columns differ
+        assert not np.allclose(np.asarray(dfabs)[:, 0, 0], np.asarray(dfabs)[:, 0, 24], rtol=0.5)

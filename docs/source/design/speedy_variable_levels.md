@@ -160,7 +160,27 @@ stores as `0.19999998`, which would spuriously satisfy `<0.2` and pull a third
 (tropospheric) layer into the stratosphere. The tolerance keeps the nlev=8
 stratosphere at the intended **top two** layers.
 
-Stratosphere-level counts produced by this mask:
+**Latitude-dependent top.** The tropopause is near σ=0.1 in the tropics and near
+σ=0.3 at the poles, so one threshold cannot place the strat/trop interface at both.
+`stratosphere_sigma_top(lat, strat_sigma_tropical, strat_sigma_polar,
+lat_tropical_deg, lat_polar_deg)` gives the threshold per latitude with the form of
+the nudging top (`jcm.nudging.LatTop`): the tropical value equatorward of
+`lat_tropical_deg`, the polar value poleward of `lat_polar_deg`, and between them
+`ln s = w ln s_trop + (1-w) ln s_pol` with `w = cos²(π/2 · (|lat|-lat_trop)/(lat_pol-lat_trop))`.
+`stratosphere_mask(fsg, sigma_top)` then returns a `(kx, *horizontal)` mask, level on
+axis 0, so the schemes run unchanged on a column, a `(kx, ncols)` block or the
+`(kx, ix, il)` grid (the model passes `(1, il)` profiles and gets `(kx, 1, il)`).
+The defaults are `0.2`/`0.2`, i.e. the single threshold above, and reproduce it
+bit for bit. The mask stays a hard 0/1 per layer centre, so it is not differentiable
+in the profile parameters; the ozone weight `50·max(0, σ_top − σ)^p` is, in `σ_top`.
+Each term that reads the mask holds its own copy of the four numbers (the shortwave
+and cloud terms in `ShortwaveRadiationParameters`, the longwave terms in
+`ModRadConParameters`, `ConvectionParameters`, `VerticalDiffusionParameters`); all
+copies must be set equal, because the shortwave spreads the stratospheric cooling
+over the column's stratospheric mass (`eps1`) and the longwave applies it on its own
+mask.
+
+Stratosphere-level counts produced by the global mask:
 
 | nlev | strat levels | σ midpoints selected |
 |---|---|---|
