@@ -46,7 +46,10 @@ temperature below freezing passes through unchanged. Over ice this cold
 surface — colder than the underlying water and holding far less saturation
 humidity — is what suppresses the sensible and latent exchange relative to
 open water; a coupled ice's own skin, tens of kelvin colder in a polar
-winter, suppresses it further. The sensible-heat flux is linear in the surface temperature, so
+winter, suppresses it further: with ``SurfaceFluxParameters.lice_balance``
+the ice surface is instead the temperature at which its own surface energy
+balance closes (:func:`_ice_surface_temperature`, docs/source/science/surface.md).
+The sensible-heat flux is linear in the surface temperature, so
 blending ``tsea`` is exactly equivalent to area-weighting the water and ice
 sensible fluxes; for evaporation (non-linear through ``qsat``) and the
 stability factor, blending the temperature is SPEEDY's chosen approximation.
@@ -113,6 +116,100 @@ from jcm.physics.clouds.speedy_humidity import get_qsat, rel_hum_to_spec_hum
 #: Saline freezing point [K] (SPEEDY ``sstfr``): the ice-surface temperature
 #: cap used when the forcing prescribes no ``sea_ice_temperature``.
 SEA_ICE_FREEZING_TEMPERATURE = 273.2 - 1.8
+
+
+#: Melting point of the ice surface [K]: the surface of sea ice is fresh, so
+#: it cannot be warmer than 0 C however strong the sun; the surplus melts.
+SEA_ICE_MELTING_TEMPERATURE = 273.15
+
+#: Newton iterations of the ice-surface energy balance. The residual is a
+#: concave function of the temperature with kinks where the stability factor
+#: leaves its clipped plateaux; from the air-temperature first guess the
+#: balance closes to below 0.01 W/m2 within five iterations over the range of
+#: polar-night to summer-melt columns the unit tests cover.
+_ICE_BALANCE_ITERATIONS = 5
+
+
+def _ice_surface_temperature(air, sfp, rsds, rlds, esbc, alb_ice, t_start):
+    """Ice-surface temperature from the surface energy balance [K].
+
+    Zero-layer sea-ice thermodynamics (Semtner 1976): the ice has no heat
+    capacity, so its surface temperature ``T`` is the one at which the net
+    heat the atmosphere delivers to the surface is carried away by
+    conduction from the water at the freezing point below,
+
+        SW (1 - alb_ice) + LW_down - eps sigma T^4 - SH(T) - L E(T)
+            + (k / h) (T_base - T) = 0,
+
+    with the bulk-formula sensible and latent fluxes of this module
+    evaluated at ``T`` (the stability factor included), ``k / h`` the
+    conductance of an ice slab of conductivity ``ice_conductivity`` and
+    effective thickness ``ice_thickness``, and ``T`` capped at the melting
+    point. In winter the ice therefore sits tens of kelvin below the water
+    (it radiates to the cold sky and the conduction only partly props it
+    up); in summer the balance hits the cap and the ice surface stays at
+    0 C.
+
+    A forcing that prescribes no ice temperature has nothing from which
+    SPEEDY's slab (``sea_model.f90::run_sea_model``) could form an anomaly:
+    that slab is relaxed to a climatological ice temperature
+    ``ticecl_ob`` derived from the sub-freezing under-ice SST of SPEEDY's own
+    boundary file, and ERA5-style SST under ice is the water temperature. The
+    balance needs no climatology and no carried state, which also keeps the
+    term free of any state the host would have to checkpoint.
+
+    The solve is a fixed number of Newton iterations started from ``t_start``
+    (the capped SST); each iterate is capped at the melting point, which is
+    the projection of the iteration onto the physical range, and the
+    stability factor is re-evaluated at each iterate. The unrolled
+    iterations are differentiable end to end, so ``ice_thickness`` and
+    ``ice_conductivity`` are ordinary gradient leaves (their gradient is
+    zero in columns held at the melting cap).
+
+    Args:
+        air: Near-surface air (:class:`NearSurfaceAir`), sea variant used.
+        sfp: Surface-flux parameters (exchange coefficients, ice thickness
+            and conductivity).
+        rsds, rlds: Downward surface shortwave and longwave [W/m2].
+        esbc: Emissivity times the Stefan-Boltzmann constant.
+        alb_ice: Albedo of the ice surface.
+        t_start: First guess, also the temperature of the water below [K].
+
+    Returns:
+        The ice-surface temperature [K], same shape as ``t_start``.
+
+    """
+    conductance = sfp.ice_conductivity / sfp.ice_thickness
+    absorbed = rsds * (1.0 - alb_ice) + rlds
+    tmelt = SEA_ICE_MELTING_TEMPERATURE
+
+    def imbalance(t):
+        rho_wind = air.rho_wind * _stability_factor(t, air.t2_sea, sfp)
+        turbulent = sfp.chs * rho_wind
+        qsat = get_qsat(t, air.psa, 1.0)
+        return (absorbed - esbc * t ** 4.0
+                - turbulent * c.cpd * (t - air.t_sea)
+                - alhc * turbulent * (qsat - air.q_sea)
+                + conductance * (t_start - t))
+
+    # Started at the near-surface air temperature when that is colder than
+    # the water: over winter ice the answer lies within a few kelvin of it,
+    # whereas the water temperature is tens of kelvin away and the
+    # saturation term makes the first steps from there crawl.
+    t = jnp.minimum(jnp.minimum(t_start, air.t_sea), tmelt)
+    for _ in range(_ICE_BALANCE_ITERATIONS):
+        # The slope includes the stability factor's dependence on ``t``, which
+        # is strong where the surface crosses the dry-adiabatic reference
+        # (the factor falls from its 1 + fstab plateau to well below 1 within
+        # a few kelvin) and without which the iteration crawls. It is held
+        # out of the gradient (Newton's step is exact at the root whatever
+        # slope scales it), and floored by the conductance alone so a
+        # strongly stable column, where the turbulent flux decreases with
+        # ``t``, cannot flatten or flip it.
+        residual, dresidual = jax.jvp(imbalance, (t,), (jnp.ones_like(t),))
+        slope = jnp.maximum(-jax.lax.stop_gradient(dresidual), conductance)
+        t = jnp.minimum(t + residual / slope, tmelt)
+    return t
 
 
 class SurfaceTypeFluxes(NamedTuple):
@@ -387,11 +484,13 @@ def _sea_fluxes(
     esbc,
     rsds,
     rlds,
+    alb_ice,
 ) -> tuple[SurfaceTypeFluxes, jnp.ndarray]:
     """Sea fluxes and the ice-weighted temperature they are evaluated at.
 
     The sea tile mixes open water at the prescribed SST with sea ice at
-    ``forcing.sea_ice_temperature`` (or, when that is ``None``, the SST capped
+    ``forcing.sea_ice_temperature`` (or, when that is ``None``, the surface
+    energy balance's ice temperature with ``lice_balance``, else the SST capped
     at the saline freezing point), area-weighted by ``forcing.sice_am`` into a single
     effective sea-surface temperature (see the module docstring). Returning
     that temperature lets the caller publish ``tsfc``/``tskin`` over sea
@@ -401,13 +500,21 @@ def _sea_fluxes(
     alb_s = physics_data.mod_radcon.alb_s
 
     # Ice-surface temperature: the prescribed field when the forcing carries
-    # one, else the SST capped at the saline freezing point sstfr (SPEEDY's
-    # constant). ``None`` is static pytree structure, so this is a trace-time
-    # choice, not a traced branch.
+    # one (it always wins), else the surface energy balance of the ice when
+    # ``lice_balance`` is on, else the SST capped at the saline freezing point
+    # sstfr (SPEEDY's constant), which is also the balance's first guess and
+    # the temperature of the water under the ice. ``None`` is static pytree
+    # structure, so the first choice is a trace-time one, not a traced branch.
     if forcing.sea_ice_temperature is not None:
         t_ice = forcing.sea_ice_temperature
     else:
         t_ice = jnp.minimum(sst, SEA_ICE_FREEZING_TEMPERATURE)
+        t_ice = jax.lax.cond(
+            sfp.lice_balance,
+            lambda t0: _ice_surface_temperature(
+                air, sfp, rsds, rlds, esbc, alb_ice, t0).astype(t0.dtype),
+            lambda t0: t0,
+            t_ice)
 
     # Ice-weighted effective sea-surface temperature (SPEEDY sea_model.f90).
     sice = jnp.clip(forcing.sice_am, 0.0, 1.0)
@@ -586,7 +693,8 @@ def get_surface_fluxes_by_type(
     land, tskin = jax.lax.cond(
         terrain.lfluxland, lambda _: land_fluxes(), lambda _: no_land, operand=None,
     )
-    sea, tsea = _sea_fluxes(air, sfp, forcing, physics_data, esbc, rsds, rlds)
+    sea, tsea = _sea_fluxes(air, sfp, forcing, physics_data, esbc, rsds, rlds,
+                            parameters.mod_radcon.albice)
 
     merged = jax.tree.map(lambda over_land, over_sea:
                           over_sea + fmask * (over_land - over_sea), land, sea)

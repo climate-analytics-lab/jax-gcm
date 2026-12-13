@@ -211,6 +211,51 @@ plain per-step state.
 mask, energy conservation of the free slab, gradients, the coupling to the
 fluxes).
 
+## The SPEEDY sea-ice surface temperature
+
+**What we do.** With ``SurfaceFluxParameters.lice_balance`` on and no
+``forcing.sea_ice_temperature``, the ice-surface temperature of the SPEEDY sea tile
+is the zero-layer sea-ice balance (Semtner 1976): the ice has no heat capacity, so
+its surface temperature ``T`` satisfies
+
+``SW·(1 − albice) + LW↓ − ε σ T⁴ − SH(T) − L·E(T) + (k/h)·(T_w − T) = 0``,  capped at
+273.15 K,
+
+with ``SH`` and ``E`` the module's own bulk formulae (stability factor included)
+evaluated at ``T``, ``T_w`` the water temperature below (``min(SST, 273.2 − 1.8 K)``),
+``k = ice_conductivity`` (2.03 W m⁻¹K⁻¹) and ``h = ice_thickness`` (2.4 m).
+It is solved by five Newton iterations per step from the near-surface air temperature
+and enters the ice-weighted sea temperature ``tsea`` exactly as the capped SST did, so
+the emitted longwave, the sensible and latent fluxes and the published skin
+temperature all see it. A prescribed ``sea_ice_temperature`` still wins; off (the
+default) is the capped SST bit for bit.
+
+**What SPEEDY does.** ``sea_model.f90`` carries a sea-ice slab: the ice temperature is
+a climatological ``ticecl_ob`` plus an anomaly driven by the net surface heat flux and
+conduction from the water below (``beta = 1`` W m⁻²K⁻¹), over a slab 1.5 to 2.5 m
+deep, relaxed on 30 days. The climatological ice temperature is not computed: it is
+the sub-freezing under-ice SST of SPEEDY's own boundary file,
+``sstfr + (SST − sstfr)/sice``.
+
+**Why we differ.** `science` — the ERA5 SST bundle the host reads is the water
+temperature under ice, so there is no climatology for a slab to carry an anomaly of,
+and without one the ice surface was the capped SST (272 K in every month, against 254
+to 256 K in the Arctic winter in ERA5): the clear-sky outgoing longwave over sea ice
+was 25 to 45 W m⁻² too large. The balance needs no climatology and no carried state.
+`science` — it omits the ice heat capacity (a month-scale lag for 2 m of ice) and snow
+on ice, which the effective thickness stands in for. `differentiability` — thickness
+and conductivity are parameter leaves; the cap is a hard ``min`` whose subgradient is
+zero in melting columns, and the Newton slope is held out of the gradient.
+
+**Code pointers.** ``jcm/physics/surface/speedy_surface_flux.py``
+(``_ice_surface_temperature``, ``_sea_fluxes``); ``jcm/physics/speedy/params.py``
+(``SurfaceFluxParameters.lice_balance``, ``ice_thickness``, ``ice_conductivity``).
+
+**Validation evidence.** ``jcm/physics/surface/speedy_surface_flux_test.py``
+(``TestSeaIceSurfaceBalance``: off is the freezing cap, agreement with a bisection
+solve of the balance, the residual, the melting cap, the ice-fraction weighting,
+the prescribed-temperature override, gradients).
+
 ## The ECHAM land tile
 
 **What we do.** The ECHAM hosts' land is a *prescribed-moisture land*

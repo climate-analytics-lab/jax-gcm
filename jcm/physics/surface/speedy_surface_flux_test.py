@@ -4,6 +4,7 @@ The reference values are the fmask-weighted land/sea means the scheme
 publishes, quoted as ``[max, min, mean]`` over the grid because the land
 skin temperature varies with latitude through the daily-cycle term.
 """
+import dataclasses
 import functools
 import unittest
 
@@ -16,6 +17,8 @@ from jax.test_util import check_vjp, check_jvp
 from jcm.testing import check_gradients
 
 import jcm.constants as c
+from jcm.physics.clouds.speedy_humidity import get_qsat
+from jcm.physics.speedy.physical_constants import alhc
 from jcm.constants import grav
 from jcm.forcing import ForcingData
 from jcm.physics.speedy.params import Parameters
@@ -27,8 +30,9 @@ from jcm.physics.speedy.speedy_coords import (
     SpeedyCoords, compute_speedy_vertical_coords, get_speedy_coords)
 from jcm.physics.speedy.test_utils import convert_to_speedy_latitudes
 from jcm.physics.surface.speedy_surface_flux import (
-    SEA_ICE_FREEZING_TEMPERATURE, drag_heating, get_orog_land_sfc_drag,
-    get_surface_fluxes)
+    SEA_ICE_FREEZING_TEMPERATURE, SEA_ICE_MELTING_TEMPERATURE,
+    _extrapolate_to_surface, _stability_factor, drag_heating,
+    get_orog_land_sfc_drag, get_surface_fluxes)
 from jcm.physics_interface import PhysicsState, PhysicsTendency
 
 IX, IL, KX = 96, 48, 8
@@ -784,6 +788,123 @@ class TestSeaIceFluxes(unittest.TestCase):
             return jnp.mean(get_surface_fluxes(**args)[1].surface_flux.shf)
 
         check_gradients(shf_of, (jnp.asarray(255.0),), rtol=5e-3)
+
+
+class TestSeaIceSurfaceBalance(unittest.TestCase):
+    """Ice-surface temperature from the surface energy balance.
+
+    The balance (zero-layer ice, Semtner 1976) is solved here independently
+    by bisection on the module's own flux formulae, so what is checked is the
+    Newton iteration and its wiring, not the formulae.
+    """
+
+    SSTFR = SEA_ICE_FREEZING_TEMPERATURE
+    ESBC = 0.98 * c.sbc
+
+    def _args(self, *, balance=True, rsds=0.0, rlds=150.0, ta=250.0, sice=1.0,
+              thickness=None, conductivity=None, **kwargs):
+        args = build_inputs(aquaplanet=True, ta=ta, rh=0.7, ua=5.0, va=2.0,
+                            sst=self.SSTFR, rsds=rsds, rlds=rlds, sice=sice,
+                            **kwargs)
+        sfp = args["parameters"].surface_flux
+        changes = dict(lice_balance=jnp.asarray(balance))
+        if thickness is not None:
+            changes["ice_thickness"] = jnp.asarray(thickness)
+        if conductivity is not None:
+            changes["ice_conductivity"] = jnp.asarray(conductivity)
+        sfp = dataclasses.replace(sfp, **changes)
+        args["parameters"] = dataclasses.replace(args["parameters"], surface_flux=sfp)
+        return args
+
+    def _balance_residual(self, args, t):
+        """Net heat into the ice surface minus the conduction, at ``t`` [W/m2]."""
+        sfp = args["parameters"].surface_flux
+        air, _ = _extrapolate_to_surface(
+            args["state"], args["physics_data"], sfp, args["terrain"])
+        rho = air.rho_wind * _stability_factor(t, air.t2_sea, sfp)
+        qsat = get_qsat(t, air.psa, 1.0)
+        pd = args["physics_data"]
+        absorbed = (pd.shortwave_rad.rsds * (1 - args["parameters"].mod_radcon.albice)
+                    + pd.surface_flux.rlds)
+        turb = sfp.chs * rho
+        conduction = sfp.ice_conductivity / sfp.ice_thickness * (self.SSTFR - t)
+        return (absorbed - self.ESBC * t ** 4 - turb * c.cpd * (t - air.t_sea)
+                - alhc * turb * (qsat - air.q_sea) + conduction)
+
+    def _bisect(self, args):
+        lo = jnp.full(XY, 150.0)
+        hi = jnp.full(XY, SEA_ICE_MELTING_TEMPERATURE)
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            up = self._balance_residual(args, mid) > 0.0
+            lo, hi = jnp.where(up, mid, lo), jnp.where(up, hi, mid)
+        return 0.5 * (lo + hi)
+
+    def test_off_is_the_freezing_cap_whatever_the_ice_parameters(self):
+        base = get_surface_fluxes(**self._args(balance=False))[1].surface_flux
+        other = get_surface_fluxes(**self._args(
+            balance=False, thickness=0.3, conductivity=9.0))[1].surface_flux
+        for field in ("tsfc", "tskin", "shf", "evap", "rlus", "hfluxn"):
+            self.assertTrue(jnp.array_equal(getattr(base, field), getattr(other, field)), field)
+        self.assertTrue(jnp.allclose(base.tsfc, self.SSTFR, atol=1e-3))
+
+    def test_polar_night_column_cools_to_the_balance_temperature(self):
+        args = self._args()
+        sflux = get_surface_fluxes(**args)[1].surface_flux
+        expected = self._bisect(args)
+        self.assertLess(float(jnp.mean(sflux.tsfc)), self.SSTFR - 10.0)
+        self.assertTrue(jnp.allclose(sflux.tsfc, expected, atol=0.05),
+                        f"{jnp.mean(sflux.tsfc)} vs {jnp.mean(expected)}")
+        self.assertTrue(jnp.allclose(sflux.tskin, sflux.tsfc))
+        self.assertTrue(jnp.allclose(sflux.rlus, self.ESBC * sflux.tsfc ** 4, rtol=1e-4))
+
+    def test_energy_residual_of_the_solved_balance_is_small(self):
+        for rsds, rlds, ta in ((0.0, 150.0, 250.0), (0.0, 230.0, 262.0), (60.0, 200.0, 255.0)):
+            with self.subTest(rsds=rsds, rlds=rlds):
+                args = self._args(rsds=rsds, rlds=rlds, ta=ta)
+                t = get_surface_fluxes(**args)[1].surface_flux.tsfc
+                self.assertLess(float(jnp.max(jnp.abs(self._balance_residual(args, t)))), 0.05)
+
+    def test_thicker_ice_conducts_less_and_is_colder(self):
+        thin = get_surface_fluxes(**self._args(thickness=0.5))[1].surface_flux.tsfc
+        thick = get_surface_fluxes(**self._args(thickness=4.0))[1].surface_flux.tsfc
+        self.assertGreater(float(jnp.mean(thin)), float(jnp.mean(thick)) + 1.0)
+
+    def test_strong_sun_holds_the_surface_at_the_melting_point(self):
+        args = self._args(rsds=500.0, rlds=300.0, ta=272.0)
+        t = get_surface_fluxes(**args)[1].surface_flux.tsfc
+        self.assertTrue(jnp.allclose(t, SEA_ICE_MELTING_TEMPERATURE, atol=1e-4))
+        # the cap holds because the uncapped balance would be warmer still
+        self.assertGreater(float(jnp.min(self._balance_residual(args, t))), 0.0)
+
+    def test_ice_fraction_weights_the_balance_temperature(self):
+        full = get_surface_fluxes(**self._args(sice=1.0))[1].surface_flux.tsfc
+        half = get_surface_fluxes(**self._args(sice=0.5))[1].surface_flux.tsfc
+        self.assertTrue(jnp.allclose(half, 0.5 * (full + self.SSTFR), atol=1e-3))
+        none = get_surface_fluxes(**self._args(sice=0.0))[1].surface_flux.tsfc
+        self.assertTrue(jnp.allclose(none, self.SSTFR, atol=1e-3))
+
+    def test_prescribed_ice_temperature_still_wins(self):
+        with_balance = get_surface_fluxes(
+            **self._args(sea_ice_temperature=255.0))[1].surface_flux
+        without = get_surface_fluxes(
+            **self._args(balance=False, sea_ice_temperature=255.0))[1].surface_flux
+        for field in ("tsfc", "shf", "evap", "rlus"):
+            self.assertTrue(jnp.array_equal(getattr(with_balance, field),
+                                            getattr(without, field)), field)
+
+    def test_gradients_in_thickness_and_conductivity(self):
+        def mean_t(h, k):
+            args = self._args(thickness=h, conductivity=k)
+            return jnp.mean(get_surface_fluxes(**args)[1].surface_flux.tsfc)
+
+        g_h, g_k = jax.grad(mean_t, argnums=(0, 1))(2.4, 2.03)
+        self.assertLess(float(g_h), 0.0)
+        self.assertGreater(float(g_k), 0.0)
+        # The mean temperature moves by ~1e-3 K per fractional step, near
+        # float32 resolution at 250 K, so the difference needs large steps.
+        check_gradients(mean_t, (jnp.asarray(2.4), jnp.asarray(2.03)), rtol=2e-2,
+                        steps=tuple(0.2 / 2 ** i for i in range(6)))
 
 
 class TestAquaplanetSurfaceFluxes(unittest.TestCase):

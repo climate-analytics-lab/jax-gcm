@@ -341,6 +341,19 @@ class SurfaceFluxParameters:
     evap_smoothing: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
     stability_smoothing: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
 
+    # Sea-ice surface temperature from the surface energy balance (zero-layer
+    # thermodynamics, Semtner 1976; ``speedy_surface_flux._ice_surface_temperature``).
+    # ``lice_balance`` False leaves the ice surface at the SST capped at the
+    # saline freezing point (or at the forcing's ``sea_ice_temperature``).
+    # ``ice_thickness`` is the effective conducting thickness [m]: SPEEDY's
+    # sea-ice slab depth at the latitudes where ice lives (``sea_model.f90``:
+    # 2.5 m + (1.5 - 2.5) cos^2(lat) m = 2.38 m at 70 degrees, 2.5 m at the pole) and ``ice_conductivity`` the
+    # thermal conductivity of sea ice [W/m/K]; the conductance to the water
+    # below is their ratio.
+    lice_balance: jnp.bool = dataclasses.field(default_factory=lambda: jnp.array(False))
+    ice_thickness: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(2.4))
+    ice_conductivity: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(2.03))
+
     @classmethod
     def default(cls, evap_smoothing=0.0, stability_smoothing=0.0):
         return cls(
@@ -367,6 +380,7 @@ class SurfaceFluxParameters:
     def isnan(self):
         self.lscasym = 0
         self.lskineb = 0
+        self.lice_balance = 0
         return tree_util.tree_map(jnp.isnan, self)
 
 @tree_math.struct
