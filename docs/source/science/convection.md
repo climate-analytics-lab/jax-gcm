@@ -68,6 +68,27 @@
   environmental air along the plume); the mass-flux entrainment profile and
   the single detrainment layer are SPEEDY's unchanged. The cloud top is a
   level index, so the parameter has no derivative through it.
+  SPEEDY's plume also keeps all of its mass up to the one cloud-top layer.
+  ``detrain_fraction`` (``delta``, default 0 = SPEEDY) and ``detrain_sigma``
+  (default 0.5) let part of it leave on the way: the surviving fraction of the
+  mass flux falls linearly in sigma from 1 at ``detrain_sigma`` to ``1 - delta``
+  at the cloud-top interface (``_survival``), so a deep cloud detrains over the
+  upper-middle troposphere and only ``1 - delta`` of the flux reaches the top
+  layer (a cloud whose top is not above ``detrain_sigma`` is unchanged). The
+  detrained air leaves the plume carrying the plume's own dry static energy and
+  moisture, saturated at the receiving layer's temperature: moisture beyond
+  that saturation condenses and rains out there and its latent heat warms that
+  layer, as SPEEDY does for the single top layer, so column moist static
+  energy and water close exactly as before and the convective precipitation is
+  the top layer's plus the detrained condensate. Air entrained above
+  ``detrain_sigma`` keeps its own survival history, so the top-layer flux is
+  exactly ``1 - delta`` of the base-plus-entrained flux when the plume
+  entrains only below ``detrain_sigma`` (``entmax`` acts at sigma > 0.5) and
+  approximately so otherwise (``_plume_fluxes``). This is a bulk stand-in for
+  the range of detrainment levels of an ensemble of plumes (cf. the
+  detrainment term in ECHAM's ``cuasc``, which is level by level); the
+  detrained fraction and its linear profile are a simple closure, not
+  ECHAM's.
 - **Betts-Miller**
   (``jcm/physics/convection/betts_miller/betts_miller_terms.py::BettsMillerConvection``;
   core ``betts_miller.py``) — a faithful port of Isca's ``betts_miller.f90``
