@@ -89,14 +89,19 @@ class CloudParameters:
       gradient with respect to them would mean nothing. Zero selects the
       reference derivative.
     * ``state_derivative_scale`` weights, in ``[0, 1]``, the derivative of the
-      cover with respect to the trajectory state it is diagnosed from
-      (``COVER_STATE_INPUTS``). The cover is rediagnosed from the state every
-      step and feeds the cloud and radiation terms that change that state, so
-      its own state derivative adds a per-step gain above one to a multi-step
-      tangent although the forward model is stable. The default 0 takes the
-      cover at the frozen trajectory state: the cover parameters (``crt``,
-      ``crs``, ``nex``, ``csatsc``, ...) keep their direct derivative, values
-      are unchanged for every setting, and 1.0 is the exact derivative.
+      cover with respect to the trajectory state it is diagnosed from, other
+      than temperature (``COVER_DAMPED_STATE_INPUTS``). The cover is
+      rediagnosed from the relative humidity every step and sets the
+      condensation that changes that humidity; linearised, that loop through
+      the humidity has a per-step gain above one, so a multi-step tangent
+      grows without bound although the forward model, whose cover is bounded,
+      is stable. The default 0.5 halves the loop gain, which keeps a 24 h
+      tangent bounded. Temperature keeps its exact derivative: it carries the
+      response of the cover to a warming, and it is stable on its own. The
+      cover parameters (``crt``, ``crs``, ``nex``, ``csatsc``, ...) keep
+      their direct derivative, values are unchanged for every setting, 1.0 is
+      the exact derivative and 0 takes the cover at the frozen humidity and
+      pressure.
     * ``defaults_truncation`` records the truncation whose defaults the
       fields were built from (``None`` for a non-spectral grid), so that the
       term can warn when it runs on a different grid.
@@ -118,7 +123,7 @@ class CloudParameters:
     smooth_inv_thr: float = struct.field(pytree_node=False, default=2.0e-4)
     defaults_truncation: int | None = struct.field(
         pytree_node=False, default=63)
-    state_derivative_scale: float = struct.field(pytree_node=False, default=0.0)
+    state_derivative_scale: float = struct.field(pytree_node=False, default=0.5)
 
     @classmethod
     def default(cls, *, truncation: int | None = 63, jam_aerosol: bool = False,
@@ -177,8 +182,8 @@ class CloudParameters:
                              f"{self.nadd!r}")
         if not 0.0 <= float(self.state_derivative_scale) <= 1.0:
             raise ValueError("state_derivative_scale must lie in [0, 1] (0 "
-                             "freezes the cover's state derivative, 1 keeps "
-                             "it exact)")
+                             "freezes the cover's humidity and pressure "
+                             "derivative, 1 keeps it exact)")
         for name in ("smooth_b0", "smooth_inv_thr"):
             if float(getattr(self, name)) < 0.0:
                 raise ValueError(f"{name} must be >= 0 (0 selects the "
@@ -545,11 +550,13 @@ def cover_from_b0(b0_raw: jnp.ndarray, width: float) -> jnp.ndarray:
 
 
 # The trajectory-state inputs of ``calculate_cloud_fraction`` whose derivative
-# ``CloudParameters.state_derivative_scale`` weights, by argument name. The
-# cover parameters and ``enhance_allowed`` are not state and never listed.
-COVER_STATE_INPUTS = (
-    "temperature", "cloud_ice", "pressure", "specific_humidity",
-    "surface_pressure", "geopotential")
+# ``CloudParameters.state_derivative_scale`` weights, by argument name: the
+# humidity the cover is diagnosed from and the fields that enter its
+# saturation and critical humidity. Temperature is not listed and keeps its
+# exact derivative; the cover parameters and ``enhance_allowed`` are not state.
+COVER_DAMPED_STATE_INPUTS = (
+    "cloud_ice", "pressure", "specific_humidity", "surface_pressure",
+    "geopotential")
 
 
 def calculate_cloud_fraction(
@@ -589,14 +596,14 @@ def calculate_cloud_fraction(
         ``lo2``), without the inversion factor and unclipped.
 
     """
-    # The cover sees the state with its derivative weighted by
-    # ``config.state_derivative_scale``; see ``CloudParameters``.
-    state = {name: scale_derivative(value, float(config.state_derivative_scale))
-             for name, value in zip(COVER_STATE_INPUTS, (
-                 temperature, cloud_ice, pressure, specific_humidity,
-                 surface_pressure, geopotential))}
-    temperature, cloud_ice, pressure, specific_humidity, surface_pressure, geopotential = (
-        state[name] for name in COVER_STATE_INPUTS)
+    # The cover sees the humidity and pressure fields with their derivative
+    # weighted by ``config.state_derivative_scale``; see ``CloudParameters``.
+    damped = {name: scale_derivative(value, float(config.state_derivative_scale))
+              for name, value in zip(COVER_DAMPED_STATE_INPUTS, (
+                  cloud_ice, pressure, specific_humidity, surface_pressure,
+                  geopotential))}
+    cloud_ice, pressure, specific_humidity, surface_pressure, geopotential = (
+        damped[name] for name in COVER_DAMPED_STATE_INPUTS)
     qs = cover_saturation_specific_humidity(
         temperature, cloud_ice, pressure, config)
     rhc = critical_relative_humidity(pressure, surface_pressure, config)

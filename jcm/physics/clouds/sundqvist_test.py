@@ -25,7 +25,7 @@ import jcm.constants as c
 from jcm.physics import thermodynamics
 from jcm.physics.clouds import echam_saturation as es
 from jcm.physics.clouds.sundqvist import (
-    COVER_STATE_INPUTS,
+    COVER_DAMPED_STATE_INPUTS,
     CloudParameters,
     SundqvistCloudFraction,
     _cover_exact,
@@ -902,15 +902,15 @@ class TestStateDerivativeScale:
         return calculate_cloud_fraction(
             *args, _echam_t63(state_derivative_scale=scale), L47_RANGE)
 
-    def test_default_is_frozen_and_static(self):
+    def test_default_halves_the_humidity_loop_and_is_static(self):
         params = CloudParameters.default(truncation=63)
-        assert params.state_derivative_scale == 0.0
+        assert params.state_derivative_scale == 0.5
         assert "state_derivative_scale" not in {
             f.name for f in dataclasses.fields(params)
             if f.metadata.get("pytree_node", True)}
-        assert COVER_STATE_INPUTS == (
-            "temperature", "cloud_ice", "pressure", "specific_humidity",
-            "surface_pressure", "geopotential")
+        assert COVER_DAMPED_STATE_INPUTS == (
+            "cloud_ice", "pressure", "specific_humidity", "surface_pressure",
+            "geopotential")
         for bad in (-0.1, 1.5):
             with pytest.raises(ValueError):
                 _echam_t63(state_derivative_scale=bad)
@@ -931,8 +931,10 @@ class TestStateDerivativeScale:
             return self._cover(tuple(args), scale)[0].sum()
         return total
 
-    @pytest.mark.parametrize("index", range(len(COVER_STATE_INPUTS)))
-    def test_state_derivative_is_scaled(self, index):
+    # Positions in ``_inputs``: temperature, humidity, cloud ice, pressure,
+    # surface pressure, geopotential.
+    @pytest.mark.parametrize("index", [1, 2, 3, 4, 5])
+    def test_humidity_and_pressure_derivatives_are_scaled(self, index):
         x = self._inputs()[index]
         if index == 2:    # cloud ice: perturb a nonzero point
             x = x + 1e-6
@@ -940,6 +942,12 @@ class TestStateDerivativeScale:
              for s in self.SCALES}
         assert np.all(g[0.0] == 0.0)
         np.testing.assert_allclose(g[0.5], 0.5 * g[1.0], rtol=1e-6, atol=1e-30)
+
+    def test_temperature_derivative_is_exact_for_every_scale(self):
+        x = self._inputs()[0]
+        g = [np.asarray(jax.grad(self._total(s, 0))(x)) for s in self.SCALES]
+        assert np.any(g[2] != 0.0)
+        assert np.array_equal(g[0], g[2]) and np.array_equal(g[1], g[2])
 
     def test_exact_scale_is_the_unmodified_derivative(self):
         x = self._inputs()[0]
