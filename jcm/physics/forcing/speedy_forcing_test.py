@@ -10,6 +10,7 @@ across the historical CO2 trajectory.
 import unittest
 
 import jax.numpy as jnp
+import numpy as np
 
 from jcm.physics.forcing.speedy_forcing import (
     ablco2_from_co2_vmr,
@@ -77,6 +78,46 @@ class TestAblco2FromCO2VMR(unittest.TestCase):
         self.assertAlmostEqual(float(out.mod_radcon.ablco2), 8.0, places=5)
         _, out = set_forcing(state, data, parameters, forcing, terrain)
         self.assertAlmostEqual(float(out.mod_radcon.ablco2), 2.0 * ablco2_ref, places=5)
+
+    def test_glacier_albedo_offset(self):
+        """Land ice is ``albsn + albgl_offset`` bright on the glacier tile only: the default offset
+        0 leaves the land albedo unchanged bit for bit, a positive one raises it in proportion to
+        the glacier fraction and nowhere else, and a forcing without a glacier map is untouched.
+        """
+        import dataclasses
+
+        from jcm.forcing import ForcingData
+        from jcm.physics.forcing.speedy_forcing import set_forcing
+        from jcm.physics.speedy.params import Parameters
+        from jcm.physics.speedy.physics_data import PhysicsData
+        from jcm.physics.speedy.speedy_coords import SpeedyCoords, get_speedy_coords
+        from jcm.physics_interface import PhysicsState
+        from jcm.terrain import TerrainData
+
+        kx, ix, il = 8, 96, 48
+        coords = get_speedy_coords(layers=kx, nodal_shape=(ix, il))
+        data = PhysicsData.zeros((ix, il), kx, speedy_coords=SpeedyCoords.from_coordinate_system(coords))
+        state = PhysicsState.ones((kx, ix, il))
+        terrain = TerrainData.aquaplanet(coords).copy(fmask=jnp.ones((ix, il)))
+        glac = jnp.zeros((ix, il)).at[:, :4].set(1.0).at[:, 4:8].set(0.5)
+        base = ForcingData.ones((ix, il)).copy(
+            alb0=0.2 * jnp.ones((ix, il)), snowc_am=0.3 * jnp.ones((ix, il)))
+        with_map = base.copy(glacier_fraction=glac)
+        parameters = Parameters.default()
+
+        def alb_l(forcing, offset):
+            mod = dataclasses.replace(parameters.mod_radcon, albgl_offset=jnp.asarray(offset))
+            tuned = dataclasses.replace(parameters, mod_radcon=mod)
+            return set_forcing(state, data, tuned, forcing, terrain)[1].mod_radcon.alb_l
+
+        ref = alb_l(with_map, 0.0)
+        # offset 0: SPEEDY's one snow albedo, exactly the pre-existing land albedo
+        snowc = glac + (1.0 - glac) * 0.3
+        np.testing.assert_array_equal(ref, 0.2 + snowc * (parameters.mod_radcon.albsn - 0.2))
+        np.testing.assert_array_equal(alb_l(base, 0.2), alb_l(base, 0.0))
+        bright = alb_l(with_map, 0.2)
+        np.testing.assert_allclose(bright - ref, 0.2 * glac, atol=1e-6)
+        self.assertTrue(bool(jnp.all(bright[:, 8:] == ref[:, 8:])))
 
     def test_linear_in_co2(self):
         """`ablco2` should scale linearly with `co2_vmr`."""

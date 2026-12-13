@@ -695,6 +695,30 @@ defaults are SPEEDY's.
   reference scheme exactly and is the code default; the ``speedy-t31``
   configuration sets the calibrated value
   ({doc}`../design/speedy_retune`).
+- **Humidity-dependent cloud-top albedo**
+  (``ShortwaveRadiationParameters.cloud_albedo_q_amp``,
+  ``cloud_albedo_q_scale``). SPEEDY gives every cloud-top layer the one albedo
+  ``albcl · cloudc``. jcm multiplies it by
+  ``1 + amp · exp(-qcloud / scale)``, with ``qcloud`` [g/kg] the humidity at
+  the cloud-base level that the cloud absorptivity already uses: a smooth
+  factor that is 1 for moist columns and ``1 + amp`` for dry ones, so the
+  albedo per unit cover can differ between the moist tropics (anvil and
+  cumulus cover) and the drier extratropics (frontal and stratiform cloud)
+  without a hard switch; ``amp > 0`` makes dry-column cloud brighter than
+  moist-column cloud, ``amp < 0`` the reverse. The stratiform albedo
+  ``albcls`` is not scaled. ``amp = 0`` is the reference scheme exactly and
+  is the code default. The proxy is the humidity because the scheme has no
+  cloud water: it keys on the same ``qcloud`` as the cloud absorptivity, and
+  was chosen over the cloud-layer depth, which the monthly output cannot
+  resolve (the cloud-top level is a per-step diagnosis).
+- **Land-ice albedo** (``ModRadConParameters.albgl_offset``). SPEEDY has one
+  snow albedo ``albsn`` for the seasonal snow of vegetated land and for the
+  ice sheets. Where the forcing identifies glacier land
+  (``ForcingData.glacier_fraction``, a glacier being fully snow covered) jcm
+  adds ``glacier_fraction · albgl_offset`` to the land albedo, so a glacier has
+  albedo ``albsn + albgl_offset`` while seasonal snow keeps ``albsn``.
+  ``albgl_offset = 0`` is the reference scheme exactly and is the code
+  default; a forcing without a glacier map has no ice sheet to brighten.
 
 **What ECHAM/CAM does.** RRTMGP scatters in every band in clear sky and
 reports clear-sky fluxes from the same solve (ECHAM's ``rad_fluxes``

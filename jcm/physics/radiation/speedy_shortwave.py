@@ -137,8 +137,19 @@ def shortwave_rad_fluxes(operand):
     i_idx, j_idx = jnp.meshgrid(jnp.arange(ix), jnp.arange(il), indexing='ij')
     # Update values at cloud top
     tau2 = jnp.zeros((kx, ix, il, 4))
+    # Cloud-top albedo factor ``1 + amp * exp(-qcloud/scale)``. One albedo per
+    # unit cover cannot serve both the moist tropics (cover dominated by
+    # convective anvil and cumulus cloud, optically thin per unit cover) and
+    # the drier extratropics (frontal and stratiform cloud, optically thick),
+    # so the albedo is tied to the humidity ``qcloud`` [g/kg] at the cloud
+    # base, the proxy for cloud water that the cloud absorptivity below already
+    # uses. The factor is smooth and saturates at 1 for moist columns and at
+    # 1 + amp for dry ones; amp = 0 gives exactly 1 (SPEEDY's single albedo).
+    sw = parameters.shortwave_radiation
+    albedo_factor = 1.0 + sw.cloud_albedo_q_amp * jnp.exp(
+        -physics_data.shortwave_rad.qcloud / sw.cloud_albedo_q_scale)
     tau2 = tau2.at[clamped_icltop-1, i_idx, j_idx, 2].set(
-        mask * parameters.shortwave_radiation.albcl * cloudc
+        mask * parameters.shortwave_radiation.albcl * albedo_factor * cloudc
     ) # equivalent to updating tau2 only where mask is true
     # Update the tau2 values for the second condition (kx index) across the entire array
     tau2 = tau2.at[kx - 1, :, :, 2].set(parameters.shortwave_radiation.albcls * clstr)
