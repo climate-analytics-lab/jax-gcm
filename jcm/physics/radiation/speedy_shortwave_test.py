@@ -624,6 +624,46 @@ class TestShortWaveRadiation(unittest.TestCase):
 
         np.testing.assert_allclose(tend_replay.temperature, physics_data_compute.shortwave_rad.heating_rate)
 
+    def _ftop_with_cloud_albedo(self, amp, scale):
+        """Net TOA absorbed shortwave of the realistic column with the humidity-dependent
+        cloud-top albedo set to ``amp`` and ``scale``.
+        """
+        import dataclasses
+        state, physics_data, forcing_now, terrain_new = self._build_shortwave_inputs()
+        sw = dataclasses.replace(parameters.shortwave_radiation,
+                                 cloud_albedo_q_amp=jnp.asarray(amp),
+                                 cloud_albedo_q_scale=jnp.asarray(scale))
+        tuned = dataclasses.replace(parameters, shortwave_radiation=sw)
+        _, out = get_shortwave_rad_fluxes(state, physics_data, tuned, forcing_now, terrain_new)
+        return out.shortwave_rad.ftop
+
+    def test_cloud_albedo_humidity_default_is_identity(self):
+        """The amplitude 0 (the default) is SPEEDY's single cloud albedo whatever the scale, bit for bit."""
+        self.assertEqual(float(parameters.shortwave_radiation.cloud_albedo_q_amp), 0.0)
+        base = self._ftop_with_cloud_albedo(0.0, 5.0)
+        np.testing.assert_array_equal(base, self._ftop_with_cloud_albedo(0.0, 0.3))
+        state, physics_data, forcing_now, terrain_new = self._build_shortwave_inputs()
+        _, ref = get_shortwave_rad_fluxes(state, physics_data, parameters, forcing_now, terrain_new)
+        np.testing.assert_array_equal(base, ref.shortwave_rad.ftop)
+
+    def test_cloud_albedo_humidity_response_is_monotonic(self):
+        """A positive amplitude brightens cloud (less absorbed at the top of the atmosphere), a
+        negative one dims it; the effect grows with |amp| and vanishes for a scale far below
+        the cloud-base humidity (the factor has relaxed to its moist limit 1).
+        """
+        ref = float(jnp.sum(self._ftop_with_cloud_albedo(0.0, 5.0)))
+        pos = [float(jnp.sum(self._ftop_with_cloud_albedo(a, 5.0))) for a in (0.25, 0.5, 1.0)]
+        neg = [float(jnp.sum(self._ftop_with_cloud_albedo(a, 5.0))) for a in (-0.25, -0.5, -1.0 + 1e-3)]
+        self.assertTrue(ref > pos[0] > pos[1] > pos[2])
+        self.assertTrue(ref < neg[0] < neg[1] < neg[2])
+        np.testing.assert_allclose(float(jnp.sum(self._ftop_with_cloud_albedo(1.0, 1e-3))), ref, rtol=1e-6)
+
+    def test_cloud_albedo_humidity_gradient_check(self):
+        """AD against a central difference for the two new parameters."""
+        def f(amp, scale):
+            return self._ftop_with_cloud_albedo(amp, scale)
+        check_gradients(f, (jnp.asarray(0.3), jnp.asarray(5.0)), rtol=1e-2)
+
     def test_shortwave_heating_applied_every_step(self):
         """The exact failure mode of issue #752: one compute step followed by two
         replay steps must apply the same heating rate all three times, so the sum

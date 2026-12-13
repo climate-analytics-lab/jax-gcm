@@ -55,6 +55,13 @@ def set_forcing(
     snowc = land_snow_cover(forcing.snowc_am,
                             getattr(forcing, "glacier_fraction", None))
     alb_l = forcing.alb0 + snowc * (parameters.mod_radcon.albsn - forcing.alb0)
+    # Permanent land ice (the glacier tile) is brighter than seasonal snow: the
+    # tile average gains ``g`` times the glacier-minus-snow albedo difference.
+    # A forcing without a glacier map has no ice sheets to brighten.
+    glacier_fraction = getattr(forcing, "glacier_fraction", None)
+    if glacier_fraction is not None:
+        alb_l = alb_l + (jnp.clip(glacier_fraction, 0.0, 1.0)
+                         * parameters.mod_radcon.albgl_offset)
     alb_s = parameters.mod_radcon.albsea + forcing.sice_am * (parameters.mod_radcon.albice - parameters.mod_radcon.albsea)
     albsfc = alb_s + fmask * (alb_l - alb_s)
 

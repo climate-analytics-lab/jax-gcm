@@ -164,6 +164,17 @@ class ShortwaveRadiationParameters:
     # renormalised, so the column total is fixed). Above 1 moves absorption towards the top
     # layer, below 1 towards the lower stratospheric layers. Read by the shortwave term only.
     oz_weight_power: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(1.0))
+    # Humidity dependence of the cloud-top albedo: the reflectance of the cloud-top layer is
+    # ``albcl * (1 + cloud_albedo_q_amp * exp(-qcloud / cloud_albedo_q_scale)) * cloudc`` with
+    # ``qcloud`` the specific humidity [g/kg] at the cloud-base level that the scheme already
+    # uses for the cloud absorptivity. 0 (the default) is SPEEDY's one albedo for every cloud;
+    # > 0 brightens cloud over dry columns relative to cloud over moist ones, < 0 the reverse
+    # (keep it above -1 so the albedo stays positive). The scale is in g/kg: the factor has
+    # relaxed to within 1/e of its moist limit 1 at qcloud = scale (default 5 g/kg, between the
+    # extratropical and the tropical values of ``qcloud``). Read by the shortwave term only
+    # (``albcls``, the stratiform-cloud albedo, is unchanged); see docs/source/science/radiation.md.
+    cloud_albedo_q_amp: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
+    cloud_albedo_q_scale: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(5.0))
 
     # Latitude-dependent top of the troposphere: a layer whose centre has sigma below the
     # profile is stratospheric (jcm.physics.speedy.speedy_coords.stratosphere_sigma_top: the
@@ -232,6 +243,11 @@ class ModRadConParameters:
     # Absorptivity of air in the CO2 band (for dp = 10^5 Pa) at the reference CO2
     # concentration (jcm.physics.forcing.speedy_forcing.CO2_VMR_REF_PPMV); the forcing scales
     # it with the run's CO2. SPEEDY's value is physics_data.ablco2_ref.
+    # Extra albedo of permanent land ice over the seasonal-snow value ``albsn``: the glacier
+    # tile of the land (``forcing.glacier_fraction``) has albedo ``albsn + albgl_offset``.
+    # SPEEDY has one snow albedo for the seasonal snow of vegetated land and for the ice
+    # sheets; 0 (the default) keeps that. Read by the forcing term only.
+    albgl_offset: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
     ablco2_ref: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(6.0))
     # Energy fraction of the blackbody spectrum in the CO2 band and in the weak and strong
     # water-vapour bands, each ``a + b * (T - t0)**2`` with T clipped to 200-320 K (SPEEDY's
