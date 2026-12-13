@@ -7,8 +7,9 @@
 # dataclass (e.g. ``mod_radcon_params``); each shows up as its own
 # sub-block under the term entry.
 #
-# Per-scheme ``Parameters`` blocks are intentionally absent from this
-# yaml (each falls back to the scheme's ``.default()``), so overriding
+# Per-scheme ``Parameters`` blocks are absent from this yaml except for the four
+# ``physics.stratosphere`` interpolations below (each other field falls back to the
+# scheme's ``.default()``), so overriding
 # an individual field at the CLI requires the Hydra ``+`` append prefix::
 #
 #     python -m jcm.main physics=speedy \
@@ -16,23 +17,68 @@
 
 checkpoint_terms: true
 
+# Sigma of the stratosphere's base, as a function of latitude: the tropical value
+# equatorward of lat_tropical_deg, the polar value poleward of lat_polar_deg, a cos^2
+# blend of the logarithm of sigma between (docs/source/design/speedy_variable_levels.md,
+# section 4.0). Every term below that holds a parameter record carrying these fields
+# (radiation, clouds, convection, vertical diffusion; the other holders only carry them)
+# must agree on them -- the shortwave spreads the stratospheric cooling over the same layers
+# the longwave applies it to -- so they all read these four numbers through the
+# interpolations; set them here (``physics.stratosphere.sigma_tropical=0.085``), never on a
+# single term. Equal tropical and polar values are SPEEDY's one global threshold.
+stratosphere:
+  sigma_tropical: 0.2
+  sigma_polar: 0.2
+  lat_tropical_deg: 20.0
+  lat_polar_deg: 50.0
+
 terms:
   speedy_flags:
     _target_: jcm.physics.speedy.speedy_terms.SpeedyFlags
   speedy_forcing:
     _target_: jcm.physics.speedy.speedy_terms.SpeedyForcing
+    mod_radcon_params:
+      strat_sigma_tropical: ${physics.stratosphere.sigma_tropical}
+      strat_sigma_polar: ${physics.stratosphere.sigma_polar}
+      lat_tropical_deg: ${physics.stratosphere.lat_tropical_deg}
+      lat_polar_deg: ${physics.stratosphere.lat_polar_deg}
   speedy_humidity:
     _target_: jcm.physics.speedy.speedy_terms.SpeedyHumidity
   speedy_convection:
     _target_: jcm.physics.speedy.speedy_terms.SpeedyConvection
+    convection_params:
+      strat_sigma_tropical: ${physics.stratosphere.sigma_tropical}
+      strat_sigma_polar: ${physics.stratosphere.sigma_polar}
+      lat_tropical_deg: ${physics.stratosphere.lat_tropical_deg}
+      lat_polar_deg: ${physics.stratosphere.lat_polar_deg}
   speedy_large_scale_condensation:
     _target_: jcm.physics.speedy.speedy_terms.SpeedyLargeScaleCondensation
   speedy_clouds:
     _target_: jcm.physics.speedy.speedy_terms.SpeedyClouds
+    sw_params:
+      strat_sigma_tropical: ${physics.stratosphere.sigma_tropical}
+      strat_sigma_polar: ${physics.stratosphere.sigma_polar}
+      lat_tropical_deg: ${physics.stratosphere.lat_tropical_deg}
+      lat_polar_deg: ${physics.stratosphere.lat_polar_deg}
   speedy_shortwave_radiation:
     _target_: jcm.physics.speedy.speedy_terms.SpeedyShortwaveRadiation
+    sw_params:
+      strat_sigma_tropical: ${physics.stratosphere.sigma_tropical}
+      strat_sigma_polar: ${physics.stratosphere.sigma_polar}
+      lat_tropical_deg: ${physics.stratosphere.lat_tropical_deg}
+      lat_polar_deg: ${physics.stratosphere.lat_polar_deg}
+    mod_radcon_params:
+      strat_sigma_tropical: ${physics.stratosphere.sigma_tropical}
+      strat_sigma_polar: ${physics.stratosphere.sigma_polar}
+      lat_tropical_deg: ${physics.stratosphere.lat_tropical_deg}
+      lat_polar_deg: ${physics.stratosphere.lat_polar_deg}
   speedy_downward_longwave:
     _target_: jcm.physics.speedy.speedy_terms.SpeedyDownwardLongwaveRadiation
+    mod_radcon_params:
+      strat_sigma_tropical: ${physics.stratosphere.sigma_tropical}
+      strat_sigma_polar: ${physics.stratosphere.sigma_polar}
+      lat_tropical_deg: ${physics.stratosphere.lat_tropical_deg}
+      lat_polar_deg: ${physics.stratosphere.lat_polar_deg}
   speedy_surface_flux:
     _target_: jcm.physics.speedy.speedy_terms.SpeedySurfaceFlux
     # No `land_model` key on purpose: the term's own default (SPEEDY's slab
@@ -46,7 +92,22 @@ terms:
     # W/m2 over land (2.4 W/m2 of the global mean) at T31, see
     # docs/source/design/speedy_retune.md -- append
     # `+physics.terms.speedy_surface_flux.land_model=prescribed`.
+    mod_radcon_params:
+      strat_sigma_tropical: ${physics.stratosphere.sigma_tropical}
+      strat_sigma_polar: ${physics.stratosphere.sigma_polar}
+      lat_tropical_deg: ${physics.stratosphere.lat_tropical_deg}
+      lat_polar_deg: ${physics.stratosphere.lat_polar_deg}
   speedy_upward_longwave:
     _target_: jcm.physics.speedy.speedy_terms.SpeedyUpwardLongwaveRadiation
+    mod_radcon_params:
+      strat_sigma_tropical: ${physics.stratosphere.sigma_tropical}
+      strat_sigma_polar: ${physics.stratosphere.sigma_polar}
+      lat_tropical_deg: ${physics.stratosphere.lat_tropical_deg}
+      lat_polar_deg: ${physics.stratosphere.lat_polar_deg}
   speedy_vertical_diffusion:
     _target_: jcm.physics.speedy.speedy_terms.SpeedyVerticalDiffusion
+    vdiff_params:
+      strat_sigma_tropical: ${physics.stratosphere.sigma_tropical}
+      strat_sigma_polar: ${physics.stratosphere.sigma_polar}
+      lat_tropical_deg: ${physics.stratosphere.lat_tropical_deg}
+      lat_polar_deg: ${physics.stratosphere.lat_polar_deg}

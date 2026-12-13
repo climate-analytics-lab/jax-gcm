@@ -1,0 +1,15 @@
+# T42 / 16 sigma layers for SPEEDY physics (configuration/speedy-t42-l16.yaml).
+#
+# Same `speedy` vertical family as speedy_t31_l8: the physics relies on the 0.9-1.0 bottom layer
+# (explicit surface drag, boundary-layer references at sigma 0.835/0.99), and on the 0-0.05 top
+# layer, so those two stay and the interior is refined. The half-levels put layers of 28-47 hPa
+# between about 60 and 250 hPa (geometric widths growing by 1.125 per layer above sigma 0.9,
+# rounded), where the 8-level table has only two layers, so the tropopause region and the
+# stratosphere's base (physics.stratosphere) are resolved
+# (docs/source/design/speedy_variable_levels.md).
+vertical: speedy
+layers: 16
+sigma_half_levels: [0, 0.05, 0.075, 0.104, 0.136, 0.172, 0.212, 0.258, 0.309, 0.367, 0.432, 0.505, 0.587, 0.679, 0.783, 0.9, 1]
+spectral_truncation: 42
+spmd_mesh: null
+host_device_count: null

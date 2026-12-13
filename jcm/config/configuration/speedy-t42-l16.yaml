@@ -1,0 +1,35 @@
+# @package _global_
+#
+# SPEEDY physics at T42 with 16 sigma levels, a latitude-dependent stratosphere top and the
+# 30-minute step: the base configuration for calibration beyond speedy-t31.
+#
+#   python -m jcm.main +configuration=speedy-t42-l16
+#
+# It is `speedy-t31` (its fitted parameters, slab land, terrain, forcing and 30-minute step,
+# all inherited below) with three structural differences, each measured on its own against the
+# T31L8 control (headline 2.09) with the parameters unchanged:
+#  - T42 (grid=speedy_t42_l16): finer horizontal grid; headline 2.094 -> 2.001 at 8 levels (the
+#    gain is in pr, rlut, prw and ta_zm; the diffusion timescales stay at the T31 values, which
+#    beat ECHAM's truncation-scaled ones). The 30-minute step is stable at T42 (it is not at
+#    T63).
+#  - 16 levels (grid=speedy_t42_l16): 28-47 hPa layers between 60 and 250 hPa; at T31 the
+#    ta_zm error falls 3.47 -> 3.14 K (100 hPa centred MSE 13.3 -> 10.3, 250 hPa 5.3 -> 4.1).
+#  - physics.stratosphere: the stratosphere's base is at sigma 0.085 in the tropics and 0.2 at
+#    the poles (cos^2 blend in log sigma between 20 and 50 degrees) in place of 0.2 everywhere;
+#    at T31L16 this cuts the 100 hPa centred MSE 10.3 -> 5.4 and the ta_zm error 3.14 -> 2.80 K.
+#    A polar value of 0.28 warms the polar 100 hPa further but cools 250 and 500 hPa, and
+#    blending over 30-60 degrees is equivalent within noise.
+# The parameters of speedy-t31 were fitted at T31L8: the climate-state means shift with the grid
+# (higher outgoing longwave and precipitation, lower net TOA flux), so this is a base to
+# recalibrate, not a calibrated configuration.
+defaults:
+  - speedy-t31
+  - override /grid: speedy_t42_l16
+  - _self_
+
+physics:
+  stratosphere:
+    sigma_tropical: 0.085
+    sigma_polar: 0.2
+    lat_tropical_deg: 20.0
+    lat_polar_deg: 50.0

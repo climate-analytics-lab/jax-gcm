@@ -176,9 +176,15 @@ in the profile parameters; the ozone weight `50·max(0, σ_top − σ)^p` is, in
 Each term that reads the mask holds its own copy of the four numbers (the shortwave
 and cloud terms in `ShortwaveRadiationParameters`, the longwave terms in
 `ModRadConParameters`, `ConvectionParameters`, `VerticalDiffusionParameters`); all
-copies must be set equal, because the shortwave spreads the stratospheric cooling
+copies must be equal, because the shortwave spreads the stratospheric cooling
 over the column's stratospheric mass (`eps1`) and the longwave applies it on its own
-mask.
+mask. The `speedy` physics preset therefore carries one group, `physics.stratosphere`
+(`sigma_tropical`, `sigma_polar`, `lat_tropical_deg`, `lat_polar_deg`; defaults
+0.2 / 0.2 / 20 / 50), which the six holders read by interpolation, so the Hydra
+override is four keys, e.g. `physics.stratosphere.sigma_tropical=0.085`. The Python
+`speedy_physics()` passes one parameter record to all terms.
+The `speedy-t42-l16` configuration sets 0.085 / 0.2 / 20 / 50 with the 16-level table
+of `grid/speedy_t42_l16.yaml`.
 
 Stratosphere-level counts produced by the global mask:
 

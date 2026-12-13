@@ -459,6 +459,9 @@ class TestConfigurationGroup(unittest.TestCase):
         cases = {
             "speedy-t31": dict(physics="speedy", grid="speedy_t31_l8",
                                init="isothermal", run="default", time_step=30),
+            "speedy-t42-l16": dict(physics="speedy", grid="speedy_t42_l16",
+                                   init="isothermal", run="default",
+                                   time_step=30),
             "t63-echam-jam": dict(physics="echam-jam-m7",
                                   grid="echam_t63_l47_hybrid", init="jw",
                                   run="longrun", time_step=12),
@@ -496,6 +499,62 @@ class TestConfigurationGroup(unittest.TestCase):
         self.assertEqual(cfg.hydra.runtime.choices["dycore"], "pyses_ne30l47")
         self.assertEqual(cfg.init.kind, "isothermal")
         self.assertIsNone(cfg.run.time_step)
+
+    # Every record the SPEEDY preset hands a term that carries the four stratosphere
+    # fields; the shortwave term holds two (its own and the shared longwave record).
+    _STRAT_HOLDERS = (
+        ("speedy_forcing", "mod_radcon_params"),
+        ("speedy_convection", "params"),
+        ("speedy_clouds", "params"),
+        ("speedy_shortwave_radiation", "sw_params"),
+        ("speedy_shortwave_radiation", "mod_radcon_params"),
+        ("speedy_downward_longwave", "mod_radcon_params"),
+        ("speedy_surface_flux", "mod_radcon_params"),
+        ("speedy_upward_longwave", "mod_radcon_params"),
+        ("speedy_vertical_diffusion", "params"),
+    )
+    _STRAT_FIELDS = ("strat_sigma_tropical", "strat_sigma_polar",
+                     "lat_tropical_deg", "lat_polar_deg")
+
+    def _strat_values(self, overrides):
+        by_name = {t.name: t for t in build_physics(_compose(overrides)).terms}
+        return {
+            (term, attr): tuple(
+                float(getattr(getattr(by_name[term], attr).get_value(), f))
+                for f in self._STRAT_FIELDS)
+            for term, attr in self._STRAT_HOLDERS}
+
+    def test_stratosphere_group_defaults_are_the_single_threshold(self):
+        vals = self._strat_values(["physics=speedy"])
+        self.assertEqual(set(vals.values()), {(float(np.float32(0.2)),) * 2 + (20.0, 50.0)})
+
+    def test_stratosphere_group_feeds_every_holder(self):
+        # One group of four keys reaches every record that carries the fields, so
+        # the longwave's cooling and the shortwave's spreading cannot disagree.
+        vals = self._strat_values([
+            "physics=speedy", "physics.stratosphere.sigma_tropical=0.085",
+            "physics.stratosphere.sigma_polar=0.25",
+            "physics.stratosphere.lat_tropical_deg=15",
+            "physics.stratosphere.lat_polar_deg=60"])
+        self.assertEqual(len(vals), len(self._STRAT_HOLDERS))
+        self.assertEqual(set(vals.values()),
+                         {(float(np.float32(0.085)), 0.25, 15.0, 60.0)})
+
+    def test_speedy_t42_l16_configuration(self):
+        cfg = _compose(["+configuration=speedy-t42-l16"])
+        self.assertEqual(cfg.grid.spectral_truncation, 42)
+        self.assertEqual(cfg.grid.layers, 16)
+        self.assertEqual(len(cfg.grid.sigma_half_levels), 17)
+        self.assertEqual(cfg.run.time_step, 30)
+        self.assertEqual(
+            (cfg.physics.stratosphere.sigma_tropical,
+             cfg.physics.stratosphere.sigma_polar,
+             cfg.physics.stratosphere.lat_tropical_deg,
+             cfg.physics.stratosphere.lat_polar_deg),
+            (0.085, 0.2, 20.0, 50.0))
+        # speedy-t31's fitted parameters are inherited unchanged.
+        self.assertEqual(
+            cfg.physics.terms.speedy_clouds.sw_params.refclr, 0.07588)
 
     def test_speedy_configuration_builds_model(self):
         # Cheap model-construction smoke on the smallest configuration. The big
