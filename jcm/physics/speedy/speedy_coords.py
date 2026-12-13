@@ -20,7 +20,7 @@ from jcm.utils import get_coords
 # fsg (sigma layer midpoints) is fixed at coords-build time, so every mask
 # derived from this threshold is a STATIC boolean array -> fully differentiable
 # (no traced predicate, no jnp.where on state needed).
-STRATOSPHERE_SIGMA_THRESHOLD = 0.2
+STRATOSPHERE_SIGMA_THRESHOLD = 0.14  # DIAGNOSTIC ONLY (levels worker): puts the strat/trop interface of refined tops at L8's sigma 0.14
 
 # A layer midpoint that lands mathematically exactly on the threshold (e.g. the
 # SPEEDY 8-level table puts a midpoint at sigma=0.2 exactly: (0.14+0.26)/2) is
