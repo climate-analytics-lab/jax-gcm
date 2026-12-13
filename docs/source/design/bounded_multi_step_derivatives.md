@@ -231,23 +231,25 @@ differences at `crt` and `cprcon` ±10 % and SST ±1 K. Global-mean response,
 tangent divided by ensemble-mean finite difference; a dash marks a horizon at
 which the ensemble does not resolve the finite-amplitude response:
 
-| Control → objective | 12 h | 24 h | 36 h | 48 h | 60 h | 72 h |
-|---|---|---|---|---|---|---|
-| `crt` → cloud cover | 0.83 | 0.72 | 0.77 | 0.70 | 0.48 | −0.75 |
-| `crt` → liquid water path | 1.24 | 1.12 | 1.10 | 1.10 | 1.31 | 0.96 |
-| `crt` → TOA net shortwave | −0.43 | −0.17 | −0.58 | −0.61 | −0.29 | 0.41 |
-| SST → column water vapour | 0.69 | 0.77 | 0.80 | 0.81 | 0.84 | 1.19 |
-| SST → liquid water path | 1.21 | 1.09 | 1.08 | 1.43 | 2.03 | 3.55 |
-| SST → precipitation | 0.70 | 0.77 | 0.75 | 0.88 | −0.07 | −5.6 |
-| SST → cloud cover | 1.98 | 1.70 | 1.49 | 2.03 | 2.26 | 6.9 |
-| SST → outgoing longwave | 0.68 | 0.67 | 1.27 | 12 | 340 | – |
-| `cprcon` → column water vapour | 1.07 | 1.29 | 1.43 | 1.53 | 1.46 | 3.3 |
-| `cprcon` → ice water path | 0.77 | 0.84 | 0.87 | 0.88 | 0.96 | −2.6 |
-| `cprcon` → outgoing longwave | 0.64 | 0.69 | 0.76 | 1.49 | 19 | 8.4 |
+| Control → objective | 6 h | 12 h | 24 h | 36 h | 48 h | 60 h | 72 h |
+|---|---|---|---|---|---|---|---|
+| `crt` → cloud cover | 0.87 | 0.83 | 0.72 | 0.77 | 0.70 | 0.48 | −0.75 |
+| `crt` → liquid water path | 1.14 | 1.24 | 1.12 | 1.10 | 1.10 | 1.31 | 0.96 |
+| `crt` → TOA net shortwave | −0.11 | −0.43 | −0.17 | −0.58 | −0.61 | −0.29 | 0.41 |
+| SST → column water vapour | 0.61 | 0.69 | 0.77 | 0.80 | 0.81 | 0.84 | 1.19 |
+| SST → liquid water path | 3.1 | 1.21 | 1.09 | 1.08 | 1.43 | 2.03 | 3.55 |
+| SST → precipitation | 1.14 | 0.70 | 0.77 | 0.75 | 0.88 | −0.07 | −5.6 |
+| SST → cloud cover | 6.7 | 1.98 | 1.70 | 1.49 | 2.03 | 2.26 | 6.9 |
+| SST → outgoing longwave | 0.91 | 0.68 | 0.67 | 1.27 | 12 | 340 | – |
+| `cprcon` → column water vapour | 1.01 | 1.07 | 1.29 | 1.43 | 1.53 | 1.46 | 3.3 |
+| `cprcon` → ice water path | 0.85 | 0.77 | 0.84 | 0.87 | 0.88 | 0.96 | −2.6 |
+| `cprcon` → outgoing longwave | 0.73 | 0.64 | 0.69 | 0.76 | 1.49 | 19 | 8.4 |
 
 By the check's definition (right sign, within a factor of two) every pair is
-informative through 36 h except the shortwave response to `crt`, which fails
-for a reason unrelated to growth (see [below](#what-is-not-covered)). At 48 h
+informative from 12 h through 36 h except the shortwave response to `crt`,
+which fails for a reason unrelated to growth, and at 6 h the cloud cover and
+liquid water path responses to SST are too large (both are under
+[what is not covered](#what-is-not-covered)). At 48 h
 two more fail, the cloud cover and longwave responses to SST. From 60 h only
 water vapour and water path responses remain informative, and not all of
 them. The precipitation response to `cprcon` is not resolved by eight members
@@ -267,7 +269,13 @@ finite-difference response after 2 h.
 droplet activation) uses the same schemes and needs nothing further. With
 four members, the response to `crt` at 6, 12, 18 and 24 h is 0.68, 0.74, 0.71
 and 0.69 of the finite-amplitude one for cloud cover and 0.86, 0.75, 0.88 and
-0.80 for the liquid water path, and the state tangent doubles over the day.
+0.80 for the liquid water path, and the state tangent doubles over the day. For a sea-salt emission scale
+over a stratocumulus box (eight members, emission ±50 %) the response of the
+sea-salt burden in the box is 1.00 to 1.02 of the finite-amplitude one at the
+same four horizons, in the full derivative and in fixed-meteorology mode
+alike. The responses of droplet number, liquid water path and reflected
+shortwave in the box are not resolved by eight members within a day; at 24 h
+the tangent has their sign and 0.75, 1.04 and 1.4 of their size.
 With the plume surrogates on, the same run meets a column on the `zlo1`
 threshold at 13 h and its tangent grows a hundredfold in five steps.
 
@@ -357,9 +365,10 @@ single weight on both cannot keep.
   from the first step, for a reason unrelated to growth: the McICA sampling of
   cloud occurrence has no pathwise derivative (#1093).
 - **The early SST → cloud response.** The finite-amplitude response of cover
-  and liquid water path to SST changes sign between 2 h and 6 h; the tangent
-  has the later sign throughout, and its cover response is about twice too
-  large at 12 h.
+  and liquid water path to SST changes sign between 2 h and 6 h and is still
+  small at 6 h; the tangent has the later sign and size throughout, which
+  makes it seven (cover) and three (liquid water path) times too large at 6 h
+  and its cover response about twice too large at 12 h.
 - **Other hosts.** The settings were chosen on `t63-echam-2m` and apply to
   every host that uses these schemes; the one-moment host has not been
   scored. The modal aerosol microphysics has its own growth on a cold start
