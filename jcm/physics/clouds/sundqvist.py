@@ -593,7 +593,10 @@ def calculate_cloud_fraction(
     Returns:
         ``(cloud_fraction, relative_humidity)``, each ``(nlev, *horiz)``.
         ``relative_humidity`` is ``q/qs`` with the cover's ``qs`` (ice where
-        ``lo2``), without the inversion factor and unclipped.
+        ``lo2``), without the inversion factor and unclipped. Both carry the
+        derivative described under ``state_derivative_scale`` in
+        :class:`CloudParameters`: exact in temperature and weighted in the
+        other state inputs.
 
     """
     # The cover sees the humidity and pressure fields with their derivative

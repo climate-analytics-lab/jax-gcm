@@ -142,11 +142,12 @@ reference cloud/rain eligibility tests, and each feeds its own closure,
 final ascent and flux ledger. The complete outputs share one weight;
 setting the option to ``False`` restores the fixed-start derivative.
 The separate surface-parcel CAPE/CIN diagnostic uses a smooth first-buoyant-
-layer window with ``cape_buoyancy_width=0.01`` m/s², together with the
-cloud-base interpolation. Zero width restores the exact LFC/EL window.
+layer window with ``cape_buoyancy_width=0.01`` m/s² and, with
+``cloud_base_interpolation=True``, the cloud-base interpolation. Zero width
+restores the exact LFC/EL window.
 These choices change derivatives only; no forward cloud or rain is added.
 A positive width selects a logistic derivative for the other switches. Defaults are
-``ascent_buoyancy_width`` (0 K by default: the step, with its zero derivative), ``ascent_mass_flux_width`` (2e-3 of the
+``ascent_buoyancy_width`` (0 K: the step, with its zero derivative), ``ascent_mass_flux_width`` (2e-3 of the
 cloud-base flux), ``ascent_condensate_width`` (1e-8 kg/kg, a rescaled
 logistic that is exactly zero without condensation),
 ``precip_onset_width`` (2000 Pa), ``deep_convergence_width`` (0, reference

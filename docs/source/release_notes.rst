@@ -361,12 +361,15 @@ New capabilities
   (``CloudParameters.state_derivative_scale``, default 0.5); and the Tiedtke
   cloud-top buoyancy test and cloud base at their reference derivative
   (``ascent_buoyancy_width`` 0, ``cloud_base_interpolation`` off). Forward
-  values are bitwise unchanged and each switch has a setting for the exact
-  derivative. On ``t63-echam-2m`` the tangents of global-mean cloud cover,
-  water paths, column water vapour and outgoing longwave with respect to a
-  cloud parameter, an SST offset and a convection parameter stay within a
-  factor of two of the finite-difference response at 24 h; with the exact
-  derivatives they exceed it a hundredfold after 2 h.
+  values are bitwise unchanged and the two scales have a setting for the
+  exact derivative. On ``t63-echam-2m`` the sensitivity check finds 26 of the
+  33 resolved pairs of objective (global-mean cloud cover, water paths, column
+  water vapour, outgoing longwave, precipitation) and horizon (6, 12 and
+  24 h) informative for a cloud parameter, an SST offset and a convection
+  parameter; with the exact derivatives the tangent of the liquid water path
+  with respect to the cloud parameter exceeds the finite-difference response
+  a hundredfold after 2 h. The tangent stays usable to about 36 h and grows
+  again after that.
   ``jcm.guarded_math.scale_derivative`` is the helper. See
   :doc:`design/bounded_multi_step_derivatives`.
 - **Gradients through the column physics stay finite at empty reservoirs.** A

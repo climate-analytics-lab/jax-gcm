@@ -4,8 +4,8 @@ A tangent or an adjoint of a model run is the product of the Jacobians of its
 steps. The forward model is stable, but that product need not be: the ECHAM
 column physics contains closures whose *linearisation* amplifies a
 perturbation at every step although the closures themselves are bounded. Left
-alone, the derivative of a T63L47 run grows by about a fifth per step and says
-nothing about the response of the model after six hours. This page describes
+alone, the tangent of a T63L47 run is a hundred times the finite-amplitude
+response after two hours. This page describes
 which derivatives the code evaluates differently by default so that a
 multi-step derivative stays bounded and close to the finite-amplitude
 response, why each one is chosen, and how to get the exact derivative back.
@@ -53,12 +53,14 @@ stability with a long time step.
 Every item below changes a derivative only. The forward values of the model
 are bitwise the same for every setting of every switch, which the tests assert
 term by term. Each switch is static configuration (it selects a derivative
-rule when the model is traced; it is not a tunable and not a pytree leaf), and
-each has a setting that restores the exact derivative.
+rule when the model is traced; it is not a tunable and not a pytree leaf). The
+two scales have a setting for the exact derivative. The two Tiedtke switches
+default to the reference derivative of the decision and can select a
+surrogate instead.
 
 | Scheme | What is differentiated differently | Switch and default | Exact derivative |
 |---|---|---|---|
-| TTE-TKE vertical diffusion (`vertical_diffusion/tte_tke/vertical_diffusion.py::vertical_diffusion_column`) | The interior closure (buoyancy, shear, Richardson number, mixing length, `km`/`kh` and the conductances) is differentiated at the frozen trajectory state. | `VDiffParameters.closure_state_derivative_scale = 0.0` | `1.0` |
+| TTE-TKE vertical diffusion (`vertical_diffusion/tte_tke/vertical_diffusion.py::vertical_diffusion_column`) | The interior closure (buoyancy, shear, Richardson number, mixing length, `km`/`kh`, the conductances and the TKE source step) is differentiated at the frozen trajectory state. | `VDiffParameters.closure_state_derivative_scale = 0.0` | `1.0` |
 | Sundqvist cloud cover (`clouds/sundqvist.py::calculate_cloud_fraction`) | The dependence of the cover on humidity, cloud ice, pressure, surface pressure and geopotential (`COVER_DAMPED_STATE_INPUTS`) is weighted by one half. | `CloudParameters.state_derivative_scale = 0.5` | `1.0` |
 | Tiedtke-Nordeng updraft (`convection/tiedtke_nordeng/switches.py::ascent_test`) | The buoyancy test that ends the ascent is the reference step, with its zero derivative. | `ConvectionParameters.ascent_buoyancy_width = 0.0` | not applicable: a positive width selects a logistic surrogate |
 | Tiedtke-Nordeng cloud base (`tiedtke_nordeng.py::_convection_surrogate`) | The cloud-base level is held fixed in the derivative. | `ConvectionParameters.cloud_base_interpolation = False` | not applicable: `True` selects the interpolating surrogate |
@@ -88,7 +90,13 @@ derivative. Three things stay exact:
 - **Every parameter.** A closure tunable keeps its one-step derivative; only
   its indirect effect through the next step's coefficients is left out.
 
-What is lost is the change of the diffusivity itself with the perturbed state.
+What is lost is the change of the diffusivity with the perturbed state, and
+with it the memory of the turbulence. The TKE and θv-variance source step
+belongs to the closure, so at scale 0 the carried TKE and variance and the
+closure diagnostics (Richardson number, boundary-layer height, mixing length,
+exchange coefficients) have no derivative with respect to the state: a
+sensitivity to the initial TKE is zero, and a closure parameter acts on the
+TKE for one step.
 An intermediate scale keeps part of it. At 0.5 the column water vapour
 response to an SST change is closer to the finite-amplitude one, and the
 outgoing longwave response at 12 h has the wrong sign, which is why 0 is the
@@ -146,10 +154,7 @@ unchanged.
 All numbers in this section are from `t63-echam-2m` (T63L47, 12-minute step,
 float32) started from the January warm state, on one A100. The controls are
 those of the sensitivity presets: the cover parameter `crt`, a uniform SST
-offset, and the convective conversion rate `cprcon`. The reference for a
-derivative is a central difference of two runs at finite amplitude (`crt` and
-`cprcon` ±10 %, SST ±1 K); it is one pair of runs, not an ensemble, which is
-adequate for global means over a day and not beyond.
+offset, and the convective conversion rate `cprcon`.
 
 **Where the growth is.** The single-step Jacobian of the physics was formed
 for every column and its spectral radius attributed to the term whose removal
@@ -161,27 +166,50 @@ identity, cutting every carried field between steps, or removing the momentum
 inputs of the schemes does not change the growth: it is local to the column
 physics.
 
-**What the defaults give.** Global-mean response, tangent divided by finite
-difference:
+**What the defaults give.** The sensitivity check
+([](multi_step_differentiation.md)) with an 8-member ensemble, finite
+differences at `crt` and `cprcon` ±10 % and SST ±1 K. Global-mean response,
+tangent divided by ensemble-mean finite difference:
 
-| Control → objective | 6 h | 12 h | 18 h | 24 h |
-|---|---|---|---|---|
-| `crt` → cloud cover | 0.78 | 0.79 | 0.83 | 0.73 |
-| `crt` → liquid water path | 1.16 | 1.08 | 1.35 | 1.06 |
-| SST → column water vapour | 0.61 | 0.69 | 0.83 | 0.88 |
-| SST → outgoing longwave | 0.95 | 0.77 | 0.57 | 0.79 |
-| SST → cloud cover | 3.85 | 2.09 | 1.68 | 1.43 |
-| SST → liquid water path | 3.01 | 1.26 | 0.92 | 0.99 |
-| `cprcon` → column water vapour | 1.16 | 1.25 | 1.05 | 1.25 |
-| `cprcon` → ice water path | 1.05 | 0.91 | 0.64 | 0.90 |
-| `cprcon` → outgoing longwave | 0.72 | 0.64 | 0.65 | 0.66 |
+| Control → objective | 6 h | 12 h | 24 h |
+|---|---|---|---|
+| `crt` → cloud cover | 0.84 | 0.83 | 0.72 |
+| `crt` → liquid water path | 1.14 | 1.24 | 1.10 |
+| `crt` → TOA net shortwave | −0.11 | −0.42 | −0.17 |
+| SST → column water vapour | 0.62 | 0.70 | 0.94 |
+| SST → outgoing longwave | 0.87 | 0.52 | 0.88 |
+| SST → cloud cover | 2.75 | 1.90 | 1.85 |
+| SST → liquid water path | 3.37 | 1.28 | 2.14 |
+| SST → precipitation | 0.70 | 0.71 | 0.27 |
+| `cprcon` → column water vapour | 1.01 | 1.07 | 1.26 |
+| `cprcon` → ice water path | 0.86 | 0.77 | 0.86 |
+| `cprcon` → outgoing longwave | 0.73 | 0.64 | 0.70 |
+
+Of the 33 objective and horizon pairs the ensemble resolves, 26 are
+informative by the check's definition (right sign, within a factor of two).
+The seven that are not are the shortwave response to `crt` at all three
+horizons (see [below](#what-is-not-covered)), the cloud cover and liquid water
+path response to SST at 6 h, and the liquid water path and precipitation
+response to SST at 24 h. The precipitation response to `cprcon` is not
+resolved by eight members at any of the three horizons.
 
 With every switch at its exact setting the tangent of the liquid water path
 with respect to `crt` is a hundred times the finite-difference response after
 2 h.
 
+**How far it holds.** The same derivative settings on a 3-day SST tangent,
+against a single pair of runs at ±1 K: at 36 h the ratios are 1.40 (cloud
+cover), 0.96 (column water vapour), 1.49 (liquid water path) and 1.88
+(outgoing longwave). Between 36 h and 48 h the temperature tangent grows by a
+factor of 25, and at 48 h the same ratios are 6.3, 0.36, 4.2 and 21. The
+defaults buy a day and a half, not a week.
+
 **The alternatives for the cover**, all with the other three defaults in
-place, on the SST control:
+place, on the SST control and against a single pair of runs at ±1 K (the
+diagnostic harness the settings were developed on; its 24 h values for the
+default differ from the ensemble table by up to a factor of two in liquid
+water path, which is the size of the uncertainty of a 24 h tangent of that
+objective):
 
 | Cover derivative | Bounded to 24 h | SST → cover at 24 h | SST → liquid water path at 24 h |
 |---|---|---|---|
@@ -204,9 +232,9 @@ single weight on both cannot keep.
 - **Nothing changes in a forward run**, and the one-step derivative of a
   scheme with respect to its own parameters is exact.
 - **A multi-step derivative is an approximation by construction.** It leaves
-  out the response of the boundary-layer diffusivity to the perturbed state,
-  half of the cover's response to humidity, and the movement of the convective
-  cloud top and base. The sensitivity check of
+  out the response of the boundary-layer diffusivity and TKE to the perturbed
+  state, half of the cover's response to humidity, and the movement of the
+  convective cloud top and base. The sensitivity check of
   [](multi_step_differentiation.md) is how to find out whether it is
   informative for a given control, objective and horizon; run it before
   trusting a gradient in an optimisation.
@@ -219,23 +247,26 @@ single weight on both cannot keep.
       +physics.terms.sundqvist_cloud_fraction.params.state_derivative_scale=1.0
   ```
 
-  and `ascent_buoyancy_width=0.01`, `cloud_base_interpolation=true` on
-  `physics.terms.tiedtke_convection.params` for the two Tiedtke surrogates.
+- **To select the Tiedtke surrogates** (a logistic of the cloud-top buoyancy
+  test, an interpolated cloud base) in place of the reference derivative, set
+  `ascent_buoyancy_width=0.01` and `cloud_base_interpolation=true` on
+  `physics.terms.tiedtke_convection.params` in the same way.
 
 ## What is not covered
 
+- **Horizons beyond a day and a half.** The tangent grows again from about
+  40 h, as measured above.
 - **The response of the shortwave flux to cloud cover** has the wrong sign
   from the first step, for a reason unrelated to growth: the McICA sampling of
   cloud occurrence has no pathwise derivative (#1093).
-- **The first two hours of the SST → cloud response.** The finite-amplitude
+- **The first hours of the SST → cloud response.** The finite-amplitude
   response of cover and liquid water path changes sign between 2 h and 6 h; the
-  tangent has the later sign throughout.
-- **Precipitation.** The finite differences of global precipitation with
-  respect to `cprcon` disagree with each other in sign at 6 to 18 h, so there
-  is no reference to score the tangent against at these amplitudes.
-- **Aerosol hosts.** The settings were chosen on `t63-echam-2m`. The modal
-  aerosol microphysics has its own growth on a cold start of
-  `t63-echam-jam-mam4` (#1279).
+  tangent has the later sign throughout and is about three times too large at
+  6 h.
+- **Other hosts.** The settings were chosen on `t63-echam-2m` and apply to
+  every host that uses these schemes; the one-moment host has not been
+  scored. The modal aerosol microphysics has its own growth on a cold start
+  of `t63-echam-jam-mam4` (#1279).
 
 ## References
 

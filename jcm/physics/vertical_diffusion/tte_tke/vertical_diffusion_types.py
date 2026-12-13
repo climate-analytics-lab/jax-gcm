@@ -132,7 +132,11 @@ class VDiffParameters:
     # bound although the forward model is stable. 0 (the default) differentiates
     # the closure at the frozen trajectory state: its parameters keep their
     # derivative, and the implicit solve and the surface exchange stay
-    # differentiated through the live state. Forward values are the same for
+    # differentiated through the live state. The TKE and theta_v-variance
+    # source step is part of the closure, so at 0 the carried TKE and variance
+    # and the closure diagnostics (Richardson number, boundary-layer height,
+    # mixing length, exchange coefficients) have no derivative with respect to
+    # the state, the previous step's TKE included. Forward values are the same for
     # every setting; 1.0 is the exact derivative.
     closure_state_derivative_scale: float = struct.field(
         pytree_node=False, default=0.0)

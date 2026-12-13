@@ -173,8 +173,9 @@ handed over at l.1099-1102.
 - `differentiability` — the interior closure is differentiated at the frozen
   trajectory state by default
   (``VDiffParameters.closure_state_derivative_scale = 0``): its buoyancy,
-  shear, Richardson number, mixing length and exchange coefficients do not
-  respond to a perturbation of the state in the derivative, while the implicit
+  shear, Richardson number, mixing length, exchange coefficients and TKE
+  source step do not respond to a perturbation of the state in the derivative
+  (so neither do the carried TKE and the closure diagnostics), while the implicit
   solve, the surface exchange and every parameter keep their exact
   derivative. The coefficients are diagnosed from the profile they then
   diffuse, and the linearisation of that explicit feedback amplifies a
