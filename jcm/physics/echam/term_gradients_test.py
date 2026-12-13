@@ -624,8 +624,9 @@ _CHECKS: dict = {
     # ``cubase`` finds a cloud base at the top of the capped boundary layer,
     # but vertical diffusion carries more moisture out of the sub-cloud layers
     # than the surface evaporates into them, so ``cumastr``'s ``zlo1`` gate
-    # (``zdqpbl > 0``, mo_cumastr.f90:565) rejects the column, by about 30
-    # widths of its surrogate. The column subsides; nothing resupplies it.
+    # (``zdqpbl > 0``, mo_cumastr.f90:565) rejects the column, by about
+    # 6e-6 kg/m²/s (30 times the 2e-7 width its surrogate takes when
+    # selected). The column subsides; nothing resupplies it.
     ("tiedtke_convection", "stable"): _Check(
         off="the sub-cloud layer loses moisture (zdqpbl < 0): ECHAM's zlo1 "
             "gate makes the column non-convective"),

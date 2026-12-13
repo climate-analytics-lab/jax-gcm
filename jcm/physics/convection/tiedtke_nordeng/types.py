@@ -220,7 +220,10 @@ class ConvectionParameters:
         pytree_node=False, default=2.0e3)
     # The deep/shallow test ``zdqcv > MAX(0, -1.1·pqhfla·g)``
     # (mo_cumastr.f90:571-574), per unit of ``g`` [kg/m²/s].
-    # A plume on/off gate: default 0 (see the class docstring).
+    # A plume on/off gate: default 0 (see the class docstring). A positive
+    # width gives the scheme a humidity derivative of order 1e5 through the
+    # lagged dynamics tendency, with the sign of the type change rather than
+    # of the humidity response (#1223).
     deep_convergence_width: float = struct.field(
         pytree_node=False, default=0.0)
     # Interpolate complete neighboring plumes at the parcel's saturation level

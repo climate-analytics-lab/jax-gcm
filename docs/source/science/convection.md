@@ -166,7 +166,7 @@ humidity changes through the lagged dynamics tendency
 ``(q_now - q_after_physics)/dt``. The default keeps the
 derivative with type held fixed. A positive width blends complete shallow and
 deep column outputs, including their closures, but can still amplify the
-lagged humidity sensitivity. Forward values are unchanged. The
+lagged humidity sensitivity (#1223). Forward values are unchanged. The
 per-level ascent test is one surrogate, used for the continuing flux, the
 overshoot and, at the first interface above a cloud base at ``klevm1``, the
 column's ``ldcum``; the chain of decisions that makes ``ldcum`` weights the
@@ -174,6 +174,8 @@ whole ledger and the published mass fluxes, each link only where the links
 before it passed, so a column that is off carries the derivative of the
 switch that turned it off, applied to the ledger of the plume the scheme ran
 for it (at ECHAM's first-guess flux for a plume the ``zlo1`` gate rejects).
+That derivative is zero for a switch at width 0, which is the default of the
+plume on/off gates: an off column then has no derivative at all.
 Tiedtke-Nordeng's saturation is ECHAM's
 ``ua`` table, Sonntag (1990) over ice at and below the melting point and over
 water above (``jcm/physics/convection/tiedtke_nordeng/cuadjtq.py`` on

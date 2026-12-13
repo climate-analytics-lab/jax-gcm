@@ -185,8 +185,9 @@ decides whether a surface plume may convect at all (ECHAM's ``zlo1`` gate,
 which also requires the cloud-base parcel to carry more than 1 % more water
 than the environment there) and sets the plume's first-guess cloud-base flux
 ``zdqpbl/(g·zqumqe)``. ECHAM has no CAPE trigger, and neither does jcm; each
-of these decisions is ECHAM's in the value and carries the derivative of a
-logistic surrogate (:doc:`science/convection`).
+of these decisions is ECHAM's in the value, and its derivative is the
+reference one (zero) unless the width of its logistic surrogate is set
+(:doc:`science/convection`).
 
 **Configurable Parameters** (:py:class:`ConvectionParameters`):
 

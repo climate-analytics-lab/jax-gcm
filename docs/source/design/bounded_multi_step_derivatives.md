@@ -191,7 +191,8 @@ with a sharp drop of humidity above it; the product of such columns is the
 growth that sets in after six hours when that surrogate is on. The sub-cloud
 supply test fires in a single clear-sky column at the top of the boundary
 layer: with that surrogate on, one column at 16°N multiplies its whole
-temperature tangent by 37 in one step at 41 h, where the convection scheme's
+temperature tangent by 37 in one step of the full physics at 41 h (a time
+between the six of the table, whose 35 is the convection scheme alone), where the convection scheme's
 response to a humidity perturbation is 100 to 1000 times the finite difference
 of the forward scheme at any step size, and at most four such columns hold
 97 % or more of every increase of the global tangent between 36 h and 48 h. The onset is

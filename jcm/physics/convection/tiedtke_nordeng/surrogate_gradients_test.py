@@ -181,6 +181,43 @@ def test_default_type_gradient_matches_lagged_humidity_response():
         np.testing.assert_allclose(value, opt_in, rtol=1e-12)
 
 
+def test_plume_gate_surrogates_differentiate_a_column_that_is_off():
+    """The derivative of a rejected column is the selected surrogates'.
+
+    A column ECHAM's decisions switch off has no humidity derivative at the
+    default widths, where every plume on/off gate carries the step's. With
+    the surrogates selected the same column carries the gate's derivative
+    applied to the ledger of the plume the scheme ran for it, which has to be
+    finite in every column and is non-zero in the ones near a threshold.
+    """
+    with jax.enable_x64(True):
+        args = _reference_columns(jnp.float64)
+        humidity = args[_INPUTS.index("humidity")]
+
+        def response(params):
+            call = jax.vmap(_column_call(params))
+
+            def heating(q):
+                a = list(args)
+                a[_INPUTS.index("humidity")] = q
+                tendencies, diagnostics = call(*a)
+                return tendencies.dtedt, diagnostics.ktype
+
+            # A 1 % relative humidity perturbation of every column.
+            return jax.jit(lambda q: jax.jvp(
+                heating, (q,), (0.01 * q,), has_aux=True))(humidity)
+
+        _, d_default, ktype = response(ConvectionParameters.default())
+        _, d_surrogate, _ = response(
+            ConvectionParameters.default(**_ALL_SURROGATES))
+    off = np.asarray(ktype) == 0
+    d_default, d_surrogate = np.asarray(d_default), np.asarray(d_surrogate)
+    assert np.all(np.isfinite(d_default)) and np.all(np.isfinite(d_surrogate))
+    assert off.sum() > 100
+    np.testing.assert_array_equal(d_default[off], 0.0)
+    assert np.any(d_surrogate[off] != 0.0, axis=1).sum() > 100
+
+
 def _grad_wrt(field, base=None):
     base = ConvectionParameters.default() if base is None else base
 
