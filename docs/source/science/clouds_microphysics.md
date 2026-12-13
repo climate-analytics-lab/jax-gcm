@@ -438,6 +438,16 @@ soluble-aerosol number from a CCN climatology with a floor of 10⁷ kg⁻¹.
   response to a warming, and with respect to its parameters is exact. Values
   are the same for every setting and 1.0 is the exact derivative
   ({doc}`../design/bounded_multi_step_derivatives`).
+- Two-moment scheme, `differentiability` over many steps — two one-step
+  feedbacks of the scheme are stiff in the forward model and in its
+  derivative alike, and bound the horizon over which a multi-step derivative
+  of the ECHAM hosts is informative to about two days: the sublimation of ice
+  falling into a nearly clear layer, weighted by a cover diagnosed just above
+  its threshold (one-step eigenvalue about 7), and the deposition of vapour on
+  an ice mass near zero in air supersaturated with respect to ice, where the
+  crystal number and size are diagnosed from that mass (a 1e-10 kg/kg seed
+  deposits about a thousand times its mass within the step). Neither is
+  regularised (#1281).
 - Cover, saturation vapour pressure — ECHAM's: the Sonntag (1990) fit that
   ECHAM's lookup tables hold (``mo_echam_convect_tables.f90``), evaluated
   analytically rather than through the 0.025 K spline (they agree to 1e-10),

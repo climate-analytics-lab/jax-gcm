@@ -351,25 +351,32 @@ New capabilities
   it converts ``geopotential`` to ``zg`` with the model's own ``c.grav``, and
   it no longer leaves a partly written file behind.
 
-- **Multi-step derivatives of the ECHAM column physics stay bounded.** Three
-  closures whose linearisation amplifies a perturbation at every step,
+- **Multi-step derivatives of the ECHAM column physics stay bounded.** The
+  closures and decisions whose linearisation amplifies a perturbation,
   although the forward model is stable, are differentiated differently by
   default: the TTE-TKE closure at the frozen trajectory state
   (``VDiffParameters.closure_state_derivative_scale``, default 0); the
   Sundqvist cover with its humidity and pressure dependence at half weight
   and its temperature dependence exact
-  (``CloudParameters.state_derivative_scale``, default 0.5); and the Tiedtke
-  cloud-top buoyancy test and cloud base at their reference derivative
-  (``ascent_buoyancy_width`` 0, ``cloud_base_interpolation`` off). Forward
-  values are bitwise unchanged and the two scales have a setting for the
-  exact derivative. On ``t63-echam-2m`` the sensitivity check finds 26 of the
-  33 resolved pairs of objective (global-mean cloud cover, water paths, column
-  water vapour, outgoing longwave, precipitation) and horizon (6, 12 and
-  24 h) informative for a cloud parameter, an SST offset and a convection
-  parameter; with the exact derivatives the tangent of the liquid water path
-  with respect to the cloud parameter exceeds the finite-difference response
-  a hundredfold after 2 h. The tangent stays usable to about 36 h and grows
-  again after that.
+  (``CloudParameters.state_derivative_scale``, default 0.5); and the five
+  Tiedtke decisions that switch a whole plume on or off, and the cloud base,
+  at their reference derivative (``sub_cloud_supply_width``,
+  ``cloud_base_excess_width``, ``deep_convergence_width``,
+  ``ascent_condensate_width`` and ``ascent_buoyancy_width`` 0,
+  ``cloud_base_interpolation`` off). Forward values are bitwise unchanged and
+  the two scales have a setting for the exact derivative. On ``t63-echam-2m``
+  the sensitivity check finds every resolved response of global-mean cloud
+  cover, water paths, column water vapour, outgoing longwave and
+  precipitation to a cloud parameter, an SST offset and a convection
+  parameter informative (right sign, within a factor of two of the ensemble
+  finite difference) at 12, 24 and 36 h, and all but two at 48 h; on
+  ``t63-echam-jam`` the cloud cover and liquid water path responses to the
+  cloud parameter are informative through 24 h. With the exact derivatives
+  and the plume surrogates the tangent of the liquid water path with respect
+  to the cloud parameter exceeds the finite-difference response a hundredfold
+  after 2 h. Beyond two days the derivative is limited by the two-moment
+  microphysics. The shortwave response to cloud cover is not covered: the
+  McICA sampling of cloud occurrence has no pathwise derivative.
   ``jcm.guarded_math.scale_derivative`` is the helper. See
   :doc:`design/bounded_multi_step_derivatives`.
 - **Gradients through the column physics stay finite at empty reservoirs.** A
