@@ -388,10 +388,12 @@ Bug fixes
   each file on the first file's grid (``jcm.forcing.snap_to_grid``) when the
   coordinates agree to 1e-9; a different grid still raises.
 - **Tiedtke column transitions use complete plume calculations** (#665, #1223).
-  Cloud-base derivatives interpolate neighboring plume outputs at the dry
-  parcel's saturation crossing. This includes each candidate's moisture
-  budget, closure and heat/water ledger. The static option
-  ``cloud_base_interpolation=False`` restores the fixed-index derivative.
+  The static option ``cloud_base_interpolation=True`` makes cloud-base
+  derivatives interpolate neighboring plume outputs at the dry parcel's
+  saturation crossing, including each candidate's moisture budget, closure
+  and heat/water ledger; it is off by default, which holds the base index
+  fixed in the derivative, and ``ascent_buoyancy_width`` defaults to 0 (the
+  step, with its zero derivative).
   Downdraft-start interpolation likewise carries both candidate descents
   through their closures and final ledgers; ``lfs_interpolation=False``
   restores the fixed-start derivative. The separate CAPE/CIN diagnostic

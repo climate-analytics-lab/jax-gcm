@@ -124,7 +124,7 @@ agree to 2.1e-12 or better (``cumastr_reference_test.py``).
 
 The decisions support named surrogate derivatives (``switches.py`` and
 ``_convection_surrogate``; see {doc}`../design/surrogate_gradients`): the
-value is ECHAM's. The default ``cloud_base_interpolation=True`` interpolates
+value is ECHAM's. With ``cloud_base_interpolation=True`` (off by default) the scheme interpolates
 complete neighboring plumes at the dry parcel's saturation crossing for
 derivatives only. Both candidates run their own budgets and closures; their
 heat, water and flux outputs use the same interpolation weight. The
@@ -132,7 +132,8 @@ interpolant supplies the derivative of each layer's extensive ledger, and
 the division by the layer air mass is differentiated exactly, so the tangent
 column budgets close under a surface-pressure perturbation too. This removes
 the base-level jump from that interpolant while leaving other discrete
-decisions in place. Set it to ``False`` for a fixed-index derivative.
+decisions in place. The default ``False`` holds the base index fixed in the
+derivative.
 The default ``lfs_interpolation=True`` similarly interpolates neighboring
 downdraft starts at zero mixture buoyancy. Both candidates must pass the
 reference cloud/rain eligibility tests, and each feeds its own closure,
@@ -143,7 +144,7 @@ layer window with ``cape_buoyancy_width=0.01`` m/s², together with the
 cloud-base interpolation. Zero width restores the exact LFC/EL window.
 These choices change derivatives only; no forward cloud or rain is added.
 A positive width selects a logistic derivative for the other switches. Defaults are
-``ascent_buoyancy_width`` (0.01 K), ``ascent_mass_flux_width`` (2e-3 of the
+``ascent_buoyancy_width`` (0 K by default: the step, with its zero derivative), ``ascent_mass_flux_width`` (2e-3 of the
 cloud-base flux), ``ascent_condensate_width`` (1e-8 kg/kg, a rescaled
 logistic that is exactly zero without condensation),
 ``precip_onset_width`` (2000 Pa), ``deep_convergence_width`` (0, reference

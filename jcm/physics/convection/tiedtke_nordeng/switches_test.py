@@ -30,8 +30,11 @@ from jcm.physics.surrogate_gradient import with_surrogate_gradient
 from jcm.testing import check_gradients, check_surrogate_gradient
 
 _DEFAULT = ConvectionParameters.default()
+# These tests are of the logistic surrogates, so the buoyancy gate is given
+# the 0.01 K logistic explicitly: its default width is 0, the exact step.
+_BUOYANCY_LOGISTIC_WIDTH = 0.01
 _ASCENT_WIDTHS = (_DEFAULT.ascent_condensate_width,
-                  _DEFAULT.ascent_buoyancy_width,
+                  _BUOYANCY_LOGISTIC_WIDTH,
                   _DEFAULT.ascent_mass_flux_width)
 
 
@@ -44,6 +47,18 @@ def _ascent_args(n=41, seed=0):
     mfub = jnp.asarray(rng.uniform(1e-3, 5e-2, n))
     mfu = mfub * jnp.asarray(rng.uniform(0.0, 0.03, n))
     return cond, zbuo, mfu, mfub
+
+
+def test_defaults_keep_the_reference_derivative_of_the_buoyancy_gate():
+    """Zero width and no cloud-base interpolation: the step's zero derivative."""
+    assert _DEFAULT.ascent_buoyancy_width == 0.0
+    assert _DEFAULT.cloud_base_interpolation is False
+    zbuo = jnp.asarray([-0.003, 0.002])
+    np.testing.assert_array_equal(
+        jax.vmap(jax.grad(lambda d: threshold_switch(
+            d, _DEFAULT.ascent_buoyancy_width)))(zbuo), 0.0)
+    _, surrogate = threshold_pair(_BUOYANCY_LOGISTIC_WIDTH)
+    assert np.all(np.asarray(jax.vmap(jax.grad(surrogate))(zbuo)) > 1.0)
 
 
 class TestThresholdSwitch:

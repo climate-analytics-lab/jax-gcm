@@ -680,7 +680,7 @@ and a gradient with respect to them does not exist:
      - removed (no code read it)
      - –
    * - ``smooth_term_buoy``
-     - ``ascent_buoyancy_width``, default 0.01
+     - ``ascent_buoyancy_width``, default 0
      - K (was m/s²)
    * - ``smooth_term_mf``
      - ``ascent_mass_flux_width``, default 2e-3
@@ -699,7 +699,7 @@ and a gradient with respect to them does not exist:
        ``cloud_base_excess_width`` (0.1 of ``zdqmin``), new
      - the ``zlo1`` gate
    * - –
-     - ``cloud_base_interpolation``, default True
+     - ``cloud_base_interpolation``, default False
      - derivative of complete neighboring cloud-base columns
    * - –
      - ``lfs_interpolation``, default True
@@ -716,8 +716,8 @@ fields, from Hydra (``+physics.convection.trigger_cape=...``,
 the trigger are ``cu_cminbuoy``/``cu_cmaxbuoy``/``cu_cbfac`` (the sub-grid
 buoyancy excess ``zlift``) and the entrainment rates. Setting a width to zero
 selects the reference derivative, which is zero across each decision.
-Set ``cloud_base_interpolation=False`` and ``lfs_interpolation=False`` as
-well to keep the cloud-base and downdraft-start indices fixed in derivatives.
+Set ``lfs_interpolation=False`` as well to keep the downdraft-start index
+fixed in derivatives (``cloud_base_interpolation`` is off by default).
 Positive ``deep_convergence_width`` values blend
 complete shallow and deep outputs, including their closures.
 ``ConvectionParameters`` is a ``flax.struct`` dataclass: ``.replace`` works

@@ -133,7 +133,8 @@ def test_tangent_ledgers_close_when_layer_mass_changes(mass_input):
         inputs, _ = _inputs()
         wind = jnp.linspace(-10., 10., inputs["temperature"].size)
         inputs.update(u_wind=wind, v_wind=-.5 * wind)
-        config = ConvectionParameters.default()
+        # The interpolated derivative is the object of this test.
+        config = ConvectionParameters.default(cloud_base_interpolation=True)
         assert config.cloud_base_interpolation and config.lfs_interpolation
         q, p = inputs["humidity"], inputs["pressure"]
         half = reconstruct_pressure_half(p)

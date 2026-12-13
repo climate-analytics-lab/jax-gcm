@@ -291,9 +291,13 @@ class TestAcrossTheOnset:
             args = [jnp.asarray(ref[f"input_{k}"][rows], jnp.float64)
                     for k in _INPUTS]
             # Isolate the ascent gates; base interpolation has its own tests.
+            # The buoyancy gate's logistic (0.01 K) is selected explicitly:
+            # this test is of the surrogate derivative, and its default width
+            # is 0 (the step).
             heat, dheat, ktype, precip = self._heating_jvp(
                 ConvectionParameters.default(cloud_base_interpolation=False,
-                                             lfs_interpolation=False))(*args)
+                                             lfs_interpolation=False,
+                                             ascent_buoyancy_width=0.01))(*args)
             heat_r, dheat_r, ktype_r, precip_r = self._heating_jvp(
                 ConvectionParameters.default(**_ZERO_WIDTHS))(*args)
         heat, dheat = np.asarray(heat), np.asarray(dheat)

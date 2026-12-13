@@ -58,9 +58,16 @@ class ConvectionParameters:
     (:mod:`~jcm.physics.convection.tiedtke_nordeng.switches`,
     ``docs/source/design/surrogate_gradients.md``). A width of zero selects
     the reference derivative; this is the default for the deep/shallow
-    choice. ``cloud_base_interpolation`` is a separate static switch: by
-    default, derivatives interpolate complete neighboring cloud-base plumes
-    at the dry parcel's saturation crossing. ``lfs_interpolation`` does the
+    choice and for the updraft cloud-top buoyancy gate
+    (``ascent_buoyancy_width``). Both of those and the cloud-base
+    interpolation below carry the slope of a step across a decision that the
+    next step's state feeds back on, which gives a multi-step tangent a
+    per-step gain above one although the forward model is stable, so the
+    defaults keep the reference derivative there; the surrogate is one static
+    setting away. ``cloud_base_interpolation`` is a separate static switch:
+    when True, derivatives interpolate complete neighboring cloud-base plumes
+    at the dry parcel's saturation crossing (off by default for the reason
+    above). ``lfs_interpolation`` does the
     same for the downdraft start and the closure it feeds. The diagnostic
     LFC/EL window uses ``cape_buoyancy_width``. ECHAM has no CAPE trigger, and neither does
     this scheme: a surface plume convects when ``cubase`` finds a buoyant
@@ -184,8 +191,12 @@ class ConvectionParameters:
     # The ascent test (mo_cuascent.f90:442-451), per factor:
     ascent_condensate_width: float = struct.field(
         pytree_node=False, default=1.0e-8)   # condensed vapour [kg/kg]
+    # The cloud-top buoyancy gate ``zbuo > 0``: the default 0 keeps ECHAM's
+    # step with its zero derivative, because a logistic of width 0.01 K has a
+    # slope of 25 per K and feeds the next step's state back into the updraft
+    # with a gain above one; a positive width [K] selects the logistic.
     ascent_buoyancy_width: float = struct.field(
-        pytree_node=False, default=0.01)     # ``zbuo`` [K]
+        pytree_node=False, default=0.0)      # ``zbuo`` [K]
     ascent_mass_flux_width: float = struct.field(
         pytree_node=False, default=2.0e-3)   # ``pmfu/pmfub - 0.01`` [-]
     # The precipitation onset ``zpbase - paphp1 >= zdnoprc``
@@ -197,9 +208,12 @@ class ConvectionParameters:
     # Opt in: a narrow logistic amplifies the lagged humidity difference (#1223).
     deep_convergence_width: float = struct.field(
         pytree_node=False, default=0.0)
-    # Interpolate complete neighboring plumes at the parcel's saturation level.
+    # Interpolate complete neighboring plumes at the parcel's saturation level
+    # for derivatives only. Off by default: the interpolant gives the base
+    # level a slope that a multi-step tangent amplifies (see the class
+    # docstring); the forward value is exact either way.
     cloud_base_interpolation: bool = struct.field(
-        pytree_node=False, default=True)
+        pytree_node=False, default=False)
     # Blend complete closure/ledger calculations across a downdraft start level.
     lfs_interpolation: bool = struct.field(pytree_node=False, default=True)
     # Diagnostic LFC/EL transition, about 0.3 K of virtual-T excess at 300 K.
@@ -251,7 +265,7 @@ class ConvectionParameters:
                  cu_midlev_ptop=30_000.0,
                  lmfdudv=True, cu_lmfmid=True,
                  conservative_downdraft_uptake=True,
-                 cloud_base_interpolation=True,
+                 cloud_base_interpolation=False,
                  lfs_interpolation=True,
                  **widths) -> 'ConvectionParameters':
         """Return default convection parameters.

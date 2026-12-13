@@ -115,9 +115,9 @@ scheme does (`speedy_vdiff._pbl_moisture_flux`).
 
 | Site | Exact value | Surrogate | Width |
 |---|---|---|---|
-| Tiedtke ascent test, each interface (`convection/tiedtke_nordeng/switches.py::ascent_test`) | `cuasc`'s `pqu < zqold`, `zbuo > 0`, `pmfu ≥ 0.01·pmfub` (`mo_cuascent.f90:442-451`) | product of a rescaled logistic of the condensate and logistics of `zbuo` and of the flux fraction | `ascent_condensate_width` 1e-8 kg/kg, `ascent_buoyancy_width` 0.01 K, `ascent_mass_flux_width` 2e-3 |
+| Tiedtke ascent test, each interface (`convection/tiedtke_nordeng/switches.py::ascent_test`) | `cuasc`'s `pqu < zqold`, `zbuo > 0`, `pmfu ≥ 0.01·pmfub` (`mo_cuascent.f90:442-451`) | product of a rescaled logistic of the condensate and logistics of `zbuo` and of the flux fraction | `ascent_condensate_width` 1e-8 kg/kg, `ascent_buoyancy_width` 0 K by default (the step, zero derivative; positive widths in K select the logistic), `ascent_mass_flux_width` 2e-3 |
 | Tiedtke precipitation onset (`updraft.py`) | `zpbase − paphp1 ≥ zdnoprc` (l.454-455) | logistic of the depth excess | `precip_onset_width` 2000 Pa |
-| Tiedtke cloud-base level (`tiedtke_nordeng.py::_convection_surrogate`) | first reachable condensing, buoyant interface | complete neighboring columns interpolated at the dry parcel's saturation crossing | `cloud_base_interpolation=True`; no tunable width |
+| Tiedtke cloud-base level (`tiedtke_nordeng.py::_convection_surrogate`) | first reachable condensing, buoyant interface | complete neighboring columns interpolated at the dry parcel's saturation crossing | `cloud_base_interpolation=True` (off by default); no tunable width |
 | Tiedtke downdraft start (`downdraft.py::find_lfs`) | highest eligible negatively buoyant mixture | neighboring starts interpolated at zero mixture buoyancy, each carried through closure and the final ledger | `lfs_interpolation=True`; no tunable width |
 | CAPE/CIN diagnostic LFC and EL (`switches.py::cape_cin_window`) | first contiguous buoyant layer at or above cloud base | logistic first-layer window and softplus positive/negative work | `cape_buoyancy_width` 0.01 m/s²; diagnostic only |
 | Tiedtke deep/shallow type (`tiedtke_nordeng.py::_convection_surrogate`) | `zdqcv > zhelp` (`mo_cumastr.f90:571-574`) | logistic blend of complete shallow and deep columns, opt-in | `deep_convergence_width` 0 by default (reference derivative); positive widths in kg m⁻² s⁻¹ |
@@ -222,8 +222,8 @@ parcel and saturation calculation are the same ones used by `cubase`.
 An absent or inhibited surface cloud base is not extrapolated, and the
 lowest testable interface has no lower candidate. These cases use the
 existing column. The forward calculation still uses the exact integer base.
-`cloud_base_interpolation=False` restores the derivative with that index held
-fixed. The mid-level trigger and other level selections are unchanged. Integer diagnostics still have
+The default `cloud_base_interpolation=False` holds that index fixed in the
+derivative; `True` selects the interpolation. The mid-level trigger and other level selections are unchanged. Integer diagnostics still have
 no tangent; downstream decisions made from them are not smoothed by this
 column surrogate.
 
@@ -314,7 +314,7 @@ the complete-column logistic derivative, or use the Hydra override
 This is a choice of surrogate, not a validated width for sensitivity analysis.
 The other running-scheme widths keep their defaults. To select reference derivatives for
 all Tiedtke decisions in Python, use
-`ConvectionParameters.default(cloud_base_interpolation=False, lfs_interpolation=False, **{name: 0.0 for name in SURROGATE_WIDTH_FIELDS})`,
+`ConvectionParameters.default(cloud_base_interpolation=False, lfs_interpolation=False, **{name: 0.0 for name in SURROGATE_WIDTH_FIELDS})` (`cloud_base_interpolation` is already off by default),
 with both names imported from `jcm.physics.convection.tiedtke_nordeng.types`.
 
 ## What a user has to know

@@ -231,7 +231,7 @@ logistic surrogate (:doc:`science/convection`).
      - Widths of the surrogates of the ascent test's buoyancy (K), 1 %
        flux (fraction of the cloud-base flux) and condensation (kg/kg)
        conditions. Static; derivative only
-     - 0.01, 2.0e-3, 1.0e-8
+     - 0.0, 2.0e-3, 1.0e-8
    * - ``precip_onset_width``
      - Width of the surrogate of the ``zdnoprc`` precipitation onset (Pa).
        Static; derivative only
@@ -248,7 +248,7 @@ logistic surrogate (:doc:`science/convection`).
    * - ``cloud_base_interpolation``
      - Interpolate complete neighboring plumes at the parcel saturation
        crossing for derivatives. Static; forward values stay exact
-     - True
+     - False
    * - ``lfs_interpolation``
      - Interpolate neighboring downdraft starts through closure and the final
        ledger for derivatives. Static; forward values stay exact
