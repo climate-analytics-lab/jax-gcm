@@ -254,11 +254,18 @@ def get_upward_longwave_rad_fluxes(
         physics_data.speedy_coords.fsg,
         stratosphere_sigma_top_for(physics_data.speedy_coords, parameters.mod_radcon))
     dhs = physics_data.speedy_coords.dhs
-    corlw = dhs[:, jnp.newaxis, jnp.newaxis] * stratc[:, :, 1][jnp.newaxis] * st4a[:, :, :, 0]
-    corlw = jnp.where(strat_mask, corlw, 0.0)
-    corlw = corlw.at[0].add(stratc[:, :, 0])  # polar-night cooling at the top layer
-    dfabs = dfabs - corlw
-    ftop = jnp.sum(corlw, axis=0)
+    # The same correction is formed twice, once as a select for the TOA sum and once
+    # as a 0/1 factor on the layer thickness for the heating-rate subtraction. They
+    # are equal term by term; they are written differently only because XLA's CPU
+    # multiply-add contraction rounds the two consumers differently for a per-column
+    # mask than for a per-level one, and with equal profile values (the default) the
+    # result must keep the rounding of the single-threshold scheme.
+    cool = dhs[:, jnp.newaxis, jnp.newaxis] * stratc[:, :, 1][jnp.newaxis] * st4a[:, :, :, 0]
+    corlw_top = jnp.where(strat_mask, cool, 0.0).at[0].add(stratc[:, :, 0])
+    corlw_lay = ((dhs[:, jnp.newaxis, jnp.newaxis] * strat_mask) * stratc[:, :, 1][jnp.newaxis]
+                 * st4a[:, :, :, 0]).at[0].add(stratc[:, :, 0])
+    dfabs = dfabs - corlw_lay
+    ftop = jnp.sum(corlw_top, axis=0)
 
     ftop += jnp.sum(flux, axis = -1)
 
