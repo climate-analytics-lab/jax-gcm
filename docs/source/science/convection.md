@@ -146,16 +146,24 @@ layer window with ``cape_buoyancy_width=0.01`` m/s² and, with
 ``cloud_base_interpolation=True``, the cloud-base interpolation. Zero width
 restores the exact LFC/EL window.
 These choices change derivatives only; no forward cloud or rain is added.
-A positive width selects a logistic derivative for the other switches. Defaults are
-``ascent_buoyancy_width`` (0 K: the step, with its zero derivative), ``ascent_mass_flux_width`` (2e-3 of the
-cloud-base flux), ``ascent_condensate_width`` (1e-8 kg/kg, a rescaled
-logistic that is exactly zero without condensation),
-``precip_onset_width`` (2000 Pa), ``deep_convergence_width`` (0, reference
-derivative), ``sub_cloud_supply_width`` (2e-7 kg m⁻² s⁻¹) and
-``cloud_base_excess_width`` (0.1 of ``zdqmin``). They are static fields of
-``ConvectionParameters``; zero selects the reference derivative. The deep/shallow
-surrogate is opt-in: its narrow logistic amplifies humidity changes through the
-lagged dynamics tendency ``(q_now - q_after_physics)/dt``. The default keeps the
+A positive width selects a logistic derivative for a switch; zero selects the
+reference derivative (the step, with zero derivative). The plume on/off gates
+default to zero: ``ascent_buoyancy_width`` (K), ``ascent_condensate_width``
+(kg/kg; the logistic is a rescaled one that is exactly zero without
+condensation), ``deep_convergence_width``, ``sub_cloud_supply_width`` (kg m⁻² s⁻¹)
+and ``cloud_base_excess_width`` (fraction of ``zdqmin``). A logistic of width
+w across a decision over a whole plume has slope (whole-plume tendency)/(4w),
+and the widths that keep it sharp are far smaller than the change one step
+makes in the gated quantity, so nothing the step controls bounds the slope;
+a single column can then carry a one-step gain of tens to hundreds. The
+surrogates that default on have a bounded slope: ``ascent_mass_flux_width``
+(2e-3 of the cloud-base flux, where the plume flux is already about 1 % of its
+base flux), ``precip_onset_width`` (2000 Pa, about one layer, so the slope is
+about the per-level change) and ``lfs_interpolation`` (a blend of complete
+solutions at neighbouring levels). All widths are static fields of
+``ConvectionParameters``. The deep/shallow surrogate, when selected, amplifies
+humidity changes through the lagged dynamics tendency
+``(q_now - q_after_physics)/dt``. The default keeps the
 derivative with type held fixed. A positive width blends complete shallow and
 deep column outputs, including their closures, but can still amplify the
 lagged humidity sensitivity. Forward values are unchanged. The

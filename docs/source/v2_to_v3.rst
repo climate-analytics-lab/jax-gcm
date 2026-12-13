@@ -686,7 +686,7 @@ and a gradient with respect to them does not exist:
      - ``ascent_mass_flux_width``, default 2e-3
      - fraction of the cloud-base flux
    * - ``smooth_term_cond``
-     - ``ascent_condensate_width``, default 1e-8
+     - ``ascent_condensate_width``, default 0 (reference derivative)
      - kg/kg
    * - ``smooth_precip_pa``
      - ``precip_onset_width``, default 2000
@@ -695,8 +695,9 @@ and a gradient with respect to them does not exist:
      - ``deep_convergence_width``, default 0 (reference derivative)
      - kg m⁻² s⁻¹
    * - –
-     - ``sub_cloud_supply_width`` (2e-7 kg m⁻² s⁻¹) and
-       ``cloud_base_excess_width`` (0.1 of ``zdqmin``), new
+     - ``sub_cloud_supply_width`` (kg m⁻² s⁻¹) and
+       ``cloud_base_excess_width`` (fraction of ``zdqmin``), new, default 0
+       (reference derivative)
      - the ``zlo1`` gate
    * - –
      - ``cloud_base_interpolation``, default False
