@@ -432,3 +432,134 @@ class TestConvectionTriggerResolutionInvariance(unittest.TestCase):
             np.testing.assert_array_equal(
                 mask, ref,
                 err_msg=f"convective trigger decision drifted at nlev={kx}")
+
+
+class TestConvectionDilution(unittest.TestCase):
+    """Entraining-parcel cloud top (``entrainment_eps``)."""
+
+    KX, IX, IL = 8, 96, 48
+
+    def setUp(self):
+        from jcm.physics.speedy.params import Parameters
+        from jcm.physics.speedy.speedy_coords import SpeedyCoords, get_speedy_coords
+        from jcm.physics.speedy.physics_data import PhysicsData
+        from jcm.physics.clouds.speedy_humidity import get_qsat
+        from jcm.constants import cpd, rd
+
+        kx, ix, il = self.KX, self.IX, self.IL
+        coords = get_speedy_coords(layers=kx, nodal_shape=(ix, il))
+        self.speedy_coords = SpeedyCoords.from_coordinate_system(coords)
+        sig = self.speedy_coords.fsg[:, jnp.newaxis, jnp.newaxis]
+        self.ps = jnp.ones((ix, il))
+        # A conditionally unstable profile: the saturated boundary layer beats the
+        # saturation moist static energy aloft.
+        ta = jnp.broadcast_to(300.0 * sig ** 0.2, (kx, ix, il))
+        phi = -rd * 300.0 * jnp.log(sig) * jnp.ones((1, ix, il))
+        self.se = cpd * ta + phi
+        self.ta = ta
+        self.qsat = get_qsat(ta, self.ps, sig)
+        self.physics_data = PhysicsData.zeros((ix, il), kx, speedy_coords=self.speedy_coords)
+        self.base = Parameters.default()
+
+    def _parameters(self, eps):
+        p = self.base
+        return p.replace(convection=p.convection.replace(entrainment_eps=jnp.array(eps)))
+
+    def _humidity(self, free_rh):
+        """Near-saturated boundary layer under a free troposphere of relative humidity ``free_rh``."""
+        level = jnp.arange(self.KX)[:, jnp.newaxis, jnp.newaxis]
+        rh = jnp.where(level == self.KX - 1, 0.98, free_rh)
+        return rh * self.qsat
+
+    def _flux_top(self, qa, eps):
+        from jcm.physics.convection.speedy_convection import _diagnose_convection
+        _, flux_top, _, _ = _diagnose_convection(
+            self.ps, self.se, qa, self.qsat, self._parameters(eps), self.physics_data)
+        return flux_top[0, 0]
+
+    def test_zero_entrainment_is_the_undiluted_parcel_exactly(self):
+        from jcm.physics.convection.speedy_convection import _diluted_parcel_mse
+        kx = self.KX
+        h_base = 3.0e5 + jnp.arange(5.0).reshape(5, 1)
+        h_env = 2.5e5 + 1.0e3 * jnp.arange(kx * 5.0).reshape(kx, 5)
+        out = _diluted_parcel_mse(h_base[:, 0], h_env, self.speedy_coords.hsg, jnp.array(0.0),
+                                  np.arange(1, kx - 3))
+        np.testing.assert_array_equal(
+            np.asarray(out), np.broadcast_to(np.asarray(h_base[:, 0]), out.shape))
+
+    def test_default_cloud_top_is_the_undiluted_test(self):
+        # Cloud top is the highest candidate where the saturated boundary layer beats the
+        # saturation moist static energy at the interface below it.
+        from jcm.physics.speedy.physical_constants import alhc
+        kx = self.KX
+        qa = self._humidity(0.95)
+        mss = np.asarray(self.se + alhc * self.qsat)[:, 0, 0]
+        wvi = np.asarray(self.speedy_coords.wvi)
+        mss2 = mss[:-1] + wvi[:-1, 1] * np.diff(mss)
+        mse0 = float(np.asarray(self.se + alhc * qa)[kx - 1, 0, 0])
+        mss0 = max(mse0, mss[kx - 1])
+        strat = np.asarray(self.speedy_coords.fsg) < 0.2 - 1e-5
+        top = kx
+        for m in range(1, kx - 3):
+            if mss0 > mss2[m] and not strat[m]:
+                top = m + 1
+                break
+        self.assertEqual(int(self._flux_top(qa, 0.0)), top)
+
+    def test_dilution_lowers_cloud_top_and_dry_air_lowers_it_more(self):
+        moist, dry = self._humidity(0.95), self._humidity(0.60)
+        eps = 1.0
+        top0 = int(self._flux_top(moist, 0.0))
+        top_moist = int(self._flux_top(moist, eps))
+        top_dry = int(self._flux_top(dry, eps))
+        # a larger index is a lower level
+        self.assertGreater(top_moist, top0)
+        self.assertGreaterEqual(top_dry, top_moist)
+        # without entrainment the free-troposphere humidity does not matter
+        self.assertEqual(int(self._flux_top(dry, 0.0)), top0)
+        # strong dilution of a dry column removes the cloud entirely
+        self.assertEqual(int(self._flux_top(dry, 8.0)), self.KX + 1)  # kx+1: no convection
+
+    def test_dilution_conserves_column_moisture_and_moist_static_energy(self):
+        from jcm.constants import cpd
+        from jcm.physics.speedy.physical_constants import alhc
+        from jcm.physics.convection.speedy_convection import get_convection_tendencies
+        from jcm.physics_interface import PhysicsState
+        from jcm.physics.speedy.physics_data import HumidityData
+        kx, ix, il = self.KX, self.IX, self.IL
+        qa = self._humidity(0.95)
+        grdscp = self.speedy_coords.grdscp[:, jnp.newaxis, jnp.newaxis]
+        grdsig = self.speedy_coords.grdsig[:, jnp.newaxis, jnp.newaxis]
+        for eps in (0.0, 1.0, 3.0):
+            state = PhysicsState.zeros(
+                (kx, ix, il), temperature=self.ta, geopotential=(self.se - cpd * self.ta),
+                specific_humidity=qa, normalized_surface_pressure=self.ps)
+            pd = self.physics_data.copy(humidity=HumidityData.zeros((ix, il), kx, qsat=self.qsat))
+            tend, pd = get_convection_tendencies(state, pd, self._parameters(eps))
+            dfse = tend.temperature / grdscp * self.ps
+            dfqa = tend.specific_humidity / grdsig * self.ps
+            precnv = pd.convection.precnv
+            self.assertGreater(float(precnv.max()), 0.0)
+            scale = float(jnp.abs(dfqa).max())
+            np.testing.assert_allclose(dfqa.sum(0) + precnv, 0.0, atol=2e-5 * scale)
+            h = dfse + alhc * dfqa
+            np.testing.assert_allclose(h.sum(0), 0.0, atol=2e-5 * float(jnp.abs(dfse).max()))
+
+    def test_column_and_grid_agree_and_gradient_matches_finite_difference(self):
+        from jcm.physics.convection.speedy_convection import _diluted_parcel_mse
+        kx = self.KX
+        rng = np.random.default_rng(0)
+        h_env = jnp.asarray(3.0e5 + 2.0e4 * rng.random((kx, 5, 3)))
+        h_base = jnp.asarray(3.3e5 + 1.0e3 * rng.random((5, 3)))
+        cand = np.arange(1, kx - 3)
+        hsg = self.speedy_coords.hsg
+        grid = _diluted_parcel_mse(h_base, h_env, hsg, jnp.array(1.3), cand)
+        col = _diluted_parcel_mse(h_base[2, 1], h_env[:, 2, 1], hsg, jnp.array(1.3), cand)
+        np.testing.assert_allclose(grid[:, 2, 1], col, rtol=1e-6)
+
+        # The parcel is linear in h, so the finite difference is taken on the values in kJ/kg
+        # relative to the base, which keeps it clear of float32 rounding.
+        f = lambda e: _diluted_parcel_mse((h_base - 3.0e5) * 1e-3, (h_env - 3.0e5) * 1e-3, hsg, e, cand).sum()
+        e0, d = 1.3, 2e-2
+        fd = (f(e0 + d) - f(e0 - d)) / (2 * d)
+        np.testing.assert_allclose(jax.grad(f)(jnp.array(e0)), fd, rtol=1e-2)

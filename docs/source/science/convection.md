@@ -54,7 +54,20 @@
   2 %), so the two footprints agree closely rather than exactly.
 - **SPEEDY convection** (``jcm/physics/convection/speedy_convection.py::diagnose_convection``)
   — SPEEDY's simplified Tiedtke (1993) mass-flux scheme with a
-  conditional-instability trigger on saturation moist static energy.
+  conditional-instability trigger on saturation moist static energy. The
+  boundary-layer parcel that the cloud-top and trigger tests lift is undiluted
+  in SPEEDY (``entrainment_eps = 0``, the default), so cloud top does not see
+  how dry the free troposphere is. ``entrainment_eps`` > 0 lets that parcel
+  entrain environmental air, layer by layer, with a fractional entrainment
+  ``eps`` per unit ``ln(sigma)`` (``h_p -> h_p + (1 - exp(-eps dln sigma))
+  (h_env - h_p)``, ``h_env = se + alhc q``, ``_diluted_parcel_mse``): cloud top
+  is then the highest level at which the diluted parcel is still more
+  energetic than the saturated environment, and a dry free troposphere lowers
+  it or switches the column off. This is an entraining-plume cloud-top test of
+  the kind used in mass-flux schemes (the ascent of ECHAM's ``cuasc`` entrains
+  environmental air along the plume); the mass-flux entrainment profile and
+  the single detrainment layer are SPEEDY's unchanged. The cloud top is a
+  level index, so the parameter has no derivative through it.
 - **Betts-Miller**
   (``jcm/physics/convection/betts_miller/betts_miller_terms.py::BettsMillerConvection``;
   core ``betts_miller.py``) — a faithful port of Isca's ``betts_miller.f90``
