@@ -21,6 +21,7 @@ from jcm.physics.speedy.physical_constants import alhc
 from jcm.physics.speedy.smoothing import (
     _safe_width, smooth_gate, smooth_pos, surrogate_of, surrogate_pair,
 )
+from jcm.physics.clouds.rain_evaporation import layer_rain_evaporation
 
 def _humidity_trigger(qa_surface, qthr_surface, qsat_surface, qa_pbl_top, qthr_pbl_top, qsat_pbl_top, width):
     """``qdif`` on the humidity-trigger branch: the gated surface-layer excess.
@@ -234,6 +235,121 @@ def _plume_fluxes(base, enmass_tracer, survival):
     shed = ((survival[1:] - survival[:-1]) * accumulated[1:]
             + (1.0 - survival[:-1]) * enmass_tracer[:-1])
     return survival * accumulated, shed
+
+
+def _rain_evaporation_and_downdraft(
+        rain_made, se, qa, qsat, temperature, sb_interface, qb_interface,
+        cbmf, flux_top, psa, coords, conv):
+    """Flux convergences of rain evaporation and of the saturated downdraft, and the rain they remove.
+
+    Walks the column from the top down carrying the convective rain flux
+    ``R`` (g m-2 s-1) still falling; the rain made in a layer joins ``R`` in
+    that layer. Two sinks of that rain act in each layer, in this order.
+
+    **Downdraft** (``downdraft_fraction`` eta_d; Tiedtke 1989's saturated
+    downdraft in its simplest form). A stream of mass flux
+    ``M_d = eta_d * cbmf`` [kg m-2 s-1] is fed by the air of the level of
+    free sinking, the layer below the cloud top (and above the boundary
+    layer) whose saturation moist static energy ``h* = se + alhc qsat`` is
+    lowest: the mid-tropospheric minimum that makes air there heavier than
+    its surroundings once rain evaporates into it. The stream keeps the moist
+    static energy ``h_d`` that air had (evaporation, compression and the
+    descent leave it unchanged), evaporates rain into itself as far as that
+    brings it to saturation at each layer's temperature (``q_target``, from
+    the linearised saturation curve about the layer temperature), no further
+    than the rain falling and never drying, and descends without lateral
+    exchange to the boundary layer, where it is deposited. The environment
+    rises to compensate at each interface it crosses (interface values as for
+    the updraft's compensating subsidence). The stream's state in a layer is
+    ``q_d`` (its moisture) and ``h_d - alhc q_d`` (its dry static energy);
+    the water it takes up, ``e_dd``, is the rain removed.
+
+    **Evaporation** (``rain_evap_coef``; :func:`layer_rain_evaporation`) of
+    the rain still falling after the downdraft into the layer's own
+    environment, in the layers whose centre has sigma above
+    ``rain_evap_sigma``.
+
+    A layer's flux convergence is the flux of the stream and of the
+    compensating environment through its two interfaces plus its own
+    evaporation as vapour (``+e``) and cooling (``-alhc e`` of dry static
+    energy). The stream and compensation fluxes telescope to zero over the
+    column and each unit of evaporation adds ``e`` of vapour and removes
+    ``alhc e`` of dry static energy, so the column's water gain equals the
+    rain removed and its moist static energy is unchanged, whatever the
+    clamps do.
+
+    Left out of Tiedtke's downdraft: the 50/50 mixing of cloud and
+    environmental air at the level of free sinking, entrainment and
+    detrainment along the descent, a buoyancy test that ends the downdraft
+    where it stops sinking, and a separate downdraft mass flux profile (it
+    is one constant ``M_d``, deposited in the boundary layer); the
+    saturation curve is linearised about the environment, not solved.
+
+    Returns:
+        ``(dfse, dfqa, removed)``: the convergences ``(kx, *horiz)`` in the
+        units of the scheme's ``dfse`` [W m-2] and ``dfqa`` [g m-2 s-1] and
+        the rain removed ``(*horiz)`` [g m-2 s-1].
+
+    """
+    kx = se.shape[0]
+    horiz = se.shape[1:]
+    layer = jnp.arange(kx).reshape((kx,) + (1,) * len(horiz))
+    cast = lambda a: a.reshape((kx,) + (1,) * len(horiz))
+    dp = cast(coords.dhs) * c.p0 * psa
+    sigma = coords.fsg
+
+    h_env = se + alhc * qa
+    h_sat = se + alhc * qsat
+    # Level of free sinking: lowest saturation moist static energy among the
+    # layers below the cloud-top layer and above the boundary layer.
+    candidate = (layer >= flux_top) & (layer <= kx - 2)
+    lfs = jnp.argmin(jnp.where(candidate, h_sat, 1.0e30), axis=0)
+    has_downdraft = jnp.any(candidate, axis=0)
+    mass_flux = conv.downdraft_fraction * cbmf * has_downdraft
+    h_d = jnp.take_along_axis(h_env, lfs[jnp.newaxis], axis=0)[0]
+    safe_mass_flux = jnp.maximum(mass_flux, 1.0e-12)
+    # d(q_sat)/dT from Clausius-Clapeyron [g/kg/K]
+    slope = qsat * (alhc * 1.0e3) / (c.rv * temperature ** 2)
+
+    falling = jnp.zeros(horiz, dtype=se.dtype)
+    stream_q = jnp.zeros(horiz, dtype=se.dtype)
+    removed = jnp.zeros(horiz, dtype=se.dtype)
+    stream, source = [], []
+    for m in range(kx):
+        falling = falling + rain_made[m]
+        in_stream = (lfs <= m) & has_downdraft
+        q_in = jnp.where(lfs == m, qa[m], stream_q)
+        d_temperature = (h_d - h_sat[m]) / (c.cpd + alhc * slope[m])
+        q_target = jnp.maximum(qsat[m] + slope[m] * d_temperature, 0.0)
+        e_dd = in_stream * jnp.minimum(
+            mass_flux * jnp.maximum(q_target - q_in, 0.0), falling)
+        stream_q = q_in + e_dd / safe_mass_flux
+        falling = falling - e_dd
+        e_rain = layer_rain_evaporation(
+            falling, qa[m], qsat[m], dp[m], sigma[m],
+            conv.rain_evap_coef, conv.rain_evap_rh_max, conv.rain_evap_tau,
+            sigma[m] > conv.rain_evap_sigma)
+        falling = falling - e_rain
+        removed = removed + e_dd + e_rain
+        source.append(e_dd + e_rain)
+        # the stream's flux through the layer's lower interface (none from the
+        # boundary layer, where it is deposited)
+        leaves = in_stream & (m <= kx - 2)
+        stream.append(leaves * mass_flux * jnp.stack([stream_q, h_d - alhc * stream_q]))
+    source = jnp.stack(source)
+
+    # Net downward flux of moisture and dry static energy through the lower
+    # interface of each layer: the stream less the environment rising through it.
+    crossing = (layer >= lfs) & has_downdraft & (layer <= kx - 2)
+    interface_q = jnp.concatenate([qb_interface[1:], jnp.zeros((1,) + horiz, se.dtype)])
+    interface_s = jnp.concatenate([sb_interface[1:], jnp.zeros((1,) + horiz, se.dtype)])
+    stream = jnp.stack(stream)  # (kx, 2, *horiz)
+    net_q = stream[:, 0] - crossing * mass_flux * interface_q
+    net_s = stream[:, 1] - crossing * mass_flux * interface_s
+    from_above = lambda net: jnp.concatenate([jnp.zeros((1,) + horiz, net.dtype), net[:-1]])
+    dfqa = from_above(net_q) - net_q + source
+    dfse = from_above(net_s) - net_s - alhc * source
+    return dfse, dfqa, removed
 
 
 @jit
@@ -590,6 +706,20 @@ def get_convection_tendencies(
     i, j = jnp.meshgrid(jnp.arange(ix), jnp.arange(il), indexing="ij")
     dfse = dfse.at[k, i, j].set(fus - fds + alhc * precnv_top)
     dfqa = dfqa.at[k, i, j].set(fuq - fdq - precnv_top)
+
+    # Rain evaporation and the saturated downdraft act on the rain made above
+    # (the top layer's and every detraining layer's) and move water and moist
+    # static energy between layers; the surface precipitation loses the rain
+    # they take. All their terms are exactly 0 at rain_evap_coef = 0 and
+    # downdraft_fraction = 0.
+    rain_made = (jnp.arange(kx)[:, jnp.newaxis, jnp.newaxis] == (flux_top - 1)[jnp.newaxis]) * precnv_top[jnp.newaxis]
+    rain_made = rain_made.at[:-1].add(condensate)
+    ev_dfse, ev_dfqa, removed = _rain_evaporation_and_downdraft(
+        rain_made, se, qa, qsat, state.temperature, _sb_3d, _qb_3d, cbmf, flux_top,
+        psa, physics_data.speedy_coords, parameters.convection)
+    dfse = dfse + ev_dfse
+    dfqa = dfqa + ev_dfqa
+    precnv = precnv - removed
 
     # convection in Speedy generates net *flux* -- not tendencies, so we convert dfse and dfqa to tendencies here
     # Another important note is that this goes from 2:kx in the fortran

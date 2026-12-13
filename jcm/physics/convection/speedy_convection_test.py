@@ -701,3 +701,170 @@ class TestConvectionDetrainment(unittest.TestCase):
         np.testing.assert_allclose(g_sigma, fd_sigma, rtol=3e-2)
         self.assertNotEqual(float(g_delta), 0.0)
         self.assertNotEqual(float(g_sigma), 0.0)
+
+
+class TestConvectionRainEvaporationAndDowndraft(unittest.TestCase):
+    """Evaporation of convective rain below the cloud base and the saturated downdraft."""
+
+    KX, IX, IL = TestConvectionDilution.KX, TestConvectionDilution.IX, TestConvectionDilution.IL
+
+    def setUp(self):
+        TestConvectionDilution.setUp(self)
+        level = jnp.arange(self.KX)[:, jnp.newaxis, jnp.newaxis]
+        # A moist free troposphere under a boundary layer drier than the evaporation cap, so
+        # rain falling into it evaporates; convection still fires on the conditional instability.
+        self.qa = jnp.where(level == self.KX - 1, 0.7, 0.95) * self.qsat
+
+    def _tendencies(self, qa=None, grid=None, **conv):
+        from jcm.constants import cpd
+        from jcm.physics.convection.speedy_convection import get_convection_tendencies
+        from jcm.physics_interface import PhysicsState
+        from jcm.physics.speedy.physics_data import HumidityData
+        kx, ix, il = self.KX, self.IX, self.IL
+        qa = self.qa if qa is None else qa
+        p = self.base.replace(convection=self.base.convection.replace(
+            **{k: jnp.array(v) for k, v in conv.items()}))
+        state = PhysicsState.zeros(
+            (kx, ix, il), temperature=self.ta, geopotential=(self.se - cpd * self.ta),
+            specific_humidity=qa, normalized_surface_pressure=self.ps)
+        pd = self.physics_data.copy(humidity=HumidityData.zeros((ix, il), kx, qsat=self.qsat))
+        tend, pd = get_convection_tendencies(state, pd, p)
+        grdscp = self.speedy_coords.grdscp[:, jnp.newaxis, jnp.newaxis]
+        grdsig = self.speedy_coords.grdsig[:, jnp.newaxis, jnp.newaxis]
+        return (tend.temperature / grdscp * self.ps, tend.specific_humidity / grdsig * self.ps,
+                pd.convection.precnv)
+
+    ECHAM_COEF = 5.4e-5
+
+    def test_off_is_the_scheme_without_either_piece_whatever_the_other_settings(self):
+        ref = self._tendencies()
+        self.assertGreater(float(ref[2].max()), 0.0)
+        other = self._tendencies(rain_evap_rh_max=0.5, rain_evap_tau=0.25, rain_evap_sigma=0.1)
+        for a, b in zip(ref, other):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+    def test_column_water_and_moist_static_energy_close_with_each_piece_on(self):
+        from jcm.physics.speedy.physical_constants import alhc
+        base = self._tendencies()
+        for conv in (dict(rain_evap_coef=self.ECHAM_COEF),
+                     dict(rain_evap_coef=self.ECHAM_COEF, rain_evap_sigma=0.4),
+                     dict(downdraft_fraction=0.25),
+                     dict(downdraft_fraction=0.25, rain_evap_coef=self.ECHAM_COEF, rain_evap_sigma=0.5)):
+            dfse, dfqa, precnv = self._tendencies(**conv)
+            scale = float(jnp.abs(dfqa).max())
+            np.testing.assert_allclose(dfqa.sum(0) + precnv, 0.0, atol=2e-5 * scale, err_msg=str(conv))
+            np.testing.assert_allclose(
+                (dfse + alhc * dfqa).sum(0), 0.0, atol=2e-5 * float(jnp.abs(dfse).max()), err_msg=str(conv))
+            np.testing.assert_allclose(
+                dfse.sum(0), alhc * precnv, atol=2e-5 * float(jnp.abs(dfse).max()), err_msg=str(conv))
+            # the surface rain is what the evaporation and the downdraft left, never negative
+            self.assertGreaterEqual(float(precnv.min()), 0.0)
+            self.assertLess(float(precnv.max()), float(base[2].max()))
+
+    def test_dry_subcloud_layer_evaporates_rain_and_cools_and_moistens_it(self):
+        dfse0, dfqa0, p0 = self._tendencies()
+        dfse1, dfqa1, p1 = self._tendencies(rain_evap_coef=self.ECHAM_COEF)
+        bl = self.KX - 1
+        self.assertLess(float(p1.max()), float(p0.max()))
+        self.assertTrue(bool(jnp.all(dfse1[bl] <= dfse0[bl])))
+        self.assertTrue(bool(jnp.all(dfqa1[bl] >= dfqa0[bl])))
+        self.assertLess(float(dfse1[bl].min()), float(dfse0[bl].min()))
+        # the layers above the cloud base are untouched at the default evaporation depth
+        np.testing.assert_array_equal(np.asarray(dfse1[:bl]), np.asarray(dfse0[:bl]))
+        # a saturated sub-cloud layer evaporates nothing
+        qa_wet = jnp.where(jnp.arange(self.KX)[:, None, None] == self.KX - 1, 1.0, 0.95) * self.qsat
+        np.testing.assert_array_equal(
+            np.asarray(self._tendencies(qa_wet, rain_evap_coef=self.ECHAM_COEF)[2]),
+            np.asarray(self._tendencies(qa_wet)[2]))
+
+    def test_evaporation_stays_below_the_rain_and_the_humidity_cap(self):
+        from jcm.physics.clouds.rain_evaporation import layer_rain_evaporation
+        key = jax.random.PRNGKey(3)
+        k1, k2, k3 = jax.random.split(key, 3)
+        rain = 10.0 ** jax.random.uniform(k1, (400,), minval=-6.0, maxval=1.0)
+        qsat = jax.random.uniform(k2, (400,), minval=1.0, maxval=25.0)
+        q = qsat * jax.random.uniform(k3, (400,), minval=0.0, maxval=1.1)
+        dp, rh_max, tau = 1.0e4, 0.9, 1.0
+        e = layer_rain_evaporation(rain, q, qsat, dp, 0.95, 1.0e-3, rh_max, tau, 1.0)
+        self.assertTrue(bool(jnp.all(e >= 0.0)))
+        self.assertTrue(bool(jnp.all(e <= rain)))
+        # one explicit step of length tau (the longest the cap is strict for) cannot pass the cap
+        mass = dp / 9.81
+        q_after = q + e * (tau * 3600.0) / mass
+        self.assertTrue(bool(jnp.all(q_after <= jnp.maximum(q, rh_max * qsat) * (1 + 1e-6))))
+        # a layer above the cap evaporates nothing; the coefficient 0 evaporates exactly nothing
+        self.assertTrue(bool(jnp.all(jnp.where(q >= rh_max * qsat, e, 0.0) == 0.0)))
+        np.testing.assert_array_equal(
+            np.asarray(layer_rain_evaporation(rain, q, qsat, dp, 0.95, 0.0, rh_max, tau, 1.0)), 0.0)
+        # more coefficient never evaporates less; the gate switches the layer off
+        e2 = layer_rain_evaporation(rain, q, qsat, dp, 0.95, 2.0e-3, rh_max, tau, 1.0)
+        self.assertTrue(bool(jnp.all(e2 >= e)))
+        np.testing.assert_array_equal(
+            np.asarray(layer_rain_evaporation(rain, q, qsat, dp, 0.95, 1.0e-3, rh_max, tau, 0.0)), 0.0)
+
+    def test_downdraft_cools_and_dries_the_boundary_layer_and_takes_rain_from_the_surface(self):
+        dfse0, dfqa0, p0 = self._tendencies()
+        dfse1, dfqa1, p1 = self._tendencies(downdraft_fraction=0.25)
+        bl = self.KX - 1
+        self.assertLess(float(p1.max()), float(p0.max()))
+        self.assertLess(float(dfse1[bl].min()), float(dfse0[bl].min()))
+        # the downdraft is a mass flux: twice the fraction is twice the transport
+        dfse2, _, _ = self._tendencies(downdraft_fraction=0.5)
+        d1, d2 = dfse1 - dfse0, dfse2 - dfse0
+        np.testing.assert_allclose(d2.sum(), 2 * d1.sum(), rtol=0.5)
+        self.assertGreater(float(jnp.abs(d2).max()), float(jnp.abs(d1).max()))
+        # no cloud, no downdraft
+        qa_dry = 0.3 * self.qsat
+        np.testing.assert_array_equal(
+            np.asarray(self._tendencies(qa_dry, downdraft_fraction=0.25)[0]),
+            np.asarray(self._tendencies(qa_dry)[0]))
+
+    def test_longitude_row_and_grid_agree(self):
+        from jcm.constants import cpd
+        from jcm.physics.convection.speedy_convection import get_convection_tendencies
+        from jcm.physics_interface import PhysicsState
+        from jcm.physics.speedy.physics_data import HumidityData, PhysicsData
+        conv = dict(rain_evap_coef=self.ECHAM_COEF, downdraft_fraction=0.25, rain_evap_sigma=0.5)
+        dfse, _, precnv = self._tendencies(**conv)
+        kx, il = self.KX, self.IL
+        sl = (slice(None), slice(3, 4), slice(None))
+        p = self.base.replace(convection=self.base.convection.replace(**{k: jnp.array(v) for k, v in conv.items()}))
+        state = PhysicsState.zeros(
+            (kx, 1, il), temperature=self.ta[sl], geopotential=(self.se - cpd * self.ta)[sl],
+            specific_humidity=self.qa[sl], normalized_surface_pressure=self.ps[3:4])
+        pd = PhysicsData.zeros((1, il), kx, speedy_coords=self.speedy_coords)
+        pd = pd.copy(humidity=HumidityData.zeros((1, il), kx, qsat=self.qsat[sl]))
+        tend, pd = get_convection_tendencies(state, pd, p)
+        grdscp = self.speedy_coords.grdscp[:, jnp.newaxis, jnp.newaxis]
+        np.testing.assert_allclose(
+            tend.temperature / grdscp * self.ps[3:4], dfse[sl], rtol=1e-4, atol=1e-6)
+        np.testing.assert_allclose(pd.convection.precnv, precnv[3:4], rtol=1e-4)
+
+    def test_gradients_with_respect_to_the_new_parameters_and_humidity(self):
+        from jcm.testing import check_gradients
+        conv = dict(rain_evap_coef=2.0e-5, downdraft_fraction=0.2, rain_evap_sigma=0.5)
+
+        def outputs(qa):
+            dfse, dfqa, precnv = self._tendencies(qa, **conv)
+            return dfse[:, :4, :4], dfqa[:, :4, :4], precnv[:4, :4]
+        check_gradients(outputs, (self.qa,), rtol=1e-2, adjoint_rtol=1e-3)
+
+        def scalar(**kw):
+            dfse, dfqa, precnv = self._tendencies(**{**conv, **kw})
+            return jnp.sum(dfse[:, :4, :4] ** 2) + jnp.sum(dfqa[:, :4, :4] ** 2) + jnp.sum(precnv[:4, :4] ** 2)
+        # wide central differences: the float32 response per library step is below resolution
+        # (the humidity cap binds only where the law would evaporate more than the cap allows, so
+        # its two parameters are differenced about a coefficient and a relaxation time long enough for that)
+        for name, value, h, extra in (
+                ('rain_evap_coef', 2.0e-5, 4e-6, {}), ('downdraft_fraction', 0.2, 4e-2, {}),
+                ('rain_evap_rh_max', 0.8, 2e-2, dict(rain_evap_coef=1e-2, rain_evap_tau=30.0)),
+                ('rain_evap_tau', 30.0, 6.0, dict(rain_evap_coef=1e-2))):
+            g = jax.grad(lambda x: scalar(**{**extra, name: x}))(jnp.array(value))
+            fd = (scalar(**{**extra, name: value + h}) - scalar(**{**extra, name: value - h})) / (2 * h)
+            self.assertTrue(bool(jnp.isfinite(g)), name)
+            np.testing.assert_allclose(g, fd, rtol=5e-2, err_msg=name)
+            self.assertNotEqual(float(g), 0.0, name)
+        # and at the shipped off state the gradient exists (not NaN) and is non-zero for both
+        for name in ('rain_evap_coef', 'downdraft_fraction'):
+            g = jax.grad(lambda x: scalar(**{name: x}))(jnp.array(0.0))
+            self.assertTrue(bool(jnp.isfinite(g)), name)

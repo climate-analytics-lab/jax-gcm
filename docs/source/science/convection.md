@@ -89,6 +89,40 @@
   detrainment term in ECHAM's ``cuasc``, which is level by level); the
   detrained fraction and its linear profile are a simple closure, not
   ECHAM's.
+  SPEEDY's convective rain all reaches the surface and its plume has no
+  downdraft, so the lowest layer under deep convection is neither cooled nor
+  moistened by evaporating rain and is warmed by the compensating subsidence
+  alone. Two switchable pieces (both default 0 = SPEEDY exactly) address that;
+  both act in ``_rain_evaporation_and_downdraft``, which walks the column
+  downward carrying the rain flux still falling, and both keep column water
+  and moist static energy exactly (rain removed from the surface is vapour
+  added to a layer, with ``alhc`` per unit of it taken from the dry static
+  energy). *Rain evaporation* (``rain_evap_coef`` ``k``, ``rain_evap_rh_max``,
+  ``rain_evap_tau``, ``rain_evap_sigma``): in layers whose centre has sigma
+  above ``rain_evap_sigma`` (default 0.9, the layer below the cloud base
+  at sigma 0.9) the square root of the rain flux falls by ``k sigma^0.25 dp
+  (q_sat - q)``, Tiedtke (1989) as in ECHAM
+  ``mo_cufluxdts.f90::cuflx`` (``cevapcu``; ECHAM's value, with its fixed rain
+  cover 0.05 absorbed, is ``k = 5.4e-5``). ECHAM's bound on the evaporation by
+  0.8 of saturation (``zrmin``) is replaced here by a relative-humidity cap
+  ``rain_evap_rh_max``: a layer is not taken above it in ``rain_evap_tau``
+  hours, which is strict for a model step no longer than ``tau``. The same law
+  with its own coefficient acts on large-scale rain in the layers below those
+  that condense it (``jcm/physics/clouds/speedy_condensation.py``, the
+  ``CondensationParameters.rain_evap_*`` leaves). *Downdraft*
+  (``downdraft_fraction`` ``eta_d``): a stream of mass flux ``eta_d`` times the
+  cloud-base mass flux is fed by the air of the layer of lowest saturation
+  moist static energy between the cloud-top layer and the boundary layer (the
+  level of free sinking, in place of ECHAM's ``cudlfs`` buoyancy search), keeps
+  that air's moist static energy, evaporates convective rain into itself to
+  saturation at each layer's temperature (the saturation curve linearised
+  about the layer temperature, limited to the rain falling) and is deposited in
+  the boundary layer, the environment rising to compensate through each
+  interface it crosses. Tiedtke's downdraft mass flux is 0.2 to 0.3 of the
+  cloud-base updraft mass flux. Left out: the mixing of cloud and
+  environmental air at the level of free sinking, entrainment and detrainment
+  along the descent, a buoyancy test that ends the downdraft, and a
+  non-constant mass-flux profile.
 - **Betts-Miller**
   (``jcm/physics/convection/betts_miller/betts_miller_terms.py::BettsMillerConvection``;
   core ``betts_miller.py``) — a faithful port of Isca's ``betts_miller.f90``

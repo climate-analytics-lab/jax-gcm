@@ -137,3 +137,75 @@ class TestLargeScaleCondensationUnit(unittest.TestCase):
 
 
 
+
+
+class TestLargeScaleRainEvaporation(unittest.TestCase):
+    """Evaporation of large-scale rain in the layers below those that condense it."""
+
+    KX = 8
+
+    def setUp(self):
+        from jcm.physics.speedy.params import Parameters
+        from jcm.physics.speedy.speedy_coords import SpeedyCoords
+        self.coords = SpeedyCoords.single_column_coords(num_levels=self.KX)
+        self.base = Parameters.default()
+        level = jnp.arange(self.KX)
+        qsat = jnp.array([0.2, 1.0, 3.0, 6.0, 9.0, 12.0, 15.0, 18.0])
+        # supersaturated (condensing) at levels 2 and 3, dry below them
+        self.qsat = qsat[:, None, None]
+        self.qa = (jnp.where((level == 2) | (level == 3), 1.1, 0.4) * qsat)[:, None, None]
+
+    def _run(self, qa=None, **cond):
+        from jcm.forcing import ForcingData
+        from jcm.terrain import TerrainData
+        from jcm.physics.clouds.speedy_condensation import get_large_scale_condensation_tendencies
+        from jcm.physics.speedy.physics_data import ConvectionData, HumidityData, PhysicsData
+        from jcm.physics_interface import PhysicsState
+        kx = self.KX
+        qa = self.qa if qa is None else qa
+        p = self.base.replace(condensation=self.base.condensation.replace(
+            **{k: jnp.array(v) for k, v in cond.items()}))
+        xy, zxy = (1, 1), (kx, 1, 1)
+        state = PhysicsState.zeros(zxy, specific_humidity=qa, normalized_surface_pressure=jnp.ones(xy))
+        pd = PhysicsData.zeros(
+            xy, kx, humidity=HumidityData.zeros(xy, kx, qsat=self.qsat),
+            convection=ConvectionData.zeros(xy, kx, iptop=jnp.full(xy, kx)), speedy_coords=self.coords)
+        tend, pd = get_large_scale_condensation_tendencies(
+            state, pd, p, ForcingData.ones(xy), TerrainData.single_column())
+        return tend.temperature, tend.specific_humidity, pd.condensation.precls
+
+    def test_off_is_the_scheme_without_evaporation(self):
+        ref = self._run()
+        self.assertGreater(float(ref[2][0, 0]), 0.0)
+        for a, b in zip(ref, self._run(rain_evap_rh_max=0.3, rain_evap_tau=0.1)):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+    def test_dry_layers_below_the_cloud_evaporate_rain_and_water_and_energy_close(self):
+        from jcm.physics.speedy.physical_constants import alhc
+        import jcm.constants as c
+        dt0, dq0, p0 = self._run()
+        dt1, dq1, p1 = self._run(rain_evap_coef=5.4e-5, rain_evap_rh_max=0.8)
+        self.assertLess(float(p1[0, 0]), float(p0[0, 0]))
+        self.assertGreaterEqual(float(p1[0, 0]), 0.0)
+        # below the condensing layers: moistened and cooled; the condensing layers are untouched
+        np.testing.assert_array_equal(np.asarray(dq1[:4]), np.asarray(dq0[:4]))
+        self.assertTrue(bool(jnp.all(dq1[4:] >= dq0[4:])) and bool(jnp.any(dq1[4:] > dq0[4:])))
+        self.assertTrue(bool(jnp.all(dt1[4:] <= dt0[4:])) and bool(jnp.any(dt1[4:] < dt0[4:])))
+        mass = self.coords.dhs[:, None, None] * c.p0 / c.grav
+        np.testing.assert_allclose((mass * dq1).sum() + p1[0, 0], 0.0, atol=1e-5 * float(p0[0, 0]))
+        np.testing.assert_allclose(
+            (mass * (c.cpd * dt1 + alhc * dq1)).sum(), 0.0, atol=1e-5 * alhc * float(p0[0, 0]))
+        # no layer is taken past the cap in the relaxation time (tau = 1 h)
+        q_after = self.qa + dq1 * 3600.0
+        self.assertTrue(bool(jnp.all(q_after[4:] <= 0.8 * self.qsat[4:] + 1e-6)))
+
+    def test_gradient_with_respect_to_the_coefficient(self):
+        def total(coef):
+            dt, dq, pr = self._run(rain_evap_coef=coef)
+            return jnp.sum(dq ** 2) * 1e6 + jnp.sum(pr ** 2)
+        c0, h = 2.0e-5, 4.0e-6
+        g = jax.grad(total)(jnp.array(c0))
+        fd = (total(c0 + h) - total(c0 - h)) / (2 * h)
+        self.assertTrue(bool(jnp.isfinite(g)))
+        np.testing.assert_allclose(g, fd, rtol=5e-2)
+        self.assertNotEqual(float(g), 0.0)

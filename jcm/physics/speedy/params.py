@@ -49,6 +49,24 @@ class ConvectionParameters:
     detrain_fraction: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
     detrain_sigma: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.5))
 
+    # Evaporation of convective rain into the layers it falls through below the cloud base
+    # (jcm.physics.clouds.rain_evaporation: Tiedtke 1989 / ECHAM cuflx). rain_evap_coef is the
+    # coefficient k of sqrt(R_out) = sqrt(R_in) - k sigma**0.25 dp (q_sat - q) [sqrt(m2 s/kg)/Pa;
+    # ECHAM's value is 5.4e-5]; 0 is SPEEDY's scheme exactly (no evaporation). A layer is not
+    # taken above rain_evap_rh_max of saturation in rain_evap_tau hours (tau at or above the model
+    # step keeps the cap strict). Rain evaporates in the layers whose centre has sigma above
+    # rain_evap_sigma; the cloud base is the top of the lowest layer (sigma 0.9), so 0.9 keeps it
+    # below the cloud and a smaller value lets it also fall through the cloud layers' environment.
+    rain_evap_coef: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
+    rain_evap_rh_max: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.92))
+    rain_evap_tau: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(1.0))
+    rain_evap_sigma: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.9))
+
+    # Saturated convective downdraft (speedy_convection._rain_evaporation_and_downdraft): its mass
+    # flux is downdraft_fraction of the cloud-base updraft mass flux (Tiedtke 1989: 0.2 to 0.3);
+    # 0 is SPEEDY's scheme exactly (no downdraft).
+    downdraft_fraction: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
+
     # Latitude-dependent top of the troposphere: a layer whose centre has sigma below the
     # profile is stratospheric (jcm.physics.speedy.speedy_coords.stratosphere_sigma_top: the
     # tropical value equatorward of lat_tropical_deg, the polar value poleward of
@@ -95,6 +113,15 @@ class CondensationParameters:
     # that level.
     cap_smoothing: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
     bl_threshold_smoothing: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
+
+    # Evaporation of large-scale rain in the layers below those that condense it
+    # (jcm.physics.clouds.rain_evaporation, same law as the convective one with its own
+    # coefficient). 0 is SPEEDY's scheme exactly (all of it reaches the surface). The humidity cap
+    # sits below the condensation threshold (rhlsc) so a layer evaporation moistens is not
+    # condensed again at once.
+    rain_evap_coef: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
+    rain_evap_rh_max: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.85))
+    rain_evap_tau: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(1.0))
 
     @classmethod
     def default(cls, cap_smoothing=0.0, bl_threshold_smoothing=0.0):
