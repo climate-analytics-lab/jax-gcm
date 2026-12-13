@@ -11,7 +11,7 @@ import jcm.constants as c
 # and read as module attributes from jcm.constants.
 from jcm.physics.speedy.physical_constants import alhc
 from jcm.physics.speedy.smoothing import surrogate_max, surrogate_min
-from jcm.physics.clouds.rain_evaporation import layer_rain_evaporation
+from jcm.physics.clouds.rain_evaporation import is_switched_off, layer_rain_evaporation
 
 @jit
 def get_large_scale_condensation_tendencies(
@@ -121,27 +121,30 @@ def get_large_scale_condensation_tendencies(
     # shared law (rain_evaporation) allows from the flux still falling, adds it
     # as vapour (dqlsc) and removes its latent heat (dtlsc), and the surface
     # precipitation loses the column total, so water and moist static energy
-    # are exactly as they were. At rain_evap_coef = 0 every term is exactly 0.
-    psa = state.normalized_surface_pressure
-    kx = state.specific_humidity.shape[0]
-    layer_dp = physics_data.speedy_coords.dhs[:, jnp.newaxis, jnp.newaxis] * c.p0 * psa
-    layer_mass_unit = pfact[:, jnp.newaxis, jnp.newaxis] * psa  # kg m-2 of the layer
-    rain_made = layer_mass_unit * (0.0 - dqlsc)
-    falling = jnp.zeros_like(precls)
-    evaporated = [jnp.zeros_like(precls)]
-    for m in range(1, kx):
-        falling = falling + rain_made[m]
-        evap = layer_rain_evaporation(
-            falling, state.specific_humidity[m], humidity.qsat[m], layer_dp[m],
-            physics_data.speedy_coords.fsg[m],
-            parameters.condensation.rain_evap_coef, parameters.condensation.rain_evap_rh_max,
-            parameters.condensation.rain_evap_tau, ~negative_dqa_mask[m])
-        falling = falling - evap
-        evaporated.append(evap)
-    evaporated = jnp.stack(evaporated)
-    dqlsc = dqlsc + (evaporated / layer_mass_unit).astype(dqlsc.dtype)
-    dtlsc = dtlsc - (tfact * evaporated / layer_mass_unit).astype(dtlsc.dtype)
-    precls = precls - jnp.sum(evaporated, axis=0)
+    # are exactly as they were. A concrete rain_evap_coef of 0 leaves the block
+    # out of the program (is_switched_off), so the scheme is then the one
+    # without evaporation bit for bit; a traced coefficient always builds it.
+    if not is_switched_off(parameters.condensation.rain_evap_coef):
+        psa = state.normalized_surface_pressure
+        kx = state.specific_humidity.shape[0]
+        layer_dp = physics_data.speedy_coords.dhs[:, jnp.newaxis, jnp.newaxis] * c.p0 * psa
+        layer_mass_unit = pfact[:, jnp.newaxis, jnp.newaxis] * psa  # kg m-2 of the layer
+        rain_made = layer_mass_unit * (0.0 - dqlsc)
+        falling = jnp.zeros_like(precls)
+        evaporated = [jnp.zeros_like(precls)]
+        for m in range(1, kx):
+            falling = falling + rain_made[m]
+            evap = layer_rain_evaporation(
+                falling, state.specific_humidity[m], humidity.qsat[m], layer_dp[m],
+                physics_data.speedy_coords.fsg[m],
+                parameters.condensation.rain_evap_coef, parameters.condensation.rain_evap_rh_max,
+                parameters.condensation.rain_evap_tau, ~negative_dqa_mask[m])
+            falling = falling - evap
+            evaporated.append(evap)
+        evaporated = jnp.stack(evaporated)
+        dqlsc = dqlsc + (evaporated / layer_mass_unit).astype(dqlsc.dtype)
+        dtlsc = dtlsc - (tfact * evaporated / layer_mass_unit).astype(dtlsc.dtype)
+        precls = precls - jnp.sum(evaporated, axis=0)
 
     condensation_out = physics_data.condensation.copy(precls=precls)
     convection_out = physics_data.convection.copy(iptop=iptop)

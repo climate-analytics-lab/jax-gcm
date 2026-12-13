@@ -151,9 +151,9 @@ class TestLargeScaleRainEvaporation(unittest.TestCase):
         self.base = Parameters.default()
         level = jnp.arange(self.KX)
         qsat = jnp.array([0.2, 1.0, 3.0, 6.0, 9.0, 12.0, 15.0, 18.0])
-        # supersaturated (condensing) at levels 2 and 3, dry below them
+        # supersaturated (condensing) at levels 3 and 4, dry below them
         self.qsat = qsat[:, None, None]
-        self.qa = (jnp.where((level == 2) | (level == 3), 1.1, 0.4) * qsat)[:, None, None]
+        self.qa = (jnp.where((level == 3) | (level == 4), 1.1, 0.4) * qsat)[:, None, None]
 
     def _run(self, qa=None, **cond):
         from jcm.forcing import ForcingData
@@ -180,6 +180,15 @@ class TestLargeScaleRainEvaporation(unittest.TestCase):
         for a, b in zip(ref, self._run(rain_evap_rh_max=0.3, rain_evap_tau=0.1)):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
+    def test_traced_zero_coefficient_gives_the_same_tendencies_as_a_concrete_zero(self):
+        ref = self._run()
+
+        @jax.jit
+        def traced(coef):
+            return self._run(rain_evap_coef=coef)
+        for a, b in zip(ref, traced(jnp.array(0.0))):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-6, atol=1e-12)
+
     def test_dry_layers_below_the_cloud_evaporate_rain_and_water_and_energy_close(self):
         from jcm.physics.speedy.physical_constants import alhc
         import jcm.constants as c
@@ -188,22 +197,22 @@ class TestLargeScaleRainEvaporation(unittest.TestCase):
         self.assertLess(float(p1[0, 0]), float(p0[0, 0]))
         self.assertGreaterEqual(float(p1[0, 0]), 0.0)
         # below the condensing layers: moistened and cooled; the condensing layers are untouched
-        np.testing.assert_array_equal(np.asarray(dq1[:4]), np.asarray(dq0[:4]))
-        self.assertTrue(bool(jnp.all(dq1[4:] >= dq0[4:])) and bool(jnp.any(dq1[4:] > dq0[4:])))
-        self.assertTrue(bool(jnp.all(dt1[4:] <= dt0[4:])) and bool(jnp.any(dt1[4:] < dt0[4:])))
+        np.testing.assert_array_equal(np.asarray(dq1[:5]), np.asarray(dq0[:5]))
+        self.assertTrue(bool(jnp.all(dq1[5:] >= dq0[5:])) and bool(jnp.any(dq1[5:] > dq0[5:])))
+        self.assertTrue(bool(jnp.all(dt1[5:] <= dt0[5:])) and bool(jnp.any(dt1[5:] < dt0[5:])))
         mass = self.coords.dhs[:, None, None] * c.p0 / c.grav
         np.testing.assert_allclose((mass * dq1).sum() + p1[0, 0], 0.0, atol=1e-5 * float(p0[0, 0]))
         np.testing.assert_allclose(
             (mass * (c.cpd * dt1 + alhc * dq1)).sum(), 0.0, atol=1e-5 * alhc * float(p0[0, 0]))
         # no layer is taken past the cap in the relaxation time (tau = 1 h)
         q_after = self.qa + dq1 * 3600.0
-        self.assertTrue(bool(jnp.all(q_after[4:] <= 0.8 * self.qsat[4:] + 1e-6)))
+        self.assertTrue(bool(jnp.all(q_after[5:] <= 0.8 * self.qsat[5:] + 1e-6)))
 
     def test_gradient_with_respect_to_the_coefficient(self):
         def total(coef):
             dt, dq, pr = self._run(rain_evap_coef=coef)
             return jnp.sum(dq ** 2) * 1e6 + jnp.sum(pr ** 2)
-        c0, h = 2.0e-5, 4.0e-6
+        c0, h = 2.0e-5, 1.0e-6
         g = jax.grad(total)(jnp.array(c0))
         fd = (total(c0 + h) - total(c0 - h)) / (2 * h)
         self.assertTrue(bool(jnp.isfinite(g)))

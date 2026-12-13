@@ -21,7 +21,7 @@ from jcm.physics.speedy.physical_constants import alhc
 from jcm.physics.speedy.smoothing import (
     _safe_width, smooth_gate, smooth_pos, surrogate_of, surrogate_pair,
 )
-from jcm.physics.clouds.rain_evaporation import layer_rain_evaporation
+from jcm.physics.clouds.rain_evaporation import is_switched_off, layer_rain_evaporation
 
 def _humidity_trigger(qa_surface, qthr_surface, qsat_surface, qa_pbl_top, qthr_pbl_top, qsat_pbl_top, width):
     """``qdif`` on the humidity-trigger branch: the gated surface-layer excess.
@@ -710,16 +710,18 @@ def get_convection_tendencies(
     # Rain evaporation and the saturated downdraft act on the rain made above
     # (the top layer's and every detraining layer's) and move water and moist
     # static energy between layers; the surface precipitation loses the rain
-    # they take. All their terms are exactly 0 at rain_evap_coef = 0 and
-    # downdraft_fraction = 0.
-    rain_made = (jnp.arange(kx)[:, jnp.newaxis, jnp.newaxis] == (flux_top - 1)[jnp.newaxis]) * precnv_top[jnp.newaxis]
-    rain_made = rain_made.at[:-1].add(condensate)
-    ev_dfse, ev_dfqa, removed = _rain_evaporation_and_downdraft(
-        rain_made, se, qa, qsat, state.temperature, _sb_3d, _qb_3d, cbmf, flux_top,
-        psa, physics_data.speedy_coords, parameters.convection)
-    dfse = dfse + ev_dfse
-    dfqa = dfqa + ev_dfqa
-    precnv = precnv - removed
+    # they take. Concrete zeros of rain_evap_coef and downdraft_fraction leave
+    # the block out of the program (is_switched_off), so the scheme is then the
+    # one without them bit for bit; traced values always build it.
+    if not is_switched_off(parameters.convection.rain_evap_coef, parameters.convection.downdraft_fraction):
+        rain_made = (jnp.arange(kx)[:, jnp.newaxis, jnp.newaxis] == (flux_top - 1)[jnp.newaxis]) * precnv_top[jnp.newaxis]
+        rain_made = rain_made.at[:-1].add(condensate)
+        ev_dfse, ev_dfqa, removed = _rain_evaporation_and_downdraft(
+            rain_made, se, qa, qsat, state.temperature, _sb_3d, _qb_3d, cbmf, flux_top,
+            psa, physics_data.speedy_coords, parameters.convection)
+        dfse = dfse + ev_dfse
+        dfqa = dfqa + ev_dfqa
+        precnv = precnv - removed
 
     # convection in Speedy generates net *flux* -- not tendencies, so we convert dfse and dfqa to tendencies here
     # Another important note is that this goes from 2:kx in the fortran

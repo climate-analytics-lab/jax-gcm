@@ -743,6 +743,17 @@ class TestConvectionRainEvaporationAndDowndraft(unittest.TestCase):
         for a, b in zip(ref, other):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
+    def test_traced_zero_parameters_give_the_same_tendencies_as_concrete_zeros(self):
+        # With the parameters traced the evaporation and downdraft block is built, and at
+        # zero its terms vanish: the same tendencies as the program that leaves it out.
+        ref = self._tendencies()
+
+        @jax.jit
+        def traced(coef, eta):
+            return self._tendencies(rain_evap_coef=coef, downdraft_fraction=eta)
+        for a, b in zip(ref, traced(jnp.array(0.0), jnp.array(0.0))):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-6, atol=1e-9)
+
     def test_column_water_and_moist_static_energy_close_with_each_piece_on(self):
         from jcm.physics.speedy.physical_constants import alhc
         base = self._tendencies()
@@ -858,7 +869,7 @@ class TestConvectionRainEvaporationAndDowndraft(unittest.TestCase):
         for name, value, h, extra in (
                 ('rain_evap_coef', 2.0e-5, 4e-6, {}), ('downdraft_fraction', 0.2, 4e-2, {}),
                 ('rain_evap_rh_max', 0.8, 2e-2, dict(rain_evap_coef=1e-2, rain_evap_tau=30.0)),
-                ('rain_evap_tau', 30.0, 6.0, dict(rain_evap_coef=1e-2))):
+                ('rain_evap_tau', 30.0, 1.5, dict(rain_evap_coef=1e-2))):
             g = jax.grad(lambda x: scalar(**{**extra, name: x}))(jnp.array(value))
             fd = (scalar(**{**extra, name: value + h}) - scalar(**{**extra, name: value - h})) / (2 * h)
             self.assertTrue(bool(jnp.isfinite(g)), name)

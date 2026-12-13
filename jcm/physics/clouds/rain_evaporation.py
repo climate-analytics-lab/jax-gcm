@@ -70,3 +70,23 @@ def layer_rain_evaporation(rain, q, qsat, dp, sigma, coef, rh_max, tau_hours, ga
     by_cap = (jnp.maximum(rh_max * qsat - q, 0.0) * (dp / c.grav)
               / (tau_hours * 3600.0))
     return gate * jnp.minimum(by_law, by_cap)
+
+
+def is_switched_off(*parameters):
+    """True when every parameter is a concrete zero, so the schemes' extra terms are all exactly 0.
+
+    The evaporation and downdraft terms are exactly 0 at a zero coefficient, but
+    adding them changes how XLA fuses the surrounding old terms (and hence which
+    products it contracts to fused multiply-adds), which moves the old terms by a
+    rounding error. When the parameters are concrete values (a model run: they
+    are constants of the compiled step) and all zero, the caller therefore leaves
+    the new block out of the program altogether, so the off state is the
+    pre-existing scheme bit for bit and costs nothing. Under a transformation
+    that traces the parameters (``jax.grad`` with respect to them, a calibration
+    that passes them as arguments) they are not concrete, the block is always
+    built and its terms and gradients are those of the full formulation.
+    """
+    try:
+        return all(float(p) == 0.0 for p in parameters)
+    except Exception:  # a tracer: no concrete value to compare
+        return False
