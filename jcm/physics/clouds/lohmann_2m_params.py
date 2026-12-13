@@ -4,10 +4,12 @@ Based on mo_echam_cloud_params + mo_cloud_utils from ECHAM6/ICON.
 
 ``CloudParams2M`` is a ``flax.struct.dataclass`` so every numeric tunable
 is a pytree leaf visible to ``jax.grad`` when the struct is threaded
-through the scheme (the term holds it in an ``nnx.Param``). The three
+through the scheme (the term holds it in an ``nnx.Param``). The
 genuinely *static* switches — ``nic_cirrus`` (cirrus-scheme selector),
-``ldyn_cdnc_min`` (dynamic-vs-fixed CDNC floor) and
-``aerosol_free_freezing`` (:class:`AerosolFreeFreezing`, #1149) — select
+``ldyn_cdnc_min`` (dynamic-vs-fixed CDNC floor), ``aerosol_free_freezing``
+(:class:`AerosolFreeFreezing`, #1149) and the two ice-sedimentation fall
+speed switches ``sediment_inflow_at_own_speed`` and
+``sediment_mean_mass_cover_floor`` — select
 code paths with ordinary Python ``if`` at trace time, so they are
 ``pytree_node=False`` aux data and must stay plain ``int``/``bool``/``enum``.
 
@@ -246,6 +248,33 @@ class CloudParams2M:
     # project's "faithful = science" default everywhere else in this scheme.
     aerosol_free_freezing: AerosolFreeFreezing = struct.field(
         pytree_node=False, default=AerosolFreeFreezing.LCCNCLIM)
+    # The fall speeds of ice sedimentation
+    # (``lohmann_2m/sedimentation_melt.py::sedimentation_ice``). ECHAM
+    # (mo_cloud_micro_2m.f90::sedimentation_ice) gives each layer one speed,
+    # from the mean crystal mass of the ice already in it, and relaxes both
+    # that ice and the ice falling in from above with it. Where the layer
+    # holds only a trace of ice with no crystals of its own (number at the
+    # ``icemin`` floor) or a cover far below ``clc_min``, that speed is set by
+    # a vanishing quantity, and the hold-up of a finite incoming flux, which
+    # the clear-sky part of the layer then sublimates, follows it: one step of
+    # such a column has a gain of 10^3 on its ice and of 7-17 through its
+    # cover (#1281).
+    #
+    # ``sediment_inflow_at_own_speed``: the incoming ice relaxes at the speed
+    # of its own mean crystal mass, pxiflux/pxifluxn, and the ice already in
+    # the layer at its own: the exact solution for two populations that do
+    # not exchange crystals within the step. ECHAM's form is the special case
+    # of equal crystals.
+    sediment_inflow_at_own_speed: bool = struct.field(
+        pytree_node=False, default=False)
+    # ``sediment_mean_mass_cover_floor``: the mean crystal mass of the ice in
+    # the layer, rho·qi/(picnc·paclc), takes the cover floored at
+    # ``clc_min``, the in-cloud convention the scheme uses for the same
+    # crystals' radius (mo_cloud_micro_2m.f90:2367) and for every in-cloud
+    # conversion of mass (DN/SF #473); ECHAM's sedimentation alone uses the
+    # raw cover there. The number bookkeeping of the routine is unchanged.
+    sediment_mean_mass_cover_floor: bool = struct.field(
+        pytree_node=False, default=False)
 
     # The truncation whose resolution defaults the parameters were built from
     # (metadata for the host's grid check; not read by the scheme). ``None`` is
