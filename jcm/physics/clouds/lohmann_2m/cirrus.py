@@ -83,6 +83,17 @@ _SQ31 = 0.577350269    # truncated literal       mo_cirrus.f90:189
 _KMAX = 120
 _VOLF = _PI * _RHOICE / 0.75
 
+# XFRZHOM's A3 = 0.001 * XWW**2 * HEAT**2 / (AVOG * XWA * PCR * TEMP * CPAIR)
+# (mo_cirrus.f90) with every constant folded in double precision at import.
+# Evaluated left to right in float32 the denominator is ~1e36-4e37 (the cgs
+# product AVOG*XWA*PCR*TEMP*CPAIR), one to two decades under the float32
+# maximum, and its partial product AVOG*XWA*PCR*TEMP (~1e30) times CPAIR
+# overflows once a forward-mode tangent is ~1e2 times the state, though A3
+# itself is ~1e-17 and its derivative finite. With the constants folded the
+# only state-dependent factor is 1/(PCR*TEMP), so no intermediate, in the
+# value or in a derivative of any size, comes near the float32 limits.
+_A3_COEF = 0.001 * _XWW ** 2 * _HEAT ** 2 / (_AVOG * _XWA * _CPAIR)
+
 
 def _scrhom(t: jnp.ndarray) -> jnp.ndarray:
     """``SCRHOM`` (mo_cirrus.f90:15-36): critical ice saturation ratio for
@@ -163,7 +174,7 @@ def _xfrzhom(
     theta = _HEAT * _XWW / (_RGAS * temp)
     a1 = (theta / _CPAIR - _XWA / _RGAS) * (_GRAV / temp)
     a2 = 1.0 / cisat
-    a3 = 0.001 * _XWW ** 2 * _HEAT ** 2 / (_AVOG * _XWA * pcr * temp * _CPAIR)
+    a3 = _A3_COEF / (pcr * temp)
     b1 = _SVOL * 0.25 * _ALPHA * vth * cisat * (scr - 1.0)
     b2 = 0.25 * _ALPHA * vth / diffc
 
