@@ -368,6 +368,52 @@ class TestShortWaveRadiation(unittest.TestCase):
         expected_ozone = 0.4 * epssw * (1.0 + jnp.maximum(0.0, jnp.cos(4.0 * jnp.arcsin(1.0) * (date_data.tyear() + 10.0 / 365.0)))  + 1.8 * flat2)
         np.testing.assert_allclose(physics_data.shortwave_rad.ozone[:, 0], physics_data.shortwave_rad.fsol[:, 0] * expected_ozone[0], atol=1e-4)
 
+    def test_ozone_and_polar_night_coefficients(self):
+        # The ozone and polar-night coefficients are the ModRadConParameters fields the
+        # forcing term hands get_zonal_average_fields: fs0 = 0 removes the cooling, epssw
+        # scales both ozone fields linearly, and the seasonal scale leaves the equinox-free
+        # (coz1 = 0) latitude profile untouched.
+        from jcm.physics.speedy.params import ModRadConParameters
+        xy = (ix, il)
+        zxy = (kx, ix, il)
+        date_data = DateData.set_date(model_time=jdt.to_datetime('2000-01-15 12:00:00'))
+        state = PhysicsState(jnp.zeros(zxy), jnp.zeros(zxy), jnp.zeros(zxy), jnp.zeros(zxy), jnp.zeros(zxy), jnp.zeros(xy))
+        forcing_now = forcing.select(date_data)
+
+        def fields(**kw):
+            pd = PhysicsData.zeros(xy, kx, dt_seconds=date_data.dt_seconds, speedy_coords=speedy_coords)
+            mrc = ModRadConParameters.default().replace(**{k: jnp.array(v) for k, v in kw.items()})
+            return get_zonal_average_fields(state, pd, forcing_now, terrain, mod_radcon=mrc).shortwave_rad
+
+        base, default_explicit = fields(), get_zonal_average_fields(
+            state, PhysicsData.zeros(xy, kx, dt_seconds=date_data.dt_seconds, speedy_coords=speedy_coords),
+            forcing_now, terrain).shortwave_rad
+        np.testing.assert_array_equal(base.ozone, default_explicit.ozone)
+        self.assertTrue(jnp.any(base.stratz > 0))
+        self.assertTrue(jnp.all(fields(fs0=0.0).stratz == 0))
+        doubled = fields(epssw=2 * 0.020)
+        np.testing.assert_allclose(doubled.ozupp, 2 * base.ozupp, rtol=1e-6)
+        np.testing.assert_allclose(doubled.ozone, 2 * base.ozone, rtol=1e-6)
+
+    def test_ozone_weight_power_conserves_column(self):
+        # The exponent moves absorption between the stratospheric layers and, because the
+        # weights are renormalised, leaves the column total fixed; the gradient with respect
+        # to the exponent is finite (the zero-weight layers are masked).
+        import jax
+        from jcm.physics.speedy.speedy_coords import ozone_sigma_weight
+        fsg, dhs = speedy_coords.fsg, speedy_coords.dhs
+
+        def normalised(p):
+            w = ozone_sigma_weight(fsg, p) * dhs
+            return w / jnp.sum(w)
+
+        for p in (0.5, 1.0, 2.0):
+            np.testing.assert_allclose(jnp.sum(normalised(p)), 1.0, rtol=1e-6)
+        self.assertGreater(normalised(2.0)[0], normalised(1.0)[0])
+        self.assertLess(normalised(0.5)[0], normalised(1.0)[0])
+        self.assertTrue(jnp.all(jnp.isfinite(jax.jacfwd(normalised)(1.0))))
+        self.assertTrue(jnp.all(jnp.isfinite(jax.jacrev(normalised)(1.0))))
+
     def test_random_input_consistency(self):
         xy = (ix, il)
         zxy = (kx, ix, il)

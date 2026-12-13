@@ -4,8 +4,8 @@ from jax import lax
 import jax
 from jcm.terrain import TerrainData
 from jcm.forcing import ForcingData
-from jcm.physics.speedy.params import Parameters
-from jcm.physics.speedy.physical_constants import epssw, epsilon
+from jcm.physics.speedy.params import ModRadConParameters, Parameters
+from jcm.physics.speedy.physical_constants import epsilon
 import jcm.constants as c
 from jcm.physics_interface import PhysicsTendency, PhysicsState
 from jcm.utils import cast_like
@@ -217,14 +217,14 @@ def shortwave_rad_fluxes(operand):
     # `ozupp` field at k=0 and the `ozone` field at k=1. To scale with nlev we
     # instead spread the *total* stratospheric ozone absorption
     # (ozupp + ozone) over every layer with sigma < 0.2, weighted by
-    # SpeedyWeather.jl's ozone distribution 50*max(0, 1/5 - sigma) times the
+    # SpeedyWeather.jl's ozone distribution 50*max(0, 1/5 - sigma)**oz_weight_power times the
     # layer thickness dhs. The weights are normalised to sum to 1 over the
     # column so the column-integrated ozone absorption is preserved and equals
     # ozupp + ozone exactly (matching SPEEDY's total at nlev=8, where the top
     # two levels are the only ones with sigma<0.2). oz_lev is a (kx,ix,il)
     # per-layer ozone absorption field; fsg/dhs are static so the weights are
     # compile-time constants.
-    oz_weight = ozone_sigma_weight(fsg) * dhs                      # (kx,)
+    oz_weight = ozone_sigma_weight(fsg, parameters.shortwave_radiation.oz_weight_power) * dhs                      # (kx,)
     oz_weight = oz_weight / jnp.maximum(jnp.sum(oz_weight), epsilon)
     oz_total = physics_data.shortwave_rad.ozupp + physics_data.shortwave_rad.ozone  # (ix,il)
     oz_lev = oz_weight[:, jnp.newaxis, jnp.newaxis] * oz_total[jnp.newaxis] * psa    # (kx,ix,il)
@@ -395,10 +395,14 @@ def get_zonal_average_fields(
     state: PhysicsState,
     physics_data: PhysicsData,
     forcing: ForcingData,
-    terrain: TerrainData
+    terrain: TerrainData,
+    mod_radcon: ModRadConParameters | None = None,
 ) -> PhysicsData:
     """Calculate zonal average fields including solar radiation, ozone depth,
     and polar night cooling in the stratosphere using JAX.
+
+    ``mod_radcon`` carries the ozone and polar-night-cooling coefficients
+    (``epssw``, ``oz_*``, ``fs0``); ``None`` uses SPEEDY's values.
 
     Reads the fraction of year off ``forcing.solar.tyear`` (populated by
     `Model._get_step_fn_factory` ↔ `ForcingData.select(date)`).
@@ -418,6 +422,7 @@ def get_zonal_average_fields(
 
     """
     kx, ix, il = state.temperature.shape
+    mrc = mod_radcon if mod_radcon is not None else ModRadConParameters.default()
 
     # `forcing.solar` is precomputed by `Model._get_step_fn_factory` ↔
     # `ForcingData.select(date)`, so this routine never has to read the
@@ -430,14 +435,14 @@ def get_zonal_average_fields(
     dalpha = 0.0
 
     coz1 = jnp.maximum(0.0, jnp.cos(alpha - dalpha))
-    coz2 = 1.8
+    coz2 = mrc.oz_lat_coef
 
     azen = 1.0
     nzen = 2
 
     rzen = -jnp.cos(alpha) * 23.45 * jnp.arcsin(1.0) / 90.0
 
-    fs0 = 6.0
+    fs0 = mrc.fs0
 
     # Solar radiation at the top
     topsr = solar(tyear, physics_data.speedy_coords)
@@ -449,8 +454,8 @@ def get_zonal_average_fields(
         fsol_i_j = topsr_j
 
         # Ozone depth in upper stratosphere
-        ozupp_i_j = 0.5 * epssw
-        ozone_i_j = 0.4 * epssw * (1.0 + coz1 * sia_j + coz2 * flat2)
+        ozupp_i_j = mrc.oz_upper_factor * mrc.epssw
+        ozone_i_j = mrc.oz_lower_factor * mrc.epssw * (1.0 + mrc.oz_seasonal_scale * coz1 * sia_j + coz2 * flat2)
 
         # Zenith angle correction to (downward) absorptivity
         zenit_i_j = 1.0 + azen * (1.0 - (coa_j * jnp.cos(rzen) + sia_j * jnp.sin(rzen))) ** nzen
