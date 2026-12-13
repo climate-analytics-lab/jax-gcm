@@ -2963,11 +2963,20 @@ def _to_netcdf_with_retry(ds, path, *, max_attempts: int = 4,
     run that hangs instead of failing loudly.
     """
     import errno
+    import sys
     import time
 
     for attempt in range(1, max_attempts + 1):
         try:
-            ds.to_netcdf(path)
+            old_si = None
+            if jax.default_backend() == "mps":
+                old_si = sys.getswitchinterval()
+                sys.setswitchinterval(0.0002)
+            try:
+                ds.to_netcdf(path)
+            finally:
+                if old_si is not None:
+                    sys.setswitchinterval(old_si)
             return
         except PermissionError as exc:
             if exc.errno not in (errno.EACCES, errno.EPERM):
@@ -2981,7 +2990,53 @@ def _to_netcdf_with_retry(ds, path, *, max_attempts: int = 4,
             time.sleep(backoff)
 
 
-@dataclasses.dataclass(frozen=True)
+_MPS_BOUNDARY_HEALTH_JIT_CACHE: dict[int, tuple[Any, Any]] = {}
+
+
+def _mps_boundary_health_state(dycore_m: Any, dyn_state: Any) -> Any:
+    """Project only ``(u, v, T, q)`` for ``check_health`` on MPS without eager 33-tracer overhead."""
+    from types import SimpleNamespace
+
+    try:
+        key = id(dycore_m)
+        cached = _MPS_BOUNDARY_HEALTH_JIT_CACHE.get(key)
+        if cached is None or cached[0] is not dycore_m:
+            @jax.jit
+            def _proj(d):
+                if (
+                    hasattr(d, "tracers")
+                    and isinstance(d.tracers, dict)
+                    and hasattr(d, "replace")
+                ):
+                    q_only = (
+                        {"specific_humidity": d.tracers["specific_humidity"]}
+                        if "specific_humidity" in d.tracers
+                        else {}
+                    )
+                    d = d.replace(tracers=q_only)
+                ps = dycore_m.to_physics_state(d)
+                return (
+                    ps.u_wind,
+                    ps.v_wind,
+                    ps.temperature,
+                    ps.specific_humidity,
+                )
+
+            if len(_MPS_BOUNDARY_HEALTH_JIT_CACHE) >= 8:
+                _MPS_BOUNDARY_HEALTH_JIT_CACHE.clear()
+            _MPS_BOUNDARY_HEALTH_JIT_CACHE[key] = (dycore_m, _proj)
+            proj_fn = _proj
+        else:
+            proj_fn = cached[1]
+        u_h, v_h, t_h, q_h = jax.device_get(proj_fn(dyn_state))
+        return SimpleNamespace(
+            u_wind=u_h, v_wind=v_h, temperature=t_h, specific_humidity=q_h
+        )
+    except Exception:  # noqa: BLE001
+        return jax.device_get(dycore_m.to_physics_state(dyn_state))
+
+
+@dataclasses.dataclass
 class _ChunkJob:
     """What one integrated chunk's host work needs, captured at its end.
 
@@ -2998,6 +3053,8 @@ class _ChunkJob:
     chunk_wall: float
     total_wall: float
     days_this_invocation: float
+    boundary_state: Any = None
+    ds_full: Any = None
 
 
 def _apply_pressure_levels(ds, levels_hpa):
@@ -3229,6 +3286,8 @@ def run_chunked(
     n_chunks_remaining = math.ceil(
         (total_seconds - elapsed_seconds) / chunk_seconds)
 
+    chunk_code_cache: dict[str, Any] = {}
+
     def process_chunk(job: _ChunkJob) -> bool:
         """Do one integrated chunk's host work; return True to stop the run.
 
@@ -3247,7 +3306,11 @@ def run_chunked(
         # laid out. Everything below reads the chunk's fields while the next
         # chunk holds the device, and fetched one variable at a time each
         # read queued behind that integration.
-        ds_full = job.preds.on_host().to_xarray()
+        ds_full = (
+            job.ds_full
+            if job.ds_full is not None
+            else job.preds.on_host().to_xarray()
+        )
         ds = out_selection.filter_dataset(ds_full)
         # Feed the monthly stream before provenance attrs (which carry the
         # per-chunk wall time) are stamped on the chunk dataset.
@@ -3278,9 +3341,14 @@ def run_chunked(
         # has both.
         dycore = getattr(model, "dycore", None)
         boundary_state = (
-            dycore.to_physics_state(job.run_state.dynamics)
-            if dycore is not None and hasattr(job.run_state, "dynamics")
-            else None)
+            job.boundary_state
+            if job.boundary_state is not None
+            else (
+                dycore.to_physics_state(job.run_state.dynamics)
+                if dycore is not None and hasattr(job.run_state, "dynamics")
+                else None
+            )
+        )
         ok, report = check_health(ds_full, job.chunk_idx, elapsed_sim_days,
                                   is_bootstrap_chunk=is_bootstrap_chunk,
                                   max_wind_speed=max_wind_speed,
@@ -3317,27 +3385,31 @@ def run_chunked(
         # chunk; pass them to both calls or the sidecar's run_hash will not
         # match the one in the attributes.
         params = last_params = getattr(job.preds, "params", None)
-        if save_chunks:
-            ds.attrs.update(provenance.attrs(params))
-            ds.attrs["jcm_prov_chunk_wall_seconds"] = round(job.chunk_wall, 1)
-            _to_netcdf_with_retry(
-                _apply_pressure_levels(ds, pressure_levels_hpa), nc_path)
-            provenance.write_sidecar(nc_path, params)
-            print(f"  Saved {nc_path}")
-        _write_monthly(closed_months, output_prefix, params, pressure_levels_hpa)
-        snap_ds = getattr(job.preds, "snapshot_dataset", lambda: None)()
-        if snap_ds is not None:
-            snap_path = (f"{output_prefix}_day{elapsed_sim_days:.12g}"
-                         "_snapshots.nc")
-            snap_ds.attrs.update(provenance.attrs(params))
-            _to_netcdf_with_retry(
-                _apply_pressure_levels(snap_ds, pressure_levels_hpa),
-                snap_path)
-            print(f"  Saved {snap_path}")
-        for obs_path in _write_observations(
-                job.preds, f"{output_prefix}_day{elapsed_sim_days:.12g}",
-                params):
-            print(f"  Saved {obs_path}")
+        prev_cc = provenance.set_code_probe_cache(chunk_code_cache)
+        try:
+            if save_chunks:
+                ds.attrs.update(provenance.attrs(params))
+                ds.attrs["jcm_prov_chunk_wall_seconds"] = round(job.chunk_wall, 1)
+                _to_netcdf_with_retry(
+                    _apply_pressure_levels(ds, pressure_levels_hpa), nc_path)
+                provenance.write_sidecar(nc_path, params)
+                print(f"  Saved {nc_path}")
+            _write_monthly(closed_months, output_prefix, params, pressure_levels_hpa)
+            snap_ds = getattr(job.preds, "snapshot_dataset", lambda: None)()
+            if snap_ds is not None:
+                snap_path = (f"{output_prefix}_day{elapsed_sim_days:.12g}"
+                             "_snapshots.nc")
+                snap_ds.attrs.update(provenance.attrs(params))
+                _to_netcdf_with_retry(
+                    _apply_pressure_levels(snap_ds, pressure_levels_hpa),
+                    snap_path)
+                print(f"  Saved {snap_path}")
+            for obs_path in _write_observations(
+                    job.preds, f"{output_prefix}_day{elapsed_sim_days:.12g}",
+                    params):
+                print(f"  Saved {obs_path}")
+        finally:
+            provenance.set_code_probe_cache(prev_cc)
 
         # Checkpoint only after a PASSING health check, keeping the previous
         # checkpoint as ``.prev``: an unhealthy chunk must not overwrite the
@@ -3441,6 +3513,10 @@ def run_chunked(
             )
             if bail:
                 print(msg + "\nSTOPPING.")
+                job.preds = None
+                job.ds_full = None
+                job.boundary_state = None
+                job.run_state = None
                 return True
             print(msg + "\nContinuing (bail_on_unhealthy=False).")
 
@@ -3456,6 +3532,10 @@ def run_chunked(
             )
         print(f"  Host: {time.perf_counter() - host_t0:.1f}s output and "
               "checkpoint work for this chunk")
+        job.preds = None
+        job.ds_full = None
+        job.boundary_state = None
+        job.run_state = None
         return False
 
     # One worker: chunks' host work must stay in order (the monthly stream
@@ -3555,26 +3635,58 @@ def run_chunked(
                 total_wall += chunk_wall
                 elapsed_seconds = _elapsed_seconds()
                 elapsed_sim_days = elapsed_seconds / 86400.0
-                job = _ChunkJob(
-                    preds=preds, run_state=model.run_state, chunk_idx=chunk_idx,
-                    elapsed_seconds=elapsed_seconds,
-                    cur_chunk_seconds=cur_chunk_seconds, chunk_wall=chunk_wall,
-                    total_wall=total_wall,
-                    days_this_invocation=elapsed_sim_days - started_at_days)
-                del preds
-
-                # This chunk's host work (output conversion, health check, netCDF and
-                # checkpoint writes) runs on the I/O thread while the next chunk
-                # integrates; only the previous chunk's job is waited for here, so it
-                # finishes, in order, before this one is queued. An unhealthy previous
-                # chunk with ``bail_on_unhealthy`` therefore stops the run one chunk
-                # later than a serial loop would, and the chunk integrated meanwhile
-                # is discarded unwritten — its checkpoint and outputs never exist.
                 if pending is not None and pending.result():
                     bailed = True
                     pending = None
+                    del preds
                     break
+                pending = None
+
+                run_state_snap = model.run_state
+                if jax.default_backend() == "mps":
+                    # Keep PJRT/Metal dispatches strictly on the main thread:
+                    # ``JAX_MPS_ASYNC_DISPATCH=1`` + MLX share a single Metal
+                    # device, so materialising host predictions and boundary
+                    # PhysicsState before handing off to ``jcm-chunk-io`` lets
+                    # xarray/health/netCDF overlap cleanly without cross-thread
+                    # Metal queue contention.
+                    preds_io = preds.on_host()
+                    ds_full_io = preds_io.to_xarray()
+                    dycore_m = getattr(model, "dycore", None)
+                    bstate_io = (
+                        _mps_boundary_health_state(
+                            dycore_m, run_state_snap.dynamics
+                        )
+                        if dycore_m is not None
+                        and hasattr(run_state_snap, "dynamics")
+                        else None
+                    )
+                    run_state_io = (
+                        jax.device_get(run_state_snap)
+                        if ckpt_path
+                        else run_state_snap
+                    )
+                else:
+                    preds_io = preds
+                    ds_full_io = None
+                    bstate_io = None
+                    run_state_io = run_state_snap
+                job = _ChunkJob(
+                    preds=preds_io, run_state=run_state_io, chunk_idx=chunk_idx,
+                    elapsed_seconds=elapsed_seconds,
+                    cur_chunk_seconds=cur_chunk_seconds, chunk_wall=chunk_wall,
+                    total_wall=total_wall,
+                    days_this_invocation=elapsed_sim_days - started_at_days,
+                    boundary_state=bstate_io,
+                    ds_full=ds_full_io)
+                del preds, preds_io, ds_full_io, bstate_io, run_state_io
+
+                # This chunk's host work (output conversion, health check, netCDF and
+                # checkpoint writes) runs on the I/O thread while the next chunk
+                # integrates; the previous chunk's job was waited for above, so it
+                # finished, in order, before this one is queued.
                 pending = io_pool.submit(process_chunk, job)
+                del job
                 chunk_idx += 1
                 chunk_bar.update(1)
 

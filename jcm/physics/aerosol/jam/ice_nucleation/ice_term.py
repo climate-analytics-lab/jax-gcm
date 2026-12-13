@@ -165,3 +165,104 @@ class IceNucleation(PhysicsTerm):
                 spec, cirrus_number, wet_radius[spec.accumulation_mode], rho)
             diagnostics = {**diagnostics, "cirrus_aerosol_number": papnx}
         return tendency, diagnostics
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        state_tr_mx,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        forcing,
+        terrain,
+        mps_dev,
+    ):
+        del stale_in_jax, forcing, terrain
+        spec = self._spec
+        if spec.cloud_borne or vec_state.temperature.ndim != 2:
+            return None
+        jam_mx = mlx_ctx.get("jam_mx")
+        act_frac_mx = mlx_ctx.get("jam_act_frac_mx")
+        if jam_mx is None or act_frac_mx is None:
+            return None
+        from jcm.physics.aerosol.jam.ice_nucleation import _ice_nuc_metal
+
+        if not _ice_nuc_metal.is_available():
+            return None
+
+        classes = self._classes
+        named = set(classes.soluble) | {
+            s
+            for s in (
+                classes.insoluble_aitken,
+                classes.insoluble_accumulation,
+                classes.insoluble_coarse,
+            )
+            if s is not None
+        }
+        needed_tr = [
+            mass_name(sp, short)
+            for short in named
+            for sp in spec.mode(short).species
+        ] + [number_name(m.short) for m in spec.modes if not m.soluble]
+        if not all(nm in tr_idx_map for nm in needed_tr):
+            return None
+
+        import mlx.core as mx
+        import numpy as np
+
+        rho_mx = mlx_ctx.get("air_density_mx")
+        if rho_mx is None:
+            rho_mx = mx.array(np.array(dyn_diag["air_density"], copy=False))
+            mlx_ctx["air_density_mx"] = rho_mx
+        cdnc_mx = mlx_ctx.get("cdncact_mx")
+        if cdnc_mx is None:
+            cdnc_mx = mx.array(np.array(dyn_diag["activated_cdnc"], copy=False))
+        num_scale_f = float(mlx_ctx.get("act_number_scale", 1.0))
+
+        mlx_out3d_accum = mlx_ctx.get("mlx_out3d_accum")
+        defer_out = mlx_out3d_accum is not None
+
+        out_ice_mx, fa, papnx = _ice_nuc_metal.run_ice_nucleation_mlx(
+            spec=spec,
+            classes=classes,
+            tr_idx_map=tr_idx_map,
+            state_tr_mx=state_tr_mx,
+            acc_tr_mx=acc_tr_mx,
+            jam_mx=jam_mx,
+            num_frac_mx=act_frac_mx[0],
+            rho_mx=rho_mx,
+            cdnc_mx=cdnc_mx,
+            dt_f=float(dt_seconds),
+            num_scale_f=num_scale_f,
+            mps_dev=mps_dev,
+            skip_jax_unpack=defer_out,
+        )
+        mlx_ctx["ice_nuc_mx"] = out_ice_mx
+        if defer_out:
+            prev_acc = mlx_out3d_accum.get("ice_nuc")
+            mlx_out3d_accum["ice_nuc"] = (
+                out_ice_mx if prev_acc is None else (prev_acc + out_ice_mx)
+            )
+            ph = mlx_ctx.get("mlx_out3d_placeholders", {})
+            fa_ph = ph.get("freezing_aerosol") or dyn_diag.get("freezing_aerosol")
+            out_diag = {**dyn_diag, "freezing_aerosol": fa_ph}
+            if spec.cirrus_aerosol_modes is not None:
+                pap_ph = ph.get("cirrus_aerosol_number")
+                if pap_ph is None:
+                    pap_ph = dyn_diag.get("cirrus_aerosol_number")
+                out_diag["cirrus_aerosol_number"] = pap_ph
+            return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, out_diag
+
+        out_diag = {**dyn_diag, "freezing_aerosol": fa}
+        if papnx is not None:
+            out_diag["cirrus_aerosol_number"] = papnx
+        return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, out_diag

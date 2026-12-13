@@ -378,11 +378,14 @@ def convective_precip_fluxes(
         zrfl = zrfl + zsnmlt
         return (zrfl, zsfl), (zsnmlt, zrfl, zsfl)
 
+    _unroll = nlev if jax.default_backend() == "mps" else 1
+
     def run_partition(dn):
         gen = pdmfup + dn
         return lax.scan(
             partition_step, (jnp.zeros(()), jnp.zeros(())),
             (gen, temperature, humidity, dp_lev),
+            unroll=_unroll,
         )
 
     # ECHAM's own (unclipped) trajectory: whether the column needs any
@@ -423,8 +426,10 @@ def convective_precip_fluxes(
             def step(remaining, a):
                 take = jnp.minimum(remaining, a)
                 return remaining - take, take
-            _, forgiven = lax.scan(step, deficit, jnp.flip(avail, axis=0))
-            return jnp.flip(forgiven, axis=0)
+            _, forgiven = lax.scan(
+                step, deficit, avail, reverse=True, unroll=_unroll,
+            )
+            return forgiven
 
         forgive = allocate(avail_rain, deficit_rain) + allocate(
             avail_snow, deficit_snow)
@@ -511,6 +516,7 @@ def convective_precip_fluxes(
     zpsubcl_final, (zdrfl_per_level, zpsubcl_sav) = lax.scan(
         evap_step, prfl + psfl,
         (k_idx, qs_env, humidity, dp_lev, cevapcu, zcucov_lev),
+        unroll=_unroll,
     )
     pdmfup_adj = pdmfup + zdrfl_per_level  # negative increments (cuflx 437)
 

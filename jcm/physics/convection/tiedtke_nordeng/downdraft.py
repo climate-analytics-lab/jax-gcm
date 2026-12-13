@@ -15,6 +15,7 @@ to interface ``j`` crosses layer ``j - 1``, so the per-layer ledgers
 (``pdmfdp``, ``dmfen``) of that step belong to layer ``j - 1``.
 """
 
+import jax
 import jax.numpy as jnp
 from jax import lax
 from typing import NamedTuple, Tuple
@@ -293,17 +294,8 @@ def calculate_downdraft(
         0.5 * (updraft_state.uu[lfs] + u_wind[above]))
     vd_init = jnp.zeros(nlev, dtype).at[lfs].set(
         0.5 * (updraft_state.vu[lfs] + v_wind[above]))
-    initial_state = DowndraftState(
-        td=td_init,
-        qd=qd_init,
-        mfd=jnp.zeros(nlev, dtype).at[lfs].set(mfd_seed),
-        pdmfdp=jnp.zeros(nlev, dtype).at[above].set(pdmfdp_seed),
-        ud=ud_init,
-        vd=vd_init,
-        lfs=lfs,
-        active=has_lfs,
-        dmfen=jnp.zeros(nlev, dtype),
-    )
+    mfd_init = jnp.zeros(nlev, dtype).at[lfs].set(mfd_seed)
+    pdmfdp_init = jnp.zeros(nlev, dtype).at[above].set(pdmfdp_seed)
     rain0 = precip_rate + pdmfdp_seed
 
     # Surface taper (``itopde = klev − 2``, lines 206-216): below interface
@@ -313,6 +305,7 @@ def calculate_downdraft(
     itopde = nlev - 3
     ps = env.paph[-1]
     taper_depth = jnp.maximum(ps - env.paph[itopde], 1e-6)
+    zero_s = jnp.zeros((), dtype)
 
     levels = jnp.arange(nlev)
     up = jnp.maximum(levels - 1, 0)
@@ -322,45 +315,46 @@ def calculate_downdraft(
         env.paph[up], env.dp[up],
         env.tenh, env.qenh, env.geoh, env.cpcu, env.paph[:-1],
         u_wind[up], v_wind[up],
+        td_init, qd_init, mfd_init, ud_init, vd_init,
     )
 
-    def downdraft_step(carry_and_rain, inputs):
-        carry, rain_flux = carry_and_rain
+    entrdd_ = config.entrdd
+    cmfcmin_ = config.cmfcmin
+
+    # Scalar carry across the top-down scan: the previous interface's
+    # downdraft properties (td_a, qd_a, mfd_a, ud_a, vd_a), the flux recorded
+    # at ``itopde`` for the surface taper, and the remaining column rain flux.
+    init_carry = (
+        td_init[0], qd_init[0], mfd_init[0], ud_init[0], vd_init[0],
+        mfd_init[itopde], rain0,
+    )
+
+    def downdraft_step(carry_tuple, inputs):
+        (td_a, qd_a, mfd_a, ud_a, vd_a, mfd_itopde, rain_flux) = carry_tuple
         (j, tenh_a, qenh_a, geoh_a, cpcu_a, paph_a, dp_a,
-         tenh_j, qenh_j, geoh_j, cpcu_j, paph_j, u_a, v_a) = inputs
-        a = jnp.maximum(j - 1, 0)
-        mfd_a = carry.mfd[a]
-        active = carry.active & (j > carry.lfs) & (j >= 2) & (mfd_a < 0.0)
+         tenh_j, qenh_j, geoh_j, cpcu_j, paph_j, u_a, v_a,
+         td_ij, qd_ij, mfd_ij, ud_ij, vd_ij) = inputs
+        active = has_lfs & (j > lfs) & (j >= 2) & (mfd_a < 0.0)
 
         def compute():
-            # Entrainment into the descent through layer j−1 (line 199):
-            # entrdd·pmfd·(R_d·T/p at the layer's top interface)·Δp/g — the
-            # fractional rate over the layer's geometric thickness. In the
-            # bulk it is matched by an equal detrainment.
-            # (The model-top interface, at zero pressure, is never a descent
-            # origin; the floor only keeps that traced-but-unused lane finite.)
             zentr = (entrdd_ * mfd_a * c.rd * tenh_a
                      / (c.grav * jnp.maximum(paph_a, 1.0)) * dp_a)
             in_taper = j > itopde
             zdmfen = jnp.where(in_taper, 0.0, zentr)
             zdmfde = jnp.where(
-                in_taper, carry.mfd[itopde] * dp_a / taper_depth, zentr)
+                in_taper, mfd_itopde * dp_a / taper_depth, zentr)
             mfd_new = mfd_a + zdmfen - zdmfde
-            # Flux-form mixing (lines 222-233): static energy and moisture of
-            # the arriving flux plus the entrained environment of the layer's
-            # top interface minus the detrained downdraft air.
-            s_a = cpcu_a * carry.td[a] + geoh_a
+            # Flux-form mixing (lines 222-233).
+            s_a = cpcu_a * td_a + geoh_a
             s_e = cpcu_a * tenh_a + geoh_a
             div = jnp.minimum(-cmfcmin_, mfd_new)
             s_new = (mfd_a * s_a + zdmfen * s_e - zdmfde * s_a) / div
-            q_new = (mfd_a * carry.qd[a] + zdmfen * qenh_a
-                     - zdmfde * carry.qd[a]) / div
+            q_new = (mfd_a * qd_a + zdmfen * qenh_a - zdmfde * qd_a) / div
             td_new = jnp.clip((s_new - geoh_j) / cpcu_j, 100.0, 400.0)
             # Evaporate rain into the descending air toward saturation
             # (cuadjtq kcall = 2 at the interface pressure, line 272).
-            td_adj, qd_adj, zcond = cuadjtq(td_new, q_new, paph_j, kcall=2)
-            # ``zcond`` ≤ 0 is the vapour taken up; the rain it consumes is
-            # ``zdmfdp = −pmfd·zcond`` ≤ 0.
+            paph_safe = jnp.maximum(paph_j, 1.0)
+            td_adj, qd_adj, zcond = cuadjtq(td_new, q_new, paph_safe, kcall=2)
             zbuo = (td_adj * (1.0 + c.vtmpc1 * qd_adj)
                     - tenh_j * (1.0 + c.vtmpc1 * qenh_j))
             keep = (zbuo < 0.0) & (rain_flux - mfd_new * zcond > 0.0)
@@ -368,34 +362,52 @@ def calculate_downdraft(
             zdmfdp = -mfd_fin * zcond
             ud_new = jnp.where(
                 keep,
-                (mfd_a * carry.ud[a] + zdmfen * u_a - zdmfde * carry.ud[a])
-                / div,
-                carry.ud[j])
+                (mfd_a * ud_a + zdmfen * u_a - zdmfde * ud_a) / div,
+                ud_ij)
             vd_new = jnp.where(
                 keep,
-                (mfd_a * carry.vd[a] + zdmfen * v_a - zdmfde * carry.vd[a])
-                / div,
-                carry.vd[j])
-            new = carry._replace(
-                td=carry.td.at[j].set(td_adj),
-                qd=carry.qd.at[j].set(qd_adj),
-                mfd=carry.mfd.at[j].set(mfd_fin),
-                pdmfdp=carry.pdmfdp.at[a].set(zdmfdp),
-                ud=carry.ud.at[j].set(ud_new),
-                vd=carry.vd.at[j].set(vd_new),
-                # Layer j−1 entrains only while the descent continues through
-                # it; where it died the arriving flux detrains there entirely.
-                dmfen=carry.dmfen.at[a].set(jnp.where(keep, -zdmfen, 0.0)),
-            )
-            return new, rain_flux + zdmfdp
+                (mfd_a * vd_a + zdmfen * v_a - zdmfde * vd_a) / div,
+                vd_ij)
+            dmfen_a = jnp.where(keep, -zdmfen, 0.0)
+            return (td_adj, qd_adj, mfd_fin, ud_new, vd_new,
+                    zdmfdp, dmfen_a, rain_flux + zdmfdp)
 
-        new_carry, new_rain = lax.cond(
-            active, compute, lambda: (carry, rain_flux))
-        return (new_carry, new_rain), None
+        def skip():
+            return (td_ij, qd_ij, mfd_ij, ud_ij, vd_ij,
+                    zero_s, zero_s, rain_flux)
 
-    entrdd_ = config.entrdd
-    cmfcmin_ = config.cmfcmin
-    (final_state, _rain_left), _ = lax.scan(
-        downdraft_step, (initial_state, rain0), level_inputs,
+        (td_out, qd_out, mfd_out, ud_out, vd_out,
+         zdmfdp_a, dmfen_a, new_rain) = lax.cond(active, compute, skip)
+        mfd_itopde_next = jnp.where(j == itopde, mfd_out, mfd_itopde)
+        next_carry = (td_out, qd_out, mfd_out, ud_out, vd_out,
+                      mfd_itopde_next, new_rain)
+        level_out = (td_out, qd_out, mfd_out, ud_out, vd_out,
+                     active, zdmfdp_a, dmfen_a)
+        return next_carry, level_out
+
+    _unroll = nlev if jax.default_backend() == "mps" else 1
+    _, scan_outs = lax.scan(
+        downdraft_step, init_carry, level_inputs, unroll=_unroll,
     )
-    return final_state
+    (td_out, qd_out, mfd_out, ud_out, vd_out,
+     active_arr, zdmfdp_arr, dmfen_arr) = scan_outs
+    # Iteration j (j >= 2, j > lfs) writes pdmfdp and dmfen for layer a = j - 1.
+    active_a = jnp.concatenate(
+        [active_arr[1:], jnp.zeros(1, dtype=jnp.bool_)], axis=0)
+    zdmfdp_shifted = jnp.concatenate(
+        [zdmfdp_arr[1:], jnp.zeros(1, dtype=dtype)], axis=0)
+    dmfen_shifted = jnp.concatenate(
+        [dmfen_arr[1:], jnp.zeros(1, dtype=dtype)], axis=0)
+    pdmfdp_out = jnp.where(active_a, zdmfdp_shifted, pdmfdp_init)
+    dmfen_out = jnp.where(active_a, dmfen_shifted, jnp.zeros(nlev, dtype))
+    return DowndraftState(
+        td=td_out,
+        qd=qd_out,
+        mfd=mfd_out,
+        pdmfdp=pdmfdp_out,
+        ud=ud_out,
+        vd=vd_out,
+        lfs=lfs,
+        active=has_lfs,
+        dmfen=dmfen_out,
+    )

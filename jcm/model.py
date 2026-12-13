@@ -2057,13 +2057,43 @@ class Model:
         # read the same way: this call IS one chunk as far as progress
         # reporting is concerned.
         with _progress.bar(1, desc="jcm chunks", enabled=progress) as b:
-            result = self._run_from_state(
-                    initial_state, initial_physics_state, initial_time, initial_step, forcing,
-                    save_interval, total_time,
-                    output_averages, observer_xs,
-                    snapshot_stride, tuple(snapshot_variables),
+            use_mps_run = False
+            if jax.default_backend() == "mps":
+                from jcm._mps_run import can_use_mps_run, run_from_state_mps
+
+                use_mps_run = can_use_mps_run(
+                    self,
+                    initial_state,
+                    initial_physics_state,
+                    initial_time,
+                    initial_step,
+                    forcing,
+                    observer_xs,
+                )
+            if use_mps_run:
+                result = run_from_state_mps(
+                    self,
+                    initial_state,
+                    initial_physics_state,
+                    initial_time,
+                    initial_step,
+                    forcing,
+                    save_interval,
+                    total_time,
+                    output_averages,
+                    observer_xs,
+                    snapshot_stride,
+                    tuple(snapshot_variables),
                     output_selection,
-            )
+                )
+            else:
+                result = self._run_from_state(
+                        initial_state, initial_physics_state, initial_time, initial_step, forcing,
+                        save_interval, total_time,
+                        output_averages, observer_xs,
+                        snapshot_stride, tuple(snapshot_variables),
+                        output_selection,
+                )
             if progress:
                 # Opt-in only, so the default (progress=False) path keeps
                 # JAX's async dispatch untouched: ``_run_from_state``

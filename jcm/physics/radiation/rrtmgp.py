@@ -49,7 +49,10 @@ from jcm.physics.radiation.mcica import (
     in_cloud_condensate_with_mask_gradient,
     optically_thick_cover,
     resolvable_path,
+    _alpha_from_overlap,
+    _default_key_words,
 )
+from jcm.physics.radiation import _mcica_metal
 from jcm.physics.radiation.radiation_types import (
     cloud_overlap_name,
     lagged_convection_type,
@@ -179,22 +182,21 @@ def _to_3d_with_nan_halo(
     branches is a trace-time TypeError — every other padder here already
     pins ``dtype=arr_1d.dtype``.
     """
-    nzh = nlev + 2 * halo
-    arr_3d = jnp.full((1, 1, nzh), jnp.nan, dtype=arr_1d.dtype)
-    arr_3d = arr_3d.at[0, 0, halo : halo + nlev].set(arr_1d)
-    return arr_3d
+    pad = jnp.full((halo,), jnp.nan, dtype=arr_1d.dtype)
+    return jnp.concatenate([pad, arr_1d, pad], axis=0).reshape(
+        1, 1, nlev + 2 * halo,
+    )
 
 
 def _to_3d_with_filled_halo(
     arr_1d: jnp.ndarray, nlev: int, halo: int = 1
 ) -> jnp.ndarray:
     """Convert 1D profile to 3D (1,1,nz+2*halo) with edge-filled halos."""
-    nzh = nlev + 2 * halo
-    arr_3d = jnp.zeros((1, 1, nzh), dtype=arr_1d.dtype)
-    arr_3d = arr_3d.at[0, 0, halo : halo + nlev].set(arr_1d)
-    arr_3d = arr_3d.at[0, 0, 0].set(arr_1d[0])  # bottom halo
-    arr_3d = arr_3d.at[0, 0, -1].set(arr_1d[-1])  # top halo
-    return arr_3d
+    bot = jnp.repeat(arr_1d[:1], halo)
+    top = jnp.repeat(arr_1d[-1:], halo)
+    return jnp.concatenate([bot, arr_1d, top], axis=0).reshape(
+        1, 1, nlev + 2 * halo,
+    )
 
 
 def _to_3d_pressure_halo(
@@ -224,14 +226,18 @@ def _to_3d_pressure_halo(
     is thicker than half the distance to the level below — genuinely
     pathological — and keeps downstream log-pressure interpolation finite.
     """
-    nzh = nlev + 2 * halo
-    arr_3d = jnp.zeros((1, 1, nzh), dtype=pressure_1d.dtype)
-    arr_3d = arr_3d.at[0, 0, halo : halo + nlev].set(pressure_1d)
-    arr_3d = arr_3d.at[0, 0, 0].set(pressure_1d[1] + 2.0 * dp_bottom)
-    arr_3d = arr_3d.at[0, 0, -1].set(
-        jnp.maximum(pressure_1d[-2] - 2.0 * dp_top, 1e-3 * pressure_1d[-1])
+    bot_val = jnp.asarray(
+        pressure_1d[1] + 2.0 * dp_bottom, dtype=pressure_1d.dtype,
     )
-    return arr_3d
+    top_val = jnp.asarray(
+        jnp.maximum(pressure_1d[-2] - 2.0 * dp_top, 1e-3 * pressure_1d[-1]),
+        dtype=pressure_1d.dtype,
+    )
+    bot = jnp.broadcast_to(bot_val, (halo,))
+    top = jnp.broadcast_to(top_val, (halo,))
+    return jnp.concatenate([bot, pressure_1d, top], axis=0).reshape(
+        1, 1, nlev + 2 * halo,
+    )
 
 
 def _to_4d_per_gpoint(
@@ -249,9 +255,10 @@ def _to_4d_per_gpoint(
     equal and the 19 non-finite derivative leaves of the term gone).
     """
     n_gpt = per_gpt_2d.shape[0]
-    nzh = nlev + 2 * halo
-    out = jnp.zeros((n_gpt, 1, 1, nzh), dtype=per_gpt_2d.dtype)
-    return out.at[:, 0, 0, halo : halo + nlev].set(per_gpt_2d)
+    pad = jnp.zeros((n_gpt, halo), dtype=per_gpt_2d.dtype)
+    return jnp.concatenate([pad, per_gpt_2d, pad], axis=1).reshape(
+        n_gpt, 1, 1, nlev + 2 * halo,
+    )
 
 
 def _reverse_if_needed(pressure: jnp.ndarray) -> jnp.ndarray:
@@ -1478,8 +1485,11 @@ from flax import nnx  # noqa: E402
 from jcm.forcing import ForcingData  # noqa: E402
 from jcm.physics.physics_term import PhysicsTerm  # noqa: E402
 from jcm.physics.radiation import (  # noqa: E402
+    _CACHED_SW_FIELDS,
+    SURFACE_OPTICS_KEY,
     cached_radiation_tendency,
     apply_insolation,
+    current_cos_zenith,
     echam_solve_cos_zenith,
     solve_solar_geometry,
     sw_solve_to_transmissivity,
@@ -1499,74 +1509,54 @@ def _column_vector_rrtmgp(value: jnp.ndarray, ncols: int) -> jnp.ndarray:
 
 
 
-def _radiation_col_minor_rrtmgp(
-    temperature: jnp.ndarray,
-    specific_humidity: jnp.ndarray,
-    pressure_levels: jnp.ndarray,
-    pressure_interfaces: jnp.ndarray,
-    layer_thickness: jnp.ndarray,
-    air_density: jnp.ndarray,
-    cloud_water: jnp.ndarray,
-    cloud_ice: jnp.ndarray,
-    cloud_fraction: jnp.ndarray,
-    surface_temperature: jnp.ndarray,
-    surface_albedo_vis: jnp.ndarray,
-    surface_albedo_nir: jnp.ndarray,
-    surface_emissivity: jnp.ndarray,
+def _col_minor_prep_impl(
+    temperature,
+    specific_humidity,
+    pressure_levels,
+    pressure_interfaces,
+    layer_thickness,
+    air_density,
+    cloud_water,
+    cloud_ice,
+    cloud_fraction,
+    surface_temperature,
+    surface_albedo_vis,
+    surface_albedo_nir,
+    surface_emissivity,
     solar,
-    latitude: jnp.ndarray,
-    longitude: jnp.ndarray,
+    latitude,
+    longitude,
     parameters: RadiationParameters,
-    aerosol_sw: Optional[dict[str, jnp.ndarray]],
-    aerosol_lw: Optional[dict[str, jnp.ndarray]],
-    column_index: jnp.ndarray,
-    model_step: jnp.ndarray,
-    base_seed: int,
-    compute_cre: bool,
-    ozone_vmr: jnp.ndarray,
-    co2_vmr: jnp.ndarray,
-    ch4_vmr: jnp.ndarray,
-    n2o_vmr: jnp.ndarray,
-    r_eff_liq_um: jnp.ndarray,
-    r_eff_ice_um: jnp.ndarray,
-    convection_type: jnp.ndarray,
-    cloud_fraction_raw: Optional[jnp.ndarray],
-    surface_albedo_vis_dir: Optional[jnp.ndarray],
-    surface_albedo_vis_dif: Optional[jnp.ndarray],
-    surface_albedo_nir_dir: Optional[jnp.ndarray],
-    surface_albedo_nir_dif: Optional[jnp.ndarray],
+    aerosol_sw,
+    aerosol_lw,
+    column_index,
+    model_step,
+    ozone_vmr,
+    co2_vmr,
+    ch4_vmr,
+    n2o_vmr,
+    r_eff_liq_um,
+    r_eff_ice_um,
+    convection_type,
+    cloud_fraction_raw,
+    surface_albedo_vis_dir,
+    surface_albedo_vis_dif,
+    surface_albedo_nir_dir,
+    surface_albedo_nir_dif,
     *,
-    lw_solver: str = "two_stream",
-    gpt_chunk: int = DEFAULT_GPT_CHUNK,
-    solve_geometry: bool = False,
-    aerosol_free: bool = False,
-) -> Tuple[RadiationTendencies, RadiationData]:
-    """All columns at once, in the host's own ``(nlev, nc)`` layout.
-
-    The same physics as :func:`radiation_scheme_rrtmgp` mapped over columns --
-    identical McICA draws, cloud inputs, orientation handling and published
-    diagnostics; the fluxes agree to float32 rounding
-    (``rrtmgp_test.py::TestRRTMGPColumnMinor``) -- through the library's
-    column-minor entry point ``RRTMGP.compute_heating_rate_zc``. Profiles are
-    ``(nlev, nc)``, per-band aerosol ``(n_bnd, nlev, nc)``, surface fields
-    ``(nc,)``; nothing is transposed to a column-leading layout and no
-    ``(1, 1, nlev + 2)`` halo box is built per column.
-
-    Why a second entry point rather than a ``vmap`` of the first: keeping the
-    column axis contiguous and last is what lets the vertical recurrences and
-    table lookups vectorise across columns (the minor axis is the SIMD / TPU
-    lane axis), and the McICA masks stay 1-byte booleans the library applies
-    to band-level cloud optics instead of four float ``(n_gpt, nlev)`` tensors
-    per column. Measured in ``docs/source/design/rrtmgp_gpu_performance.md``.
-
-    The library solves this layout with the gas optics ahead of a scanned
-    spectral loop only, so the term uses it for ``gas_optics_mode="all_gpts"``
-    with ``use_scan=True`` and falls back to the per-column scheme otherwise.
-    The two functions must be changed together: a physics change made in one
-    and not the other is caught by that equivalence test.
-    """
+    overlap_str: str,
+    base_seed: int,
+    solve_geometry: bool,
+    skip_mcica: bool = False,
+    sw_window_solar=None,
+    sw_window_dt=None,
+    sw_window_steps: int = 0,
+):
     nlev, nc = temperature.shape
     halo = 1
+    rrtmgp_instance = _ensure_rrtmgp()
+    n_gpt_lw = rrtmgp_instance.optics_lib.n_gpt_lw
+    n_gpt_sw = rrtmgp_instance.optics_lib.n_gpt_sw
 
     orbital_time = OrbitalTime(
         orbital_phase=solar.orbital_phase,
@@ -1610,10 +1600,6 @@ def _radiation_col_minor_rrtmgp(
         jnp.maximum(cloud_ice_in_cloud, 0.0) * air_density * layer_thickness
     )
 
-    rrtmgp_instance = _ensure_rrtmgp()
-    n_gpt_lw = rrtmgp_instance.optics_lib.n_gpt_lw
-    n_gpt_sw = rrtmgp_instance.optics_lib.n_gpt_sw
-
     model_step_eff = jnp.where(
         parameters.mcica_freeze_step != 0.0,
         jnp.zeros_like(model_step),
@@ -1628,43 +1614,13 @@ def _radiation_col_minor_rrtmgp(
     split_keys = jax.vmap(jax.random.split)(col_keys)
     keys_lw, keys_sw = split_keys[:, 0], split_keys[:, 1]
 
-    overlap_str = cloud_overlap_name(int(parameters.cloud_overlap))
     decorrelation_km = parameters.cloud_decorrelation_km
-
-    # Boolean masks, ``(nlev, n_gpt, nc)`` and TOA-first: the library applies
-    # them to the band-level cloud optics itself (``cloud_mask_*_per_gpt``),
-    # so no per-g-point float condensate tensor is ever formed here.
-    masks_lw = generate_subcolumns_batch(
-        cloud_fraction_rad, layer_thickness,
-        n_subcols=n_gpt_lw, overlap=overlap_str,
-        decorrelation_km=decorrelation_km, keys=keys_lw,
-    )
-    masks_sw = generate_subcolumns_batch(
-        cloud_fraction_rad, layer_thickness,
-        n_subcols=n_gpt_sw, overlap=overlap_str,
-        decorrelation_km=decorrelation_km, keys=keys_sw,
-    )
-
     cover_dtype = cloud_fraction_rad.dtype
-    total_cloud_cover = (
-        jnp.sum(jnp.any(masks_lw, axis=0).astype(cover_dtype), axis=0)
-        + jnp.sum(jnp.any(masks_sw, axis=0).astype(cover_dtype), axis=0)
-    ) / (n_gpt_lw + n_gpt_sw)
-
     tau_layer = _visible_cloud_optical_depth(
         rrtmgp_instance, r_eff_liq_um, r_eff_ice_um,
         resolvable_path(cloud_water_path),
         resolvable_path(cloud_ice_path),
     )
-    tau_3d = tau_layer[:, jnp.newaxis, :]
-    zero_tau = jnp.zeros((), dtype=tau_layer.dtype)
-    col_tau_lw = jnp.sum(jnp.where(masks_lw, tau_3d, zero_tau), axis=0)
-    col_tau_sw = jnp.sum(jnp.where(masks_sw, tau_3d, zero_tau), axis=0)
-    total_cloud_cover_tau = (
-        jnp.sum((col_tau_lw > parameters.tau_threshold).astype(tau_layer.dtype), axis=0)
-        + jnp.sum((col_tau_sw > parameters.tau_threshold).astype(tau_layer.dtype), axis=0)
-    ) / (n_gpt_lw + n_gpt_sw)
-
     needs_rev = pressure_levels[0, :] < pressure_levels[-1, :]
 
     def _orient_zc(arr: jnp.ndarray) -> jnp.ndarray:
@@ -1697,8 +1653,54 @@ def _radiation_col_minor_rrtmgp(
         )[jnp.newaxis, :]
         return jnp.concatenate([bot, p_2d, top], axis=0)
 
-    masks_lw_lib = _orient_zgc(masks_lw)
-    masks_sw_lib = _orient_zgc(masks_sw)
+    if skip_mcica:
+        w_lw = _default_key_words(keys_lw)
+        w_sw = _default_key_words(keys_sw)
+        assert w_lw is not None and w_sw is not None
+        keys_u32 = jnp.stack([w_lw[0], w_lw[1], w_sw[0], w_sw[1]], axis=0)
+        alpha_mcica = (
+            _alpha_from_overlap(
+                cloud_fraction_rad, layer_thickness, overlap_str, decorrelation_km,
+            ).astype(jnp.float32)
+            if overlap_str != "maximum_random"
+            else None
+        )
+        mcica_defer = (
+            cloud_fraction_rad.astype(jnp.float32),
+            alpha_mcica,
+            tau_layer.astype(jnp.float32),
+            keys_u32,
+        )
+        masks_lw_lib = None
+        masks_sw_lib = None
+        total_cloud_cover = None
+        total_cloud_cover_tau = None
+    else:
+        mcica_defer = None
+        masks_lw = generate_subcolumns_batch(
+            cloud_fraction_rad, layer_thickness,
+            n_subcols=n_gpt_lw, overlap=overlap_str,
+            decorrelation_km=decorrelation_km, keys=keys_lw,
+        )
+        masks_sw = generate_subcolumns_batch(
+            cloud_fraction_rad, layer_thickness,
+            n_subcols=n_gpt_sw, overlap=overlap_str,
+            decorrelation_km=decorrelation_km, keys=keys_sw,
+        )
+        total_cloud_cover = (
+            jnp.sum(jnp.any(masks_lw, axis=0).astype(cover_dtype), axis=0)
+            + jnp.sum(jnp.any(masks_sw, axis=0).astype(cover_dtype), axis=0)
+        ) / (n_gpt_lw + n_gpt_sw)
+        tau_3d = tau_layer[:, jnp.newaxis, :]
+        zero_tau = jnp.zeros((), dtype=tau_layer.dtype)
+        col_tau_lw = jnp.sum(jnp.where(masks_lw, tau_3d, zero_tau), axis=0)
+        col_tau_sw = jnp.sum(jnp.where(masks_sw, tau_3d, zero_tau), axis=0)
+        total_cloud_cover_tau = (
+            jnp.sum((col_tau_lw > parameters.tau_threshold).astype(tau_layer.dtype), axis=0)
+            + jnp.sum((col_tau_sw > parameters.tau_threshold).astype(tau_layer.dtype), axis=0)
+        ) / (n_gpt_lw + n_gpt_sw)
+        masks_lw_lib = _orient_zgc(masks_lw)
+        masks_sw_lib = _orient_zgc(masks_sw)
 
     zinhoml = liquid_inhomogeneity(convection_type, parameters)[jnp.newaxis, :]
     zinhomi = parameters.cloud_inhomogeneity_ice
@@ -1743,7 +1745,6 @@ def _radiation_col_minor_rrtmgp(
         "p_ref_zc": _zc_pressure_halo(pres_lib, dp_bottom, dp_top),
     }
 
-    # The term always supplies all four gases as ``(nlev, nc)`` profiles.
     vmr_fields = {
         gas: _zc_fill_halo(_orient_zc(vmr))
         for gas, vmr in (("o3", ozone_vmr), ("co2", co2_vmr),
@@ -1763,6 +1764,29 @@ def _radiation_col_minor_rrtmgp(
         }
 
     zenith_1d = _solar_zenith_angle(cos_zenith)
+    if (
+        sw_window_steps > 0
+        and sw_window_solar is not None
+        and sw_window_dt is not None
+    ):
+        s_idx = jnp.arange(sw_window_steps, dtype=jnp.float32)[:, jnp.newaxis]
+        dt_off = s_idx * jnp.asarray(sw_window_dt, jnp.float32)
+        two_pi = jnp.float32(2.0 * np.pi)
+        syn_w = (
+            jnp.asarray(sw_window_solar.synodic_phase, jnp.float32)
+            + two_pi * dt_off / jnp.float32(86400.0)
+        )
+        orb_w = (
+            jnp.asarray(sw_window_solar.orbital_phase, jnp.float32)
+            + two_pi * dt_off / jnp.float32(86400.0 * 365.25)
+        )
+        mu_w = get_solar_sin_altitude(
+            OrbitalTime(orb_w, syn_w),
+            jnp.asarray(longitude, jnp.float32)[jnp.newaxis, :],
+            jnp.asarray(latitude, jnp.float32)[jnp.newaxis, :],
+        )
+        all_dark = jnp.max(mu_w, axis=0) <= jnp.float32(-1.0e-3)
+        zenith_1d = jnp.where(all_dark, jnp.float32(0.5 * np.pi), zenith_1d)
     sfc_alb_broadband = 0.46 * surface_albedo_vis + 0.54 * surface_albedo_nir
     vis_dir = (
         sfc_alb_broadband if surface_albedo_vis_dir is None
@@ -1811,12 +1835,48 @@ def _radiation_col_minor_rrtmgp(
         **cloud_lib_kwargs,
         **rrtmgp_input,
     ))
+    if skip_mcica:
+        return lib_in, needs_rev, cos_zenith, mcica_defer
+    return lib_in, needs_rev, cos_zenith, total_cloud_cover, total_cloud_cover_tau
 
-    with jax.enable_x64(False):
-        rrtmgp_output = rrtmgp_instance.compute_heating_rate_zc(
-            **lib_in, clear_sky_fluxes=compute_cre, lw_solver=lw_solver,
-            gpt_chunk=gpt_chunk, aerosol_free_fluxes=aerosol_free,
-        )
+
+_col_minor_prep_jit = functools.partial(
+    jax.jit,
+    static_argnames=(
+        "overlap_str",
+        "base_seed",
+        "solve_geometry",
+        "skip_mcica",
+        "sw_window_steps",
+    ),
+)(_col_minor_prep_impl)
+
+
+def _col_minor_post_impl(
+    rrtmgp_output,
+    needs_rev,
+    cos_zenith,
+    surface_albedo_vis,
+    surface_albedo_nir,
+    surface_emissivity,
+    surface_albedo_vis_dir,
+    surface_albedo_vis_dif,
+    surface_albedo_nir_dir,
+    surface_albedo_nir_dif,
+    total_cloud_cover,
+    total_cloud_cover_tau,
+    r_eff_liq_um,
+    r_eff_ice_um,
+    *,
+    nlev: int,
+    nc: int,
+    compute_cre: bool,
+    aerosol_free: bool,
+):
+    halo = 1
+
+    def _orient_zc(arr: jnp.ndarray) -> jnp.ndarray:
+        return jnp.where(needs_rev[jnp.newaxis, :], arr[::-1, :], arr)
 
     def _zc_flux_profiles(sky: str = ""):
         return tuple(
@@ -1942,6 +2002,426 @@ def _radiation_col_minor_rrtmgp(
         step=jnp.zeros((nc,), dtype=jnp.int32),
     )
     return tendencies, diagnostics
+
+
+_col_minor_post_jit = functools.partial(
+    jax.jit, static_argnames=("nlev", "nc", "compute_cre", "aerosol_free")
+)(_col_minor_post_impl)
+
+
+_sw_solve_to_transmissivity_jit = jax.jit(sw_solve_to_transmissivity)
+
+
+_RAD_SCALAR_CACHE: dict[int, tuple[object, float]] = {}
+
+
+def _cached_rad_scalar_f(obj: object) -> float:
+    if isinstance(obj, (int, float, np.number)):
+        return float(obj)
+    key = id(obj)
+    cached = _RAD_SCALAR_CACHE.get(key)
+    if cached is not None and cached[0] is obj:
+        return cached[1]
+    val = float(np.asarray(obj))
+    if len(_RAD_SCALAR_CACHE) >= 16:
+        _RAD_SCALAR_CACHE.clear()
+    _RAD_SCALAR_CACHE[key] = (obj, val)
+    return val
+
+
+_SW_HEAT_IDX = _CACHED_SW_FIELDS.index("sw_heating_rate")
+
+
+@functools.partial(jax.jit, static_argnames=("sw_dtype", "temp_dtype"))
+def _replay_sw_only_add_t_jit(
+    acc_t,
+    lw_heating_rate,
+    sw_trans_tup,
+    prev_step,
+    solar,
+    lons,
+    lats,
+    solar_constant,
+    *,
+    sw_dtype,
+    temp_dtype,
+):
+    mu_now = jnp.maximum(current_cos_zenith(solar, lons, lats), 0.0).astype(
+        sw_dtype
+    )
+    inc = (
+        direct_solar_irradiance(solar.orbital_phase, solar_constant).astype(
+            sw_dtype
+        )
+        * mu_now
+    )
+    scaled_tup = tuple(tr * inc for tr in sw_trans_tup)
+    new_acc_t = acc_t + (scaled_tup[_SW_HEAT_IDX] + lw_heating_rate).astype(
+        temp_dtype
+    )
+    return new_acc_t, prev_step + 1, mu_now, inc, scaled_tup
+
+
+def _replay_radiation_add_t(
+    acc_t,
+    new_radiation,
+    prev_step,
+    clouds_in,
+    r_eff_liq,
+    r_eff_ice,
+    solar,
+    lons,
+    lats,
+    solar_constant,
+    *,
+    temp_dtype,
+):
+    sw_trans_tup = tuple(
+        getattr(new_radiation, f"{nm}_trans") for nm in _CACHED_SW_FIELDS
+    )
+    new_acc_t, step_next, mu_now, inc, scaled_tup = _replay_sw_only_add_t_jit(
+        acc_t,
+        new_radiation.lw_heating_rate,
+        sw_trans_tup,
+        prev_step,
+        solar,
+        lons,
+        lats,
+        solar_constant,
+        sw_dtype=new_radiation.toa_sw_down.dtype,
+        temp_dtype=temp_dtype,
+    )
+    sw_updates = dict(zip(_CACHED_SW_FIELDS, scaled_tup))
+    new_radiation = new_radiation.copy(
+        step=step_next,
+        cos_zenith=mu_now,
+        toa_sw_down=inc,
+        **sw_updates,
+    )
+    clouds = clouds_in.copy(
+        toa_sw_up_all=new_radiation.toa_sw_up,
+        toa_sw_up_clear=new_radiation.toa_sw_up_clear,
+        toa_lw_up_all=new_radiation.toa_lw_up,
+        toa_lw_up_clear=new_radiation.toa_lw_up_clear,
+        r_eff_liq=r_eff_liq,
+        r_eff_ice=r_eff_ice,
+    )
+    return new_acc_t, new_radiation, clouds
+
+
+@functools.partial(jax.jit, static_argnames=("temp_shape", "temp_dtype"))
+def _replay_radiation_step_jit(
+    new_radiation,
+    prev_step,
+    clouds_in,
+    r_eff_liq,
+    r_eff_ice,
+    solar,
+    lons,
+    lats,
+    solar_constant,
+    *,
+    temp_shape: tuple[int, ...],
+    temp_dtype,
+):
+    new_radiation = apply_insolation(
+        new_radiation, solar, lons, lats, solar_constant,
+    )
+    tendency = cached_radiation_tendency(new_radiation, temp_shape)
+    tendency = jax.tree.map(lambda t: t.astype(temp_dtype), tendency)
+    new_radiation = new_radiation.copy(step=prev_step + 1)
+    clouds = clouds_in.copy(
+        toa_sw_up_all=new_radiation.toa_sw_up,
+        toa_sw_up_clear=new_radiation.toa_sw_up_clear,
+        toa_lw_up_all=new_radiation.toa_lw_up,
+        toa_lw_up_clear=new_radiation.toa_lw_up_clear,
+        r_eff_liq=r_eff_liq,
+        r_eff_ice=r_eff_ice,
+    )
+    return tendency, new_radiation, clouds
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=("nlev", "ncols", "use_host_radii", "n_bnd_sw", "n_bnd_lw"),
+)
+def _term_col_minor_prep_jit(
+    state,
+    sub_diag,
+    forcing,
+    terrain,
+    params,
+    *,
+    nlev: int,
+    ncols: int,
+    use_host_radii: bool,
+    n_bnd_sw: int,
+    n_bnd_lw: int,
+):
+    solar = solve_solar_geometry(forcing.solar, sub_diag["_dt_seconds"], params)
+    column_indices = jnp.arange(ncols, dtype=jnp.int32)
+    cloud_water, cloud_ice, cloud_fraction = radiation_cloud_fields(
+        state, sub_diag,
+    )
+    cloud_fraction_raw = sub_diag["clouds"].cloud_fraction
+    if use_host_radii:
+        r_eff_liq_um, r_eff_ice_um = host_effective_radii(
+            sub_diag["clouds"],
+            cloud_water, cloud_ice, cloud_fraction, params.cld_frac_min,
+            cloud_fraction_raw=cloud_fraction_raw,
+        )
+    else:
+        r_eff_liq_um, r_eff_ice_um = radiation_effective_radii(
+            state, sub_diag, forcing, terrain,
+            cloud_water, cloud_ice, cloud_fraction, params.cld_frac_min,
+            cloud_fraction_raw=cloud_fraction_raw,
+        )
+    ozone_vmr, ch4_vmr, co2_vmr, n2o_vmr = _greenhouse_gas_mole_fractions(
+        sub_diag["chemistry"], forcing,
+    )
+    surface_temperature_col = sub_diag["surface"].surface_temperature.reshape(ncols)
+    (
+        surface_albedo_vis_col,
+        surface_albedo_nir_col,
+        surface_emissivity_col,
+    ) = surface_optics_for_solve(sub_diag, ncols)
+    (
+        surface_albedo_vis_dir_col,
+        surface_albedo_vis_dif_col,
+        surface_albedo_nir_dir_col,
+        surface_albedo_nir_dif_col,
+    ) = surface_optics_bands_for_solve(sub_diag, ncols)
+    aerosol_in = sub_diag["aerosol"]
+    aerosol_sw = dict(
+        optical_depth=aerosol_in.aod_sw_per_band.reshape(n_bnd_sw, nlev, ncols),
+        ssa=aerosol_in.ssa_sw_per_band.reshape(n_bnd_sw, nlev, ncols),
+        asymmetry_factor=aerosol_in.asy_sw_per_band.reshape(n_bnd_sw, nlev, ncols),
+    )
+    aerosol_lw = (
+        dict(
+            optical_depth=aerosol_in.aod_lw_per_band.reshape(n_bnd_lw, nlev, ncols),
+            ssa=aerosol_in.ssa_lw_per_band.reshape(n_bnd_lw, nlev, ncols),
+            asymmetry_factor=aerosol_in.asy_lw_per_band.reshape(n_bnd_lw, nlev, ncols),
+        )
+        if n_bnd_lw > 0
+        else None
+    )
+    conv_type = lagged_convection_type(sub_diag, ncols)
+    return (
+        solar,
+        column_indices,
+        cloud_water,
+        cloud_ice,
+        cloud_fraction,
+        cloud_fraction_raw,
+        r_eff_liq_um,
+        r_eff_ice_um,
+        ozone_vmr,
+        jnp.broadcast_to(co2_vmr, (nlev, ncols)),
+        jnp.broadcast_to(ch4_vmr, (nlev, ncols)),
+        jnp.broadcast_to(n2o_vmr, (nlev, ncols)),
+        surface_temperature_col,
+        surface_albedo_vis_col,
+        surface_albedo_nir_col,
+        surface_emissivity_col,
+        surface_albedo_vis_dir_col,
+        surface_albedo_vis_dif_col,
+        surface_albedo_nir_dir_col,
+        surface_albedo_nir_dif_col,
+        aerosol_sw,
+        aerosol_lw,
+        conv_type,
+    )
+
+
+def _rrtmgp_has_metal_kernels() -> bool:
+    """Return True when ``jax-rrtmgp`` ships ``rrtmgp.rte.metal_kernels``."""
+    import rrtmgp.rte as _rte
+
+    mk = getattr(_rte, "metal_kernels", None)
+    return mk is not None and bool(mk.is_available())
+
+
+def _radiation_col_minor_rrtmgp(
+    temperature: jnp.ndarray,
+    specific_humidity: jnp.ndarray,
+    pressure_levels: jnp.ndarray,
+    pressure_interfaces: jnp.ndarray,
+    layer_thickness: jnp.ndarray,
+    air_density: jnp.ndarray,
+    cloud_water: jnp.ndarray,
+    cloud_ice: jnp.ndarray,
+    cloud_fraction: jnp.ndarray,
+    surface_temperature: jnp.ndarray,
+    surface_albedo_vis: jnp.ndarray,
+    surface_albedo_nir: jnp.ndarray,
+    surface_emissivity: jnp.ndarray,
+    solar,
+    latitude: jnp.ndarray,
+    longitude: jnp.ndarray,
+    parameters: RadiationParameters,
+    aerosol_sw: Optional[dict[str, jnp.ndarray]],
+    aerosol_lw: Optional[dict[str, jnp.ndarray]],
+    column_index: jnp.ndarray,
+    model_step: jnp.ndarray,
+    base_seed: int,
+    compute_cre: bool,
+    ozone_vmr: jnp.ndarray,
+    co2_vmr: jnp.ndarray,
+    ch4_vmr: jnp.ndarray,
+    n2o_vmr: jnp.ndarray,
+    r_eff_liq_um: jnp.ndarray,
+    r_eff_ice_um: jnp.ndarray,
+    convection_type: jnp.ndarray,
+    cloud_fraction_raw: Optional[jnp.ndarray],
+    surface_albedo_vis_dir: Optional[jnp.ndarray],
+    surface_albedo_vis_dif: Optional[jnp.ndarray],
+    surface_albedo_nir_dir: Optional[jnp.ndarray],
+    surface_albedo_nir_dif: Optional[jnp.ndarray],
+    *,
+    lw_solver: str = "two_stream",
+    gpt_chunk: int = DEFAULT_GPT_CHUNK,
+    solve_geometry: bool = False,
+    aerosol_free: bool = False,
+    sw_window_solar=None,
+    sw_window_dt=None,
+    sw_window_steps: int = 0,
+) -> Tuple[RadiationTendencies, RadiationData]:
+    """All columns at once, in the host's own ``(nlev, nc)`` layout.
+
+    The same physics as :func:`radiation_scheme_rrtmgp` mapped over columns --
+    identical McICA draws, cloud inputs, orientation handling and published
+    diagnostics; the fluxes agree to float32 rounding
+    (``rrtmgp_test.py::TestRRTMGPColumnMinor``) -- through the library's
+    column-minor entry point ``RRTMGP.compute_heating_rate_zc``. Profiles are
+    ``(nlev, nc)``, per-band aerosol ``(n_bnd, nlev, nc)``, surface fields
+    ``(nc,)``; nothing is transposed to a column-leading layout and no
+    ``(1, 1, nlev + 2)`` halo box is built per column.
+
+    Why a second entry point rather than a ``vmap`` of the first: keeping the
+    column axis contiguous and last is what lets the vertical recurrences and
+    table lookups vectorise across columns (the minor axis is the SIMD / TPU
+    lane axis), and the McICA masks stay 1-byte booleans the library applies
+    to band-level cloud optics instead of four float ``(n_gpt, nlev)`` tensors
+    per column. Measured in ``docs/source/design/rrtmgp_gpu_performance.md``.
+
+    The library solves this layout with the gas optics ahead of a scanned
+    spectral loop only, so the term uses it for ``gas_optics_mode="all_gpts"``
+    with ``use_scan=True`` and falls back to the per-column scheme otherwise.
+    The two functions must be changed together: a physics change made in one
+    and not the other is caught by that equivalence test.
+    """
+    nlev, nc = temperature.shape
+    rrtmgp_instance = _ensure_rrtmgp()
+    overlap_str = cloud_overlap_name(int(parameters.cloud_overlap))
+    use_mps_jit = (
+        jax.default_backend() == "mps"
+        and not isinstance(temperature, jax.core.Tracer)
+        and not isinstance(model_step, jax.core.Tracer)
+        and not any(
+            isinstance(x, jax.core.Tracer)
+            for x in jax.tree_util.tree_leaves(parameters)
+        )
+    )
+    use_metal_mcica = (
+        use_mps_jit
+        and _mcica_metal.is_available()
+        and jax.config.jax_threefry_partitionable
+        and jax.random.key_impl(jax.random.PRNGKey(base_seed)) == "threefry2x32"
+    )
+    prep_fn = _col_minor_prep_jit if use_mps_jit else _col_minor_prep_impl
+    post_fn = _col_minor_post_jit if use_mps_jit else _col_minor_post_impl
+
+    if use_metal_mcica:
+        lib_in, needs_rev, cos_zenith, mcica_defer = prep_fn(
+            temperature, specific_humidity, pressure_levels,
+            pressure_interfaces, layer_thickness, air_density,
+            cloud_water, cloud_ice, cloud_fraction,
+            surface_temperature, surface_albedo_vis, surface_albedo_nir,
+            surface_emissivity, solar, latitude, longitude,
+            parameters, aerosol_sw, aerosol_lw, column_index, model_step,
+            ozone_vmr, co2_vmr, ch4_vmr, n2o_vmr,
+            r_eff_liq_um, r_eff_ice_um, convection_type, cloud_fraction_raw,
+            surface_albedo_vis_dir, surface_albedo_vis_dif,
+            surface_albedo_nir_dir, surface_albedo_nir_dif,
+            overlap_str=overlap_str, base_seed=base_seed,
+            solve_geometry=solve_geometry, skip_mcica=True,
+            sw_window_solar=sw_window_solar,
+            sw_window_dt=sw_window_dt,
+            sw_window_steps=sw_window_steps,
+        )
+        cf_rad_f32, alpha_mcica, tau_f32, keys_u32 = mcica_defer
+        (
+            mask_lw_mx,
+            mask_sw_mx,
+            total_cloud_cover,
+            total_cloud_cover_tau,
+        ) = _mcica_metal.generate_mcica_masks_mlx(
+            cloud_fraction_rad=cf_rad_f32,
+            alpha=alpha_mcica,
+            tau_layer=tau_f32,
+            needs_rev=needs_rev,
+            keys_u32=keys_u32,
+            n_gpt_lw=rrtmgp_instance.optics_lib.n_gpt_lw,
+            n_gpt_sw=rrtmgp_instance.optics_lib.n_gpt_sw,
+            is_max_rand=(overlap_str == "maximum_random"),
+            tau_threshold=_cached_rad_scalar_f(parameters.tau_threshold),
+            out_dtype=cloud_fraction.dtype,
+        )
+        if (
+            lw_solver == "two_stream"
+            and 1 <= nlev <= 128
+            and _rrtmgp_has_metal_kernels()
+        ):
+            mask_lw_arg = mask_lw_mx
+            mask_sw_arg = mask_sw_mx
+        else:
+            mps_dev = jax.devices("mps")[0]
+            mask_lw_arg = jax.device_put(
+                np.array(mask_lw_mx, copy=False).view(np.bool_), mps_dev
+            )
+            mask_sw_arg = jax.device_put(
+                np.array(mask_sw_mx, copy=False).view(np.bool_), mps_dev
+            )
+        lib_in = {
+            **lib_in,
+            "cloud_mask_lw_per_gpt": mask_lw_arg,
+            "cloud_mask_sw_per_gpt": mask_sw_arg,
+        }
+    else:
+        lib_in, needs_rev, cos_zenith, total_cloud_cover, total_cloud_cover_tau = (
+            prep_fn(
+                temperature, specific_humidity, pressure_levels,
+                pressure_interfaces, layer_thickness, air_density,
+                cloud_water, cloud_ice, cloud_fraction,
+                surface_temperature, surface_albedo_vis, surface_albedo_nir,
+                surface_emissivity, solar, latitude, longitude,
+                parameters, aerosol_sw, aerosol_lw, column_index, model_step,
+                ozone_vmr, co2_vmr, ch4_vmr, n2o_vmr,
+                r_eff_liq_um, r_eff_ice_um, convection_type, cloud_fraction_raw,
+                surface_albedo_vis_dir, surface_albedo_vis_dif,
+                surface_albedo_nir_dir, surface_albedo_nir_dif,
+                overlap_str=overlap_str, base_seed=base_seed,
+                solve_geometry=solve_geometry,
+                sw_window_solar=sw_window_solar,
+                sw_window_dt=sw_window_dt,
+                sw_window_steps=sw_window_steps,
+            )
+        )
+    with jax.enable_x64(False):
+        rrtmgp_output = rrtmgp_instance.compute_heating_rate_zc(
+            **lib_in, clear_sky_fluxes=compute_cre, lw_solver=lw_solver,
+            gpt_chunk=gpt_chunk, aerosol_free_fluxes=aerosol_free,
+        )
+    return post_fn(
+        rrtmgp_output, needs_rev, cos_zenith,
+        surface_albedo_vis, surface_albedo_nir, surface_emissivity,
+        surface_albedo_vis_dir, surface_albedo_vis_dif,
+        surface_albedo_nir_dir, surface_albedo_nir_dif,
+        total_cloud_cover, total_cloud_cover_tau,
+        r_eff_liq_um, r_eff_ice_um,
+        nlev=nlev, nc=nc, compute_cre=compute_cre, aerosol_free=aerosol_free,
+    )
 
 
 #: Columns per device per scan step that ``column_block="auto"`` uses on CPU
@@ -2712,6 +3192,43 @@ class RRTMGPRadiation(PhysicsTerm):
             return radiation, radii_at_last_solve
 
         solved = radiation_should_compute(diagnostics, params)
+        if (
+            jax.default_backend() == "mps"
+            and not isinstance(solved, jax.core.Tracer)
+            and not isinstance(state.temperature, jax.core.Tracer)
+        ):
+            if self._use_host_effective_radii and (
+                not hasattr(clouds_in, "r_eff_liq")
+                or not hasattr(clouds_in, "r_eff_ice")
+            ):
+                host_effective_radii(
+                    clouds_in,
+                    state.temperature,
+                    state.temperature,
+                    state.temperature,
+                    params.cld_frac_min,
+                )
+            solved_bool = bool(solved)
+            new_radiation, (r_eff_liq, r_eff_ice) = (
+                _compute() if solved_bool else _use_cached()
+            )
+            tendency, new_radiation, clouds = _replay_radiation_step_jit(
+                new_radiation,
+                radiation.step,
+                clouds_in,
+                r_eff_liq,
+                r_eff_ice,
+                forcing.solar,
+                self._lons.get_value(),
+                self._lats.get_value(),
+                params.solar_constant,
+                temp_shape=state.temperature.shape,
+                temp_dtype=state.temperature.dtype,
+            )
+            return tendency, hold_land_albedo(
+                {**diagnostics, "radiation": new_radiation, "clouds": clouds},
+                solved_bool,
+            )
         new_radiation, (r_eff_liq, r_eff_ice) = jax.lax.cond(
             solved, _compute, _use_cached,
         )
@@ -2747,7 +3264,14 @@ class RRTMGPRadiation(PhysicsTerm):
         }, solved)
 
     def _compute_full(
-        self, state, diagnostics, forcing, terrain, params,
+        self,
+        state,
+        diagnostics,
+        forcing,
+        terrain,
+        params,
+        *,
+        sw_window_steps: int = 0,
     ):
         """Run the full RRTMGP scheme.
 
@@ -2758,131 +3282,82 @@ class RRTMGPRadiation(PhysicsTerm):
 
         latitudes = self._lats.get_value()
         longitudes = self._lons.get_value()
-        # The solve is made at the middle of the radiation interval, as ECHAM
-        # does (``solve_solar_geometry``); every step's own sun is re-applied
-        # to the transmissivities it yields (``apply_insolation``).
-        solar = solve_solar_geometry(
-            forcing.solar, diagnostics["_dt_seconds"], params)
-        # Scalar radiation step counter + per-column index drive the
-        # McICA seed via ``mcica.column_key`` inside
-        # ``radiation_scheme_rrtmgp``. The counter lives on the
-        # radiation carry slot, advanced in ``__call__`` after the
-        # compute-vs-cache cond.
         model_step = diagnostics["radiation"].step
-        column_indices = jnp.arange(ncols, dtype=jnp.int32)
-
-        cloud_water, cloud_ice, cloud_fraction = radiation_cloud_fields(
-            state, diagnostics,
-        )
-        # The cover BEFORE ``radiation_cloud_fields``'s condensate mask, for
-        # the mask's derivative only (#973) -- the SAME diagnosed cover
-        # ``radiation_cloud_fields`` itself reads to build the masked
-        # ``cloud_fraction`` above.
-        cloud_fraction_raw = diagnostics["clouds"].cloud_fraction
-        # Droplet and crystal effective radii from THIS step's state, formed
-        # the way ECHAM's radiation forms them inside its own call
-        # (mo_cloud_optics.f90::cloud_optics); see radiation_effective_radii
-        # for the inputs and their time levels. ``self._use_host_effective_radii``
-        # is a plain constructor attribute (never a pytree leaf, see its
-        # docstring), so this ``if`` is a genuine trace-time branch, not a
-        # per-call dispatch: a host (jax-les, jax-gcm#1135) supplies its own
-        # radii on ``diagnostics["clouds"]`` instead of letting jcm form them
-        # from qnc/qni or the prescribed profile.
-        if self._use_host_effective_radii:
-            r_eff_liq_um, r_eff_ice_um = host_effective_radii(
-                diagnostics["clouds"],
-                cloud_water, cloud_ice, cloud_fraction, params.cld_frac_min,
-                cloud_fraction_raw=cloud_fraction_raw,
-            )
-        else:
-            r_eff_liq_um, r_eff_ice_um = radiation_effective_radii(
-                state, diagnostics, forcing, terrain,
-                cloud_water, cloud_ice, cloud_fraction, params.cld_frac_min,
-                cloud_fraction_raw=cloud_fraction_raw,
-            )
-
-        # Greenhouse-gas sourcing (all converted ppmv -> mole fraction here):
-        #   O3, CH4  <- the chemistry diagnostic (O3 analytic/climatology; CH4
-        #               forcing-seeded then evolved by the methane-loss scheme)
-        #   CO2, N2O <- prescribed forcings read straight from ForcingData
-        # Radiation never reads a GHG concentration from its own parameters, and
-        # never lets a value be silently redeclared.
-        chemistry = diagnostics["chemistry"]
-        ozone_vmr, ch4_vmr, co2_vmr, n2o_vmr = (
-            _greenhouse_gas_mole_fractions(chemistry, forcing)
-        )
-
-        surface_temperature_col = (
-            diagnostics["surface"].surface_temperature.reshape(ncols)
-        )
-        (surface_albedo_vis_col, surface_albedo_nir_col,
-         surface_emissivity_col) = surface_optics_for_solve(diagnostics, ncols)
-        # Per-band direct/diffuse quartet (jax-gcm#959): falls back to the
-        # broadband pair in both slots when the boundary-condition term
-        # published no quartet (see ``surface_optics_bands_for_solve``).
-        (surface_albedo_vis_dir_col, surface_albedo_vis_dif_col,
-         surface_albedo_nir_dir_col,
-         surface_albedo_nir_dif_col) = surface_optics_bands_for_solve(
-            diagnostics, ncols)
-
         aerosol_in = diagnostics["aerosol"]
         n_bnd_sw = aerosol_in.aod_sw_per_band.shape[0]
         n_bnd_lw = aerosol_in.aod_lw_per_band.shape[0]
-
         base_seed = self._base_seed
         compute_cre = self._compute_cre
-        # Where the columns live decides the layout defaults below: the mesh's
-        # platform when the model is sharded, else the default backend.
         platform = self._column_platform or jax.default_backend()
         gpt_chunk = self._gpt_chunk
         if platform == "tpu" and gpt_chunk == DEFAULT_GPT_CHUNK:
             gpt_chunk = DEFAULT_TPU_GPT_CHUNK
-        # The library's column-minor entry point places the gas optics ahead
-        # of a scanned, chunked spectral loop; any other placement the user
-        # selects is solved by the per-column scheme. So is a column axis
-        # sharded over several CPU devices: there the per-column blocks of
-        # ``column_block`` are the measured optimum
-        # (``docs/source/design/rrtmgp_cpu_performance.md``) and the
-        # column-minor solve has not been measured.
         column_minor = (
             self._gas_optics_mode == "all_gpts" and self._use_scan
             and gpt_chunk > 1
             and not (platform == "cpu" and self._column_shards > 1))
 
-        if column_minor:
-            # Everything stays in the term's own ``(nlev, ncols)`` layout; the
-            # per-band aerosol optics are already ``(n_bnd, nlev, ncols)``.
-            def _per_band(arr, n_bnd):
-                return arr.reshape(n_bnd, nlev, ncols)
-
-            aerosol_sw = dict(
-                optical_depth=_per_band(aerosol_in.aod_sw_per_band, n_bnd_sw),
-                ssa=_per_band(aerosol_in.ssa_sw_per_band, n_bnd_sw),
-                asymmetry_factor=_per_band(
-                    aerosol_in.asy_sw_per_band, n_bnd_sw),
+        use_mps_prep = (
+            column_minor
+            and jax.default_backend() == "mps"
+            and not isinstance(state.temperature, jax.core.Tracer)
+            and not isinstance(model_step, jax.core.Tracer)
+        )
+        if use_mps_prep:
+            if self._use_host_effective_radii and (
+                not hasattr(diagnostics["clouds"], "r_eff_liq")
+                or not hasattr(diagnostics["clouds"], "r_eff_ice")
+            ):
+                host_effective_radii(
+                    diagnostics["clouds"],
+                    state.temperature, state.temperature, state.temperature,
+                    params.cld_frac_min,
+                )
+            sub_diag = {
+                k: diagnostics[k]
+                for k in (
+                    "_dt_seconds", "pressure_full", "air_density",
+                    "clouds", "chemistry", "surface", "radiation",
+                    "aerosol", "land", "convection", SURFACE_OPTICS_KEY,
+                )
+                if k in diagnostics
+            }
+            (
+                solar, column_indices, cloud_water, cloud_ice, cloud_fraction,
+                cloud_fraction_raw, r_eff_liq_um, r_eff_ice_um,
+                ozone_vmr, co2_3d, ch4_3d, n2o_3d,
+                surface_temperature_col, surface_albedo_vis_col,
+                surface_albedo_nir_col, surface_emissivity_col,
+                surface_albedo_vis_dir_col, surface_albedo_vis_dif_col,
+                surface_albedo_nir_dir_col, surface_albedo_nir_dif_col,
+                aerosol_sw, aerosol_lw, conv_type,
+            ) = _term_col_minor_prep_jit(
+                state, sub_diag, forcing, terrain, params,
+                nlev=nlev, ncols=ncols,
+                use_host_radii=self._use_host_effective_radii,
+                n_bnd_sw=n_bnd_sw, n_bnd_lw=n_bnd_lw,
             )
-            aerosol_lw = dict(
-                optical_depth=_per_band(aerosol_in.aod_lw_per_band, n_bnd_lw),
-                ssa=_per_band(aerosol_in.ssa_lw_per_band, n_bnd_lw),
-                asymmetry_factor=_per_band(
-                    aerosol_in.asy_lw_per_band, n_bnd_lw),
-            ) if n_bnd_lw > 0 else None
             scheme = functools.partial(
-                _radiation_col_minor_rrtmgp, lw_solver=self._lw_solver,
-                gpt_chunk=gpt_chunk, solve_geometry=True)
-            # Mapped over the trailing column axis, or passed whole (None).
+                _radiation_col_minor_rrtmgp,
+                lw_solver=self._lw_solver,
+                gpt_chunk=gpt_chunk,
+                solve_geometry=True,
+                sw_window_solar=forcing.solar,
+                sw_window_dt=diagnostics["_dt_seconds"],
+                sw_window_steps=sw_window_steps,
+            )
             _in_axes = (
                 -1, -1, -1, -1, -1,
                 -1, -1, -1, -1,
                 -1, -1, -1, -1,
-                None, -1, -1,          # solar, latitude, longitude
-                None, -1, -1,          # params, aerosol_sw, aerosol_lw
-                -1, None, None, None,  # col_index, model_step, base_seed, cre
-                -1, -1, -1, -1,        # ozone_vmr, co2_vmr, ch4_vmr, n2o_vmr
-                -1, -1,                # r_eff_liq_um, r_eff_ice_um
-                -1,                    # convection_type
-                -1,                    # cloud_fraction_raw
-                -1, -1, -1, -1,        # per-band albedo dir/dif quartet (#959)
+                None, -1, -1,
+                None, -1, -1,
+                -1, None, None, None,
+                -1, -1, -1, -1,
+                -1, -1,
+                -1,
+                -1,
+                -1, -1, -1, -1,
             )
             solve_args = (
                 state.temperature, state.specific_humidity,
@@ -2894,154 +3369,229 @@ class RRTMGPRadiation(PhysicsTerm):
                 solar, latitudes, longitudes,
                 params, aerosol_sw, aerosol_lw, column_indices,
                 model_step, base_seed, compute_cre,
-                ozone_vmr,
-                jnp.broadcast_to(co2_vmr, (nlev, ncols)),
-                jnp.broadcast_to(ch4_vmr, (nlev, ncols)),
-                jnp.broadcast_to(n2o_vmr, (nlev, ncols)),
+                ozone_vmr, co2_3d, ch4_3d, n2o_3d,
                 r_eff_liq_um, r_eff_ice_um,
-                # Previous step's convective type: selects the liquid
-                # inhomogeneity factor (ECHAM radiation reads the lagged rtype).
-                lagged_convection_type(diagnostics, ncols),
+                conv_type,
                 cloud_fraction_raw,
                 surface_albedo_vis_dir_col, surface_albedo_vis_dif_col,
                 surface_albedo_nir_dir_col, surface_albedo_nir_dif_col,
             )
 
             def _solve(aerosol_free: bool):
-                """Run the column solve, with or without the aerosol-free twins."""
                 return _maybe_blocked_col_minor(
                     functools.partial(scheme, aerosol_free=aerosol_free),
                     _in_axes, column_block=self._column_block,
                     n_shards=self._column_shards, platform=platform,
                 )(*solve_args)
 
-            # Profiles come back ``(nlev, ncols)`` already.
             _prof = lambda a: a  # noqa: E731
         else:
-            # Per-SW-band fields are ``(n_bnd_sw, nlev, ncols)`` from MACv2-SP;
-            # transpose to ``(ncols, n_bnd_sw, nlev)`` so the column axis is
-            # leading (vmap-friendly).
-            def _per_band_to_col(arr, n_bnd):
-                """(n_bnd, nlev, ncols) → (ncols, n_bnd, nlev) for the column vmap."""
-                return arr.reshape(n_bnd, nlev, ncols).transpose(2, 0, 1)
+            # The solve is made at the middle of the radiation interval, as ECHAM
+            # does (``solve_solar_geometry``); every step's own sun is re-applied
+            # to the transmissivities it yields (``apply_insolation``).
+            solar = solve_solar_geometry(
+                forcing.solar, diagnostics["_dt_seconds"], params)
+            column_indices = jnp.arange(ncols, dtype=jnp.int32)
 
-            aerosol_for_vmap = aerosol_in.copy(
-                aod_profile=aerosol_in.aod_profile.reshape(nlev, ncols).T,
-                ssa_profile=aerosol_in.ssa_profile.reshape(nlev, ncols).T,
-                asy_profile=aerosol_in.asy_profile.reshape(nlev, ncols).T,
-                cdnc_factor=aerosol_in.cdnc_factor.reshape(ncols),
-                aod_total=aerosol_in.aod_total.reshape(ncols),
-                aod_anthropogenic=aerosol_in.aod_anthropogenic.reshape(ncols),
-                aod_background=aerosol_in.aod_background.reshape(ncols),
-                angstrom=aerosol_in.angstrom.reshape(ncols),
-                aod_sw_per_band=_per_band_to_col(aerosol_in.aod_sw_per_band, n_bnd_sw),
-                ssa_sw_per_band=_per_band_to_col(aerosol_in.ssa_sw_per_band, n_bnd_sw),
-                asy_sw_per_band=_per_band_to_col(aerosol_in.asy_sw_per_band, n_bnd_sw),
-                aod_lw_per_band=_per_band_to_col(aerosol_in.aod_lw_per_band, n_bnd_lw),
-                ssa_lw_per_band=_per_band_to_col(aerosol_in.ssa_lw_per_band, n_bnd_lw),
-                asy_lw_per_band=_per_band_to_col(aerosol_in.asy_lw_per_band, n_bnd_lw),
+            cloud_water, cloud_ice, cloud_fraction = radiation_cloud_fields(
+                state, diagnostics,
+            )
+            cloud_fraction_raw = diagnostics["clouds"].cloud_fraction
+            if self._use_host_effective_radii:
+                r_eff_liq_um, r_eff_ice_um = host_effective_radii(
+                    diagnostics["clouds"],
+                    cloud_water, cloud_ice, cloud_fraction, params.cld_frac_min,
+                    cloud_fraction_raw=cloud_fraction_raw,
+                )
+            else:
+                r_eff_liq_um, r_eff_ice_um = radiation_effective_radii(
+                    state, diagnostics, forcing, terrain,
+                    cloud_water, cloud_ice, cloud_fraction, params.cld_frac_min,
+                    cloud_fraction_raw=cloud_fraction_raw,
+                )
+
+            chemistry = diagnostics["chemistry"]
+            ozone_vmr, ch4_vmr, co2_vmr, n2o_vmr = (
+                _greenhouse_gas_mole_fractions(chemistry, forcing)
             )
 
-            # Column-leading inputs for the vmap. The jax-rrtmgp #8 fix keeps the
-            # gas-optics tables shared operands under the column vmap, so the
-            # per-column working set is tiny (~1.5 GB at T63L47) and no chunking is
-            # needed — radiation now vmaps over columns like the rest of the
-            # physics. ``aerosol_for_vmap`` is already column-leading; add Nccn.
-            def lev_to_col(a):
-                """(nlev, ncols) → (ncols, nlev) for the leading column vmap."""
-                return a.T
-
-            aerosol_col = aerosol_for_vmap.copy(Nccn=aerosol_in.Nccn.reshape(ncols))
-
-            cols = dict(
-                temperature=lev_to_col(state.temperature),
-                specific_humidity=lev_to_col(state.specific_humidity),
-                pressure_full=lev_to_col(diagnostics["pressure_full"]),
-                pressure_half=lev_to_col(diagnostics["pressure_half"]),
-                layer_thickness=lev_to_col(diagnostics["layer_thickness"]),
-                air_density=lev_to_col(diagnostics["air_density"]),
-                cloud_water=lev_to_col(cloud_water),
-                cloud_ice=lev_to_col(cloud_ice),
-                cloud_fraction=lev_to_col(cloud_fraction),
-                cloud_fraction_raw=lev_to_col(cloud_fraction_raw),
-                surface_temperature=surface_temperature_col,
-                surface_albedo_vis=surface_albedo_vis_col,
-                surface_albedo_nir=surface_albedo_nir_col,
-                surface_emissivity=surface_emissivity_col,
-                surface_albedo_vis_dir=surface_albedo_vis_dir_col,
-                surface_albedo_vis_dif=surface_albedo_vis_dif_col,
-                surface_albedo_nir_dir=surface_albedo_nir_dir_col,
-                surface_albedo_nir_dif=surface_albedo_nir_dif_col,
-                latitudes=latitudes,
-                longitudes=longitudes,
-                aerosol=aerosol_col,
-                column_indices=column_indices,
-                ozone_vmr=lev_to_col(ozone_vmr),
-                co2_vmr=lev_to_col(jnp.broadcast_to(co2_vmr, (nlev, ncols))),
-                ch4_vmr=lev_to_col(jnp.broadcast_to(ch4_vmr, (nlev, ncols))),
-                n2o_vmr=lev_to_col(jnp.broadcast_to(n2o_vmr, (nlev, ncols))),
-                r_eff_liq_um=lev_to_col(r_eff_liq_um),
-                r_eff_ice_um=lev_to_col(r_eff_ice_um),
-                # Previous step's convective type: selects the liquid
-                # inhomogeneity factor (ECHAM radiation reads the lagged rtype).
-                convection_type=lagged_convection_type(diagnostics, ncols),
+            surface_temperature_col = (
+                diagnostics["surface"].surface_temperature.reshape(ncols)
             )
+            (surface_albedo_vis_col, surface_albedo_nir_col,
+             surface_emissivity_col) = surface_optics_for_solve(diagnostics, ncols)
+            (surface_albedo_vis_dir_col, surface_albedo_vis_dif_col,
+             surface_albedo_nir_dir_col,
+             surface_albedo_nir_dif_col) = surface_optics_bands_for_solve(
+                diagnostics, ncols)
 
-            # We tried a day/night split here (solve the dark ~half LW-only, skip
-            # its shortwave) — bit-identical but ~25 % slower at T63L47, because
-            # after the gas-optics gather fix the SW solve is no longer the
-            # bottleneck and the gather/scatter outweighs the skipped work. All
-            # columns are solved together, as one vmap or in column blocks
-            # (``column_block``).
-            # ``lw_solver``, ``gas_optics_mode``, ``gpt_chunk`` and ``use_scan`` are bound by
-            # keyword rather than threaded through ``_in_axes``: they are static
-            # configuration, not mapped operands.
-            scheme = functools.partial(
-                radiation_scheme_rrtmgp, lw_solver=self._lw_solver,
-                gas_optics_mode=self._gas_optics_mode,
-                gpt_chunk=gpt_chunk, use_scan=self._use_scan,
-                solve_geometry=True)
-            _in_axes = (
-                0, 0, 0, 0, 0,
-                0, 0, 0, 0,
-                0, 0, 0, 0,
-                None, 0, 0,
-                None, 0,
-                0, None, None, None,  # col_index, model_step, base_seed, cre
-                0, 0, 0, 0,          # ozone_vmr, co2_vmr, ch4_vmr, n2o_vmr
-                0, 0,                # r_eff_liq_um, r_eff_ice_um
-                0,                   # convection_type
-                0,                   # cloud_fraction_raw
-                0, 0, 0, 0,          # per-band albedo dir/dif quartet (#959)
-            )
-            solve_args = (
-                cols["temperature"], cols["specific_humidity"],
-                cols["pressure_full"], cols["pressure_half"],
-                cols["layer_thickness"], cols["air_density"],
-                cols["cloud_water"], cols["cloud_ice"], cols["cloud_fraction"],
-                cols["surface_temperature"], cols["surface_albedo_vis"],
-                cols["surface_albedo_nir"], cols["surface_emissivity"],
-                solar, cols["latitudes"], cols["longitudes"],
-                params, cols["aerosol"], cols["column_indices"],
-                model_step, base_seed, compute_cre,
-                cols["ozone_vmr"], cols["co2_vmr"], cols["ch4_vmr"], cols["n2o_vmr"],
-                cols["r_eff_liq_um"], cols["r_eff_ice_um"],
-                cols["convection_type"],
-                cols["cloud_fraction_raw"],
-                cols["surface_albedo_vis_dir"], cols["surface_albedo_vis_dif"],
-                cols["surface_albedo_nir_dir"], cols["surface_albedo_nir_dif"],
-            )
+            if column_minor:
+                def _per_band(arr, n_bnd):
+                    return arr.reshape(n_bnd, nlev, ncols)
 
-            def _solve(aerosol_free: bool):
-                """Run the column solve, with or without the aerosol-free twins."""
-                return _maybe_chunked_vmap(
-                    functools.partial(scheme, aerosol_free=aerosol_free), _in_axes,
-                    column_block=self._column_block, n_shards=self._column_shards,
-                    on_cpu=platform == "cpu",
-                )(*solve_args)
+                aerosol_sw = dict(
+                    optical_depth=_per_band(aerosol_in.aod_sw_per_band, n_bnd_sw),
+                    ssa=_per_band(aerosol_in.ssa_sw_per_band, n_bnd_sw),
+                    asymmetry_factor=_per_band(
+                        aerosol_in.asy_sw_per_band, n_bnd_sw),
+                )
+                aerosol_lw = dict(
+                    optical_depth=_per_band(aerosol_in.aod_lw_per_band, n_bnd_lw),
+                    ssa=_per_band(aerosol_in.ssa_lw_per_band, n_bnd_lw),
+                    asymmetry_factor=_per_band(
+                        aerosol_in.asy_lw_per_band, n_bnd_lw),
+                ) if n_bnd_lw > 0 else None
+                scheme = functools.partial(
+                    _radiation_col_minor_rrtmgp, lw_solver=self._lw_solver,
+                    gpt_chunk=gpt_chunk, solve_geometry=True)
+                _in_axes = (
+                    -1, -1, -1, -1, -1,
+                    -1, -1, -1, -1,
+                    -1, -1, -1, -1,
+                    None, -1, -1,          # solar, latitude, longitude
+                    None, -1, -1,          # params, aerosol_sw, aerosol_lw
+                    -1, None, None, None,  # col_index, model_step, base_seed, cre
+                    -1, -1, -1, -1,        # ozone_vmr, co2_vmr, ch4_vmr, n2o_vmr
+                    -1, -1,                # r_eff_liq_um, r_eff_ice_um
+                    -1,                    # convection_type
+                    -1,                    # cloud_fraction_raw
+                    -1, -1, -1, -1,        # per-band albedo dir/dif quartet (#959)
+                )
+                solve_args = (
+                    state.temperature, state.specific_humidity,
+                    diagnostics["pressure_full"], diagnostics["pressure_half"],
+                    diagnostics["layer_thickness"], diagnostics["air_density"],
+                    cloud_water, cloud_ice, cloud_fraction,
+                    surface_temperature_col, surface_albedo_vis_col,
+                    surface_albedo_nir_col, surface_emissivity_col,
+                    solar, latitudes, longitudes,
+                    params, aerosol_sw, aerosol_lw, column_indices,
+                    model_step, base_seed, compute_cre,
+                    ozone_vmr,
+                    jnp.broadcast_to(co2_vmr, (nlev, ncols)),
+                    jnp.broadcast_to(ch4_vmr, (nlev, ncols)),
+                    jnp.broadcast_to(n2o_vmr, (nlev, ncols)),
+                    r_eff_liq_um, r_eff_ice_um,
+                    lagged_convection_type(diagnostics, ncols),
+                    cloud_fraction_raw,
+                    surface_albedo_vis_dir_col, surface_albedo_vis_dif_col,
+                    surface_albedo_nir_dir_col, surface_albedo_nir_dif_col,
+                )
 
-            # The vmapped profiles are column-leading ``(ncols, nlev)``.
-            _prof = lambda a: a.T  # noqa: E731
+                def _solve(aerosol_free: bool):
+                    """Run the column solve, with or without the aerosol-free twins."""
+                    return _maybe_blocked_col_minor(
+                        functools.partial(scheme, aerosol_free=aerosol_free),
+                        _in_axes, column_block=self._column_block,
+                        n_shards=self._column_shards, platform=platform,
+                    )(*solve_args)
+
+                _prof = lambda a: a  # noqa: E731
+            else:
+                def _per_band_to_col(arr, n_bnd):
+                    """(n_bnd, nlev, ncols) → (ncols, n_bnd, nlev) for the column vmap."""
+                    return arr.reshape(n_bnd, nlev, ncols).transpose(2, 0, 1)
+
+                aerosol_for_vmap = aerosol_in.copy(
+                    aod_profile=aerosol_in.aod_profile.reshape(nlev, ncols).T,
+                    ssa_profile=aerosol_in.ssa_profile.reshape(nlev, ncols).T,
+                    asy_profile=aerosol_in.asy_profile.reshape(nlev, ncols).T,
+                    cdnc_factor=aerosol_in.cdnc_factor.reshape(ncols),
+                    aod_total=aerosol_in.aod_total.reshape(ncols),
+                    aod_anthropogenic=aerosol_in.aod_anthropogenic.reshape(ncols),
+                    aod_background=aerosol_in.aod_background.reshape(ncols),
+                    angstrom=aerosol_in.angstrom.reshape(ncols),
+                    aod_sw_per_band=_per_band_to_col(aerosol_in.aod_sw_per_band, n_bnd_sw),
+                    ssa_sw_per_band=_per_band_to_col(aerosol_in.ssa_sw_per_band, n_bnd_sw),
+                    asy_sw_per_band=_per_band_to_col(aerosol_in.asy_sw_per_band, n_bnd_sw),
+                    aod_lw_per_band=_per_band_to_col(aerosol_in.aod_lw_per_band, n_bnd_lw),
+                    ssa_lw_per_band=_per_band_to_col(aerosol_in.ssa_lw_per_band, n_bnd_lw),
+                    asy_lw_per_band=_per_band_to_col(aerosol_in.asy_lw_per_band, n_bnd_lw),
+                )
+
+                def lev_to_col(a):
+                    """(nlev, ncols) → (ncols, nlev) for the leading column vmap."""
+                    return a.T
+
+                aerosol_col = aerosol_for_vmap.copy(Nccn=aerosol_in.Nccn.reshape(ncols))
+
+                cols = dict(
+                    temperature=lev_to_col(state.temperature),
+                    specific_humidity=lev_to_col(state.specific_humidity),
+                    pressure_full=lev_to_col(diagnostics["pressure_full"]),
+                    pressure_half=lev_to_col(diagnostics["pressure_half"]),
+                    layer_thickness=lev_to_col(diagnostics["layer_thickness"]),
+                    air_density=lev_to_col(diagnostics["air_density"]),
+                    cloud_water=lev_to_col(cloud_water),
+                    cloud_ice=lev_to_col(cloud_ice),
+                    cloud_fraction=lev_to_col(cloud_fraction),
+                    cloud_fraction_raw=lev_to_col(cloud_fraction_raw),
+                    surface_temperature=surface_temperature_col,
+                    surface_albedo_vis=surface_albedo_vis_col,
+                    surface_albedo_nir=surface_albedo_nir_col,
+                    surface_emissivity=surface_emissivity_col,
+                    surface_albedo_vis_dir=surface_albedo_vis_dir_col,
+                    surface_albedo_vis_dif=surface_albedo_vis_dif_col,
+                    surface_albedo_nir_dir=surface_albedo_nir_dir_col,
+                    surface_albedo_nir_dif=surface_albedo_nir_dif_col,
+                    latitudes=latitudes,
+                    longitudes=longitudes,
+                    aerosol=aerosol_col,
+                    column_indices=column_indices,
+                    ozone_vmr=lev_to_col(ozone_vmr),
+                    co2_vmr=lev_to_col(jnp.broadcast_to(co2_vmr, (nlev, ncols))),
+                    ch4_vmr=lev_to_col(jnp.broadcast_to(ch4_vmr, (nlev, ncols))),
+                    n2o_vmr=lev_to_col(jnp.broadcast_to(n2o_vmr, (nlev, ncols))),
+                    r_eff_liq_um=lev_to_col(r_eff_liq_um),
+                    r_eff_ice_um=lev_to_col(r_eff_ice_um),
+                    convection_type=lagged_convection_type(diagnostics, ncols),
+                )
+
+                scheme = functools.partial(
+                    radiation_scheme_rrtmgp, lw_solver=self._lw_solver,
+                    gas_optics_mode=self._gas_optics_mode,
+                    gpt_chunk=gpt_chunk, use_scan=self._use_scan,
+                    solve_geometry=True)
+                _in_axes = (
+                    0, 0, 0, 0, 0,
+                    0, 0, 0, 0,
+                    0, 0, 0, 0,
+                    None, 0, 0,
+                    None, 0,
+                    0, None, None, None,
+                    0, 0, 0, 0,
+                    0, 0,
+                    0,
+                    0,
+                    0, 0, 0, 0,
+                )
+                solve_args = (
+                    cols["temperature"], cols["specific_humidity"],
+                    cols["pressure_full"], cols["pressure_half"],
+                    cols["layer_thickness"], cols["air_density"],
+                    cols["cloud_water"], cols["cloud_ice"], cols["cloud_fraction"],
+                    cols["surface_temperature"], cols["surface_albedo_vis"],
+                    cols["surface_albedo_nir"], cols["surface_emissivity"],
+                    solar, cols["latitudes"], cols["longitudes"],
+                    params, cols["aerosol"], cols["column_indices"],
+                    model_step, base_seed, compute_cre,
+                    cols["ozone_vmr"], cols["co2_vmr"], cols["ch4_vmr"], cols["n2o_vmr"],
+                    cols["r_eff_liq_um"], cols["r_eff_ice_um"],
+                    cols["convection_type"],
+                    cols["cloud_fraction_raw"],
+                    cols["surface_albedo_vis_dir"], cols["surface_albedo_vis_dif"],
+                    cols["surface_albedo_nir_dir"], cols["surface_albedo_nir_dif"],
+                )
+
+                def _solve(aerosol_free: bool):
+                    """Run the column solve, with or without the aerosol-free twins."""
+                    return _maybe_chunked_vmap(
+                        functools.partial(scheme, aerosol_free=aerosol_free), _in_axes,
+                        column_block=self._column_block, n_shards=self._column_shards,
+                        on_cpu=platform == "cpu",
+                    )(*solve_args)
+
+                _prof = lambda a: a.T  # noqa: E731
 
         # AeroCom *noa fluxes (jax-gcm#583) come out of the same solve as the
         # all-sky ones (``radiation_scheme_rrtmgp(aerosol_free=True)``: the
@@ -3060,9 +3610,17 @@ class RRTMGPRadiation(PhysicsTerm):
             )
             rad_call = model_step // spc
             is_companion = jnp.mod(rad_call, self._aerosol_free_interval) == 0
-            tendencies_vmapped, diagnostics_vmapped = jax.lax.cond(
-                is_companion, lambda: _solve(True), lambda: _solve(False),
-            )
+            if (
+                jax.default_backend() == "mps"
+                and not isinstance(is_companion, jax.core.Tracer)
+            ):
+                tendencies_vmapped, diagnostics_vmapped = (
+                    _solve(True) if bool(is_companion) else _solve(False)
+                )
+            else:
+                tendencies_vmapped, diagnostics_vmapped = jax.lax.cond(
+                    is_companion, lambda: _solve(True), lambda: _solve(False),
+                )
         else:
             tendencies_vmapped, diagnostics_vmapped = _solve(self._aerosol_free)
 
@@ -3128,9 +3686,17 @@ class RRTMGPRadiation(PhysicsTerm):
                     return (tuple(h.astype(f.dtype) for h, f in zip(held, fresh)),
                             prev_frac)
 
-                noa_vals, new_frac = jax.lax.cond(
-                    is_companion, _companion, _held,
-                )
+                if (
+                    jax.default_backend() == "mps"
+                    and not isinstance(is_companion, jax.core.Tracer)
+                ):
+                    noa_vals, new_frac = (
+                        _companion() if bool(is_companion) else _held()
+                    )
+                else:
+                    noa_vals, new_frac = jax.lax.cond(
+                        is_companion, _companion, _held,
+                    )
                 frac_out = dict(zip(_FRAC_FIELDS, new_frac))
             else:
                 noa_vals = solved
@@ -3233,5 +3799,129 @@ class RRTMGPRadiation(PhysicsTerm):
             specific_humidity=jnp.zeros((nlev, ncols)),
             tracers={},
         )
-        return tendency, sw_solve_to_transmissivity(rad_out), (
+        trans_fn = (
+            _sw_solve_to_transmissivity_jit
+            if (
+                jax.default_backend() == "mps"
+                and not isinstance(state.temperature, jax.core.Tracer)
+            )
+            else sw_solve_to_transmissivity
+        )
+        return tendency, trans_fn(rad_out), (
             r_eff_liq_um, r_eff_ice_um)
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        state_tr_mx,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        forcing,
+        terrain,
+        mps_dev,
+    ):
+        """Stall-free MPS entrypoint using host-tracked ``rad_step_int``."""
+        del state_tr_mx, stale_in_jax, tr_idx_map, mps_dev
+        if vec_state.temperature.ndim != 2:
+            return None
+        params = self.params.get_value()
+        radiation = dyn_diag["radiation"]
+        clouds_in = dyn_diag["clouds"]
+        radii_at_last_solve = (
+            radiation.r_eff_liq_at_solve,
+            radiation.r_eff_ice_at_solve,
+        )
+        if self._use_host_effective_radii and (
+            not hasattr(clouds_in, "r_eff_liq")
+            or not hasattr(clouds_in, "r_eff_ice")
+        ):
+            host_effective_radii(
+                clouds_in,
+                vec_state.temperature,
+                vec_state.temperature,
+                vec_state.temperature,
+                params.cld_frac_min,
+            )
+
+        rs_host = mlx_ctx.get("rad_step_int")
+        interval_f = _cached_rad_scalar_f(params.radiation_interval)
+        if rs_host is not None:
+            spc = (
+                int(round(interval_f / float(dt_seconds)))
+                if interval_f > 0.0
+                else 1
+            )
+            solved_bool = (int(rs_host) % spc == 0) if spc > 0 else bool(
+                radiation_should_compute(
+                    {**dyn_diag, "_dt_seconds": jnp.asarray(dt_seconds, jnp.float32)},
+                    params,
+                )
+            )
+        else:
+            solved_bool = bool(
+                radiation_should_compute(
+                    {**dyn_diag, "_dt_seconds": jnp.asarray(dt_seconds, jnp.float32)},
+                    params,
+                )
+            )
+
+        if solved_bool:
+            sub_diag = {
+                **dyn_diag,
+                "_dt_seconds": jnp.asarray(dt_seconds, jnp.float32),
+            }
+            sw_win_steps = 0
+            if rs_host is not None:
+                sub_diag["radiation"] = radiation.copy(
+                    step=jnp.int32(int(rs_host))
+                )
+                sw_win_steps = max(1, spc)
+                if self._aerosol_free and self._aerosol_free_interval > 1:
+                    sw_win_steps *= int(self._aerosol_free_interval)
+            _tend, rad, radii = self._compute_full(
+                vec_state,
+                sub_diag,
+                forcing,
+                terrain,
+                params,
+                sw_window_steps=sw_win_steps,
+            )
+            new_radiation = jax.tree.map(
+                lambda n, o: n.astype(o.dtype), rad, radiation
+            )
+            r_eff_liq, r_eff_ice = jax.tree.map(
+                lambda n, o: n.reshape(o.shape).astype(o.dtype),
+                radii,
+                radii_at_last_solve,
+            )
+        else:
+            new_radiation = radiation
+            r_eff_liq, r_eff_ice = radii_at_last_solve
+
+        new_acc_t, new_radiation, clouds = _replay_radiation_add_t(
+            acc_t,
+            new_radiation,
+            radiation.step,
+            clouds_in,
+            r_eff_liq,
+            r_eff_ice,
+            forcing.solar,
+            self._lons.get_value(),
+            self._lats.get_value(),
+            params.solar_constant,
+            temp_dtype=vec_state.temperature.dtype,
+        )
+        out_diag = hold_land_albedo(
+            {**dyn_diag, "radiation": new_radiation, "clouds": clouds},
+            solved_bool,
+        )
+        return acc_u, acc_v, new_acc_t, acc_q, acc_tr_mx, out_diag

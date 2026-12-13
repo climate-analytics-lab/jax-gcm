@@ -323,9 +323,19 @@ def _bracket(table_axis, value):
     ``nucl_kazil_lovejoy``'s identically-structured bisection search --
     see that function's docstring for the proof this is the exact
     vectorized equivalent of a bisection search over a pre-clamped value).
+    Uses static unrolled binary search so Metal avoids ``WhileLoopPrimitive``.
     """
     n = table_axis.shape[0]
-    i0 = jnp.clip(jnp.searchsorted(table_axis, value, side="right") - 1, 0, n - 2)
+    lo = jnp.zeros_like(value, dtype=jnp.int32)
+    hi = jnp.full_like(value, n, dtype=jnp.int32)
+    n_steps = (n + 1).bit_length()
+    for _ in range(n_steps):
+        mid = (lo + hi) >> 1
+        mid_clamped = jnp.minimum(mid, n - 1)
+        go_right = (mid < n) & (value >= table_axis[mid_clamped])
+        lo = jnp.where(go_right, mid + 1, lo)
+        hi = jnp.where(go_right, hi, mid)
+    i0 = jnp.clip(lo - 1, 0, n - 2)
     return i0, i0 + 1
 
 
@@ -398,11 +408,18 @@ def gcr_ion_pair_rate(lat, lon, pressure, temperature, solar_activity, tables,
     ivcr1 = jnp.broadcast_to(ivcr1, zmcd.shape)
     zv = jnp.broadcast_to(zv, zmcd.shape)
 
+    n_mcd = mcd_table.shape[0]
+    idx00 = ivcr0 * n_mcd + imcd0
+    idx01 = ivcr0 * n_mcd + imcd1
+    idx10 = ivcr1 * n_mcd + imcd0
+    idx11 = ivcr1 * n_mcd + imcd1
+
     def gather(table):
-        t00 = table[ivcr0, imcd0]
-        t01 = table[ivcr0, imcd1]
-        t10 = table[ivcr1, imcd0]
-        t11 = table[ivcr1, imcd1]
+        flat = table.reshape(-1)
+        t00 = flat[idx00]
+        t01 = flat[idx01]
+        t10 = flat[idx10]
+        t11 = flat[idx11]
         # Literal transcription of gcr_ionization_profile:499-507 (algebraically
         # standard bilinear interpolation, kept in this grouping to match the
         # Fortran's own floating-point evaluation order).

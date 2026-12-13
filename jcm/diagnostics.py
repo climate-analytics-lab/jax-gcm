@@ -222,7 +222,17 @@ def check_health(ds, chunk_idx: int, elapsed_days: float, *,
         is_bootstrap_chunk = chunk_idx == 0
     report: dict = {"chunk": chunk_idx, "elapsed_days": elapsed_days}
 
-    nan_vars = [v for v in ds.data_vars if ds[v].isnull().any()]
+    coord_names = set(ds.coords)
+    nan_vars = []
+    for v, var in ds.variables.items():
+        if v in coord_names:
+            continue
+        arr = getattr(var, "_data", None)
+        if isinstance(arr, np.ndarray) and arr.dtype.kind == "f":
+            if not np.isfinite(arr.sum()) and bool(np.isnan(arr).any()):
+                nan_vars.append(v)
+        elif ds[v].isnull().any():
+            nan_vars.append(v)
     report["n_nan_vars"] = len(nan_vars)
     report["n_total_vars"] = len(ds.data_vars)
 

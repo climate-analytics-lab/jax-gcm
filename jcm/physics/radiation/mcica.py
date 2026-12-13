@@ -550,6 +550,12 @@ _THREEFRY_ROTATIONS = (
 )
 
 
+try:
+    from jax.extend.random import threefry2x32_p as _THREEFRY2X32_P
+except Exception:  # pragma: no cover - fallback for older JAX
+    _THREEFRY2X32_P = None
+
+
 def _rotl32(x: jnp.ndarray, shift: int) -> jnp.ndarray:
     """Rotate 32-bit unsigned integer array ``x`` left by ``shift`` bits."""
     return lax.bitwise_or(
@@ -565,6 +571,14 @@ def _threefry2x32(
     c1: jnp.ndarray,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Threefry-2x32 (20 rounds; Salmon et al. 2011) of counter ``(c0, c1)``."""
+    if _THREEFRY2X32_P is not None:
+        shape = jnp.broadcast_shapes(k0.shape, k1.shape, c0.shape, c1.shape)
+        if not (k0.shape == k1.shape == c0.shape == c1.shape == shape):
+            k0 = jnp.broadcast_to(k0, shape)
+            k1 = jnp.broadcast_to(k1, shape)
+            c0 = jnp.broadcast_to(c0, shape)
+            c1 = jnp.broadcast_to(c1, shape)
+        return tuple(_THREEFRY2X32_P.bind(k0, k1, c0, c1))
     ks = (k0, k1, lax.bitwise_xor(lax.bitwise_xor(k0, k1), jnp.uint32(0x1BD11BDA)))
     x0 = c0 + ks[0]
     x1 = c1 + ks[1]
@@ -596,6 +610,10 @@ def _uniform_at(k0: jnp.ndarray, k1: jnp.ndarray, index) -> jnp.ndarray:
         jnp.broadcast_to(jnp.asarray(index, dtype=jnp.uint32), k0.shape),
     )
     mantissa = lax.shift_right_logical(lax.bitwise_xor(b0, b1), jnp.uint32(9))
+    if jax.default_backend() == "mps":
+        # Identical IEEE-754 float32 values for all 23-bit mantissas, using
+        # arithmetic ops that fuse into the rank recurrence under MLX compile.
+        return mantissa.astype(jnp.float32) * jnp.float32(2.0**-23)
     one_to_two = lax.bitcast_convert_type(
         lax.bitwise_or(mantissa, jnp.uint32(0x3F800000)), jnp.float32)
     return one_to_two - jnp.float32(1.0)
@@ -672,6 +690,10 @@ def generate_subcolumns_batch(
     # The rank rules of ``_maximum_random_ranks`` / ``_rank_chain``, with each
     # level's uniforms drawn inside the scan step: a ``(n_subcols, ncols)``
     # slice at a time, never the full ``(nlev, n_subcols, ncols)`` field.
+    # On Metal/MPS, unrolling eliminates the CPU-stream ``WhileLoopPrimitive``
+    # barrier while keeping per-level memory bounded to one ``(n_subcols, ncols)``
+    # slice fed by the fused ``@mps.threefry2x32`` kernel.
+    unroll = nlev - 1 if (jax.default_backend() == "mps" and 1 < nlev <= 96) else 1
     if overlap == "maximum_random":
         u_bottom = _uniform_at(*u_key, nlev - 1)
 
@@ -685,7 +707,8 @@ def generate_subcolumns_batch(
         _, upper = lax.scan(
             step, u_bottom,
             (jnp.arange(nlev - 1, dtype=jnp.uint32), cf[:-1], cf[1:]),
-            reverse=True)
+            reverse=True,
+            unroll=unroll)
         return jnp.concatenate([upper, (u_bottom < cf[-1])[jnp.newaxis]], axis=0)
 
     u_top = _uniform_at(*u_key, 0)
@@ -698,7 +721,8 @@ def generate_subcolumns_batch(
         return r_k, r_k < cf_k
 
     _, rest = lax.scan(
-        step, u_top, (jnp.arange(1, nlev, dtype=jnp.uint32), cf[1:], alpha))
+        step, u_top, (jnp.arange(1, nlev, dtype=jnp.uint32), cf[1:], alpha),
+        unroll=unroll)
     return jnp.concatenate([(u_top < cf[0])[jnp.newaxis], rest], axis=0)
 
 

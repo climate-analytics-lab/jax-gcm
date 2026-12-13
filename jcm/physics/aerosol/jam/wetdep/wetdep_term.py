@@ -102,12 +102,15 @@ from jcm.physics.aerosol.jam.microphysics.mam4_data import MAM4_SPEC
 from jcm.physics.aerosol.jam.population import ModalAerosolSpec
 from jcm.physics.aerosol.jam.removal_split import split_view
 from jcm.physics.aerosol.jam.tracer_layout import mass_name, number_name
+from jcm.physics.aerosol.jam.wetdep import _wetdep_metal
 from jcm.physics.aerosol.jam.wetdep.ham_below_cloud import (
     VARIANTS as BELOW_CLOUD_VARIANTS,
+    aerosol_radius_bin,
     bc_rain_rate,
     bc_snow_rate,
     cmedr2mmedr,
     load_croft_tables,
+    rain_rate_bin,
 )
 from jcm.physics.aerosol.jam.wetdep.ham_nucleation import (
     ice_phase_xie,
@@ -117,6 +120,9 @@ from jcm.physics.aerosol.jam.wetdep.ham_nucleation import (
 )
 from jcm.physics.aerosol.jam.wetdep.incloud_impaction import (
     VARIANTS as INCLOUD_IMPACTION_VARIANTS,
+    _aerosol_nodes,
+    _droplet_nodes,
+    _plate_nodes,
     crystal_impaction_fraction,
     droplet_impaction_fraction,
     impaction_radius_um,
@@ -642,7 +648,8 @@ def reinjection_budget(
         carried = incoming - released + s_form_k
         return carried, released
 
-    k, _, ncols = scavenged_below.shape
+    k, nlev, ncols = scavenged_below.shape
+    unroll = nlev if (jax.default_backend() == "mps" and nlev <= 96) else 1
     surface, released = jax.lax.scan(
         step,
         jnp.zeros((k, ncols), scavenged_below.dtype),
@@ -651,6 +658,7 @@ def reinjection_budget(
             jnp.moveaxis(scavenged_formed, 1, 0),
             evap_fraction,
         ),
+        unroll=unroll,
     )
     return jnp.moveaxis(released, 0, 1), surface
 
@@ -916,6 +924,39 @@ class WetScavenging(PhysicsTerm):
             )
             for mode in self._spec.modes
         )
+        names_init: list[str] = []
+        slots_init: list[int] = []
+        roles_init: list[int] = []
+        next_s = 0
+        for mode in self._spec.modes:
+            num_s = next_s
+            next_s += 1
+            n_nm = number_name(mode.short)
+            names_init.append(n_nm)
+            slots_init.append(num_s)
+            mass_s = -1
+            if mode.species:
+                mass_s = next_s
+                next_s += 1
+                for sp in mode.species:
+                    names_init.append(mass_name(sp, mode.short))
+                    slots_init.append(mass_s)
+            role_id = (
+                3 if mode.short == "cs"
+                else (2 if mode.short == "as" else (1 if mode.short == "ks" else 0))
+            )
+            roles_init.extend((role_id, num_s, mass_s))
+        self._mps_names = tuple(names_init)
+        self._mps_tracer_slots = tuple(slots_init)
+        self._mps_mode_roles = tuple(roles_init)
+        self._mps_n_slots = next_s
+        self._mps_needed_tracers = tuple(dict.fromkeys((*names_init, "qni", "qnc")))
+        name_to_idx = {nm: idx for idx, nm in enumerate(names_init)}
+        self._mps_ks_as_cs_idx = (
+            name_to_idx.get(number_name("ks"), -1),
+            name_to_idx.get(number_name("as"), -1),
+            name_to_idx.get(number_name("cs"), -1),
+        )
         if carry_mode(self._spec):
             # In carry mode the store term must run upstream each step
             # (name-set fixing + vertical mixing); requiring its key makes
@@ -934,7 +975,27 @@ class WetScavenging(PhysicsTerm):
         # ``optional_requires`` declares these for the static requires
         # audit, and ``_validate_ordering`` enforces these instance entries.
 
-    def __call__(self, state, diagnostics, forcing, terrain):
+    _MPS_DIAG_KEYS: ClassVar[tuple[str, ...]] = (
+        "_jam_state",
+        "activated_fraction",
+        "air_density",
+        "layer_thickness",
+        "_dt_seconds",
+        "clouds",
+        "convection",
+        "_jam_activation",
+        LIQUID_SHARE_KEY,
+        "pfrain",
+        "pfsnow",
+        "precip_cover",
+        "activated_cdnc",
+        "reffl",
+        "reffi",
+        "_tendency_run",
+        CARRY_KEY,
+    )
+
+    def _compute_slots(self, state, diagnostics):
         params = self.params.get_value()
         aer = diagnostics["_jam_state"]
         activated_fraction = diagnostics["activated_fraction"]
@@ -1104,12 +1165,10 @@ class WetScavenging(PhysicsTerm):
         # to the interstitial phase).
         reinject_to: list[str] = []
         q_list: list[jnp.ndarray] = []
-        # Stratiform removal splits by carrier relationship (see
-        # ``reinjection_budget``): impaction into the INCOMING precip vs
-        # in-cloud scavenging into precip FORMED here.
-        rate_below_strat: list[jnp.ndarray] = []
-        rate_form_strat: list[jnp.ndarray] = []
-        rate_conv: list[jnp.ndarray] = []
+        slot_below: list[jnp.ndarray] = []
+        slot_form: list[jnp.ndarray] = []
+        slot_conv: list[jnp.ndarray] = []
+        tracer_slots: list[int] = []
         # With a prognostic cloud-borne phase (``spec.cloud_borne``, #602) the
         # stratiform in-cloud (nucleation) pathway belongs to the cloud-borne
         # tracers, which sit in the droplets by definition: they are removed
@@ -1165,6 +1224,11 @@ class WetScavenging(PhysicsTerm):
                 [jnp.maximum(view.get(number_name(m.short), zeros), 0.0)
                  for m in self._spec.modes],
                 icnc)
+        rain_bins = None
+        if self.scheme in ("ham_below_cloud", "ham"):
+            rain_bins = rain_rate_bin(pfrain_in, self._below_cloud_lookup)
+        droplet_bins = None
+        plate_bins = None
         if impaction:
             # In-cloud impaction (ECHAM-HAM ``ic_scav_imp``): the 2M scheme's
             # own droplet/crystal effective radii and the crystal number
@@ -1172,15 +1236,21 @@ class WetScavenging(PhysicsTerm):
             # in-cloud ICNC after the microphysics, not cloud-weighted).
             reffl, reffi = incloud_effective_radii(state, diagnostics)
             icnc_m3 = icnc * air_density
+            droplet_bins = _droplet_nodes(reffl)
+            plate_step = 50.0 if self._incloud_impaction == "ham_r7492" else 25.0
+            plate_bins = _plate_nodes(reffi, icnc_m3, plate_step)
 
         def impaction_fractions(mode, r_wet, moment):
             """HAM's per-phase impaction fractions of one mode and moment."""
             mr = impaction_radius_um(r_wet, mode.geom_std_dev, moment)
+            aer_bins = _aerosol_nodes(mr, self._incloud_impaction)
             return (
                 droplet_impaction_fraction(
-                    reffl, mr, moment, self._incloud_impaction),
+                    reffl, mr, moment, self._incloud_impaction,
+                    droplet_bins=droplet_bins, aerosol_bins=aer_bins),
                 crystal_impaction_fraction(
-                    reffi, icnc_m3, mr, dt, self._incloud_impaction),
+                    reffi, icnc_m3, mr, dt, self._incloud_impaction,
+                    plate_bins=plate_bins, aerosol_bins=aer_bins),
             )
 
         def impaction_rate(imp):
@@ -1231,18 +1301,34 @@ class WetScavenging(PhysicsTerm):
                 # mo_ham_wetdep.f90:218).
                 mr_num = aer.r_wet[i]
                 mr_mass = aer.r_wet[i] * cmedr2mmedr(mode.geom_std_dev)
+                num_bins = aerosol_radius_bin(
+                    jnp.minimum(mr_num, 50.0e-6),
+                    self._croft_tables.caerorad,
+                    self._below_cloud_lookup,
+                )
+                mass_bins = aerosol_radius_bin(
+                    jnp.minimum(mr_mass, 50.0e-6),
+                    self._croft_tables.caerorad,
+                    self._below_cloud_lookup,
+                )
                 sfrain_num = bc_rain_rate(pfrain_in, mr_num, phase="number",
                                           tables=self._croft_tables,
-                                          variant=self._below_cloud_lookup)
+                                          variant=self._below_cloud_lookup,
+                                          rain_bins=rain_bins,
+                                          radius_bins=num_bins)
                 sfrain_mass = bc_rain_rate(pfrain_in, mr_mass, phase="mass",
                                            tables=self._croft_tables,
-                                           variant=self._below_cloud_lookup)
+                                           variant=self._below_cloud_lookup,
+                                           rain_bins=rain_bins,
+                                           radius_bins=mass_bins)
                 sfsnow_num = bc_snow_rate(pfsnow_in, mr_num,
                                           tables=self._croft_tables,
-                                          variant=self._below_cloud_lookup)
+                                          variant=self._below_cloud_lookup,
+                                          radius_bins=num_bins)
                 sfsnow_mass = bc_snow_rate(pfsnow_in, mr_mass,
                                            tables=self._croft_tables,
-                                           variant=self._below_cloud_lookup)
+                                           variant=self._below_cloud_lookup,
+                                           radius_bins=mass_bins)
                 # HAM removes ``pxtp10·pclc·(1 − exp(−dt·(sfrain + sfsnow)))``
                 # (mo_ham_wetdep.f90:434-437); as the equivalent uncovered
                 # rate it composes with the other rate families, as in
@@ -1392,28 +1478,30 @@ class WetScavenging(PhysicsTerm):
                 else:
                     conv_num = below_conv_num
                     conv_mass = below_conv_mass
+            num_slot = len(slot_below)
+            slot_below.append(below_strat_num)
+            slot_form.append(form_num)
+            slot_conv.append(conv_num)
+
             n_nm = number_name(mode.short)
             names.append(n_nm)
             reinject_to.append(n_nm)
             q_list.append(jnp.maximum(view.get(n_nm, zeros), 0.0))
-            rate_below_strat.append(below_strat_num)
-            rate_form_strat.append(form_num)
-            rate_conv.append(conv_num)
-            for sp in mode.species:
-                nm = mass_name(sp, mode.short)
-                names.append(nm)
-                reinject_to.append(nm)
-                q_list.append(jnp.maximum(view.get(nm, zeros), 0.0))
-                rate_below_strat.append(below_strat_mass)
-                rate_form_strat.append(form_mass)
-                rate_conv.append(conv_mass)
+            tracer_slots.append(num_slot)
+
+            if mode.species:
+                mass_slot = len(slot_below)
+                slot_below.append(below_strat_mass)
+                slot_form.append(form_mass)
+                slot_conv.append(conv_mass)
+                for sp in mode.species:
+                    nm = mass_name(sp, mode.short)
+                    names.append(nm)
+                    reinject_to.append(nm)
+                    q_list.append(jnp.maximum(view.get(nm, zeros), 0.0))
+                    tracer_slots.append(mass_slot)
+
             if explicit_cb:
-                # Cloud-borne aerosol is entirely in-droplet: no below-cloud
-                # impaction, no activated-fraction weighting, and its
-                # re-injected share returns to the interstitial partner. By
-                # default (#1080) its removal is additionally capped at
-                # HAMMOZ's mode-wise fraction rather than the bare
-                # conversion rate — see ``phase_rate``.
                 if self._stratiform_nucleation == "ham":
                     f_liq_mode, f_ice_mode = regime_fractions(
                         params.csr_strat_wat[i], params.csr_strat_mix[i],
@@ -1426,67 +1514,223 @@ class WetScavenging(PhysicsTerm):
                     for sp in mode.species
                 ]
                 for nm, partner in pairs:
+                    cb_slot = len(slot_below)
                     names.append(nm)
                     reinject_to.append(partner)
                     q_list.append(jnp.maximum(view.get(nm, zeros), 0.0))
-                    rate_below_strat.append(zeros)
+                    slot_below.append(zeros)
                     share = liquid_share.get(nm, 1.0 - pice)
                     if self._stratiform_nucleation == "ham":
-                        rate_form_strat.append(
+                        slot_form.append(
                             phase_rate(share, f_liq_mode, f_ice_mode))
                     else:
-                        rate_form_strat.append(phase_rate(share))
-                    rate_conv.append(zeros)
+                        slot_form.append(phase_rate(share))
+                    slot_conv.append(zeros)
+                    tracer_slots.append(cb_slot)
 
-        # Implicit (exponential) scavenging over the step: q(t+dt) = q·exp(-rate·dt).
-        # The first-order-decay rate is unbounded — the in-cloud rate ∝ 1/qc
-        # diverges in near-clear cells — so an explicit ``dq = -rate·q`` step
-        # removes far more than the available mass when ``rate·dt ≫ 1``,
-        # overshooting into a sign-flipped runaway that NaNs the model
-        # in a few steps. The analytic exponential of the decay is unconditionally
-        # stable and positivity-preserving for any ``rate ≥ 0`` (HAMMOZ
-        # ``mo_ham_wetdep`` applies the same ``1 - exp(-Λ·Δt)`` removed fraction).
-        # Emitted as a per-second tendency so the operator-split sum + dynamics
-        # apply exactly ``q·(exp(-rate·dt) - 1)`` over the step.
-        # Clamp the decay rates to ≥0 so the exponential update is always a
-        # bounded removal (a scavenging rate is non-negative by construction).
-        below_arr = jnp.maximum(jnp.stack(rate_below_strat), 0.0)
-        form_arr = jnp.maximum(jnp.stack(rate_form_strat), 0.0)
-        conv_arr = jnp.maximum(jnp.stack(rate_conv), 0.0)
-        rate_arr = below_arr + form_arr + conv_arr
-        removed_frac = -jnp.expm1(-rate_arr * dt)              # 1 - exp(-rate·dt) ∈ [0, 1]
-        dq_stack = -(removed_frac * jnp.stack(q_list)) / dt
+        # Evaluate exponential removal and rate-family shares once per unique
+        # (mode, moment) rate slot rather than repeating across co-modal species.
+        below_u = jnp.maximum(jnp.stack(slot_below), 0.0)
+        form_u = jnp.maximum(jnp.stack(slot_form), 0.0)
+        conv_u = jnp.maximum(jnp.stack(slot_conv), 0.0)
+        rate_u = below_u + form_u + conv_u
+        rem_frac_u = -jnp.expm1(-rate_u * dt)
+        rate_safe_u = jnp.maximum(rate_u, _RATE_FLOOR)
+        live_u = rate_u > _RATE_FLOOR
+        sh_below_u = jnp.where(live_u, below_u / rate_safe_u, 0.0)
+        sh_form_u = jnp.where(live_u, form_u / rate_safe_u, 0.0)
+        sh_conv_u = jnp.where(live_u, conv_u / rate_safe_u, 0.0)
 
-        # Re-evaporation re-injection (#499): the stratiform shares of each
-        # tracer's removal (proportional attribution among the rate
-        # families) ride the falling precip; ``reinjection_budget``
-        # releases them where the carrier evaporates, with impaction
-        # joining the incoming carrier and in-cloud scavenging the newly
-        # formed one (see its docstring).
-        rate_safe = jnp.maximum(rate_arr, _RATE_FLOOR)
-        live = rate_arr > _RATE_FLOOR
-        share_below = jnp.where(live, below_arr / rate_safe, 0.0)
-        share_form = jnp.where(live, form_arr / rate_safe, 0.0)
+        q_stack = jnp.stack(q_list)
+        slot_rates = jnp.stack(
+            [rem_frac_u, sh_below_u, sh_form_u, sh_conv_u], axis=0
+        )
+        env_stack = jnp.stack(
+            [
+                dm,
+                jnp.clip(evap_fraction, 0.0, 1.0),
+                jnp.clip(conv_evap_fraction, 0.0, 1.0),
+            ],
+            axis=0,
+        )
+        return (
+            q_stack,
+            slot_rates,
+            env_stack,
+            tuple(names),
+            tuple(reinject_to),
+            tuple(tracer_slots),
+            dt,
+        )
+
+    def __call__(self, state, diagnostics, forcing, terrain):
+        explicit_cb = self._spec.cloud_borne
+        params = self.params.get_value()
+        use_metal = (
+            not explicit_cb
+            and bool(state.tracers)
+            and state.temperature.ndim == 2
+            and state.temperature.shape[0] <= 128
+            and state.temperature.dtype == jnp.float32
+            and jax.default_backend() == "mps"
+            and _wetdep_metal.is_available()
+            and not _wetdep_metal.has_tracer(state, diagnostics, params)
+        )
+        if use_metal:
+            has_conv = diagnostics.get("convection") is not None
+            has_jam_act = diagnostics.get("_jam_activation") is not None
+            if has_conv:
+                convection_record.require_fields(
+                    diagnostics["convection"],
+                    ("precip_evap_fraction", "precip_flux", "mass_flux_up",
+                     "ktype", "qc_conv", "qi_conv")
+                    + (() if self._in_plume_convective else ("precip_formation",)),
+                    consumer="JAM wet deposition (convective scavenging)",
+                )
+            if (
+                self.scheme == "ham"
+                and self._nucleation_activation == "ham_arg"
+                and not has_jam_act
+            ):
+                raise ValueError(
+                    "scheme='ham' with nucleation_activation="
+                    "'ham_arg' requires an activation term that "
+                    "publishes '_jam_activation' (e.g. HamActivation "
+                    "with scheme='arg' or ArgActivation)."
+                )
+            if self._incloud_impaction != "none" and (
+                "reffl" not in diagnostics or "reffi" not in diagnostics
+            ):
+                incloud_effective_radii(state, diagnostics)
+            if "qni" not in state.tracers:
+                post_microphysics_icnc(state, diagnostics, 0.0)
+
+            prep_fn, meta_flags = _get_wetdep_metal_prep_jit(
+                spec=self._spec,
+                impaction_tables=self._impaction_tables,
+                mps_names=self._mps_names,
+                ks_as_cs_idx=self._mps_ks_as_cs_idx,
+                scheme=self.scheme,
+                below_cloud_lookup=self._below_cloud_lookup,
+                incloud_impaction=self._incloud_impaction,
+                stratiform_nucleation=self._stratiform_nucleation,
+                nucleation_activation=self._nucleation_activation,
+                in_plume_convective=self._in_plume_convective,
+                has_conv=has_conv,
+                has_jam_act=has_jam_act,
+            )
+            state_tr = {
+                k: state.tracers[k]
+                for k in self._mps_needed_tracers
+                if k in state.tracers
+            }
+            raw_run = (diagnostics.get("_tendency_run") or {}).get("tracers", {})
+            run_tr = {
+                k: raw_run[k]
+                for k in self._mps_needed_tracers
+                if k in raw_run
+            }
+            dt_in = diagnostics.get("_dt_seconds", 1800.0)
+            (
+                q_stack,
+                cell_env,
+                r_wet,
+                nuc_rad,
+                nuc_frac,
+                alt_nuc,
+                ln_table,
+                params_f,
+                mode_meta_f,
+            ) = prep_fn(
+                params,
+                state.temperature,
+                state_tr,
+                run_tr,
+                diagnostics["_jam_state"],
+                diagnostics["activated_fraction"],
+                diagnostics["air_density"],
+                diagnostics["layer_thickness"],
+                jnp.asarray(dt_in, dtype=jnp.float32),
+                diagnostics["clouds"],
+                diagnostics.get("convection"),
+                diagnostics.get("_jam_activation"),
+                diagnostics.get("pfrain"),
+                diagnostics.get("pfsnow"),
+                diagnostics.get("precip_cover"),
+                diagnostics.get("activated_cdnc"),
+                diagnostics.get("reffl"),
+                diagnostics.get("reffi"),
+            )
+            net_dq, dep_flux = _wetdep_metal.run_wetdep_full_metal(
+                q_stack=q_stack,
+                cell_env=cell_env,
+                r_wet=r_wet,
+                nuc_rad=nuc_rad,
+                nuc_frac=nuc_frac,
+                alt_nuc=alt_nuc,
+                ln_table=ln_table,
+                params_f=params_f,
+                mode_meta_f=mode_meta_f,
+                mode_roles_i=self._mps_mode_roles,
+                slot_idx=self._mps_tracer_slots,
+                meta_flags=meta_flags,
+                n_modes=len(self._spec.modes),
+                n_slots=self._mps_n_slots,
+            )
+            tend_out, wet_updates = _get_wetdep_post_jit(
+                self._mps_names, self._in_plume_convective
+            )(
+                net_dq,
+                dep_flux,
+                state.u_wind,
+                state.v_wind,
+                state.temperature,
+                state.specific_humidity,
+                {
+                    k: diagnostics[k]
+                    for k in diagnostics
+                    if k.startswith("wet_")
+                },
+                diagnostics.get("_conv_scav_flux") or {},
+            )
+            return tend_out, {**diagnostics, **wet_updates}
+
+        (
+            q_stack,
+            slot_rates,
+            env_stack,
+            names,
+            reinject_to,
+            tracer_slots,
+            dt,
+        ) = self._compute_slots(state, diagnostics)
+        rem_frac_u, sh_below_u, sh_form_u, sh_conv_u = (
+            slot_rates[0],
+            slot_rates[1],
+            slot_rates[2],
+            slot_rates[3],
+        )
+        dm = env_stack[0]
+        evap_fraction = env_stack[1]
+        conv_evap_fraction = env_stack[2]
+        removed_frac = jnp.stack([rem_frac_u[s] for s in tracer_slots])
+        share_below = jnp.stack([sh_below_u[s] for s in tracer_slots])
+        share_form = jnp.stack([sh_form_u[s] for s in tracer_slots])
+        share_conv = jnp.stack([sh_conv_u[s] for s in tracer_slots])
+        dq_stack = -(removed_frac * q_stack) / dt
         removed_flux = -dq_stack * dm[jnp.newaxis]
         reinjected, _surface = reinjection_budget(
-            removed_flux * share_below, removed_flux * share_form,
+            removed_flux * share_below,
+            removed_flux * share_form,
             evap_fraction,
         )
-        # The convective share rides the convective precipitation and is
-        # released by its own evaporation fraction, as ``ham_wetdep``
-        # releases the below-cloud deposit (``zdxtevapbc``) of the
-        # convective call; the in-plume removal of the transport term is
-        # released there, so each kilogram is released once.
-        share_conv = jnp.where(live, conv_arr / rate_safe, 0.0)
         reinjected_conv, _conv_surface = release_scavenged(
-            removed_flux * share_conv, conv_evap_fraction,
+            removed_flux * share_conv,
+            conv_evap_fraction,
         )
         reinject_tend = (reinjected + reinjected_conv) / dm[jnp.newaxis]
-
         all_tends = {nm: dq_stack[k] for k, nm in enumerate(names)}
         for k, target in enumerate(reinject_to):
-            # Targets are always interstitial (cloud-borne re-injects to
-            # its partner), so this never touches a cloud-borne entry.
             all_tends[target] = all_tends[target] + reinject_tend[k]
 
         # Cloud-borne removals go to the active store; in carry mode they
@@ -1536,3 +1780,1674 @@ class WetScavenging(PhysicsTerm):
                     key = f"wet_{species}"
                     diagnostics[key] = diagnostics[key] + flx
         return tendency, diagnostics
+
+    def _call_mps_stacked(
+        self,
+        vec_state,
+        state_tr_tup,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_list,
+        tracer_keys,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        band_config,
+        forcing,
+        terrain,
+    ):
+        del tracer_keys, band_config, forcing, terrain
+        if (
+            self._spec.cloud_borne
+            or not tr_idx_map
+            or vec_state.temperature.ndim != 2
+            or vec_state.temperature.shape[0] > 128
+            or not _wetdep_metal.is_available()
+            or "qni" not in tr_idx_map
+            or not all(nm in tr_idx_map for nm in self._mps_names)
+        ):
+            return None
+
+        params = self.params.get_value()
+        has_conv = dyn_diag.get("convection") is not None
+        has_jam_act = dyn_diag.get("_jam_activation") is not None
+        if has_conv:
+            convection_record.require_fields(
+                dyn_diag["convection"],
+                (
+                    "precip_evap_fraction",
+                    "precip_flux",
+                    "mass_flux_up",
+                    "ktype",
+                    "qc_conv",
+                    "qi_conv",
+                )
+                + (
+                    ()
+                    if self._in_plume_convective
+                    else ("precip_formation",)
+                ),
+                consumer="JAM wet deposition (convective scavenging)",
+            )
+        if (
+            self.scheme == "ham"
+            and self._nucleation_activation == "ham_arg"
+            and not has_jam_act
+        ):
+            raise ValueError(
+                "scheme='ham' with nucleation_activation='ham_arg' requires "
+                "an activation term that publishes '_jam_activation'."
+            )
+        if self._incloud_impaction != "none" and (
+            "reffl" not in dyn_diag or "reffi" not in dyn_diag
+        ):
+            incloud_effective_radii(vec_state, dyn_diag)
+
+        state_tr = {
+            nm: state_tr_tup[tr_idx_map[nm]]
+            for nm in self._mps_needed_tracers
+            if nm in tr_idx_map
+        }
+        run_tr = {
+            nm: acc_tr_list[tr_idx_map[nm]]
+            for nm in self._mps_needed_tracers
+            if nm in tr_idx_map
+        }
+        mps_idx = tuple(tr_idx_map[nm] for nm in self._mps_names)
+        acc_sub = tuple(acc_tr_list[i] for i in mps_idx)
+        prep_fn, meta_flags = _get_wetdep_metal_prep_jit(
+            spec=self._spec,
+            impaction_tables=self._impaction_tables,
+            mps_names=self._mps_names,
+            ks_as_cs_idx=self._mps_ks_as_cs_idx,
+            scheme=self.scheme,
+            below_cloud_lookup=self._below_cloud_lookup,
+            incloud_impaction=self._incloud_impaction,
+            stratiform_nucleation=self._stratiform_nucleation,
+            nucleation_activation=self._nucleation_activation,
+            in_plume_convective=self._in_plume_convective,
+            has_conv=has_conv,
+            has_jam_act=has_jam_act,
+        )
+        (
+            q_stack,
+            cell_env,
+            r_wet,
+            nuc_rad,
+            nuc_frac,
+            alt_nuc,
+            ln_table,
+            params_f,
+            mode_meta_f,
+        ) = prep_fn(
+            params,
+            vec_state.temperature,
+            state_tr,
+            run_tr,
+            dyn_diag["_jam_state"],
+            dyn_diag["activated_fraction"],
+            dyn_diag["air_density"],
+            dyn_diag["layer_thickness"],
+            jnp.asarray(dt_seconds, dtype=jnp.float32),
+            dyn_diag["clouds"],
+            dyn_diag.get("convection"),
+            dyn_diag.get("_jam_activation"),
+            dyn_diag.get("pfrain"),
+            dyn_diag.get("pfsnow"),
+            dyn_diag.get("precip_cover"),
+            dyn_diag.get("activated_cdnc"),
+            dyn_diag.get("reffl"),
+            dyn_diag.get("reffi"),
+        )
+        net_dq, dep_flux = _wetdep_metal.run_wetdep_full_metal(
+            q_stack=q_stack,
+            cell_env=cell_env,
+            r_wet=r_wet,
+            nuc_rad=nuc_rad,
+            nuc_frac=nuc_frac,
+            alt_nuc=alt_nuc,
+            ln_table=ln_table,
+            params_f=params_f,
+            mode_meta_f=mode_meta_f,
+            mode_roles_i=self._mps_mode_roles,
+            slot_idx=self._mps_tracer_slots,
+            meta_flags=meta_flags,
+            n_modes=len(self._spec.modes),
+            n_slots=self._mps_n_slots,
+        )
+        new_acc_sub, wet_updates = _get_wetdep_stacked_post_jit(
+            self._mps_names, self._in_plume_convective
+        )(
+            acc_sub,
+            net_dq,
+            dep_flux,
+            {k: dyn_diag[k] for k in dyn_diag if k.startswith("wet_")},
+            dyn_diag.get("_conv_scav_flux") or {},
+        )
+        for pos, i in enumerate(mps_idx):
+            acc_tr_list[i] = new_acc_sub[pos]
+        return (
+            acc_u,
+            acc_v,
+            acc_t,
+            acc_q,
+            acc_tr_list,
+            {**dyn_diag, **wet_updates},
+        )
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        state_tr_mx,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        forcing,
+        terrain,
+        mps_dev,
+    ):
+        del forcing, terrain
+        if (
+            self._spec.cloud_borne
+            or not tr_idx_map
+            or vec_state.temperature.ndim != 2
+            or vec_state.temperature.shape[0] > 128
+            or not _wetdep_metal.is_available()
+            or "qni" not in tr_idx_map
+            or not all(nm in tr_idx_map for nm in self._mps_names)
+        ):
+            return None
+
+        has_conv = dyn_diag.get("convection") is not None
+        has_jam_act = dyn_diag.get("_jam_activation") is not None
+        jam_mx = mlx_ctx.get("jam_mx")
+        jam_act_frac_mx = mlx_ctx.get("jam_act_frac_mx")
+        use_mlx_aer = (
+            jam_mx is not None
+            and not (
+                self.scheme != "ham"
+                and self._stratiform_nucleation != "ham"
+                and has_jam_act
+            )
+            and not (
+                self.scheme == "ham"
+                and self._nucleation_activation != "ham_arg"
+            )
+            and not (
+                self._incloud_impaction != "none"
+                and ("reffl" not in dyn_diag or "reffi" not in dyn_diag)
+            )
+            and (
+                self.scheme != "ham"
+                or ("qnc" in tr_idx_map and jam_act_frac_mx is not None)
+            )
+        )
+        if not use_mlx_aer:
+            return None
+
+        import mlx.core as mx
+        import numpy as np
+        from jcm.physics._mps_staged import (
+            accum_tracer_dq_mlx,
+            gather_working_tracers_mlx,
+            get_col_diag_mlx,
+            jax_to_mx,
+        )
+
+        params = self.params.get_value()
+        if has_conv:
+            convection_record.require_fields(
+                dyn_diag["convection"],
+                (
+                    "precip_evap_fraction",
+                    "precip_flux",
+                    "mass_flux_up",
+                    "ktype",
+                    "qc_conv",
+                    "qi_conv",
+                )
+                + (
+                    ()
+                    if self._in_plume_convective
+                    else ("precip_formation",)
+                ),
+                consumer="JAM wet deposition (convective scavenging)",
+            )
+
+        dt_f = float(dt_seconds)
+        mps_idx = tuple(tr_idx_map[nm] for nm in self._mps_names)
+        cld_out3d_mx = mlx_ctx.get("cld_out3d_mx")
+        rho_mx = mlx_ctx.get("air_density_mx")
+        conv_out3d_mx = mlx_ctx.get("conv_out3d_mx")
+        conv_ktype_mx = mlx_ctx.get("conv_ktype_mx")
+        can_mlx_env = (
+            cld_out3d_mx is not None
+            and (
+                self.scheme not in ("ham_below_cloud", "ham")
+                or int(cld_out3d_mx.shape[0]) >= 23
+            )
+            and (
+                self.scheme == "ham"
+                or self._stratiform_nucleation == "ham"
+                or has_jam_act
+            )
+            and (
+                self.scheme != "ham"
+                or mlx_ctx.get("cdncact_mx") is not None
+            )
+        )
+        can_direct_env = can_mlx_env and (
+            not has_conv
+            or (conv_out3d_mx is not None and conv_ktype_mx is not None)
+        )
+        if can_direct_env:
+            if rho_mx is None:
+                rho_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "air_density")
+                mlx_ctx["air_density_mx"] = rho_mx
+            dz_mx = mlx_ctx.get("dz_mx")
+            if dz_mx is None:
+                dz_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "layer_thickness")
+                mlx_ctx["dz_mx"] = dz_mx
+            tp_mx = mlx_ctx.get("tp_mx")
+            temp_mx = (
+                tp_mx[0]
+                if tp_mx is not None
+                else jax_to_mx(vec_state.temperature)
+            )
+            clouds = dyn_diag["clouds"]
+            qc_qi_mx = mx.stack(
+                [
+                    jax_to_mx(clouds.qc),
+                    jax_to_mx(clouds.qi),
+                ],
+                axis=0,
+            )
+
+            params_only_fn, meta_flags = _get_wetdep_params_only_jit(
+                spec=self._spec,
+                impaction_tables=self._impaction_tables,
+                ks_as_cs_idx=self._mps_ks_as_cs_idx,
+                scheme=self.scheme,
+                below_cloud_lookup=self._below_cloud_lookup,
+                incloud_impaction=self._incloud_impaction,
+                stratiform_nucleation=self._stratiform_nucleation,
+                has_jam_act=has_jam_act,
+            )
+            import jcm.constants as _wc
+
+            p_refs = (*jax.tree_util.tree_leaves(params), _wc.physical_constants)
+            p_key = (id(self), dt_f, meta_flags, *(id(v) for v in p_refs))
+            p_cached = _WETDEP_PARAMS_MX_CACHE.get(p_key)
+            if p_cached is not None and all(
+                a is b for a, b in zip(p_cached[0], p_refs)
+            ):
+                (
+                    ln_table,
+                    params_f,
+                    mode_meta_f,
+                    updraft_vel_f,
+                    conv_scav_ratio_f,
+                ) = p_cached[1:]
+            else:
+                ln_j, pf_j, mm_j = params_only_fn(
+                    params, jnp.asarray(dt_f, dtype=jnp.float32)
+                )
+                ln_table = mx.array(np.asarray(ln_j, dtype=np.float32))
+                params_f = mx.array(np.asarray(pf_j, dtype=np.float32))
+                mode_meta_f = mx.array(np.asarray(mm_j, dtype=np.float32))
+                mx.eval(ln_table, params_f, mode_meta_f)
+                uv_raw = params.conv_updraft_velocity
+                updraft_vel_f = (
+                    float(uv_raw)
+                    if isinstance(uv_raw, (int, float, np.number))
+                    else float(np.asarray(uv_raw))
+                )
+                csr_raw = params.conv_scav_ratio
+                conv_scav_ratio_f = (
+                    float(csr_raw)
+                    if isinstance(csr_raw, (int, float, np.number))
+                    else float(np.asarray(csr_raw))
+                )
+                if len(_WETDEP_PARAMS_MX_CACHE) >= 8:
+                    _WETDEP_PARAMS_MX_CACHE.clear()
+                _WETDEP_PARAMS_MX_CACHE[p_key] = (
+                    p_refs,
+                    ln_table,
+                    params_f,
+                    mode_meta_f,
+                    updraft_vel_f,
+                    conv_scav_ratio_f,
+                )
+            scheme_id = meta_flags[0]
+            imp_mode = meta_flags[2]
+            has_rate_conv_ic = bool(has_conv and not self._in_plume_convective)
+            cell_env = _wetdep_metal.build_wetdep_cell_env_direct_mlx(
+                tp_mx=temp_mx,
+                dz_mx=dz_mx,
+                rho_mx=rho_mx,
+                qc_qi_mx=qc_qi_mx,
+                cld_out3d_mx=cld_out3d_mx,
+                state_tr_mx=state_tr_mx,
+                acc_tr_mx=acc_tr_mx,
+                qni_idx=tr_idx_map["qni"],
+                qnc_idx=tr_idx_map.get("qnc", 0),
+                cdncact_mx=mlx_ctx.get("cdncact_mx"),
+                conv_out3d_mx=conv_out3d_mx,
+                conv_ktype_mx=conv_ktype_mx,
+                dt_f=dt_f,
+                updraft_vel_f=updraft_vel_f,
+                conv_scav_ratio_f=conv_scav_ratio_f,
+                scheme_id=scheme_id,
+                imp_mode=imp_mode,
+                has_conv=has_conv,
+                has_rate_conv_ic=has_rate_conv_ic,
+            )
+            r_wet_mx = jam_mx[1]
+            if self.scheme == "ham":
+                nuc_rad_mx = jam_mx[0]
+                nuc_frac_mx = jam_act_frac_mx[0]
+            else:
+                nuc_rad_mx = mx.zeros((1,), dtype=mx.float32)
+                nuc_frac_mx = mx.zeros((1,), dtype=mx.float32)
+            alt_nuc_mx = mx.zeros((1,), dtype=mx.float32)
+            ks_as_cs_tr_idx = tuple(
+                mps_idx[q_i] if q_i >= 0 else -1
+                for q_i in self._mps_ks_as_cs_idx
+            )
+            mlx_out3d_accum = mlx_ctx.get("mlx_out3d_accum")
+            can_defer_wet = (
+                bool(mlx_ctx.get("flux_reset_done", False))
+                and mlx_out3d_accum is not None
+            )
+            acc_tr_mx, dep_flux_res = _wetdep_metal.run_wetdep_two_pass_mlx(
+                state_tr_mx=state_tr_mx,
+                acc_tr_mx=acc_tr_mx,
+                mps_idx=mps_idx,
+                ks_as_cs_tr_idx=ks_as_cs_tr_idx,
+                cell_env_mx=cell_env,
+                r_wet_mx=r_wet_mx,
+                nuc_rad_mx=nuc_rad_mx,
+                nuc_frac_mx=nuc_frac_mx,
+                alt_nuc_mx=alt_nuc_mx,
+                ln_table=ln_table,
+                params_f=params_f,
+                mode_meta_f=mode_meta_f,
+                mode_roles_i=self._mps_mode_roles,
+                slot_idx=self._mps_tracer_slots,
+                meta_flags=meta_flags,
+                n_modes=len(self._spec.modes),
+                n_slots=self._mps_n_slots,
+                mps_dev=mps_dev,
+                return_mx_flux=can_defer_wet,
+            )
+            stale_in_jax.update(mps_idx)
+            if can_defer_wet:
+                from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
+                    DEPOSITED_SPECIES,
+                    _species_of,
+                )
+
+                ncols = int(state_tr_mx.shape[2])
+                z_1d_mx = mx.zeros((ncols,), dtype=mx.float32)
+                sp_map_mx: dict[str, object] = {}
+                for k_i, nm in enumerate(self._mps_names):
+                    sp = _species_of(nm)
+                    if sp in DEPOSITED_SPECIES:
+                        row_k = dep_flux_res[k_i]
+                        prev_s = sp_map_mx.get(sp)
+                        sp_map_mx[sp] = (
+                            row_k if prev_s is None else (prev_s + row_k)
+                        )
+                if self._in_plume_convective:
+                    cs_pack = mlx_ctx.get("conv_scav_pack_mx")
+                    if cs_pack is not None:
+                        cs_pairs, cs_mx = cs_pack
+                        for pos_c, (_, nm_c) in enumerate(cs_pairs):
+                            sp_c = _species_of(nm_c)
+                            if sp_c in DEPOSITED_SPECIES:
+                                prev_s = sp_map_mx.get(sp_c)
+                                row_c = cs_mx[pos_c]
+                                sp_map_mx[sp_c] = (
+                                    row_c
+                                    if prev_s is None
+                                    else (prev_s + row_c)
+                                )
+                    else:
+                        conv_scav_j = dyn_diag.get("_conv_scav_flux") or {}
+                        for nm_c, flx_j in conv_scav_j.items():
+                            sp_c = _species_of(nm_c)
+                            if sp_c in DEPOSITED_SPECIES:
+                                row_c = mx.array(
+                                    np.array(flx_j, copy=False).reshape(ncols)
+                                )
+                                prev_s = sp_map_mx.get(sp_c)
+                                sp_map_mx[sp_c] = (
+                                    row_c
+                                    if prev_s is None
+                                    else (prev_s + row_c)
+                                )
+                wet_8_mx = mx.stack(
+                    [sp_map_mx.get(sp, z_1d_mx) for sp in DEPOSITED_SPECIES],
+                    axis=0,
+                )
+                prev_wet = mlx_out3d_accum.get("wet_1d")
+                mlx_out3d_accum["wet_1d"] = (
+                    wet_8_mx if prev_wet is None else (prev_wet + wet_8_mx)
+                )
+                if not mlx_ctx.get("materialize_final_carry", False):
+                    return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag
+                mx.eval(acc_tr_mx, wet_8_mx)
+                from jcm.physics.aerosol.jam.emissions._emissions_metal import (
+                    _get_unpack_1d_jit,
+                )
+
+                wet_8_j = jax.device_put(
+                    np.array(wet_8_mx, copy=False), mps_dev
+                )
+                wet_tup = _get_unpack_1d_jit(len(DEPOSITED_SPECIES))(wet_8_j)
+                wet_updates = {
+                    f"wet_{sp}": wet_tup[idx_s]
+                    for idx_s, sp in enumerate(DEPOSITED_SPECIES)
+                }
+                return (
+                    acc_u,
+                    acc_v,
+                    acc_t,
+                    acc_q,
+                    acc_tr_mx,
+                    {**dyn_diag, **wet_updates},
+                )
+
+            wet_updates = _get_wetdep_flux_only_post_jit(
+                self._mps_names, self._in_plume_convective
+            )(
+                dep_flux_res,
+                {k: dyn_diag[k] for k in dyn_diag if k.startswith("wet_")},
+                dyn_diag.get("_conv_scav_flux") or {},
+            )
+            return (
+                acc_u,
+                acc_v,
+                acc_t,
+                acc_q,
+                acc_tr_mx,
+                {**dyn_diag, **wet_updates},
+            )
+
+        cloud_num_idx = (
+            (tr_idx_map["qni"], tr_idx_map["qnc"])
+            if self.scheme == "ham"
+            else (tr_idx_map["qni"],)
+        )
+        q_mx = gather_working_tracers_mlx(
+            state_tr_mx, acc_tr_mx, mps_idx, dt_f, floor_zero=True
+        )
+        q_cloud_mx = gather_working_tracers_mlx(
+            state_tr_mx, acc_tr_mx, cloud_num_idx, dt_f, floor_zero=False
+        )
+        if can_mlx_env:
+            if rho_mx is None:
+                from jcm.physics._mps_staged import jax_to_mx
+
+                rho_mx = jax_to_mx(dyn_diag["air_density"])
+                mlx_ctx["air_density_mx"] = rho_mx
+            compact_fn, meta_flags = _get_wetdep_mlx_compact_prep_jit(
+                spec=self._spec,
+                impaction_tables=self._impaction_tables,
+                ks_as_cs_idx=self._mps_ks_as_cs_idx,
+                scheme=self.scheme,
+                below_cloud_lookup=self._below_cloud_lookup,
+                incloud_impaction=self._incloud_impaction,
+                stratiform_nucleation=self._stratiform_nucleation,
+                in_plume_convective=self._in_plume_convective,
+                has_conv=has_conv,
+                has_jam_act=has_jam_act,
+            )
+            jax_env, ln_table, params_f, mode_meta_f = compact_fn(
+                params,
+                vec_state.temperature,
+                dyn_diag["air_density"],
+                dyn_diag["layer_thickness"],
+                jnp.asarray(dt_f, dtype=jnp.float32),
+                dyn_diag["clouds"],
+                dyn_diag.get("convection"),
+            )
+            scheme_id = meta_flags[0]
+            imp_mode = meta_flags[2]
+            has_rate_conv_ic = 1 if (has_conv and not self._in_plume_convective) else 0
+            cell_env = _wetdep_metal.build_wetdep_cell_env_mlx(
+                jax_env_j=jax_env,
+                cld_out3d_mx=cld_out3d_mx,
+                q_cloud_mx=q_cloud_mx,
+                rho_mx=rho_mx,
+                cdncact_mx=mlx_ctx.get("cdncact_mx"),
+                dt_f=dt_f,
+                scheme_id=scheme_id,
+                imp_mode=imp_mode,
+                has_rate_conv_ic=has_rate_conv_ic,
+            )
+        else:
+            mx.eval(q_mx, q_cloud_mx)
+            q_cloud_j = jax.device_put(np.array(q_cloud_mx, copy=False), mps_dev)
+
+            env_prep_fn, meta_flags = _get_wetdep_env_prep_jit(
+                spec=self._spec,
+                impaction_tables=self._impaction_tables,
+                ks_as_cs_idx=self._mps_ks_as_cs_idx,
+                scheme=self.scheme,
+                below_cloud_lookup=self._below_cloud_lookup,
+                incloud_impaction=self._incloud_impaction,
+                stratiform_nucleation=self._stratiform_nucleation,
+                in_plume_convective=self._in_plume_convective,
+                has_conv=has_conv,
+                has_jam_act=has_jam_act,
+            )
+            cell_env, ln_table, params_f, mode_meta_f = env_prep_fn(
+                params,
+                vec_state.temperature,
+                q_cloud_j,
+                dyn_diag["activated_fraction"],
+                dyn_diag["air_density"],
+                dyn_diag["layer_thickness"],
+                jnp.asarray(dt_f, dtype=jnp.float32),
+                dyn_diag["clouds"],
+                dyn_diag.get("convection"),
+                dyn_diag.get("pfrain"),
+                dyn_diag.get("pfsnow"),
+                dyn_diag.get("precip_cover"),
+                dyn_diag.get("activated_cdnc"),
+                dyn_diag.get("reffl"),
+                dyn_diag.get("reffi"),
+            )
+        r_wet_mx = jam_mx[1]
+        if self.scheme == "ham":
+            nuc_rad_mx = jam_mx[0]
+            nuc_frac_mx = jam_act_frac_mx[0]
+        else:
+            nuc_rad_mx = mx.zeros((1,), dtype=mx.float32)
+            nuc_frac_mx = mx.zeros((1,), dtype=mx.float32)
+        alt_nuc_mx = mx.zeros((1,), dtype=mx.float32)
+
+        dq_mx, dep_flux = _wetdep_metal.run_wetdep_full_metal(
+            q_stack=q_mx,
+            cell_env=cell_env,
+            r_wet=r_wet_mx,
+            nuc_rad=nuc_rad_mx,
+            nuc_frac=nuc_frac_mx,
+            alt_nuc=alt_nuc_mx,
+            ln_table=ln_table,
+            params_f=params_f,
+            mode_meta_f=mode_meta_f,
+            mode_roles_i=self._mps_mode_roles,
+            slot_idx=self._mps_tracer_slots,
+            meta_flags=meta_flags,
+            n_modes=len(self._spec.modes),
+            n_slots=self._mps_n_slots,
+            return_mx=True,
+        )
+        acc_tr_mx = accum_tracer_dq_mlx(acc_tr_mx, dq_mx, mps_idx)
+        stale_in_jax.update(mps_idx)
+        mx.eval(acc_tr_mx)
+        wet_updates = _get_wetdep_flux_only_post_jit(
+            self._mps_names, self._in_plume_convective
+        )(
+            dep_flux,
+            {k: dyn_diag[k] for k in dyn_diag if k.startswith("wet_")},
+            dyn_diag.get("_conv_scav_flux") or {},
+        )
+        return (
+            acc_u,
+            acc_v,
+            acc_t,
+            acc_q,
+            acc_tr_mx,
+            {**dyn_diag, **wet_updates},
+        )
+
+
+_WETDEP_PREP_CACHE: dict[tuple, tuple[object, tuple[int, ...]]] = {}
+_WETDEP_POST_CACHE: dict[tuple, object] = {}
+
+
+def _get_wetdep_metal_prep_jit(
+    *,
+    spec: ModalAerosolSpec,
+    impaction_tables: tuple,
+    mps_names: tuple[str, ...],
+    ks_as_cs_idx: tuple[int, int, int],
+    scheme: str,
+    below_cloud_lookup: str,
+    incloud_impaction: str,
+    stratiform_nucleation: str,
+    nucleation_activation: str,
+    in_plume_convective: bool,
+    has_conv: bool,
+    has_jam_act: bool,
+):
+    key = (
+        id(spec),
+        mps_names,
+        scheme,
+        below_cloud_lookup,
+        incloud_impaction,
+        stratiform_nucleation,
+        nucleation_activation,
+        in_plume_convective,
+        has_conv,
+        has_jam_act,
+    )
+    cached = _WETDEP_PREP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    scheme_id = {"jcm": 0, "ham_below_cloud": 1, "ham": 2}[scheme]
+    bc_r7492 = 1 if below_cloud_lookup == "ham_r7492" else 0
+    imp_mode = {"none": 0, "ham": 1, "ham_r7492": 2}[incloud_impaction]
+    strat_nuc_mode = 0 if stratiform_nucleation == "ham" else 1
+    meta_flags = (
+        scheme_id,
+        bc_r7492,
+        imp_mode,
+        strat_nuc_mode,
+        1 if has_jam_act else 0,
+        ks_as_cs_idx[0],
+        ks_as_cs_idx[1],
+        ks_as_cs_idx[2],
+    )
+
+    n_modes = len(spec.modes)
+    dgnum_t = tuple(float(m.dgnum) for m in spec.modes)
+    cmedr_t = tuple(float(cmedr2mmedr(m.geom_std_dev)) for m in spec.modes)
+    lnsig_t = tuple(float(math.log(m.geom_std_dev)) for m in spec.modes)
+    can_act_t = tuple(1.0 if m.can_activate else 0.0 for m in spec.modes)
+    has_sp_t = tuple(1.0 if m.species else 0.0 for m in spec.modes)
+    reads_csr_strat = stratiform_nucleation == "ham" and scheme != "ham"
+    needs_alt_nuc = (
+        scheme != "ham" and stratiform_nucleation != "ham" and has_jam_act
+    )
+    mode_short_num_names = tuple(number_name(m.short) for m in spec.modes)
+
+    import jcm.constants as c
+
+    @jax.jit
+    def _prep(
+        params,
+        temperature,
+        state_tr,
+        run_tr,
+        aer,
+        activated_fraction,
+        air_density,
+        dz,
+        dt,
+        clouds,
+        conv,
+        jam_act,
+        pfrain_in,
+        pfsnow_in,
+        precip_cover_in,
+        activated_cdnc_in,
+        reffl_in,
+        reffi_in,
+    ):
+        zeros = jnp.zeros_like(temperature)
+        dm = air_density * dz
+        p_form_dm = jnp.maximum(clouds.precip_formation_rate, 0.0) * dm
+        p_evap_dm = jnp.maximum(clouds.precip_evaporation_rate, 0.0) * dm
+        if has_conv:
+            conv_evap = jnp.clip(conv.precip_evap_fraction, 0.0, 1.0)
+            conv_flux_in = conv.precip_flux
+            conv_cover = conv_precip_cover(
+                conv.mass_flux_up,
+                conv.ktype,
+                dm,
+                air_density,
+                params.conv_updraft_velocity,
+            )
+            if in_plume_convective:
+                rate_conv_ic = zeros
+            else:
+                rate_conv_ic = conv_in_cloud_rate(
+                    conv.precip_formation,
+                    conv.qc_conv + conv.qi_conv,
+                    air_density,
+                    dz,
+                    params,
+                )
+        else:
+            conv_evap = zeros
+            conv_flux_in = zeros
+            conv_cover = zeros
+            rate_conv_ic = zeros
+
+        f_wat, f_ice, pice = phase_split(clouds, dt)
+        cf_proc = jnp.clip(clouds.process_cloud_fraction, 0.0, 1.0)
+        if scheme != "ham" and stratiform_nucleation != "ham" and not has_jam_act:
+            f_comb = (1.0 - pice) * f_wat + pice * f_ice
+            fallback_form_base = (
+                activated_fraction
+                * params.incloud_scale
+                * cf_proc
+                * fraction_to_rate(f_comb, dt)
+            )
+        else:
+            fallback_form_base = zeros
+
+        q_stack = jnp.stack(
+            [
+                jnp.maximum(
+                    state_tr.get(nm, zeros) + dt * run_tr.get(nm, zeros), 0.0
+                )
+                for nm in mps_names
+            ],
+            axis=0,
+        )
+        qni_work = state_tr.get("qni", zeros) + dt * run_tr.get("qni", zeros)
+        icnc = jnp.maximum(qni_work - _NUMBER_FLOOR, 0.0)
+
+        pfrain = pfrain_in if scheme in ("ham_below_cloud", "ham") else zeros
+        pfsnow = pfsnow_in if scheme in ("ham_below_cloud", "ham") else zeros
+        precip_cover = (
+            jnp.clip(precip_cover_in, 0.0, 1.0)
+            if scheme in ("ham_below_cloud", "ham")
+            else zeros
+        )
+        reffl = reffl_in if imp_mode != 0 else zeros
+        reffi = reffi_in if imp_mode != 0 else zeros
+
+        dummy_1d = jnp.zeros((1,), dtype=jnp.float32)
+        if scheme == "ham":
+            cf_tot = clouds.cloud_fraction
+            qnc_work = jnp.maximum(
+                state_tr.get("qnc", zeros) + dt * run_tr.get("qnc", zeros), 0.0
+            )
+            cdnc_incloud = qnc_work * cf_tot
+            if nucleation_activation == "ham_arg":
+                nuc_na = activated_cdnc_in
+                nuc_rad = aer.r_dry
+                nuc_frac = jam_act.number_frac
+            else:
+                nuc_na, nuc_frac = lin_leaitch_available_number(
+                    aer.number * air_density[jnp.newaxis, ...],
+                    jnp.asarray([m.can_activate for m in spec.modes]),
+                    aer.r_wet,
+                    jnp.asarray([m.geom_std_dev for m in spec.modes]),
+                )
+                nuc_rad = aer.r_wet
+        else:
+            cf_tot = zeros
+            cdnc_incloud = zeros
+            nuc_na = zeros
+            nuc_rad = dummy_1d
+            nuc_frac = dummy_1d
+
+        if needs_alt_nuc:
+            num_modes_work = [
+                jnp.maximum(
+                    state_tr.get(nm, zeros) + dt * run_tr.get(nm, zeros), 0.0
+                )
+                for nm in mode_short_num_names
+            ]
+            ice_num, ice_mass = ice_phase_fractions(spec, num_modes_work, icnc)
+            alt_nuc = jnp.stack(
+                [
+                    jam_act.number_frac,
+                    jam_act.mass_frac,
+                    jnp.stack(ice_num, axis=0),
+                    jnp.stack(ice_mass, axis=0),
+                ],
+                axis=0,
+            )
+        else:
+            alt_nuc = dummy_1d
+
+        ln_rows = []
+        for idx_m in range(n_modes):
+            ln_n, ln_v = table_log_coefficients(
+                impaction_tables[idx_m],
+                params.mu_water_air,
+                params.impact_scale,
+            )
+            ln_rows.append(jnp.stack([ln_n, ln_v], axis=0))
+        ln_table = jnp.stack(ln_rows, axis=0).astype(jnp.float32)
+
+        cell_env = jnp.stack(
+            [
+                dm,
+                p_form_dm,
+                conv_evap,
+                p_evap_dm,
+                conv_flux_in,
+                conv_cover,
+                rate_conv_ic,
+                f_wat,
+                f_ice,
+                pice,
+                cf_proc,
+                pfrain,
+                pfsnow,
+                precip_cover,
+                reffl,
+                reffi,
+                icnc,
+                temperature,
+                air_density,
+                cdnc_incloud,
+                nuc_na,
+                cf_tot,
+                fallback_form_base,
+            ],
+            axis=0,
+        )
+
+        tmelt_f = jnp.asarray(c.tmelt, dtype=jnp.float32)
+        cthomi_f = jnp.asarray(c.tmelt - 35.0, dtype=jnp.float32)
+        params_f = jnp.stack(
+            [
+                jnp.asarray(dt, dtype=jnp.float32),
+                jnp.asarray(params.incloud_scale, dtype=jnp.float32),
+                jnp.asarray(params.sol_factb, dtype=jnp.float32),
+                tmelt_f,
+                cthomi_f,
+                jnp.float32(0.0),
+            ],
+            axis=0,
+        )
+
+        meta_rows = []
+        for idx_m in range(n_modes):
+            if reads_csr_strat:
+                cw = jnp.asarray(params.csr_strat_wat[idx_m], dtype=jnp.float32)
+                cm = jnp.asarray(params.csr_strat_mix[idx_m], dtype=jnp.float32)
+                ci = jnp.asarray(params.csr_strat_ice[idx_m], dtype=jnp.float32)
+            else:
+                cw = cm = ci = jnp.float32(0.0)
+            meta_rows.append(
+                jnp.stack(
+                    [
+                        jnp.float32(dgnum_t[idx_m]),
+                        jnp.float32(cmedr_t[idx_m]),
+                        jnp.float32(lnsig_t[idx_m]),
+                        jnp.float32(can_act_t[idx_m]),
+                        jnp.float32(has_sp_t[idx_m]),
+                        cw,
+                        cm,
+                        ci,
+                    ],
+                    axis=0,
+                )
+            )
+        mode_meta_f = jnp.concatenate(meta_rows, axis=0)
+        return (
+            q_stack,
+            cell_env,
+            aer.r_wet,
+            nuc_rad,
+            nuc_frac,
+            alt_nuc,
+            ln_table,
+            params_f,
+            mode_meta_f,
+        )
+
+    out = (_prep, meta_flags)
+    _WETDEP_PREP_CACHE[key] = out
+    return out
+
+
+def _accumulate_wet_flux_from_1d(
+    wet_diag: dict,
+    dep_flux: jax.Array,
+    species_indices: dict[str, tuple[int, ...]],
+    in_plume_convective: bool,
+    conv_scav: dict,
+):
+    from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
+        DEPOSITED_SPECIES,
+        _species_of,
+    )
+
+    horiz = dep_flux.shape[1:]
+    dtype = dep_flux.dtype
+    out_wet = dict(wet_diag)
+    for sp in DEPOSITED_SPECIES:
+        wkey = f"wet_{sp}"
+        prev = out_wet.get(wkey)
+        if prev is None:
+            prev = jnp.zeros(horiz, dtype=dtype)
+        idxs = species_indices[sp]
+        if idxs:
+            contrib = dep_flux[idxs[0]]
+            for k_i in idxs[1:]:
+                contrib = contrib + dep_flux[k_i]
+            out_wet[wkey] = prev + contrib
+        else:
+            out_wet[wkey] = prev
+    if in_plume_convective and conv_scav:
+        for nm, flx in conv_scav.items():
+            species = _species_of(nm)
+            if species in DEPOSITED_SPECIES:
+                wkey = f"wet_{species}"
+                out_wet[wkey] = out_wet[wkey] + flx
+    return out_wet
+
+
+def _get_wetdep_post_jit(names: tuple[str, ...], in_plume_convective: bool):
+    key = (names, in_plume_convective)
+    fn = _WETDEP_POST_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
+        DEPOSITED_SPECIES,
+        _species_of,
+    )
+
+    species_indices = {
+        sp: tuple(k for k, nm in enumerate(names) if _species_of(nm) == sp)
+        for sp in DEPOSITED_SPECIES
+    }
+
+    @jax.jit
+    def _post(
+        net_dq,
+        dep_flux,
+        u_wind,
+        v_wind,
+        temperature,
+        specific_humidity,
+        wet_diag,
+        conv_scav,
+    ):
+        tracer_tends = {nm: net_dq[k] for k, nm in enumerate(names)}
+        tendency = PhysicsTendency(
+            u_wind=jnp.zeros_like(u_wind),
+            v_wind=jnp.zeros_like(v_wind),
+            temperature=jnp.zeros_like(temperature),
+            specific_humidity=jnp.zeros_like(specific_humidity),
+            tracers=tracer_tends,
+        )
+        out_wet = _accumulate_wet_flux_from_1d(
+            wet_diag, dep_flux, species_indices, in_plume_convective, conv_scav
+        )
+        return tendency, out_wet
+
+    _WETDEP_POST_CACHE[key] = _post
+    return _post
+
+
+_WETDEP_STACKED_PREP_CACHE: dict[tuple, tuple[object, tuple[int, ...]]] = {}
+_WETDEP_STACKED_POST_CACHE: dict[tuple, object] = {}
+
+
+def _get_wetdep_stacked_prep_jit(
+    *,
+    spec: ModalAerosolSpec,
+    impaction_tables: tuple,
+    mps_names: tuple[str, ...],
+    ks_as_cs_idx: tuple[int, int, int],
+    scheme: str,
+    below_cloud_lookup: str,
+    incloud_impaction: str,
+    stratiform_nucleation: str,
+    nucleation_activation: str,
+    in_plume_convective: bool,
+    has_conv: bool,
+    has_jam_act: bool,
+    present_pairs: tuple[tuple[str, int], ...],
+):
+    key = (
+        id(spec),
+        mps_names,
+        scheme,
+        below_cloud_lookup,
+        incloud_impaction,
+        stratiform_nucleation,
+        nucleation_activation,
+        in_plume_convective,
+        has_conv,
+        has_jam_act,
+        present_pairs,
+    )
+    cached = _WETDEP_STACKED_PREP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    inner_prep, meta_flags = _get_wetdep_metal_prep_jit(
+        spec=spec,
+        impaction_tables=impaction_tables,
+        mps_names=mps_names,
+        ks_as_cs_idx=ks_as_cs_idx,
+        scheme=scheme,
+        below_cloud_lookup=below_cloud_lookup,
+        incloud_impaction=incloud_impaction,
+        stratiform_nucleation=stratiform_nucleation,
+        nucleation_activation=nucleation_activation,
+        in_plume_convective=in_plume_convective,
+        has_conv=has_conv,
+        has_jam_act=has_jam_act,
+    )
+
+    @jax.jit
+    def _prep_stacked(
+        params,
+        temperature,
+        state_tr_stack,
+        acc_tr_stack,
+        aer,
+        activated_fraction,
+        air_density,
+        dz,
+        dt,
+        clouds,
+        conv,
+        jam_act,
+        pfrain_in,
+        pfsnow_in,
+        precip_cover_in,
+        activated_cdnc_in,
+        reffl_in,
+        reffi_in,
+    ):
+        state_tr = {nm: state_tr_stack[idx] for nm, idx in present_pairs}
+        run_tr = {nm: acc_tr_stack[idx] for nm, idx in present_pairs}
+        return inner_prep(
+            params,
+            temperature,
+            state_tr,
+            run_tr,
+            aer,
+            activated_fraction,
+            air_density,
+            dz,
+            dt,
+            clouds,
+            conv,
+            jam_act,
+            pfrain_in,
+            pfsnow_in,
+            precip_cover_in,
+            activated_cdnc_in,
+            reffl_in,
+            reffi_in,
+        )
+
+    out = (_prep_stacked, meta_flags)
+    _WETDEP_STACKED_PREP_CACHE[key] = out
+    return out
+
+
+def _get_wetdep_stacked_post_jit(
+    names: tuple[str, ...],
+    in_plume_convective: bool,
+):
+    key = (names, in_plume_convective)
+    fn = _WETDEP_STACKED_POST_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
+        DEPOSITED_SPECIES,
+        _species_of,
+    )
+
+    n_names = len(names)
+    species_indices = {
+        sp: tuple(k for k, nm in enumerate(names) if _species_of(nm) == sp)
+        for sp in DEPOSITED_SPECIES
+    }
+
+    @jax.jit
+    def _post_stacked(
+        acc_sub,
+        net_dq,
+        dep_flux,
+        wet_diag,
+        conv_scav,
+    ):
+        new_acc_sub = tuple(acc_sub[k] + net_dq[k] for k in range(n_names))
+        out_wet = _accumulate_wet_flux_from_1d(
+            wet_diag, dep_flux, species_indices, in_plume_convective, conv_scav
+        )
+        return new_acc_sub, out_wet
+
+    _WETDEP_STACKED_POST_CACHE[key] = _post_stacked
+    return _post_stacked
+
+
+def _get_wetdep_env_prep_jit(
+    *,
+    spec: ModalAerosolSpec,
+    impaction_tables: tuple,
+    ks_as_cs_idx: tuple[int, int, int],
+    scheme: str,
+    below_cloud_lookup: str,
+    incloud_impaction: str,
+    stratiform_nucleation: str,
+    in_plume_convective: bool,
+    has_conv: bool,
+    has_jam_act: bool,
+):
+    key = (
+        "env_only",
+        id(spec),
+        ks_as_cs_idx,
+        scheme,
+        below_cloud_lookup,
+        incloud_impaction,
+        stratiform_nucleation,
+        in_plume_convective,
+        has_conv,
+        has_jam_act,
+    )
+    cached = _WETDEP_PREP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    scheme_id = {"jcm": 0, "ham_below_cloud": 1, "ham": 2}[scheme]
+    bc_r7492 = 1 if below_cloud_lookup == "ham_r7492" else 0
+    imp_mode = {"none": 0, "ham": 1, "ham_r7492": 2}[incloud_impaction]
+    strat_nuc_mode = 0 if stratiform_nucleation == "ham" else 1
+    meta_flags = (
+        scheme_id,
+        bc_r7492,
+        imp_mode,
+        strat_nuc_mode,
+        1 if has_jam_act else 0,
+        ks_as_cs_idx[0],
+        ks_as_cs_idx[1],
+        ks_as_cs_idx[2],
+    )
+
+    n_modes = len(spec.modes)
+    dgnum_t = tuple(float(m.dgnum) for m in spec.modes)
+    cmedr_t = tuple(float(cmedr2mmedr(m.geom_std_dev)) for m in spec.modes)
+    lnsig_t = tuple(float(math.log(m.geom_std_dev)) for m in spec.modes)
+    can_act_t = tuple(1.0 if m.can_activate else 0.0 for m in spec.modes)
+    has_sp_t = tuple(1.0 if m.species else 0.0 for m in spec.modes)
+    reads_csr_strat = stratiform_nucleation == "ham" and scheme != "ham"
+
+    import jcm.constants as c
+
+    @jax.jit
+    def _prep_env(
+        params,
+        temperature,
+        q_cloud_j,
+        activated_fraction,
+        air_density,
+        dz,
+        dt,
+        clouds,
+        conv,
+        pfrain_in,
+        pfsnow_in,
+        precip_cover_in,
+        activated_cdnc_in,
+        reffl_in,
+        reffi_in,
+    ):
+        zeros = jnp.zeros_like(temperature)
+        dm = air_density * dz
+        p_form_dm = jnp.maximum(clouds.precip_formation_rate, 0.0) * dm
+        p_evap_dm = jnp.maximum(clouds.precip_evaporation_rate, 0.0) * dm
+        if has_conv:
+            conv_evap = jnp.clip(conv.precip_evap_fraction, 0.0, 1.0)
+            conv_flux_in = conv.precip_flux
+            conv_cover = conv_precip_cover(
+                conv.mass_flux_up,
+                conv.ktype,
+                dm,
+                air_density,
+                params.conv_updraft_velocity,
+            )
+            if in_plume_convective:
+                rate_conv_ic = zeros
+            else:
+                rate_conv_ic = conv_in_cloud_rate(
+                    conv.precip_formation,
+                    conv.qc_conv + conv.qi_conv,
+                    air_density,
+                    dz,
+                    params,
+                )
+        else:
+            conv_evap = zeros
+            conv_flux_in = zeros
+            conv_cover = zeros
+            rate_conv_ic = zeros
+
+        f_wat, f_ice, pice = phase_split(clouds, dt)
+        cf_proc = jnp.clip(clouds.process_cloud_fraction, 0.0, 1.0)
+        if scheme != "ham" and stratiform_nucleation != "ham" and not has_jam_act:
+            f_comb = (1.0 - pice) * f_wat + pice * f_ice
+            fallback_form_base = (
+                activated_fraction
+                * params.incloud_scale
+                * cf_proc
+                * fraction_to_rate(f_comb, dt)
+            )
+        else:
+            fallback_form_base = zeros
+
+        icnc = jnp.maximum(q_cloud_j[0] - _NUMBER_FLOOR, 0.0)
+        pfrain = pfrain_in if scheme in ("ham_below_cloud", "ham") else zeros
+        pfsnow = pfsnow_in if scheme in ("ham_below_cloud", "ham") else zeros
+        precip_cover = (
+            jnp.clip(precip_cover_in, 0.0, 1.0)
+            if scheme in ("ham_below_cloud", "ham")
+            else zeros
+        )
+        reffl = reffl_in if imp_mode != 0 else zeros
+        reffi = reffi_in if imp_mode != 0 else zeros
+
+        if scheme == "ham":
+            cf_tot = clouds.cloud_fraction
+            cdnc_incloud = jnp.maximum(q_cloud_j[1], 0.0) * cf_tot
+            nuc_na = activated_cdnc_in
+        else:
+            cf_tot = zeros
+            cdnc_incloud = zeros
+            nuc_na = zeros
+
+        ln_rows = []
+        for idx_m in range(n_modes):
+            ln_n, ln_v = table_log_coefficients(
+                impaction_tables[idx_m],
+                params.mu_water_air,
+                params.impact_scale,
+            )
+            ln_rows.append(jnp.stack([ln_n, ln_v], axis=0))
+        ln_table = jnp.stack(ln_rows, axis=0).astype(jnp.float32)
+
+        cell_env = jnp.stack(
+            [
+                dm,
+                p_form_dm,
+                conv_evap,
+                p_evap_dm,
+                conv_flux_in,
+                conv_cover,
+                rate_conv_ic,
+                f_wat,
+                f_ice,
+                pice,
+                cf_proc,
+                pfrain,
+                pfsnow,
+                precip_cover,
+                reffl,
+                reffi,
+                icnc,
+                temperature,
+                air_density,
+                cdnc_incloud,
+                nuc_na,
+                cf_tot,
+                fallback_form_base,
+            ],
+            axis=0,
+        )
+
+        tmelt_f = jnp.asarray(c.tmelt, dtype=jnp.float32)
+        cthomi_f = jnp.asarray(c.tmelt - 35.0, dtype=jnp.float32)
+        params_f = jnp.stack(
+            [
+                jnp.asarray(dt, dtype=jnp.float32),
+                jnp.asarray(params.incloud_scale, dtype=jnp.float32),
+                jnp.asarray(params.sol_factb, dtype=jnp.float32),
+                tmelt_f,
+                cthomi_f,
+                jnp.float32(0.0),
+            ],
+            axis=0,
+        )
+
+        meta_rows = []
+        for idx_m in range(n_modes):
+            if reads_csr_strat:
+                cw = jnp.asarray(params.csr_strat_wat[idx_m], dtype=jnp.float32)
+                cm = jnp.asarray(params.csr_strat_mix[idx_m], dtype=jnp.float32)
+                ci = jnp.asarray(params.csr_strat_ice[idx_m], dtype=jnp.float32)
+            else:
+                cw = cm = ci = jnp.float32(0.0)
+            meta_rows.append(
+                jnp.stack(
+                    [
+                        jnp.float32(dgnum_t[idx_m]),
+                        jnp.float32(cmedr_t[idx_m]),
+                        jnp.float32(lnsig_t[idx_m]),
+                        jnp.float32(can_act_t[idx_m]),
+                        jnp.float32(has_sp_t[idx_m]),
+                        cw,
+                        cm,
+                        ci,
+                    ],
+                    axis=0,
+                )
+            )
+        mode_meta_f = jnp.concatenate(meta_rows, axis=0)
+        return cell_env, ln_table, params_f, mode_meta_f
+
+    out = (_prep_env, meta_flags)
+    _WETDEP_PREP_CACHE[key] = out
+    return out
+
+
+def _get_wetdep_flux_only_post_jit(
+    names: tuple[str, ...],
+    in_plume_convective: bool,
+):
+    key = ("flux_only", names, in_plume_convective)
+    fn = _WETDEP_STACKED_POST_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
+        DEPOSITED_SPECIES,
+        _species_of,
+    )
+
+    species_indices = {
+        sp: tuple(k for k, nm in enumerate(names) if _species_of(nm) == sp)
+        for sp in DEPOSITED_SPECIES
+    }
+
+    @jax.jit
+    def _post_flux(dep_flux, wet_diag, conv_scav):
+        return _accumulate_wet_flux_from_1d(
+            wet_diag, dep_flux, species_indices, in_plume_convective, conv_scav
+        )
+
+    _WETDEP_STACKED_POST_CACHE[key] = _post_flux
+    return _post_flux
+
+
+def _get_wetdep_mlx_compact_prep_jit(
+    *,
+    spec: ModalAerosolSpec,
+    impaction_tables: tuple,
+    ks_as_cs_idx: tuple[int, int, int],
+    scheme: str,
+    below_cloud_lookup: str,
+    incloud_impaction: str,
+    stratiform_nucleation: str,
+    in_plume_convective: bool,
+    has_conv: bool,
+    has_jam_act: bool,
+):
+    key = (
+        "mlx_compact_env",
+        id(spec),
+        ks_as_cs_idx,
+        scheme,
+        below_cloud_lookup,
+        incloud_impaction,
+        stratiform_nucleation,
+        in_plume_convective,
+        has_conv,
+        has_jam_act,
+    )
+    cached = _WETDEP_PREP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    scheme_id = {"jcm": 0, "ham_below_cloud": 1, "ham": 2}[scheme]
+    bc_r7492 = 1 if below_cloud_lookup == "ham_r7492" else 0
+    imp_mode = {"none": 0, "ham": 1, "ham_r7492": 2}[incloud_impaction]
+    strat_nuc_mode = 0 if stratiform_nucleation == "ham" else 1
+    meta_flags = (
+        scheme_id,
+        bc_r7492,
+        imp_mode,
+        strat_nuc_mode,
+        1 if has_jam_act else 0,
+        ks_as_cs_idx[0],
+        ks_as_cs_idx[1],
+        ks_as_cs_idx[2],
+    )
+
+    n_modes = len(spec.modes)
+    dgnum_t = tuple(float(m.dgnum) for m in spec.modes)
+    cmedr_t = tuple(float(cmedr2mmedr(m.geom_std_dev)) for m in spec.modes)
+    lnsig_t = tuple(float(math.log(m.geom_std_dev)) for m in spec.modes)
+    can_act_t = tuple(1.0 if m.can_activate else 0.0 for m in spec.modes)
+    has_sp_t = tuple(1.0 if m.species else 0.0 for m in spec.modes)
+    reads_csr_strat = stratiform_nucleation == "ham" and scheme != "ham"
+
+    import jcm.constants as c
+
+    @jax.jit
+    def _prep_compact(
+        params,
+        temperature,
+        air_density,
+        dz,
+        dt,
+        clouds,
+        conv,
+    ):
+        zeros = jnp.zeros_like(temperature)
+        dm = air_density * dz
+        if has_conv:
+            conv_evap = jnp.clip(conv.precip_evap_fraction, 0.0, 1.0)
+            conv_flux_in = conv.precip_flux
+            conv_cover = conv_precip_cover(
+                conv.mass_flux_up,
+                conv.ktype,
+                dm,
+                air_density,
+                params.conv_updraft_velocity,
+            )
+            env_list = [
+                temperature,
+                dz,
+                clouds.qc,
+                clouds.qi,
+                conv_evap,
+                conv_flux_in,
+                conv_cover,
+            ]
+            if not in_plume_convective:
+                env_list.append(
+                    conv_in_cloud_rate(
+                        conv.precip_formation,
+                        conv.qc_conv + conv.qi_conv,
+                        air_density,
+                        dz,
+                        params,
+                    )
+                )
+        else:
+            env_list = [
+                temperature,
+                dz,
+                clouds.qc,
+                clouds.qi,
+                zeros,
+                zeros,
+                zeros,
+            ]
+
+        jax_env = jnp.stack(
+            [jnp.asarray(x, jnp.float32) for x in env_list], axis=0
+        )
+
+        ln_rows = []
+        for idx_m in range(n_modes):
+            ln_n, ln_v = table_log_coefficients(
+                impaction_tables[idx_m],
+                params.mu_water_air,
+                params.impact_scale,
+            )
+            ln_rows.append(jnp.stack([ln_n, ln_v], axis=0))
+        ln_table = jnp.stack(ln_rows, axis=0).astype(jnp.float32)
+
+        tmelt_f = jnp.asarray(c.tmelt, dtype=jnp.float32)
+        cthomi_f = jnp.asarray(c.tmelt - 35.0, dtype=jnp.float32)
+        params_f = jnp.stack(
+            [
+                jnp.asarray(dt, dtype=jnp.float32),
+                jnp.asarray(params.incloud_scale, dtype=jnp.float32),
+                jnp.asarray(params.sol_factb, dtype=jnp.float32),
+                tmelt_f,
+                cthomi_f,
+                jnp.float32(0.0),
+            ],
+            axis=0,
+        )
+
+        meta_rows = []
+        for idx_m in range(n_modes):
+            if reads_csr_strat:
+                cw = jnp.asarray(params.csr_strat_wat[idx_m], dtype=jnp.float32)
+                cm = jnp.asarray(params.csr_strat_mix[idx_m], dtype=jnp.float32)
+                ci = jnp.asarray(params.csr_strat_ice[idx_m], dtype=jnp.float32)
+            else:
+                cw = cm = ci = jnp.float32(0.0)
+            meta_rows.append(
+                jnp.stack(
+                    [
+                        jnp.float32(dgnum_t[idx_m]),
+                        jnp.float32(cmedr_t[idx_m]),
+                        jnp.float32(lnsig_t[idx_m]),
+                        jnp.float32(can_act_t[idx_m]),
+                        jnp.float32(has_sp_t[idx_m]),
+                        cw,
+                        cm,
+                        ci,
+                    ],
+                    axis=0,
+                )
+            )
+        mode_meta_f = jnp.concatenate(meta_rows, axis=0)
+        return jax_env, ln_table, params_f, mode_meta_f
+
+    out = (_prep_compact, meta_flags)
+    _WETDEP_PREP_CACHE[key] = out
+    return out
+
+
+_WETDEP_PARAMS_MX_CACHE: dict[tuple, tuple] = {}
+
+
+@jax.jit
+def _pack_wetdep_qc_qi_jit(qc, qi):
+    return jnp.stack(
+        [jnp.asarray(qc, jnp.float32), jnp.asarray(qi, jnp.float32)], axis=0
+    )
+
+
+def _get_wetdep_params_only_jit(
+    *,
+    spec: ModalAerosolSpec,
+    impaction_tables: tuple,
+    ks_as_cs_idx: tuple[int, int, int],
+    scheme: str,
+    below_cloud_lookup: str,
+    incloud_impaction: str,
+    stratiform_nucleation: str,
+    has_jam_act: bool,
+):
+    key = (
+        "mlx_params_only",
+        id(spec),
+        ks_as_cs_idx,
+        scheme,
+        below_cloud_lookup,
+        incloud_impaction,
+        stratiform_nucleation,
+        has_jam_act,
+    )
+    cached = _WETDEP_PREP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    scheme_id = {"jcm": 0, "ham_below_cloud": 1, "ham": 2}[scheme]
+    bc_r7492 = 1 if below_cloud_lookup == "ham_r7492" else 0
+    imp_mode = {"none": 0, "ham": 1, "ham_r7492": 2}[incloud_impaction]
+    strat_nuc_mode = 0 if stratiform_nucleation == "ham" else 1
+    meta_flags = (
+        scheme_id,
+        bc_r7492,
+        imp_mode,
+        strat_nuc_mode,
+        1 if has_jam_act else 0,
+        ks_as_cs_idx[0],
+        ks_as_cs_idx[1],
+        ks_as_cs_idx[2],
+    )
+
+    n_modes = len(spec.modes)
+    dgnum_t = tuple(float(m.dgnum) for m in spec.modes)
+    cmedr_t = tuple(float(cmedr2mmedr(m.geom_std_dev)) for m in spec.modes)
+    lnsig_t = tuple(float(math.log(m.geom_std_dev)) for m in spec.modes)
+    can_act_t = tuple(1.0 if m.can_activate else 0.0 for m in spec.modes)
+    has_sp_t = tuple(1.0 if m.species else 0.0 for m in spec.modes)
+    reads_csr_strat = stratiform_nucleation == "ham" and scheme != "ham"
+
+    import jcm.constants as c
+
+    @jax.jit
+    def _prep_params(params, dt):
+        ln_rows = []
+        for idx_m in range(n_modes):
+            ln_n, ln_v = table_log_coefficients(
+                impaction_tables[idx_m],
+                params.mu_water_air,
+                params.impact_scale,
+            )
+            ln_rows.append(jnp.stack([ln_n, ln_v], axis=0))
+        ln_table = jnp.stack(ln_rows, axis=0).astype(jnp.float32)
+
+        params_f = jnp.stack(
+            [
+                jnp.asarray(dt, dtype=jnp.float32),
+                jnp.asarray(params.incloud_scale, dtype=jnp.float32),
+                jnp.asarray(params.sol_factb, dtype=jnp.float32),
+                jnp.asarray(c.tmelt, dtype=jnp.float32),
+                jnp.asarray(c.tmelt - 35.0, dtype=jnp.float32),
+                jnp.float32(0.0),
+            ],
+            axis=0,
+        )
+
+        meta_rows = []
+        for idx_m in range(n_modes):
+            if reads_csr_strat:
+                cw = jnp.asarray(params.csr_strat_wat[idx_m], dtype=jnp.float32)
+                cm = jnp.asarray(params.csr_strat_mix[idx_m], dtype=jnp.float32)
+                ci = jnp.asarray(params.csr_strat_ice[idx_m], dtype=jnp.float32)
+            else:
+                cw = cm = ci = jnp.float32(0.0)
+            meta_rows.append(
+                jnp.stack(
+                    [
+                        jnp.float32(dgnum_t[idx_m]),
+                        jnp.float32(cmedr_t[idx_m]),
+                        jnp.float32(lnsig_t[idx_m]),
+                        jnp.float32(can_act_t[idx_m]),
+                        jnp.float32(has_sp_t[idx_m]),
+                        cw,
+                        cm,
+                        ci,
+                    ],
+                    axis=0,
+                )
+            )
+        mode_meta_f = jnp.concatenate(meta_rows, axis=0)
+        return ln_table, params_f, mode_meta_f
+
+    out = (_prep_params, meta_flags)
+    _WETDEP_PREP_CACHE[key] = out
+    return out

@@ -455,6 +455,7 @@ class DinosaurDycore(DynamicalCore):
                 )
             self._filters = self._build_filters()
             self._dynamics_step_fn = self._build_dynamics_step_fn()
+            self._mps_concrete_step_fn = None
             return
 
         # Every jcm extra tracer rides nodally under semi-Lagrangian
@@ -534,6 +535,11 @@ class DinosaurDycore(DynamicalCore):
 
         self._filters = self._build_filters()
         self._dynamics_step_fn = self._build_dynamics_step_fn()
+        self._mps_concrete_step_fn = None
+        if jax.default_backend() == "mps":
+            from jcm.dycore.dinosaur._sl_fast import build_mps_concrete_step_fn
+
+            self._mps_concrete_step_fn = build_mps_concrete_step_fn(self)
 
     # ------------------------------------------------------------------
     # ABC properties / metadata
@@ -633,6 +639,10 @@ class DinosaurDycore(DynamicalCore):
         if heating != self._frictional_heating:
             self._frictional_heating = heating
             self._filters = self._build_filters()
+            if jax.default_backend() == "mps" and self._mps_concrete_step_fn is not None:
+                from jcm.dycore.dinosaur._sl_fast import build_mps_concrete_step_fn
+
+                self._mps_concrete_step_fn = build_mps_concrete_step_fn(self)
         return self._frictional_heating
 
     @property
@@ -990,6 +1000,46 @@ class DinosaurDycore(DynamicalCore):
         """
         if self._advection == EULERIAN:
             return dinosaur.time_integration.imex_rk_sil3(self._primitive, self._dt)
+        if jax.default_backend() == "mps":
+            dt = self._dt
+            alpha = (0.5 + self.off_centering) * dt
+            beta = (0.5 - self.off_centering) * dt
+            eq = self._primitive
+            coupled_nodal = frozenset(
+                k
+                for k in (eq.humidity_key, *(eq.cloud_keys or ()))
+                if k is not None
+            )
+            tmap = jax.tree_util.tree_map
+
+            def _rk2_step_mps(x0):
+                n0 = eq.nonadvective_terms(x0)
+                l0 = eq.implicit_terms(x0)
+                v0 = eq.nodal_velocities(x0)
+                departure1 = eq.departure_points(v0, dt)
+                bracket1 = tmap(
+                    lambda x, lin, n: x + beta * lin + dt * n, x0, l0, n0
+                )
+                x_star = eq.implicit_inverse(
+                    eq._semi_lagrangian_transport_subset(
+                        bracket1, departure1, coupled_nodal
+                    ),
+                    alpha,
+                )
+                v_star = eq.nodal_velocities(x_star)
+                v_mid = tmap(lambda a, b: 0.5 * (a + b), v0, v_star)
+                departure2 = eq.departure_points(
+                    v_mid, dt, initial_guess=departure1
+                )
+                n_star = eq.nonadvective_terms(x_star)
+                bracket2 = tmap(
+                    lambda x, lin, n: x + beta * (lin + n), x0, l0, n0
+                )
+                transported = eq.semi_lagrangian_transport(bracket2, departure2)
+                combined = tmap(lambda t, n: t + alpha * n, transported, n_star)
+                return eq.implicit_inverse(combined, alpha)
+
+            return _rk2_step_mps
         return dinosaur.time_integration.semi_lagrangian_crank_nicolson_rk2(
             self._primitive, self._dt,
             off_centering=self.off_centering,
@@ -1308,6 +1358,16 @@ class DinosaurDycore(DynamicalCore):
         The Eulerian step is flux-consistent and runs no fixer. See
         docs/source/design/tracer_mass_conservation.md.
         """
+        if (
+            self._mps_concrete_step_fn is not None
+            and diffusion_correction is None
+            and jax.default_backend() == "mps"
+            and not any(
+                isinstance(x, jax.core.Tracer)
+                for x in jax.tree.leaves((state, physics_tendency))
+            )
+        ):
+            return self._mps_concrete_step_fn(state, physics_tendency)
         state_after_physics = self._apply_physics_tendency(state, physics_tendency)
         state_after_dyn = self._dynamics_step_fn(state_after_physics)
         state_next = state_after_dyn
@@ -1384,17 +1444,22 @@ class DinosaurDycore(DynamicalCore):
         :attr:`mass_fixed_tracers`): their physics imposes a value, so the
         pre-transport mass is not a target for them.
         """
+        names = [n for n in self.mass_fixed_tracers if n in state_new.tracers]
+        if not names:
+            return state_new
         w = jnp.asarray(self.coords.horizontal.quadrature_weights)
-        dp_ref = self._nodal_tracer_column_weight(state_ref)
-        dp_new = self._nodal_tracer_column_weight(state_new)
-        tracers = dict(state_new.tracers)
-        for name in self.mass_fixed_tracers:
-            q_ref = state_ref.tracers[name]
-            q_new = tracers[name]
-            target = jnp.sum(q_ref * dp_ref * w)
-            current = jnp.sum(q_new * dp_new * w)
-            tracers[name] = q_new * _proportional_mass_scale(
-                target, current, q_new.dtype)
+        w_ref = self._nodal_tracer_column_weight(state_ref) * w
+        w_new = self._nodal_tracer_column_weight(state_new) * w
+        q_ref_s = jnp.stack([state_ref.tracers[n] for n in names])
+        q_new_s = jnp.stack([state_new.tracers[n] for n in names])
+        targets = jnp.sum(q_ref_s * w_ref[jnp.newaxis], axis=(1, 2, 3))
+        currents = jnp.sum(q_new_s * w_new[jnp.newaxis], axis=(1, 2, 3))
+        scales = _proportional_mass_scale(targets, currents, q_new_s.dtype)
+        q_scaled = q_new_s * scales[:, None, None, None]
+        tracers = {
+            **state_new.tracers,
+            **{n: q_scaled[i] for i, n in enumerate(names)},
+        }
         return state_new.replace(tracers=tracers)
 
     def _fix_humidity_mass(self, state_ref, state_new):

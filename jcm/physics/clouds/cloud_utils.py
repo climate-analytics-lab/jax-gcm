@@ -506,8 +506,11 @@ def cloud_base_search(
         return new_carry, new_carry
 
     init_carry = -jnp.ones(cloud_fraction.shape[1:], dtype=jnp.int32)
+    _unroll = max(nlev, 1) if jax.default_backend() == "mps" else 1
     _, base_level_index = jax.lax.scan(
-        _step, init_carry, (is_cloudy, is_base, levels), reverse=True)
+        _step, init_carry, (is_cloudy, is_base, levels),
+        reverse=True, unroll=_unroll,
+    )
 
     above_base_mask = is_cloudy & ~is_base
     return is_base, base_level_index, above_base_mask

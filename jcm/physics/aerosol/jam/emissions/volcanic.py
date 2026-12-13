@@ -230,3 +230,38 @@ class VolcanicEmissions(PhysicsTerm):
             diagnostics, tends, diagnostics["air_density"],
             diagnostics["layer_thickness"])
         return tendency, diagnostics
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        forcing,
+        mps_dev,
+        **_,
+    ):
+        from jcm.physics.aerosol.jam.emissions import _emissions_metal
+
+        return _emissions_metal.run_volcanic_emissions_mlx(
+            self,
+            vec_state,
+            acc_u,
+            acc_v,
+            acc_t,
+            acc_q,
+            acc_tr_mx,
+            stale_in_jax,
+            mlx_ctx,
+            tr_idx_map,
+            dyn_diag,
+            forcing,
+            mps_dev,
+        )

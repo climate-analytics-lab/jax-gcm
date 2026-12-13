@@ -192,6 +192,25 @@ def cmedr2mmedr(geom_std_dev: float) -> float:
     return math.exp(3.0 * math.log(geom_std_dev) ** 2)
 
 
+def _searchsorted_right_minus_one(nodes: jnp.ndarray, x: jnp.ndarray) -> jnp.ndarray:
+    """Branchless unrolled ``jnp.searchsorted(nodes, x, side='right') - 1``.
+
+    Avoids ``jax.lax.scan`` / ``WhileLoopPrimitive`` in ``jnp.searchsorted``
+    by unrolling the fixed ``ceil(log2(len(nodes) + 1))`` binary-search steps
+    as pure elementwise operations, producing bit-identical indices for any
+    sorted 1-D ``nodes`` array.
+    """
+    n = int(nodes.shape[0])
+    lo = jnp.full(x.shape, -1, dtype=jnp.int32)
+    hi = jnp.full(x.shape, n, dtype=jnp.int32)
+    for _ in range(n.bit_length()):
+        mid = jnp.clip((lo + hi) >> 1, 0, n - 1)
+        ge = x >= nodes[mid]
+        lo = jnp.where(ge, mid, lo)
+        hi = jnp.where(ge, hi, mid)
+    return lo
+
+
 def aerosol_radius_bin(mr_m: jnp.ndarray, caerorad=None, variant: str = "ham"
                        ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Aerosol wet-radius bin pair (``mo_ham_wetdep.f90:264-284``).
@@ -212,7 +231,7 @@ def aerosol_radius_bin(mr_m: jnp.ndarray, caerorad=None, variant: str = "ham"
     if variant == "ham":
         if caerorad is None:
             caerorad = default_croft_tables().caerorad
-        lower = jnp.searchsorted(caerorad, mr_um, side="right") - 1
+        lower = _searchsorted_right_minus_one(jnp.asarray(caerorad), mr_um)
         idx1 = jnp.where(live, jnp.clip(lower, 0, 59), 0).astype(jnp.int32)
         idx2 = jnp.where(live, idx1 + 1, 0).astype(jnp.int32)
         return idx1, idx2
@@ -299,10 +318,14 @@ def lookup_swapped_corners(table, row_idx1, row_idx2, col_idx1, col_idx2):
     (``mo_ham_wetdep.f90:872-875,932-935``); ``wetdep.incloud_impaction``
     corrects it there by default and keeps it under ``variant="ham_r7492"``.
     """
-    q11 = table[row_idx1, col_idx1]
-    q12 = table[row_idx2, col_idx1]
-    q21 = table[row_idx1, col_idx2]
-    q22 = table[row_idx2, col_idx2]
+    n_cols = table.shape[1]
+    flat = table.reshape(-1)
+    r1 = row_idx1 * n_cols
+    r2 = row_idx2 * n_cols
+    q11 = flat[r1 + col_idx1]
+    q12 = flat[r2 + col_idx1]
+    q21 = flat[r1 + col_idx2]
+    q22 = flat[r2 + col_idx2]
     return q11, q12, q21, q22
 
 
@@ -312,15 +335,21 @@ def lookup_corners(table, row_idx1, row_idx2, col_idx1, col_idx2):
     ``q11 = (x1, y1)``, ``q12 = (x1, y2)``, ``q21 = (x2, y1)``,
     ``q22 = (x2, y2)``, rows the rain rate and columns the aerosol radius.
     """
-    q11 = table[row_idx1, col_idx1]
-    q12 = table[row_idx1, col_idx2]
-    q21 = table[row_idx2, col_idx1]
-    q22 = table[row_idx2, col_idx2]
+    n_cols = table.shape[1]
+    flat = table.reshape(-1)
+    r1 = row_idx1 * n_cols
+    r2 = row_idx2 * n_cols
+    q11 = flat[r1 + col_idx1]
+    q12 = flat[r1 + col_idx2]
+    q21 = flat[r2 + col_idx1]
+    q22 = flat[r2 + col_idx2]
     return q11, q12, q21, q22
 
 
 def bc_rain_rate(pfrain: jnp.ndarray, mr_m: jnp.ndarray, *, phase: str,
-                 tables: CroftTables | None = None, variant: str = "ham"):
+                 tables: CroftTables | None = None, variant: str = "ham",
+                 rain_bins: tuple[jnp.ndarray, jnp.ndarray] | None = None,
+                 radius_bins: tuple[jnp.ndarray, jnp.ndarray] | None = None):
     """Below-cloud rain removal rate [1/s] for ONE tracer phase.
 
     ``bc_rain``'s ``kscavBCtype=3`` branch (``mo_ham_wetdep.f90:999-1058``):
@@ -340,8 +369,11 @@ def bc_rain_rate(pfrain: jnp.ndarray, mr_m: jnp.ndarray, *, phase: str,
     tables = tables or default_croft_tables()
     table = tables.cscavbcrn if phase == "number" else tables.cscavbcrm
     mr_m = jnp.minimum(mr_m, _MR_CAP_M)
-    rx1, rx2 = rain_rate_bin(pfrain, variant)
-    ry1, ry2 = aerosol_radius_bin(mr_m, tables.caerorad, variant)
+    rx1, rx2 = rain_rate_bin(pfrain, variant) if rain_bins is None else rain_bins
+    ry1, ry2 = (
+        aerosol_radius_bin(mr_m, tables.caerorad, variant)
+        if radius_bins is None else radius_bins
+    )
     x1, x2 = tables.crainrate[rx1], tables.crainrate[rx2]
     y1, y2 = tables.caerorad[ry1], tables.caerorad[ry2]
     gather = lookup_swapped_corners if variant == "ham_r7492" else lookup_corners
@@ -350,7 +382,8 @@ def bc_rain_rate(pfrain: jnp.ndarray, mr_m: jnp.ndarray, *, phase: str,
 
 
 def bc_snow_rate(pfsnow: jnp.ndarray, mr_m: jnp.ndarray,
-                 tables: CroftTables | None = None, variant: str = "ham"):
+                 tables: CroftTables | None = None, variant: str = "ham",
+                 radius_bins: tuple[jnp.ndarray, jnp.ndarray] | None = None):
     """Below-cloud snow removal rate [1/s] (same for number and mass).
 
     ``bc_snow``'s ``kscavBCtype=3`` branch (``mo_ham_wetdep.f90:1106-1138``):
@@ -368,10 +401,14 @@ def bc_snow_rate(pfsnow: jnp.ndarray, mr_m: jnp.ndarray,
     """
     tables = tables or default_croft_tables()
     mr_m = jnp.minimum(mr_m, _MR_CAP_M)
-    y1, y2 = aerosol_radius_bin(mr_m, tables.caerorad, variant)
+    y1, y2 = (
+        aerosol_radius_bin(mr_m, tables.caerorad, variant)
+        if radius_bins is None else radius_bins
+    )
     yv1, yv2 = tables.caerorad[y1], tables.caerorad[y2]
-    q11 = tables.csnowcolleff[1, y1]
-    q12 = tables.csnowcolleff[1, y2]
+    snow_row = tables.csnowcolleff[1]
+    q11 = snow_row[y1]
+    q12 = snow_row[y2]
     # X1=X2=1 (a dummy, matching the native MERGE(... 1., 1. ...)): disables
     # X-interpolation, so every corner reads the SAME row (both Q columns
     # of the X pair are identical) and only the Y-only branch (lint2) can

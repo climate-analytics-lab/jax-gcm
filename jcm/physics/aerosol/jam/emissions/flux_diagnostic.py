@@ -251,3 +251,34 @@ class ResetEmissionFluxes(PhysicsTerm):
                          dtype=state.temperature.dtype)
         return (PhysicsTendency.zeros(state.temperature.shape),
                 {**diagnostics, **{k: zero for k in self._keys}})
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        dyn_diag,
+        mps_dev,
+        **_,
+    ):
+        from jcm.physics.aerosol.jam.emissions import _emissions_metal
+
+        return _emissions_metal.run_reset_emission_fluxes_mlx(
+            self,
+            vec_state,
+            acc_u,
+            acc_v,
+            acc_t,
+            acc_q,
+            acc_tr_mx,
+            stale_in_jax,
+            mlx_ctx,
+            dyn_diag,
+            mps_dev,
+        )

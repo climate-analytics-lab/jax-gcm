@@ -59,6 +59,7 @@ JAX-GCM is designed to be a fully differentiable climate model that balances eas
    design/pyses_performance_review
    design/rrtmgp_gpu_performance
    design/rrtmgp_cpu_performance
+   design/apple_metal_performance
 
 Core Architecture
 -----------------

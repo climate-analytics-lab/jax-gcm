@@ -20,11 +20,15 @@ control for the aerosol direct effect rather than the old MACv2-SP leak-in.
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import Any, ClassVar
+
+import jax
 
 from jcm.physics.aerosol.aerosol_types import AerosolData
 from jcm.physics.physics_term import PhysicsTendency, PhysicsTerm
 from jcm.terrain import TerrainData
+
+_MPS_ZERO_AEROSOL_CACHE: dict[tuple[int, int, int, int, Any], AerosolData] = {}
 
 
 class AerosolCarrySeeder(PhysicsTerm):
@@ -113,3 +117,35 @@ class AerosolCarrySeeder(PhysicsTerm):
         )
         zero_tendencies = PhysicsTendency.zeros(state.temperature.shape)
         return zero_tendencies, {**diagnostics, "aerosol": base}
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        mlx_ctx,
+        dyn_diag,
+        mps_dev,
+        **_,
+    ):
+        nlev, ncols = vec_state.temperature.shape
+        band_config = mlx_ctx.get("band_config")
+        if band_config is None:
+            from jcm.physics.radiation.band_config import RadiationBandConfig
+
+            band_config = RadiationBandConfig.broadband()
+        n_bnd_sw = len(band_config.sw_band_centers_nm)
+        n_bnd_lw = len(band_config.lw_band_centers_nm)
+        key = (ncols, nlev, n_bnd_sw, n_bnd_lw, mps_dev)
+        base = _MPS_ZERO_AEROSOL_CACHE.get(key)
+        if base is None:
+            with jax.default_device(mps_dev):
+                base = AerosolData.zeros(
+                    (ncols,), nlev, n_bnd_sw=n_bnd_sw, n_bnd_lw=n_bnd_lw
+                )
+            _MPS_ZERO_AEROSOL_CACHE[key] = base
+        return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, {**dyn_diag, "aerosol": base}

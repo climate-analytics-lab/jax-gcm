@@ -139,3 +139,36 @@ class DmsEmissions(PhysicsTerm):
             diagnostics.get(MODEL_LEVEL_WIND_KEY, 0.0), from_model_level)}
 
         return tendency, diagnostics
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        forcing,
+        terrain,
+        **_,
+    ):
+        from jcm.physics.aerosol.jam.emissions import _emissions_metal
+
+        return _emissions_metal.run_dms_emissions_mlx(
+            self,
+            vec_state,
+            acc_u,
+            acc_v,
+            acc_t,
+            acc_q,
+            acc_tr_mx,
+            mlx_ctx,
+            tr_idx_map,
+            dyn_diag,
+            forcing,
+            terrain,
+        )

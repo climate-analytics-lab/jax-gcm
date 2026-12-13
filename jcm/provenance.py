@@ -113,7 +113,7 @@ _PROBE_ERRORS = (OSError, ValueError, RuntimeError, KeyError,
 #: status failed) is neither clean nor dirty, and the log line says so.
 _DIRTY_SUFFIX = {True: "+dirty", "unknown": "+dirty?"}
 
-_state: dict = {"base": None, "inputs": {}, "facts": {}}
+_state: dict = {"base": None, "inputs": {}, "facts": {}, "code_cache": None}
 
 
 def _probe_failed(exc: BaseException) -> str:
@@ -204,12 +204,31 @@ def _probe_library(name: str, mod) -> dict:
     return entry
 
 
+_ORIG_GIT_BYTES = _git_bytes
+_ORIG_PROBE_LIBRARY = _probe_library
+
+
 def probe_code() -> dict:
     """Path + version + git SHA/branch/dirty for every imported key library.
 
     Never raises for an environmental failure: a library whose probe fails
     is recorded as ``{"probe_error": "<probe failed: ...>"}``.
     """
+    cache = _state.get("code_cache")
+    present_key = tuple(
+        (name, getattr(sys.modules.get(name), "__file__", None))
+        for name in _EDITABLE_LIBS
+        if sys.modules.get(name) is not None
+        and getattr(sys.modules.get(name), "__file__", None)
+    )
+    if (
+        cache is not None
+        and _git_bytes is _ORIG_GIT_BYTES
+        and _probe_library is _ORIG_PROBE_LIBRARY
+        and cache.get("key") == present_key
+    ):
+        return dict(cache["value"])
+
     code: dict = {}
     for name in _EDITABLE_LIBS:
         mod = sys.modules.get(name)
@@ -223,6 +242,13 @@ def probe_code() -> dict:
         version = _dist_version(name)
         if version is not None:
             code[name] = {"version": version}
+    if (
+        cache is not None
+        and _git_bytes is _ORIG_GIT_BYTES
+        and _probe_library is _ORIG_PROBE_LIBRARY
+    ):
+        cache["key"] = present_key
+        cache["value"] = dict(code)
     return code
 
 
@@ -526,6 +552,14 @@ def start_run(cfg=None) -> None:
     _state["base"] = _new_base(cfg)
     _state["inputs"] = {}
     _state["facts"] = {}
+    _state["code_cache"] = None
+
+
+def set_code_probe_cache(cache: dict | None):
+    """Enable or clear a per-chunked-run ``probe_code`` result cache."""
+    prev = _state.get("code_cache")
+    _state["code_cache"] = cache
+    return prev
 
 
 def _new_base(cfg=None) -> dict:

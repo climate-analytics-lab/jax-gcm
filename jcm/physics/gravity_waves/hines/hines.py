@@ -421,15 +421,23 @@ def _vertical_smoother(
     ``bottom_index`` keep their original values, and indices outside
     ``[top_index, bottom_index]`` are not touched. Index 0 = top.
     """
+    if bottom_index <= top_index + 1:
+        return arr
     sum_wts = centre_weight + 2.0
-    interior = jnp.arange(top_index + 1, bottom_index)
 
     def one_pass(a):
-        prev_vals = a[interior - 1]
-        cur_vals = a[interior]
-        next_vals = a[interior + 1]
+        prev_vals = a[top_index:bottom_index - 1]
+        cur_vals = a[top_index + 1:bottom_index]
+        next_vals = a[top_index + 2:bottom_index + 1]
         smoothed = (prev_vals + centre_weight * cur_vals + next_vals) / sum_wts
-        return a.at[interior].set(smoothed)
+        return jnp.concatenate(
+            [a[:top_index + 1], smoothed, a[bottom_index:]], axis=0,
+        )
+
+    if isinstance(num_passes, int) and jax.default_backend() == "mps":
+        for _ in range(num_passes):
+            arr = one_pass(arr)
+        return arr
 
     def body(_, a):
         return one_pass(a)
@@ -468,14 +476,17 @@ def _brunt_vaisala(temperature: jnp.ndarray, pressure_full: jnp.ndarray,
     bvfreq = jnp.concatenate([bvfreq_inner[:1], bvfreq_inner])
 
     # Single-pass log-sigma smoother (lines 304-309 of the reference).
-    def smooth_step(carry, k):
-        prev = carry
-        ratio = 5.0 * jnp.log(sigma[k] / sigma[k - 1])
-        cur = (prev + ratio * bvfreq[k]) / (1.0 + ratio)
+    ratios = 5.0 * jnp.log(sigma[1:] / sigma[:-1])
+
+    def smooth_step(prev, rb):
+        ratio, bvf_k = rb
+        cur = (prev + ratio * bvf_k) / (1.0 + ratio)
         return cur, cur
 
-    _, smoothed = lax.scan(smooth_step, bvfreq[0],
-                           jnp.arange(1, bvfreq.shape[0]))
+    _unroll = max(bvfreq.shape[0] - 1, 1) if jax.default_backend() == "mps" else 1
+    _, smoothed = lax.scan(
+        smooth_step, bvfreq[0], (ratios, bvfreq[1:]), unroll=_unroll,
+    )
     return jnp.concatenate([bvfreq[:1], smoothed])
 
 
@@ -555,75 +566,86 @@ def _hines_extro_column(
         2.0 * sqamp_launch / (m_alpha_launch ** 2 - m_min_sq))
     m_alpha_min_running_launch = m_alpha_launch                    # (8,)
 
-    # Initialise full column buffers, indexed top..bottom. The fill dtype
-    # follows the computed launch values (not ``m_min``'s) so the buffer is
-    # float-structure agnostic and the scatter below doesn't down/up-cast.
-    m_alpha = jnp.full((nlev, num_azimuths), m_min, dtype=m_alpha_launch.dtype)
-    m_alpha = m_alpha.at[launch_idx].set(m_alpha_launch)
-    sigma_alpha = jnp.zeros((nlev, num_azimuths))
-    sigma_alpha = sigma_alpha.at[launch_idx].set(sigma_a_launch)
-    sqamp = jnp.zeros((nlev, num_azimuths))
-    sqamp = sqamp.at[launch_idx].set(sqamp_launch)
-    sigma_t = jnp.zeros((nlev,))
-    sigma_t = sigma_t.at[launch_idx].set(sigma_t_launch)
-
     # --- Sweep upward from launch_idx-1 down to index 0 ------------------
     # At each iteration, level l is processed using sigma_t and
-    # sigma_alpha at the level immediately below (already filled by the
-    # previous step or by the launch initialisation).
+    # sigma_alpha at the level immediately below (carried as scalars from
+    # the previous iteration or launch initialisation).
 
-    def step(carry, level):
-        m_alpha, sigma_t, sigma_alpha, sqamp, m_alpha_min_running, do_alpha = carry
-        below = level + 1
+    def step(carry, xs):
+        sigma_t_below, sigma_a_below, m_alpha_min_running, do_alpha = carry
+        mol_visc_l, bv_freq_l, az_wind_l, density_l = xs
 
-        # n_over_m: with the orographic-wave coupling switched off, the
-        # ECHAM ``f2mfac`` correction vanishes and this reduces to
-        # f_width * sigma_t at the level below.
-        n_over_m_turb = f_width * sigma_t[below]
-        # Molecular-viscosity-limited cutoff:
-        visc = jnp.maximum(mol_visc[level], visc_min)
-        n_over_m_mol = jnp.cbrt(bv_freq[level] * k_horiz / visc) / f_mol
-        # Take the smaller cutoff (turbulence-limited or molecular-limited).
+        n_over_m_turb = f_width * sigma_t_below
+        visc = jnp.maximum(mol_visc_l, visc_min)
+        n_over_m_mol = jnp.cbrt(bv_freq_l * k_horiz / visc) / f_mol
         n_over_m = jnp.where(
-            bv_freq[level] / n_over_m_turb >= n_over_m_mol,
-            bv_freq[level] / n_over_m_mol,
+            bv_freq_l / n_over_m_turb >= n_over_m_mol,
+            bv_freq_l / n_over_m_mol,
             n_over_m_turb,
         )
 
-        # Trial cutoff wavenumber at this level:
         m_trial = _trial_cutoff_wavenumber(
             bv_freq_launch,
-            f_amp * sigma_alpha[below] + n_over_m + azimuth_wind[level],
+            f_amp * sigma_a_below + n_over_m + az_wind_l,
             m_alpha_min_running)
         m_trial = jnp.maximum(m_trial, m_min)
         m_alpha_l = jnp.where(do_alpha, m_trial, m_min)
         m_alpha_min_running_new = jnp.minimum(m_alpha_min_running, m_alpha_l)
 
-        # Hines integral, then update per-azimuth amplitude and RMS winds.
         integral = _hines_integral_slope1(
-            azimuth_wind[level], m_alpha_l, bv_freq_launch, m_min)
+            az_wind_l, m_alpha_l, bv_freq_launch, m_min)
         do_alpha_new = do_alpha & (m_alpha_l > m_min)
 
-        sigfac = ((density_launch / density[level])
-                  * (bv_freq[level] / bv_freq_launch))
+        sigfac = ((density_launch / density_l)
+                  * (bv_freq_l / bv_freq_launch))
         sqamp_new = sigfac * spectral_amplitude * integral
         sigma_t_new, sigma_a_new = _rms_total_and_per_azimuth_8(sqamp_new)
 
-        m_alpha = m_alpha.at[level].set(m_alpha_l)
-        sqamp = sqamp.at[level].set(sqamp_new)
-        sigma_t = sigma_t.at[level].set(sigma_t_new)
-        sigma_alpha = sigma_alpha.at[level].set(sigma_a_new)
-
-        new_carry = (m_alpha, sigma_t, sigma_alpha, sqamp,
+        new_carry = (sigma_t_new, sigma_a_new,
                      m_alpha_min_running_new, do_alpha_new)
-        return new_carry, None
+        level_out = (m_alpha_l, sigma_t_new, sigma_a_new)
+        return new_carry, level_out
 
-    init_do_alpha = jnp.full((num_azimuths,), True)
-    indices = jnp.arange(launch_idx - 1, -1, -1)
-    init = (m_alpha, sigma_t, sigma_alpha, sqamp,
-            m_alpha_min_running_launch, init_do_alpha)
-    (m_alpha, sigma_t, sigma_alpha, sqamp, _, _), _ = lax.scan(
-        step, init, indices)
+    if launch_idx < 0:
+        m_alpha = jnp.full(
+            (nlev, num_azimuths), m_min, dtype=m_alpha_launch.dtype,
+        ).at[launch_idx].set(m_alpha_launch)
+        sigma_alpha = jnp.zeros(
+            (nlev, num_azimuths), dtype=sigma_a_launch.dtype,
+        ).at[launch_idx].set(sigma_a_launch)
+        sigma_t = jnp.zeros(
+            (nlev,), dtype=sigma_t_launch.dtype,
+        ).at[launch_idx].set(sigma_t_launch)
+    else:
+        init_do_alpha = jnp.full((num_azimuths,), True)
+        init = (sigma_t_launch, sigma_a_launch,
+                m_alpha_min_running_launch, init_do_alpha)
+        level_xs = (
+            mol_visc[:launch_idx],
+            bv_freq[:launch_idx],
+            azimuth_wind[:launch_idx],
+            density[:launch_idx],
+        )
+        _unroll = max(launch_idx, 1) if jax.default_backend() == "mps" else 1
+        _, (top_m_alpha, top_sigma_t, top_sigma_a) = lax.scan(
+            step, init, level_xs, reverse=True, unroll=_unroll,
+        )
+        n_below = nlev - launch_idx - 1
+        m_alpha = jnp.concatenate(
+            [top_m_alpha, m_alpha_launch[None, :],
+             jnp.full((n_below, num_azimuths), m_min, dtype=m_alpha_launch.dtype)],
+            axis=0,
+        )
+        sigma_alpha = jnp.concatenate(
+            [top_sigma_a, sigma_a_launch[None, :],
+             jnp.zeros((n_below, num_azimuths), dtype=sigma_a_launch.dtype)],
+            axis=0,
+        )
+        sigma_t = jnp.concatenate(
+            [top_sigma_t, sigma_t_launch[None],
+             jnp.zeros((n_below,), dtype=sigma_t_launch.dtype)],
+            axis=0,
+        )
 
     # Per-column "is the spectrum still alive at this level?" mask.
     spectrum_alive = sigma_t > 1e-30
@@ -633,12 +655,8 @@ def _hines_extro_column(
     # smoothed; boundaries stay fixed.
     smoothing_coeff = config.smoothing_coeff
     if smoothing_passes > 0:
-        m_alpha = jnp.stack(
-            [_vertical_smoother(m_alpha[:, n], smoothing_coeff,
-                                smoothing_passes, 0, launch_idx)
-             for n in range(num_azimuths)],
-            axis=-1,
-        )
+        m_alpha = _vertical_smoother(
+            m_alpha, smoothing_coeff, smoothing_passes, 0, launch_idx)
         sigma_t = _vertical_smoother(sigma_t, smoothing_coeff,
                                      smoothing_passes, 0, launch_idx)
 
@@ -977,6 +995,29 @@ class HinesGwd(PhysicsTerm):
         height_half = diagnostics["height_half"]
         air_density = diagnostics["air_density"]
 
+        from jcm.physics.gravity_waves.hines import _hines_metal
+
+        if _hines_metal.can_use_hines_metal(
+            state, diagnostics, params, launch_level
+        ):
+            du, dv, dt_temp = _hines_metal.run_hines_metal_arrays(
+                pressure_full=pressure_full,
+                pressure_half=pressure_half,
+                air_density=air_density,
+                temperature=state.temperature,
+                u_wind=state.u_wind,
+                v_wind=state.v_wind,
+                params=params,
+                launch_level=launch_level,
+            )
+            return PhysicsTendency(
+                u_wind=du,
+                v_wind=dv,
+                temperature=dt_temp,
+                specific_humidity=jnp.zeros_like(state.specific_humidity),
+                tracers={},
+            ), diagnostics
+
         # Layer mass per unit area Δp / g, full-level array.
         layer_mass = (
             (pressure_half[1:, :] - pressure_half[:-1, :])
@@ -1003,3 +1044,127 @@ class HinesGwd(PhysicsTerm):
             specific_humidity=jnp.zeros_like(state.specific_humidity),
             tracers={},
         ), diagnostics
+
+    def _call_mps_stacked(
+        self,
+        vec_state,
+        state_tr_tup,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_list,
+        tracer_keys,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        band_config,
+        forcing,
+        terrain,
+    ):
+        del (
+            state_tr_tup,
+            tracer_keys,
+            tr_idx_map,
+            dt_seconds,
+            band_config,
+            forcing,
+            terrain,
+        )
+        if self.launch_level is None:
+            return None
+        launch_level = int(self.launch_level)
+        params = self.params.get_value()
+        from jcm.physics.gravity_waves.hines import _hines_metal
+
+        if not _hines_metal.can_use_hines_metal(
+            vec_state, dyn_diag, params, launch_level
+        ):
+            return None
+        du, dv, dt_temp = _hines_metal.run_hines_metal_arrays(
+            pressure_full=dyn_diag["pressure_full"],
+            pressure_half=dyn_diag["pressure_half"],
+            air_density=dyn_diag["air_density"],
+            temperature=vec_state.temperature,
+            u_wind=vec_state.u_wind,
+            v_wind=vec_state.v_wind,
+            params=params,
+            launch_level=launch_level,
+        )
+        new_u, new_v, new_t = _hines_metal._get_hines_add_jit()(
+            acc_u, acc_v, acc_t, du, dv, dt_temp
+        )
+        return new_u, new_v, new_t, acc_q, acc_tr_list, dyn_diag
+
+    def _call_mps_mlx(
+        self,
+        vec_state,
+        state_tr_mx,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        forcing,
+        terrain,
+        mps_dev,
+    ):
+        del state_tr_mx, stale_in_jax, tr_idx_map, dt_seconds, forcing, terrain
+        if self.launch_level is None:
+            return None
+        launch_level = int(self.launch_level)
+        params = self.params.get_value()
+        from jcm.physics.gravity_waves.hines import _hines_metal
+
+        if not _hines_metal.can_use_hines_metal(
+            vec_state, dyn_diag, params, launch_level
+        ):
+            return None
+        import mlx.core as mx
+        import numpy as np
+        from jcm.physics._mps_staged import get_col_diag_mlx, jax_to_mx
+
+        tp_mx = mlx_ctx.get("tp_mx")
+        if tp_mx is not None:
+            temp_mx = tp_mx[0]
+            p_full_mx = tp_mx[1]
+        else:
+            temp_mx = jax_to_mx(vec_state.temperature)
+            p_full_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "pressure_full")
+        p_half_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "pressure_half")
+        rho_mx = mlx_ctx.get("air_density_mx")
+        if rho_mx is None:
+            rho_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "air_density")
+            mlx_ctx["air_density_mx"] = rho_mx
+        uv_mx = mlx_ctx.get("uv_wind_mx")
+        if uv_mx is None:
+            uv_mx = (
+                jax_to_mx(vec_state.u_wind),
+                jax_to_mx(vec_state.v_wind),
+            )
+            mlx_ctx["uv_wind_mx"] = uv_mx
+        du_mx, dv_mx, dt_mx = _hines_metal.run_hines_mlx(
+            p_full_mx=p_full_mx,
+            p_half_mx=p_half_mx,
+            rho_mx=rho_mx,
+            temp_mx=temp_mx,
+            u_mx=uv_mx[0],
+            v_mx=uv_mx[1],
+            params=params,
+            launch_level=launch_level,
+        )
+        if mlx_ctx.get("fuse_hines_into_sso", False):
+            mlx_ctx["pending_gwd_d3_mx"] = (du_mx, dv_mx, dt_mx)
+            return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag
+        d3_mx = mx.stack([du_mx, dv_mx, dt_mx], axis=0)
+        mx.eval(d3_mx)
+        d3_j = jax.device_put(np.array(d3_mx, copy=False), mps_dev)
+        new_u, new_v, new_t = _hines_metal._get_hines_add3_jit()(
+            acc_u, acc_v, acc_t, d3_j
+        )
+        return new_u, new_v, new_t, acc_q, acc_tr_mx, dyn_diag

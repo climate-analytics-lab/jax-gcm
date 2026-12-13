@@ -236,3 +236,39 @@ class PrescribedOxidants(PhysicsTerm):
         field = oxidant_field(temperature, pressure, o3_vmr, cosz, params)
         tendency = PhysicsTendency.zeros(temperature.shape)
         return tendency, {**diagnostics, "oxidants": field}
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        state_tr_mx,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        forcing,
+        terrain,
+        mps_dev,
+    ):
+        del state_tr_mx, stale_in_jax, tr_idx_map, dt_seconds, terrain
+        from . import _sulfur_metal
+
+        if not _sulfur_metal.is_available():
+            return None
+        out_diag = _sulfur_metal.run_oxidants_mlx(
+            term=self,
+            vec_state=vec_state,
+            mlx_ctx=mlx_ctx,
+            dyn_diag=dyn_diag,
+            forcing=forcing,
+            mps_dev=mps_dev,
+        )
+        if out_diag is None:
+            return None
+        return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, out_diag

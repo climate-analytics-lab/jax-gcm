@@ -1064,6 +1064,39 @@ class DustEmissions(PhysicsTerm):
                            moments[4] * dry_scale > 0.0).astype(wetness.dtype)}
         return tendency, diagnostics
 
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        forcing,
+        terrain,
+        **_,
+    ):
+        from jcm.physics.aerosol.jam.emissions import _emissions_metal
+
+        return _emissions_metal.run_dust_emissions_mlx(
+            self,
+            vec_state,
+            acc_u,
+            acc_v,
+            acc_t,
+            acc_q,
+            acc_tr_mx,
+            mlx_ctx,
+            tr_idx_map,
+            dyn_diag,
+            forcing,
+            terrain,
+        )
+
 
 def _saltation(ratio, u_star):
     """MB95 (28)/(33) saltation factor ``(1+R)²(1−R)·cd·u*³``, zero below threshold."""

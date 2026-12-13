@@ -50,10 +50,15 @@ from __future__ import annotations
 
 import dataclasses
 
+import jax
 import jax.numpy as jnp
 from dinosaur import primitive_equations, semi_lagrangian
 from dinosaur.hybrid_coordinates import HybridCoordinates
 
+from jcm.dycore.dinosaur._sl_fast import (
+    fast_departure_points,
+    fast_semi_lagrangian_transport,
+)
 from jcm.filters import stable_quotient
 
 #: IFS value of the Bermejo–Conde weight exponent (Diamantakis & Flemming
@@ -159,8 +164,33 @@ class BermejoCondeTracerTransport:
     # log-pressure classes). It is not stubbed here, because this mixin sits
     # ahead of the log-pressure mixin in the MRO and a stub would shadow it.
 
+    def departure_points(self, velocities, dt, initial_guess=None):
+        """Solve 3-D and 2-D departure points; use zero-WhileLoop path on Metal."""
+        if jax.default_backend() == "mps":
+            v_nodes = (
+                self._reference_vertical_nodes
+                if hasattr(self, "_reference_vertical_nodes")
+                else self._vertical_nodes
+            )
+            return fast_departure_points(
+                self, velocities, dt, initial_guess, v_nodes
+            )
+        return super().departure_points(
+            velocities, dt, initial_guess=initial_guess
+        )
+
+    def _semi_lagrangian_transport_subset(
+        self, state, departure, active_nodal_tracers: frozenset[str]
+    ):
+        """Transport dynamics + only `active_nodal_tracers` (for RK2 Stage 1)."""
+        return fast_semi_lagrangian_transport(
+            self, state, departure, active_nodal_tracers=active_nodal_tracers
+        )
+
     def semi_lagrangian_transport(self, state, departure):
         """Transport, then restore each nodal tracer's mass locally."""
+        if jax.default_backend() == "mps":
+            return fast_semi_lagrangian_transport(self, state, departure)
         out = super().semi_lagrangian_transport(state, departure)
         fixed_names = (self.nodal_tracers if self.mass_fixed_tracers is None
                        else self.mass_fixed_tracers)

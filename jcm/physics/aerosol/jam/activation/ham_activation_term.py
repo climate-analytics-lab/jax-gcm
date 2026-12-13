@@ -23,19 +23,25 @@ from __future__ import annotations
 import dataclasses
 from typing import ClassVar
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 import tree_math
 from flax import nnx
+
+from jcm.physics.aerosol.jam.activation import _ham_activation_metal
 
 from jcm.physics.aerosol.jam.activation.arg_term import (
     UPDRAFT_MEAN_KEY,
     JamActivationData,
 )
 from jcm.physics.aerosol.jam.activation.ham_activation import (
+    HAM_ELECTROLYTE,
     LL_CRCUT_STRAT,
     PDF_DEFAULT_BINS,
     W_SIGMA_MIN,
-    ham_arg,
+    ZEPS,
+    ham_arg_fractions,
     ham_logtail,
     ham_updraft,
     ham_updraft_mean,
@@ -95,6 +101,163 @@ class HamActivationParameters:
             w_scale=jnp.asarray(1.0),
             aero_scale=jnp.asarray(1.0),
         )
+
+
+_METAL_PREP_CACHE: dict[tuple, object] = {}
+
+
+def _get_ham_arg_metal_prep_jit(
+    spec,
+    active_indices: tuple[int, ...],
+    activating_mass_names: tuple[str, ...],
+):
+    """Return cached `@jax.jit` prep closure (`koehler_ab` + `esw` + stack)."""
+    cache_key = (id(spec), active_indices, activating_mass_names)
+    fn = _METAL_PREP_CACHE.get(cache_key)
+    if fn is not None:
+        return fn
+
+    @jax.jit
+    def _prep(
+        state_temp,
+        state_q,
+        state_tracers,
+        tend_run_tracers,
+        dt_seconds,
+        r_dry,
+        aer_number,
+        air_density,
+        pressure,
+        tke,
+        omega,
+    ):
+        cell_shape = state_temp.shape
+        n_cells = int(np.prod(cell_shape))
+        n_act = len(active_indices)
+        sub_diag = {
+            "_dt_seconds": dt_seconds,
+            "_tendency_run": {"tracers": tend_run_tracers},
+        }
+
+        class _MinState:
+            def __init__(self, temp, tracers):
+                self.temperature = temp
+                self.tracers = tracers
+
+        view = split_view(
+            spec,
+            _MinState(state_temp, state_tracers),
+            sub_diag,
+            names=activating_mass_names,
+        )
+        mass = {}
+        for mode in spec.modes:
+            if not mode.can_activate:
+                continue
+            for sp in mode.species:
+                key = mass_name(sp, mode.short)
+                if key in view:
+                    mass[(sp, mode.short)] = view[key]
+
+        a_coef, b_coef = koehler_ab(spec, mass, state_temp)
+        number_vol = aer_number * air_density[jnp.newaxis, ...]
+        esw = saturation_vapor_pressure(state_temp, phase="water")
+
+        r_act = jnp.stack([r_dry[i] for i in active_indices], axis=0)
+        n_act_arr = jnp.stack([number_vol[i] for i in active_indices], axis=0)
+        a_act = jnp.stack([a_coef[i] for i in active_indices], axis=0)
+        b_act = jnp.stack([b_coef[i] for i in active_indices], axis=0)
+
+        cell_stack = jnp.stack(
+            [
+                state_temp,
+                pressure,
+                state_q,
+                esw,
+                jnp.broadcast_to(tke, cell_shape),
+                jnp.broadcast_to(omega, cell_shape),
+                air_density,
+            ],
+            axis=0,
+        ).reshape(7, n_cells)
+        mode_stack = jnp.stack([r_act, n_act_arr, a_act, b_act], axis=0).reshape(
+            4, n_act, n_cells
+        )
+        return cell_stack, mode_stack
+
+    _METAL_PREP_CACHE[cache_key] = _prep
+    return _prep
+
+
+_METAL_STACKED_PREP_CACHE: dict[tuple, object] = {}
+
+
+@jax.jit
+def _ham_arg_cell_prep_jit(state_temp, state_q, air_density, pressure, tke, omega):
+    cell_shape = state_temp.shape
+    n_cells = cell_shape[0] * cell_shape[1]
+    esw = saturation_vapor_pressure(state_temp, phase="water")
+    return jnp.stack(
+        [
+            state_temp,
+            pressure,
+            state_q,
+            esw,
+            jnp.broadcast_to(tke, cell_shape),
+            jnp.broadcast_to(omega, cell_shape),
+            air_density,
+        ],
+        axis=0,
+    ).reshape(7, n_cells)
+
+
+def _get_ham_arg_stacked_prep_jit(
+    spec: ModalAerosolSpec,
+    active_indices: tuple[int, ...],
+    activating_mass_names: tuple[str, ...],
+    present_pairs: tuple[tuple[str, int], ...],
+):
+    key = (id(spec), active_indices, activating_mass_names, present_pairs)
+    fn = _METAL_STACKED_PREP_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    inner_prep = _get_ham_arg_metal_prep_jit(
+        spec, active_indices, activating_mass_names
+    )
+
+    @jax.jit
+    def _prep_stacked(
+        state_temp,
+        state_q,
+        state_tr_stack,
+        acc_tr_stack,
+        dt_seconds,
+        r_dry,
+        aer_number,
+        air_density,
+        pressure,
+        tke,
+        omega,
+    ):
+        state_tr = {nm: state_tr_stack[idx] for nm, idx in present_pairs}
+        run_tr = {nm: acc_tr_stack[idx] for nm, idx in present_pairs}
+        return inner_prep(
+            state_temp,
+            state_q,
+            state_tr,
+            run_tr,
+            dt_seconds,
+            r_dry,
+            aer_number,
+            air_density,
+            pressure,
+            tke,
+            omega,
+        )
+
+    _METAL_STACKED_PREP_CACHE[key] = _prep_stacked
+    return _prep_stacked
 
 
 class HamActivation(PhysicsTerm):
@@ -157,6 +320,14 @@ class HamActivation(PhysicsTerm):
         self._nactivpdf = int(nactivpdf)
         self._sigma_g = tuple(m.geom_std_dev for m in spec.modes)
         self._can_activate = tuple(bool(m.can_activate) for m in spec.modes)
+        self._active_indices = tuple(
+            i for i, flag in enumerate(self._can_activate) if flag
+        )
+        self._activating_mass_names = tuple(
+            mass_name(sp, m.short)
+            for m in spec.modes if m.can_activate
+            for sp in m.species
+        )
         # mo_ham_m7ctl.f90:419: the count-to-mass-median-radius ratio, used
         # below only to give ARG a per-mode MASS-activated fraction (see
         # __call__'s docstring note) -- ham_activ_abdulrazzak_ghan itself
@@ -224,9 +395,13 @@ class HamActivation(PhysicsTerm):
         from ``_jam_state``, the M7 core's own per-step output -- the same
         source ``ArgActivation`` reads them from.)
         """
-        view = split_view(self._spec, state, diagnostics)
+        view = split_view(
+            self._spec, state, diagnostics, names=self._activating_mass_names
+        )
         mass = {}
         for mode in self._spec.modes:
+            if not mode.can_activate:
+                continue
             for sp in mode.species:
                 key = mass_name(sp, mode.short)
                 if key in view:
@@ -239,6 +414,83 @@ class HamActivation(PhysicsTerm):
         aer = diagnostics["_jam_state"]
         air_density = diagnostics["air_density"]
         pressure = diagnostics["pressure_full"]
+        tke = self._tke(diagnostics, state.temperature.shape)
+        omega = diagnostics.get("_dycore_fields", {}).get(
+            "omega", jnp.zeros_like(state.temperature))
+
+        if (
+            self._scheme == "arg"
+            and self._active_indices
+            and jax.default_backend() == "mps"
+            and _ham_activation_metal.is_available()
+            and state.temperature.dtype == jnp.float32
+            and not _ham_activation_metal.has_tracer(
+                state, aer, air_density, pressure, tke, omega, params
+            )
+        ):
+            state_tr = {
+                k: state.tracers[k]
+                for k in self._activating_mass_names
+                if k in state.tracers
+            }
+            raw_run = (diagnostics.get("_tendency_run") or {}).get("tracers", {})
+            run_tr = {
+                k: raw_run[k]
+                for k in self._activating_mass_names
+                if k in raw_run
+            }
+            dt_sec = diagnostics.get("_dt_seconds", 0.0)
+            prep_fn = _get_ham_arg_metal_prep_jit(
+                spec, self._active_indices, self._activating_mass_names
+            )
+            cell_stack, mode_stack = prep_fn(
+                state.temperature,
+                state.specific_humidity,
+                state_tr,
+                run_tr,
+                dt_sec,
+                aer.r_dry,
+                aer.number,
+                air_density,
+                pressure,
+                tke,
+                omega,
+            )
+            scale = params.aero_scale.astype(jnp.float32)
+            (
+                cdncact,
+                activated_fraction,
+                updraft_mean,
+                number_frac,
+                mass_frac,
+            ) = _ham_activation_metal.run_ham_arg_metal(
+                cell_stack=cell_stack,
+                mode_stack=mode_stack,
+                cell_shape=state.temperature.shape,
+                w_min=params.w_min,
+                fact_tke=params.fact_tke,
+                w_sigma_min=params.w_sigma_min,
+                w_scale=params.w_scale,
+                aero_scale=scale,
+                n_modes=len(spec.modes),
+                active_indices=self._active_indices,
+                sigma_g=self._sigma_g,
+                cmedr2mmedr=self._cmedr2mmedr,
+                n_pdf_bins=self._n_pdf_bins(),
+            )
+            tendency = PhysicsTendency.zeros(state.temperature.shape)
+            return tendency, {
+                **diagnostics,
+                "activated_cdnc": cdncact,
+                "activation_potential": cdncact,
+                "activated_fraction": activated_fraction,
+                "_jam_activation": JamActivationData(
+                    number_frac=number_frac,
+                    mass_frac=mass_frac,
+                    number_scale=scale,
+                ),
+                UPDRAFT_MEAN_KEY: updraft_mean,
+            }
 
         sigma_g = jnp.asarray(self._sigma_g)
         can_activate = jnp.asarray(self._can_activate)
@@ -246,16 +498,6 @@ class HamActivation(PhysicsTerm):
 
         mass = self._mass_view(state, diagnostics)
         a_coef, b_coef = koehler_ab(spec, mass, state.temperature)
-
-        tke = self._tke(diagnostics, state.temperature.shape)
-        omega = diagnostics.get("_dycore_fields", {}).get(
-            "omega", jnp.zeros_like(state.temperature))
-        # The mean updraft of exactly these inputs, for the AeroCom
-        # ``wb_activ`` diagnostic (which runs after the TKE is updated).
-        # Not read here: the activation's own outputs do not depend on it.
-        updraft_mean = jnp.broadcast_to(
-            self.updraft_mean(diagnostics, tke, omega, air_density),
-            state.temperature.shape)
 
         # Broadcasting-native: never assume a fixed horizontal/level rank.
         # ``_jam_state`` fields are (n_modes, *cell); read the cell rank off
@@ -273,6 +515,7 @@ class HamActivation(PhysicsTerm):
             w, _ = ham_updraft(tke, omega, air_density, params.w_min,
                                 params.fact_tke_lin_leaitch, n_pdf_bins=None,
                                 w_scale=params.w_scale)
+            updraft_mean = jnp.broadcast_to(w[0], state.temperature.shape)
             # convective-cut outputs (na_cv, cdncact_cv) are not part of
             # this term's contract -- only the stratiform pair is used.
             na, _na_cv, cdncact, _cdncact_cv = lin_leaitch(
@@ -303,39 +546,53 @@ class HamActivation(PhysicsTerm):
             mass_frac = jnp.where(can_activate_col, mass_tail, 0.0)
         else:
             n_pdf_bins = self._n_pdf_bins()
-            w, pwpdf = ham_updraft(tke, omega, air_density, params.w_min,
-                                    params.fact_tke, n_pdf_bins=n_pdf_bins,
-                                    w_sigma_min=params.w_sigma_min,
-                                    w_scale=params.w_scale)
+            if n_pdf_bins is None:
+                w, pwpdf = ham_updraft(
+                    tke, omega, air_density, params.w_min, params.fact_tke,
+                    n_pdf_bins=None, w_sigma_min=params.w_sigma_min,
+                    w_scale=params.w_scale,
+                )
+                updraft_mean = jnp.broadcast_to(w[0], state.temperature.shape)
+            else:
+                w_scale_arr = jnp.asarray(params.w_scale, dtype=jnp.asarray(tke).dtype)
+                scale_ok = w_scale_arr > 0.0
+                w_safe, pwpdf_safe = ham_updraft(
+                    tke, omega, air_density, params.w_min, params.fact_tke,
+                    n_pdf_bins=n_pdf_bins, w_sigma_min=params.w_sigma_min,
+                    w_scale=jnp.where(scale_ok, w_scale_arr, 1.0),
+                )
+                weight = jnp.where(w_safe > ZEPS, pwpdf_safe, 0.0)
+                total = jnp.sum(weight, axis=0)
+                ok = scale_ok & (total > 0.0)
+                updraft_mean = jnp.broadcast_to(
+                    jnp.where(
+                        ok,
+                        jnp.sum(w_safe * weight, axis=0) / jnp.where(ok, total, 1.0),
+                        0.0,
+                    ),
+                    state.temperature.shape,
+                )
+                w = jnp.where(scale_ok, w_safe, 0.0)
+                pwpdf = jnp.where(scale_ok, pwpdf_safe, 0.0)
             esw = saturation_vapor_pressure(state.temperature, phase="water")
-            cdncact, number_frac, _activated_number, _sm, _smax, rc = ham_arg(
-                aer.r_dry, number_vol, a_coef, b_coef, can_activate, sigma_g,
-                w, pwpdf, state.temperature, pressure, state.specific_humidity, esw,
+            cdncact, number_frac, mass_frac = ham_arg_fractions(
+                aer.r_dry,
+                number_vol,
+                a_coef,
+                b_coef,
+                self._active_indices,
+                self._sigma_g,
+                self._cmedr2mmedr,
+                w,
+                pwpdf,
+                state.temperature,
+                pressure,
+                state.specific_humidity,
+                esw,
             )
-            n_total = jnp.sum(jnp.where(can_activate_col, number_vol, 0.0), axis=0)
-            # ham_activ_abdulrazzak_ghan never computes a mass-activated
-            # fraction itself (ll_numb = .TRUE. throughout), but giving the
-            # term the same MASS fraction ArgActivation publishes re-runs
-            # ham_logtail's MASS branch (mass_factor = cmedr2mmedr) at the
-            # SAME critical radius rc -- HAM's own technique for turning a
-            # number-tail fraction into a mass-tail one at a critical
-            # radius, exactly as ``ic_scav_nuc`` (mo_ham_wetdep.f90:684-795)
-            # already does for in-cloud nucleation scavenging: it calls
-            # ham_m7_logtail twice at the SAME rcritrad, once with
-            # ll_trac_phase = .TRUE. (number) and once .FALSE. (mass).
-            cmedr2mmedr = mode_col(jnp.asarray(self._cmedr2mmedr), ndim_cell)[
-                :, jnp.newaxis, ...]
-            ln_sigma = mode_col(jnp.log(sigma_g), ndim_cell)[:, jnp.newaxis, ...]
-            r_dry_w = aer.r_dry[:, jnp.newaxis, ...]
-            fracn_mass = ham_logtail(r_dry_w, rc, ln_sigma, mass_factor=cmedr2mmedr)
-            top = jnp.sum(fracn_mass * pwpdf[jnp.newaxis, ...], axis=1)
-            bot = jnp.sum(pwpdf, axis=0)
-            bot_ok = bot > 0.0
-            mass_frac = jnp.where(
-                can_activate_col,
-                jnp.where(bot_ok, top / jnp.where(bot_ok, bot, 1.0), 0.0),
-                0.0,
-            )
+            n_total = jnp.zeros_like(cdncact)
+            for idx in self._active_indices:
+                n_total = n_total + number_vol[idx]
 
         # ``aero_scale``: the one place the activated number is scaled; the
         # published keys below and the fraction derived from it all read it.
@@ -359,3 +616,283 @@ class HamActivation(PhysicsTerm):
             ),
             UPDRAFT_MEAN_KEY: updraft_mean,
         }
+
+    def _call_mps_stacked(
+        self,
+        vec_state,
+        state_tr_tup,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_list,
+        tracer_keys,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        band_config,
+        forcing,
+        terrain,
+    ):
+        del tracer_keys, band_config, forcing, terrain
+        if (
+            self._scheme != "arg"
+            or not self._active_indices
+            or not _ham_activation_metal.is_available()
+        ):
+            return None
+        params = self.params.get_value()
+        aer = dyn_diag["_jam_state"]
+        air_density = dyn_diag["air_density"]
+        pressure = dyn_diag["pressure_full"]
+        tke = self._tke(dyn_diag, vec_state.temperature.shape)
+        omega = dyn_diag.get("_dycore_fields", {}).get(
+            "omega", jnp.zeros_like(vec_state.temperature)
+        )
+        state_tr = {
+            nm: state_tr_tup[tr_idx_map[nm]]
+            for nm in self._activating_mass_names
+            if nm in tr_idx_map
+        }
+        run_tr = {
+            nm: acc_tr_list[tr_idx_map[nm]]
+            for nm in self._activating_mass_names
+            if nm in tr_idx_map
+        }
+        prep_fn = _get_ham_arg_metal_prep_jit(
+            self._spec,
+            self._active_indices,
+            self._activating_mass_names,
+        )
+        cell_stack, mode_stack = prep_fn(
+            vec_state.temperature,
+            vec_state.specific_humidity,
+            state_tr,
+            run_tr,
+            jnp.float32(dt_seconds),
+            aer.r_dry,
+            aer.number,
+            air_density,
+            pressure,
+            tke,
+            omega,
+        )
+        scale = params.aero_scale.astype(jnp.float32)
+        (
+            cdncact,
+            activated_fraction,
+            updraft_mean,
+            number_frac,
+            mass_frac,
+        ) = _ham_activation_metal.run_ham_arg_metal(
+            cell_stack=cell_stack,
+            mode_stack=mode_stack,
+            cell_shape=vec_state.temperature.shape,
+            w_min=params.w_min,
+            fact_tke=params.fact_tke,
+            w_sigma_min=params.w_sigma_min,
+            w_scale=params.w_scale,
+            aero_scale=scale,
+            n_modes=len(self._spec.modes),
+            active_indices=self._active_indices,
+            sigma_g=self._sigma_g,
+            cmedr2mmedr=self._cmedr2mmedr,
+            n_pdf_bins=self._n_pdf_bins(),
+        )
+        out_diag = {
+            **dyn_diag,
+            "activated_cdnc": cdncact,
+            "activation_potential": cdncact,
+            "activated_fraction": activated_fraction,
+            "_jam_activation": JamActivationData(
+                number_frac=number_frac,
+                mass_frac=mass_frac,
+                number_scale=scale,
+            ),
+            UPDRAFT_MEAN_KEY: updraft_mean,
+        }
+        return acc_u, acc_v, acc_t, acc_q, acc_tr_list, out_diag
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        state_tr_mx,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        forcing,
+        terrain,
+        mps_dev,
+    ):
+        del stale_in_jax, forcing, terrain
+        jam_mx = mlx_ctx.get("jam_mx")
+        if (
+            self._scheme != "arg"
+            or not self._active_indices
+            or self._spec.cloud_borne
+            or vec_state.temperature.ndim != 2
+            or jam_mx is None
+            or not _ham_activation_metal.is_available()
+            or not all(nm in tr_idx_map for nm in self._activating_mass_names)
+        ):
+            return None
+        import mlx.core as mx
+        import numpy as np
+        from jcm.physics._mps_staged import get_col_diag_mlx, jax_to_mx
+
+        params = self.params.get_value()
+        cell_shape = vec_state.temperature.shape
+        n_cells = int(cell_shape[0]) * int(cell_shape[1])
+
+        tp_mx = mlx_ctx.get("tp_mx")
+        if tp_mx is not None:
+            t_mx = tp_mx[0].reshape(n_cells)
+            p_mx = tp_mx[1].reshape(n_cells)
+        else:
+            t_mx = mx.array(np.array(vec_state.temperature, copy=False)).reshape(
+                n_cells
+            )
+            p_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "pressure_full").reshape(
+                n_cells
+            )
+        q_mx = mlx_ctx.get("q_mx")
+        if q_mx is None:
+            q_mx = mx.array(
+                np.array(vec_state.specific_humidity, copy=False)
+            )
+            mlx_ctx["q_mx"] = q_mx
+        q_flat_mx = q_mx.reshape(n_cells)
+        rho_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "air_density")
+        rho_flat_mx = rho_mx.reshape(n_cells)
+
+        tke_mx = mlx_ctx.get("tke_mx")
+        if tke_mx is None:
+            if "vertical_diffusion" in dyn_diag:
+                tke_mx = jax_to_mx(dyn_diag["vertical_diffusion"].tke).reshape(
+                    n_cells
+                )
+            else:
+                tke_mx = mx.zeros((n_cells,), dtype=mx.float32)
+        else:
+            tke_mx = tke_mx.reshape(n_cells)
+
+        omega_j = dyn_diag.get("_dycore_fields", {}).get("omega")
+        if omega_j is not None:
+            omega_mx = mlx_ctx.get("omega_mx")
+            if omega_mx is None:
+                omega_mx = jax_to_mx(omega_j)
+                mlx_ctx["omega_mx"] = omega_mx
+            omega_flat_mx = omega_mx.reshape(n_cells)
+        else:
+            omega_flat_mx = mx.zeros((n_cells,), dtype=mx.float32)
+
+        t_clip = mx.clip(t_mx, 50.0, 400.0)
+        ln_esw = (
+            -6096.9385 / t_clip
+            + 21.2409642
+            - 0.02711193 * t_clip
+            + 1.673952e-5 * (t_clip * t_clip)
+            + 2.433502 * mx.log(t_clip)
+        )
+        esw_flat_mx = mx.maximum(mx.exp(ln_esw), 1.17549435e-38)
+        cell_in_mx = mx.stack(
+            [
+                t_mx,
+                p_mx,
+                q_flat_mx,
+                esw_flat_mx,
+                tke_mx,
+                omega_flat_mx,
+                rho_flat_mx,
+            ],
+            axis=0,
+        )
+
+        mode_sp_specs = []
+        for idx_m in self._active_indices:
+            mode = self._spec.modes[idx_m]
+            sp_entries = []
+            for sp in mode.species:
+                nm = mass_name(sp, mode.short)
+                nion, osm = HAM_ELECTROLYTE.get(sp, (0, 0.0))
+                props = self._spec.species_props(sp)
+                top_coef = (
+                    float(nion * osm / props.molar_mass) if nion > 0 else 0.0
+                )
+                inv_dens = float(1.0 / props.density) if nion > 0 else 0.0
+                sp_entries.append((tr_idx_map[nm], top_coef, inv_dens))
+            mode_sp_specs.append(tuple(sp_entries))
+
+        mode_in_mx = _ham_activation_metal.build_koehler_mode_stack_mlx(
+            state_tr_mx=state_tr_mx,
+            acc_tr_mx=acc_tr_mx,
+            jam_mx=jam_mx,
+            cell_in_mx=cell_in_mx,
+            dt_f=float(dt_seconds),
+            active_indices=self._active_indices,
+            mode_sp_specs=tuple(mode_sp_specs),
+        )
+        need_jax_frac = mlx_ctx.get("act_jax_readers") != ()
+        mlx_out3d_accum = mlx_ctx.get("mlx_out3d_accum")
+        ph_3d = mlx_ctx.get("mlx_out3d_placeholders", {}).get("cld_3d")
+        defer_jax_cell = (
+            mlx_out3d_accum is not None
+            and not need_jax_frac
+            and not mlx_ctx.get("act_cell_jax_readers")
+            and not mlx_ctx.get("materialize_final_carry", False)
+            and ph_3d is not None
+        )
+        (
+            cdncact,
+            activated_fraction,
+            updraft_mean,
+            number_frac,
+            mass_frac,
+            frac_3d_mx,
+            cdncact_mx,
+            scale_f,
+            scale_j,
+        ) = _ham_activation_metal.run_ham_arg_mlx(
+            cell_in_mx=cell_in_mx,
+            mode_in_mx=mode_in_mx,
+            cell_shape=vec_state.temperature.shape,
+            w_min=params.w_min,
+            fact_tke=params.fact_tke,
+            w_sigma_min=params.w_sigma_min,
+            w_scale=params.w_scale,
+            aero_scale=params.aero_scale,
+            n_modes=len(self._spec.modes),
+            active_indices=self._active_indices,
+            sigma_g=self._sigma_g,
+            cmedr2mmedr=self._cmedr2mmedr,
+            n_pdf_bins=self._n_pdf_bins(),
+            mps_dev=mps_dev,
+            need_jax_frac=need_jax_frac,
+            mlx_out3d_accum=mlx_out3d_accum,
+            defer_jax_cell=defer_jax_cell,
+            ph_3d=ph_3d,
+        )
+        mlx_ctx["jam_act_frac_mx"] = frac_3d_mx
+        mlx_ctx["cdncact_mx"] = cdncact_mx
+        mlx_ctx["act_number_scale"] = scale_f
+        out_diag = {
+            **dyn_diag,
+            "activated_cdnc": cdncact,
+            "activation_potential": cdncact,
+            "activated_fraction": activated_fraction,
+            "_jam_activation": JamActivationData(
+                number_frac=number_frac,
+                mass_frac=mass_frac,
+                number_scale=scale_j,
+            ),
+            UPDRAFT_MEAN_KEY: updraft_mean,
+        }
+        return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, out_diag

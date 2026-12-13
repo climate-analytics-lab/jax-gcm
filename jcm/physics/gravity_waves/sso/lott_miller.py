@@ -491,55 +491,57 @@ def _orosetup(
     pri = jnp.concatenate([jnp.zeros(1), pri_int, jnp.array([9999.0])])
 
     # ----- kkenvh: top of envelope/blocked layer (lines 886-910) ------------
-    # Cumulative integral pnu over jk = 2..klev-1 going UP (Fortran loop is
-    # in increasing jk = 2..klev-1 with values appearing only when jk >= kknu).
-    # Crossing of pnu=gfrcrit → kkenvh.
-    # In 0-based: jk = 1..nlev-2.
-    def cum_pnu_step(carry, k):
+    # Cumulative integral pnu over jk = 2..klev-1 going UP (0-based: 1..nlev-2).
+    k_int = jnp.arange(1, nlev - 1, dtype=jnp.int32)
+    zwind_dotted_arr = (
+        (pulow * pum1[1:nlev - 1] + pvlow * pvm1[1:nlev - 1])
+        / jnp.sqrt(jnp.maximum(pulow ** 2 + pvlow ** 2,
+                               _MIN_LOW_LEVEL_WIND ** 2))
+    )
+    zwind_arr = jnp.sqrt(
+        jnp.maximum(zwind_dotted_arr ** 2, _MIN_LOW_LEVEL_WIND ** 2))
+    zstabm_arr = jnp.sqrt(jnp.maximum(pstab[1:nlev - 1], _MIN_BV_FREQ))
+    zstabp_arr = jnp.sqrt(jnp.maximum(pstab[2:nlev], _MIN_BV_FREQ))
+    inc_arr = (
+        pmair[1:nlev - 1]
+        * ((zstabp_arr / prho[2:nlev] + zstabm_arr / prho[1:nlev - 1]) * 0.5)
+        / zwind_arr
+    )
+    _unroll_int = max(nlev - 2, 1) if jax.default_backend() == "mps" else 1
+
+    def cum_pnu_step(carry, xs):
         pnu_prev, kkenvh = carry
+        k, inc_raw = xs
         active = k >= kknu
-        zwind_dotted = ((pulow * pum1[k] + pvlow * pvm1[k])
-                        / jnp.sqrt(jnp.maximum(pulow ** 2 + pvlow ** 2,
-                                               _MIN_LOW_LEVEL_WIND ** 2)))
-        zwind = jnp.sqrt(jnp.maximum(zwind_dotted ** 2, _MIN_LOW_LEVEL_WIND ** 2))
-        zstabm = jnp.sqrt(jnp.maximum(pstab[k], _MIN_BV_FREQ))
-        zstabp = jnp.sqrt(jnp.maximum(pstab[k + 1], _MIN_BV_FREQ))
-        zrhom = prho[k]
-        zrhop = prho[k + 1]
-        increment = pmair[k] * ((zstabp / zrhop + zstabm / zrhom) * 0.5) / zwind
-        increment = jnp.where(active, increment, 0.0)
+        increment = jnp.where(active, inc_raw, 0.0)
         pnu_new = pnu_prev + increment
-        crossed = (pnu_prev <= _CRITICAL_FROUDE) & (pnu_new > _CRITICAL_FROUDE) & (kkenvh == nlev - 1)
+        crossed = ((pnu_prev <= _CRITICAL_FROUDE)
+                   & (pnu_new > _CRITICAL_FROUDE)
+                   & (kkenvh == nlev - 1))
         kkenvh_new = jnp.where(crossed & active, k, kkenvh).astype(jnp.int32)
         return (pnu_new, kkenvh_new), None
 
     init_pnu = (jnp.array(0.0), jnp.int32(nlev - 1))
     (pnu_final, kkenvh), _ = lax.scan(
-        cum_pnu_step, init_pnu, jnp.arange(1, nlev - 1, dtype=jnp.int32),
+        cum_pnu_step, init_pnu, (k_int, inc_arr), unroll=_unroll_int,
     )
 
     # ----- kkcrith: dynamical-mixing-height cumulative integral (lines 921-941)
-    # Same accumulation but loops jk = klev-1 down to 2 (decreasing); crosses pi/2.
-    def cum_kkcrith_step(carry, k):
+    # Same accumulation looping jk = klev-1 down to 2 (decreasing); crosses pi/2.
+    def cum_kkcrith_step(carry, xs):
         znup_prev, kkcrith = carry
-        zwind_dotted = ((pulow * pum1[k] + pvlow * pvm1[k])
-                        / jnp.sqrt(jnp.maximum(pulow ** 2 + pvlow ** 2,
-                                               _MIN_LOW_LEVEL_WIND ** 2)))
-        zwind = jnp.sqrt(jnp.maximum(zwind_dotted ** 2, _MIN_LOW_LEVEL_WIND ** 2))
-        zstabm = jnp.sqrt(jnp.maximum(pstab[k], _MIN_BV_FREQ))
-        zstabp = jnp.sqrt(jnp.maximum(pstab[k + 1], _MIN_BV_FREQ))
-        zrhom = prho[k]
-        zrhop = prho[k + 1]
-        increment = pmair[k] * ((zstabp / zrhop + zstabm / zrhom) * 0.5) / zwind
+        k, increment = xs
         znup_new = znup_prev + increment
-        crossed = (znup_prev <= jnp.pi / 2) & (znup_new > jnp.pi / 2) & (kkcrith == nlev - 1)
+        crossed = ((znup_prev <= jnp.pi / 2)
+                   & (znup_new > jnp.pi / 2)
+                   & (kkcrith == nlev - 1))
         kkcrith_new = jnp.where(crossed, k, kkcrith).astype(jnp.int32)
         return (znup_new, kkcrith_new), None
 
     init_kkcrith = (jnp.array(0.0), jnp.int32(nlev - 1))
     (_, kkcrith), _ = lax.scan(
-        cum_kkcrith_step, init_kkcrith,
-        jnp.arange(nlev - 2, 0, -1, dtype=jnp.int32),
+        cum_kkcrith_step, init_kkcrith, (k_int, inc_arr),
+        reverse=True, unroll=_unroll_int,
     )
     kkcrith = jnp.minimum(kkcrith, kknu)
     # Fortran clamps kkcrith >= 2*ilevh (1-based) → 2*ilevh-1 (0-based).
@@ -658,39 +660,38 @@ def _gwprofil(paphm1, prho, pri, pstab, pvph, pdmod, ptau0, pstd, psig,
     # processed in previous iter; for jk=klev that's the surface ptau[klev+1]
     # which equals ptau0). So state is ptau[h+1] from previous iteration.
 
-    def sat_step(carry, h):
-        ptau = carry
-        # h goes nlev, nlev-1, ..., 1
-        znorm = prho[h] * jnp.sqrt(jnp.maximum(pstab[h], _MIN_BV_FREQ)) * pvph[h]
-        zdz2 = (ptau[h] / jnp.maximum(znorm, _MIN_BV_FREQ)
+    def sat_step(ptau_hp1, xs):
+        h, prho_h, pstab_h, pvph_h, pri_h, ptau_h = xs
+        znorm = prho_h * jnp.sqrt(jnp.maximum(pstab_h, _MIN_BV_FREQ)) * pvph_h
+        zdz2 = (ptau_h / jnp.maximum(znorm, _MIN_BV_FREQ)
                 / _safe_denom(zoro, _MIN_ANISOTROPY))
 
-        # Saturation only for h < kkcrith
         active = h < kkcrith
-        # Two break conditions:
-        zero_branch = (ptau[h + 1] < _MIN_ANISOTROPY) | (h <= kcrit)
-        # Else: compute zriw and possibly cap ptau.
-        zsqr = jnp.sqrt(jnp.maximum(pri[h], 1e-30))
-        zalfa = (jnp.sqrt(jnp.maximum(pstab[h] * zdz2, 0.0))
-                 / _safe_denom(pvph[h], _MIN_LOW_LEVEL_WIND))
-        zriw = pri[h] * (1.0 - zalfa) / (1.0 + zalfa * zsqr) ** 2
+        zero_branch = (ptau_hp1 < _MIN_ANISOTROPY) | (h <= kcrit)
+        zsqr = jnp.sqrt(jnp.maximum(pri_h, 1e-30))
+        zalfa = (jnp.sqrt(jnp.maximum(pstab_h * zdz2, 0.0))
+                 / _safe_denom(pvph_h, _MIN_LOW_LEVEL_WIND))
+        zriw = pri_h * (1.0 - zalfa) / (1.0 + zalfa * zsqr) ** 2
         zdel = 4.0 / zsqr / _CRITICAL_RICHARDSON + 1.0 / _CRITICAL_RICHARDSON ** 2 + 4.0 / _CRITICAL_RICHARDSON
         zb = 1.0 / _CRITICAL_RICHARDSON + 2.0 / zsqr
         zalpha = 0.5 * (-zb + jnp.sqrt(jnp.maximum(zdel, 0.0)))
-        zdz2n = (pvph[h] * zalpha) ** 2 / jnp.maximum(pstab[h], _MIN_BV_FREQ)
+        zdz2n = (pvph_h * zalpha) ** 2 / jnp.maximum(pstab_h, _MIN_BV_FREQ)
         ptau_capped = znorm * zdz2n * zoro
-        # If zriw < grcrit, replace with capped value; otherwise keep current.
-        ptau_new_uncapped = jnp.where(zriw < _CRITICAL_RICHARDSON, ptau_capped, ptau[h])
-        # Limit: ptau[h] = min(ptau[h], ptau[h+1])
-        ptau_after_min = jnp.minimum(ptau_new_uncapped, ptau[h + 1])
-        # Apply zero_branch
+        ptau_new_uncapped = jnp.where(zriw < _CRITICAL_RICHARDSON, ptau_capped, ptau_h)
+        ptau_after_min = jnp.minimum(ptau_new_uncapped, ptau_hp1)
         ptau_h_new = jnp.where(zero_branch, 0.0, ptau_after_min)
-        # Only modify if active (h < kkcrith)
-        ptau_h_final = jnp.where(active, ptau_h_new, ptau[h])
-        return ptau.at[h].set(ptau_h_final), None
+        ptau_h_final = jnp.where(active, ptau_h_new, ptau_h)
+        return ptau_h_final, ptau_h_final
 
-    indices_down = jnp.arange(nlev, 0, -1)
-    ptau_after_sat, _ = lax.scan(sat_step, ptau_init, indices_down)
+    h_levels = jnp.arange(1, nlev + 1, dtype=jnp.int32)
+    sat_xs = (
+        h_levels, prho[1:], pstab[1:], pvph[1:], pri[1:], ptau_init[1:],
+    )
+    _unroll_sat = max(nlev, 1) if jax.default_backend() == "mps" else 1
+    _, ptau_1_to_nlev = lax.scan(
+        sat_step, ptau_init[nlev], sat_xs, reverse=True, unroll=_unroll_sat,
+    )
+    ptau_after_sat = jnp.concatenate([ptau_init[:1], ptau_1_to_nlev], axis=0)
 
     # ----- Reorganization at low level + model top (lines 1242-1291) -------
     # In Fortran 1-based: loop jk=1..klev. If jk > kkcrith: linear interp.
@@ -1085,6 +1086,40 @@ class LottMillerSso(PhysicsTerm):
         v_wind = _cols(state.v_wind)
         ncols = temperature.shape[1]
 
+        from jcm.physics.gravity_waves.sso import _sso_metal
+
+        if _sso_metal.can_use_sso_metal(
+            temperature,
+            u_wind,
+            v_wind,
+            pressure_full,
+            pressure_half,
+            height_full,
+            terrain,
+            params,
+            dt,
+        ):
+            du, dv, dt_temp = _sso_metal.run_sso_metal_arrays(
+                dt=dt,
+                pressure_full=pressure_full,
+                pressure_half=pressure_half,
+                height_full=height_full,
+                temperature=temperature,
+                u_wind=u_wind,
+                v_wind=v_wind,
+                terrain=terrain,
+                params=params,
+                nktopg=nktopg,
+                ntop=1,
+            )
+            return PhysicsTendency(
+                u_wind=du.reshape((nlev,) + horiz),
+                v_wind=dv.reshape((nlev,) + horiz),
+                temperature=dt_temp.reshape((nlev,) + horiz),
+                specific_humidity=jnp.zeros_like(state.specific_humidity),
+                tracers={},
+            ), diagnostics
+
         layer_mass = (
             (pressure_half[1:, :] - pressure_half[:-1, :])
             / _physical_constants.grav
@@ -1139,3 +1174,141 @@ class LottMillerSso(PhysicsTerm):
             specific_humidity=jnp.zeros_like(state.specific_humidity),
             tracers={},
         ), diagnostics
+
+    def _call_mps_stacked(
+        self,
+        vec_state,
+        state_tr_tup,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_list,
+        tracer_keys,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        band_config,
+        forcing,
+        terrain,
+    ):
+        del (
+            state_tr_tup,
+            tracer_keys,
+            tr_idx_map,
+            band_config,
+            forcing,
+        )
+        if self._nktopg is None:
+            return None
+        params = self.params.get_value()
+        from jcm.physics.gravity_waves.sso import _sso_metal
+
+        if not _sso_metal.can_use_sso_metal(
+            vec_state.temperature,
+            vec_state.u_wind,
+            vec_state.v_wind,
+            dyn_diag["pressure_full"],
+            dyn_diag["pressure_half"],
+            dyn_diag["height_full"],
+            terrain,
+            params,
+            dt_seconds,
+        ):
+            return None
+        du, dv, dt_temp = _sso_metal.run_sso_metal_arrays(
+            dt=dt_seconds,
+            pressure_full=dyn_diag["pressure_full"],
+            pressure_half=dyn_diag["pressure_half"],
+            height_full=dyn_diag["height_full"],
+            temperature=vec_state.temperature,
+            u_wind=vec_state.u_wind,
+            v_wind=vec_state.v_wind,
+            terrain=terrain,
+            params=params,
+            nktopg=self._nktopg,
+            ntop=1,
+        )
+        new_u, new_v, new_t = _sso_metal._get_sso_add_jit()(
+            acc_u, acc_v, acc_t, du, dv, dt_temp
+        )
+        return new_u, new_v, new_t, acc_q, acc_tr_list, dyn_diag
+
+    def _call_mps_mlx(
+        self,
+        vec_state,
+        state_tr_mx,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        forcing,
+        terrain,
+        mps_dev,
+    ):
+        del state_tr_mx, stale_in_jax, tr_idx_map, forcing
+        if self._nktopg is None:
+            return None
+        params = self.params.get_value()
+        from jcm.physics.gravity_waves.sso import _sso_metal
+
+        if not _sso_metal.can_use_sso_metal(
+            vec_state.temperature,
+            vec_state.u_wind,
+            vec_state.v_wind,
+            dyn_diag["pressure_full"],
+            dyn_diag["pressure_half"],
+            dyn_diag["height_full"],
+            terrain,
+            params,
+            dt_seconds,
+        ):
+            return None
+        import mlx.core as mx
+        import numpy as np
+        from jcm.physics._mps_staged import get_col_diag_mlx, jax_to_mx
+
+        tp_mx = mlx_ctx.get("tp_mx")
+        if tp_mx is not None:
+            temp_mx = tp_mx[0]
+            p_full_mx = tp_mx[1]
+        else:
+            temp_mx = jax_to_mx(vec_state.temperature)
+            p_full_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "pressure_full")
+        p_half_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "pressure_half")
+        h_full_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "height_full")
+        uv_mx = mlx_ctx.get("uv_wind_mx")
+        if uv_mx is None:
+            uv_mx = (
+                jax_to_mx(vec_state.u_wind),
+                jax_to_mx(vec_state.v_wind),
+            )
+            mlx_ctx["uv_wind_mx"] = uv_mx
+        pending = mlx_ctx.pop("pending_gwd_d3_mx", None)
+        d3_mx = _sso_metal.run_sso_mlx(
+            dt_f=float(dt_seconds),
+            p_full_mx=p_full_mx,
+            p_half_mx=p_half_mx,
+            h_full_mx=h_full_mx,
+            temp_mx=temp_mx,
+            u_mx=uv_mx[0],
+            v_mx=uv_mx[1],
+            terrain=terrain,
+            params=params,
+            nktopg=self._nktopg,
+            ntop=1,
+            prev_d3_mx=pending,
+            return_d3=True,
+        )
+        mx.eval(d3_mx)
+        d3_j = jax.device_put(np.array(d3_mx, copy=False), mps_dev)
+        new_u, new_v, new_t = _sso_metal._get_sso_add3_jit()(
+            acc_u, acc_v, acc_t, d3_j
+        )
+        return new_u, new_v, new_t, acc_q, acc_tr_mx, dyn_diag

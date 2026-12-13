@@ -25,10 +25,12 @@ tracers ride along.
 
 from __future__ import annotations
 
-from typing import ClassVar
+import functools
+from typing import Any, ClassVar
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import tree_math
 from flax import nnx
 
@@ -39,6 +41,65 @@ from jcm.physics_interface import PhysicsTendency, working_tracers
 #: layer is far thinner than any real grid); keeps the guarded-division
 #: VJPs clear of the float32 squared-underflow window.
 _DM_FLOOR = 1.0e-3
+
+
+@functools.lru_cache(maxsize=8)
+def _get_vdiff_prep_jit(tracer_names: tuple[str, ...]):
+    @jax.jit
+    def _prep(state_tracers, run_tracers, temp_ref, kh, rho, dz, dt):
+        z = jnp.zeros_like(temp_ref)
+        qs = []
+        for nm in tracer_names:
+            base = state_tracers.get(nm, z)
+            rt = run_tracers.get(nm) if run_tracers is not None else None
+            if rt is not None and jnp.ndim(rt) == jnp.ndim(base):
+                qs.append(base + dt * rt)
+            else:
+                qs.append(base)
+        q = jnp.stack(qs, axis=0)
+        env = jnp.stack([kh, rho, dz], axis=0)
+        return q, env
+
+    return _prep
+
+
+@functools.lru_cache(maxsize=8)
+def _get_vdiff_unpack_jit(tracer_names: tuple[str, ...]):
+    @jax.jit
+    def _unpack(dq, temp_ref):
+        z = jnp.zeros_like(temp_ref)
+        tends = {nm: dq[i] for i, nm in enumerate(tracer_names)}
+        return z, tends
+
+    return _unpack
+
+
+@functools.lru_cache(maxsize=8)
+def _get_vdiff_stacked_prep_jit(k_len: int):
+    @jax.jit
+    def _prep(state_sub_tup, acc_sub_tup, kh, rho, dz, dt):
+        q = jnp.stack(
+            [state_sub_tup[k] + dt * acc_sub_tup[k] for k in range(k_len)],
+            axis=0,
+        )
+        env = jnp.stack([kh, rho, dz], axis=0)
+        return q, env
+
+    return _prep
+
+
+@functools.lru_cache(maxsize=8)
+def _get_vdiff_stacked_add_jit(k_len: int):
+    @jax.jit
+    def _add(acc_sub_tup, dq):
+        return tuple(acc_sub_tup[k] + dq[k] for k in range(k_len))
+
+    return _add
+
+
+@jax.jit
+def _vdiff_env_only_jit(kh, rho, dz):
+    return jnp.stack([kh, rho, dz], axis=0)
 
 
 @tree_math.struct
@@ -101,10 +162,12 @@ def diffuse_tracers_implicit(
         return (c_new, d_new), (c_new, d_new)
 
     d0 = jnp.moveaxis(q, 1, 0)                            # (nlev, K, ncols)
+    _unroll = max(a.shape[0], 1) if jax.default_backend() == "mps" else 1
     (_, _), (c_mod, d_mod) = jax.lax.scan(
         forward,
         (jnp.zeros_like(a[0]), jnp.zeros_like(d0[0])),
         (a, b, c, d0),
+        unroll=_unroll,
     )
 
     def backward(x_next, xs):
@@ -117,6 +180,7 @@ def diffuse_tracers_implicit(
         jnp.zeros_like(d0[0]),
         (c_mod, d_mod),
         reverse=True,
+        unroll=_unroll,
     )
     return jnp.moveaxis(x_rev, 0, 1)                      # (K, nlev, ncols)
 
@@ -152,9 +216,177 @@ class TracerVerticalDiffusion(PhysicsTerm):
             params or TracerDiffusionParameters.default()
         )
 
+    def _call_mps_concrete(
+        self, state, diagnostics, vd: Any, params: TracerDiffusionParameters
+    ):
+        from jcm.physics.vertical_diffusion import _tracer_vdiff_metal
+
+        if vd is None:
+            zeros = jnp.zeros_like(state.temperature)
+            tracer_tends = {nm: zeros for nm in self._tracer_names}
+            tendency = PhysicsTendency(
+                u_wind=zeros,
+                v_wind=zeros,
+                temperature=zeros,
+                specific_humidity=zeros,
+                tracers=tracer_tends,
+            )
+            return tendency, diagnostics
+
+        dt = float(diagnostics.get("_dt_seconds", 1800.0))
+        diff_scale = float(np.asarray(params.diffusion_scale))
+        run = diagnostics.get("_tendency_run")
+        run_tracers = run.get("tracers") if isinstance(run, dict) else None
+
+        q_in, env_in = _get_vdiff_prep_jit(self._tracer_names)(
+            state.tracers,
+            run_tracers,
+            state.temperature,
+            vd.kh,
+            diagnostics["air_density"],
+            diagnostics["layer_thickness"],
+            jnp.float32(dt),
+        )
+        params_f = np.array([dt, diff_scale], dtype=np.float32)
+        dq = _tracer_vdiff_metal.run_tracer_vdiff_metal(q_in, env_in, params_f)
+        zeros, tracer_tends = _get_vdiff_unpack_jit(self._tracer_names)(
+            dq, state.temperature
+        )
+        tendency = PhysicsTendency(
+            u_wind=zeros,
+            v_wind=zeros,
+            temperature=zeros,
+            specific_humidity=zeros,
+            tracers=tracer_tends,
+        )
+        return tendency, diagnostics
+
+    def _call_mps_stacked(
+        self,
+        vec_state,
+        state_tr_tup,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_list,
+        tracer_keys: tuple[str, ...],
+        tr_idx_map: dict[str, int],
+        dyn_diag: dict,
+        dt_seconds: float,
+        band_config: Any,
+        forcing,
+        terrain,
+    ):
+        del vec_state, tracer_keys, band_config, forcing, terrain
+        vd = dyn_diag.get("vertical_diffusion")
+        if vd is None or not all(nm in tr_idx_map for nm in self._tracer_names):
+            return None
+        from jcm.physics.vertical_diffusion import _tracer_vdiff_metal
+
+        if not _tracer_vdiff_metal.is_available():
+            return None
+
+        params = self.params.get_value()
+        idx_tuple = tuple(tr_idx_map[nm] for nm in self._tracer_names)
+        k_len = len(idx_tuple)
+        state_sub = tuple(state_tr_tup[i] for i in idx_tuple)
+        acc_sub = tuple(acc_tr_list[i] for i in idx_tuple)
+        dt_f = float(dt_seconds)
+        diff_scale = float(np.asarray(params.diffusion_scale))
+        q_in, env_in = _get_vdiff_stacked_prep_jit(k_len)(
+            state_sub,
+            acc_sub,
+            vd.kh,
+            dyn_diag["air_density"],
+            dyn_diag["layer_thickness"],
+            jnp.float32(dt_f),
+        )
+        params_f = np.array([dt_f, diff_scale], dtype=np.float32)
+        dq = _tracer_vdiff_metal.run_tracer_vdiff_metal(q_in, env_in, params_f)
+        new_sub = _get_vdiff_stacked_add_jit(k_len)(acc_sub, dq)
+        for pos, i in enumerate(idx_tuple):
+            acc_tr_list[i] = new_sub[pos]
+        return acc_u, acc_v, acc_t, acc_q, acc_tr_list, dyn_diag
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        state_tr_mx,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        forcing,
+        terrain,
+        mps_dev,
+    ):
+        del vec_state, mlx_ctx, forcing, terrain, mps_dev
+        vd = dyn_diag.get("vertical_diffusion")
+        if vd is None or not all(nm in tr_idx_map for nm in self._tracer_names):
+            return None
+        from jcm.physics.vertical_diffusion import _tracer_vdiff_metal
+
+        if not _tracer_vdiff_metal.is_available():
+            return None
+        import mlx.core as mx
+        from jcm.physics._mps_staged import (
+            accum_tracer_dq_mlx,
+            gather_working_tracers_mlx,
+        )
+
+        params = self.params.get_value()
+        idx_tuple = tuple(tr_idx_map[nm] for nm in self._tracer_names)
+        dt_f = float(dt_seconds)
+        diff_scale = float(np.asarray(params.diffusion_scale))
+        env_in = _vdiff_env_only_jit(
+            vd.kh, dyn_diag["air_density"], dyn_diag["layer_thickness"]
+        )
+        q_mx = gather_working_tracers_mlx(
+            state_tr_mx, acc_tr_mx, idx_tuple, dt_f, floor_zero=False
+        )
+        env_mx = _tracer_vdiff_metal._as_f32_mx(env_in)
+        params_mx = mx.array(np.array([dt_f, diff_scale], dtype=np.float32))
+        dq_mx = _tracer_vdiff_metal.run_tracer_vdiff_mlx(q_mx, env_mx, params_mx)
+        acc_tr_mx = accum_tracer_dq_mlx(acc_tr_mx, dq_mx, idx_tuple)
+        stale_in_jax.update(idx_tuple)
+        mx.eval(acc_tr_mx)
+        return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag
+
     def __call__(self, state, diagnostics, forcing, terrain):
         params = self.params.get_value()
         vd = diagnostics.get("vertical_diffusion")
+        if (
+            jax.default_backend() == "mps"
+            and not isinstance(state.temperature, jax.core.Tracer)
+            and state.temperature.dtype == jnp.float32
+            and state.temperature.ndim == 2
+            and not any(
+                isinstance(x, jax.core.Tracer)
+                for x in jax.tree_util.tree_leaves(
+                    (
+                        state,
+                        params,
+                        vd.kh if vd is not None else None,
+                        diagnostics.get("air_density"),
+                        diagnostics.get("layer_thickness"),
+                        diagnostics.get("_dt_seconds"),
+                    )
+                )
+            )
+        ):
+            from jcm.physics.vertical_diffusion import _tracer_vdiff_metal
+
+            if _tracer_vdiff_metal.is_available():
+                return self._call_mps_concrete(state, diagnostics, vd, params)
+
         zeros = jnp.zeros_like(state.temperature)
         if vd is None:
             # First step / no vdiff scheme composed: nothing to mix with.

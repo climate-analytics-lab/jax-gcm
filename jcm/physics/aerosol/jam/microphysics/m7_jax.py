@@ -80,6 +80,8 @@ import jcm.constants as c
 from jcm.data import ham_inputs
 from jcm.physics.aerosol.jam.chemistry import gcr_ionisation
 from jcm.physics.aerosol.jam.gas_species import GAS_SPECIES
+from jcm.physics.aerosol.jam.jam_state import JamAerosolState
+from jcm.physics.aerosol.jam.microphysics import _m7_metal
 from jcm.physics.aerosol.jam.microphysics.base import ModalMicrophysicsTerm
 from jcm.physics.aerosol.jam.microphysics.m7_data import M7_SPEC
 from jcm.physics.aerosol.jam.population import ModalAerosolSpec
@@ -277,16 +279,21 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
             condensation=bool(condensation),
         )
 
-        # Store lookup tables as NumPy arrays already cast to the core's working
-        # dtype (jax_enable_x64-immune at construction AND free of per-step
-        # float64->float32 casts or 4-D transposes).
+        # Store large lookup tables as device JAX arrays in the core's working
+        # dtype so they are passed into JIT-compiled executables as buffer
+        # arguments rather than ~230 MB of inline StableHLO constants.
         np_cdt = np.float32 if self._core_f32 else np.float64
+        jnp_cdt = jnp.float32 if self._core_f32 else jnp.float64
         _table64 = load_kappa_table(kappa_table or _default_kappa_table_path())
         _growth_np, _radius_np, _temp_np, _hum_np, _kap_np = (
             np.asarray(x, dtype=np_cdt) for x in _table64)
         self._kappa_dims = tuple(int(d) for d in _growth_np.shape)
-        self._kappa_growth_flat_np = nnx.data(
-            np.ascontiguousarray(np.transpose(_growth_np, (1, 2, 0, 3)).reshape(-1))
+        _growth_flat_np = np.ascontiguousarray(
+            np.transpose(_growth_np, (1, 2, 0, 3)).reshape(-1)
+        )
+        self._kappa_growth_flat_np = nnx.data(_growth_flat_np)
+        self._kappa_growth_flat = nnx.data(
+            jnp.asarray(_growth_flat_np, dtype=jnp_cdt)
         )
         _log_r_np = np.log(_radius_np)
         self._kappa_bounds = tuple(
@@ -299,30 +306,33 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
             )
         )
 
-        self._kazil_table_np = nnx.data(None)
-        self._kazil_flat_np = nnx.data(None)
+        self._kazil_axes = nnx.data(None)
+        self._kazil_flat = nnx.data(None)
         self._kazil_strides: tuple[int, int, int, int] | None = None
-        self._gcr_table_np = nnx.data(None)
+        self._gcr_table = nnx.data(None)
         if nucleation_scheme == 2:
             ham_input_dir = _ham_input_dir()
             _kazil64 = load_kazil_lovejoy_table(_kazil_table_path(ham_input_dir))
-            self._kazil_table_np = nnx.data(
-                tuple(np.asarray(x, dtype=np_cdt) for x in _kazil64)
+            _kazil_np = tuple(np.asarray(x, dtype=np_cdt) for x in _kazil64)
+            self._kazil_axes = nnx.data(
+                tuple(jnp.asarray(x, dtype=jnp_cdt) for x in _kazil_np[:5])
             )
             # PARNUC's 5-D log-rate grid flattened once, with its row strides,
             # for PreparedKazilLovejoyTable's 1-D corner gathers.
-            _pfr_np = self._kazil_table_np[5]
+            _pfr_np = _kazil_np[5]
             _, n_rh, n_h, n_i, n_c = _pfr_np.shape
             s_i = int(n_c)
             s_h = int(n_i) * s_i
             s_rh = int(n_h) * s_h
             s_t = int(n_rh) * s_rh
             self._kazil_strides = (s_t, s_rh, s_h, s_i)
-            self._kazil_flat_np = nnx.data(np.ascontiguousarray(_pfr_np.reshape(-1)))
+            self._kazil_flat = nnx.data(
+                jnp.asarray(np.ascontiguousarray(_pfr_np.reshape(-1)), dtype=jnp_cdt)
+            )
 
             _gcr64 = gcr_ionisation.read_obrien_gcr_ipr(ham_input_dir)
-            self._gcr_table_np = nnx.data(
-                tuple(np.asarray(x, dtype=np_cdt) for x in _gcr64)
+            self._gcr_table = nnx.data(
+                tuple(jnp.asarray(np.asarray(x, dtype=np_cdt), dtype=jnp_cdt) for x in _gcr64)
             )
 
         self._mw_so4_g = self.spec.species_props("so4").molar_mass * 1000.0
@@ -337,6 +347,26 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
                    else self.spec.species_props(sp).hygroscopicity)
                   for i, (sp, cl) in enumerate(M7_COMPONENTS) if cl == cls)
             for cls in M7_CLASSES)
+        self._mps_all_names = (*self._aerosol_names, gas_name("h2so4"))
+        sp_order = ("so4", "bc", "oc", "ss", "du")
+        self._mps_spec_props_np = np.array(
+            [*(self.spec.species_props(sp).density for sp in sp_order)]
+            + [
+                *(
+                    float(kappa_so4)
+                    if (sp == "so4" and kappa_so4 is not None)
+                    else float(self.spec.species_props(sp).hygroscopicity)
+                    for sp in sp_order
+                )
+            ],
+            dtype=np.float32,
+        )
+        self._mps_so4_kappa_core = float(
+            self._sulfate_kwargs.get("sulfate_kappa", 0.60)
+        )
+        self._mps_coat_thresh = float(
+            self._sulfate_kwargs.get("so4_coating_threshold", 1.0)
+        )
         self._coriolis = nnx.data(None)
         self._lat = nnx.data(None)
         self._lon = nnx.data(None)
@@ -350,6 +380,19 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         self._lon = nnx.data(jnp.asarray(lon))
 
     def __call__(self, state, diagnostics, forcing, terrain):
+        if (
+            self._core_f32
+            and self._chunk_size is None
+            and bool(state.tracers)
+            and state.temperature.ndim == 2
+            and state.temperature.dtype == jnp.float32
+            and jax.default_backend() == "mps"
+            and _m7_metal.is_available()
+            and not isinstance(state.temperature, jax.core.Tracer)
+            and not isinstance(diagnostics["air_density"], jax.core.Tracer)
+        ):
+            return self._call_mps_metal(state, diagnostics, forcing, terrain)
+
         out_dtype = state.temperature.dtype
         with self.core_precision_scope():
             tracer_tends, jam_state = self._step(state, diagnostics, forcing, terrain)
@@ -365,13 +408,386 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         )
         return tendency, {**diagnostics, "_jam_state": jam_state}
 
+    def _call_mps_metal(self, state, diagnostics, forcing, terrain):
+        if self._coriolis is None:
+            raise RuntimeError(
+                "M7JaxMicrophysics needs cache_coords (the Coriolis "
+                "parameter of ECHAM's PBL-top diagnostic)."
+            )
+        nuc_scheme = self._options["nucleation_scheme"]
+        if nuc_scheme == 2:
+            if self._lat is None or self._lon is None:
+                raise RuntimeError(
+                    "M7JaxMicrophysics needs cache_coords (lat/lon for "
+                    "the GCR-ionisation geomagnetic coordinate transform)."
+                )
+            if forcing is None or getattr(forcing, "solar", None) is None:
+                raise RuntimeError(
+                    "nucleation_scheme=2 needs forcing.solar (calendar_year/"
+                    "day_of_year/tyear) for the GCR ionisation date dependence."
+                )
+
+        has_clouds = diagnostics.get("clouds") is not None
+        has_vdiff = diagnostics.get("vertical_diffusion") is not None
+        has_orog = terrain is not None and getattr(terrain, "orog", None) is not None
+        forest_raw = (
+            getattr(forcing, "forest_fraction", None)
+            if forcing is not None
+            else None
+        )
+        has_forest = forest_raw is not None
+
+        prep_fn = _get_m7_metal_prep_jit(
+            aerosol_names=self._aerosol_names,
+            h2so4_name=gas_name("h2so4"),
+            nuc_scheme=nuc_scheme,
+            has_clouds=has_clouds,
+            has_vdiff=has_vdiff,
+            has_orog=has_orog,
+            has_forest=has_forest,
+            mw_so4_g=self._mw_so4_g,
+            mw_h2so4_g=self._mw_h2so4_g,
+            so4_kappa_core=self._mps_so4_kappa_core,
+            coat_thresh=self._mps_coat_thresh,
+            kappa_bounds=self._kappa_bounds,
+        )
+        state_tr = {
+            k: state.tracers[k]
+            for k in self._mps_all_names
+            if k in state.tracers
+        }
+        raw_run = (diagnostics.get("_tendency_run") or {}).get("tracers", {})
+        run_tr = {
+            k: raw_run[k] for k in self._mps_all_names if k in raw_run
+        }
+        tr_in, env_in, params_f = prep_fn(
+            state.temperature,
+            state.specific_humidity,
+            state.geopotential,
+            state_tr,
+            run_tr,
+            jnp.asarray(diagnostics["_dt_seconds"], jnp.float32),
+            diagnostics["air_density"],
+            diagnostics["pressure_full"],
+            diagnostics["clouds"].cloud_fraction if has_clouds else None,
+            diagnostics["vertical_diffusion"].surface_friction_velocity
+            if has_vdiff
+            else None,
+            terrain.orog if has_orog else None,
+            forest_raw,
+            self._coriolis,
+            self._lat if nuc_scheme == 2 else None,
+            self._lon if nuc_scheme == 2 else None,
+            forcing.solar if nuc_scheme == 2 else None,
+            self._gcr_table if nuc_scheme == 2 else None,
+        )
+        tend_26, jam_6x7 = _m7_metal.run_m7_step_metal(
+            tr_in=tr_in,
+            env_in=env_in,
+            params_f=params_f,
+            spec_props_np=self._mps_spec_props_np,
+            kappa_growth_flat=self._kappa_growth_flat,
+            kappa_dims=self._kappa_dims,
+            kazil_axes=self._kazil_axes if nuc_scheme == 2 else None,
+            kazil_flat=self._kazil_flat if nuc_scheme == 2 else None,
+            coag_on=self._options["coagulation"],
+            cond_on=self._options["condensation"],
+            nuc_scheme=nuc_scheme,
+            org_scheme=self._options["organic_scheme"],
+        )
+        tendency, jam_state = _get_m7_metal_post_jit(self._mps_all_names)(
+            tend_26,
+            jam_6x7,
+            state.u_wind,
+            state.v_wind,
+            state.temperature,
+            state.specific_humidity,
+        )
+        return tendency, {**diagnostics, "_jam_state": jam_state}
+
+    def _call_mps_stacked(
+        self,
+        vec_state,
+        state_tr_stack,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_list,
+        tracer_keys,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        band_config,
+        forcing,
+        terrain,
+    ):
+        del tracer_keys, band_config
+        if (
+            not self._core_f32
+            or self._chunk_size is not None
+            or vec_state.temperature.ndim != 2
+            or not _m7_metal.is_available()
+            or not all(nm in tr_idx_map for nm in self._mps_all_names)
+        ):
+            return None
+        if self._coriolis is None:
+            raise RuntimeError(
+                "M7JaxMicrophysics needs cache_coords (the Coriolis "
+                "parameter of ECHAM's PBL-top diagnostic)."
+            )
+        nuc_scheme = self._options["nucleation_scheme"]
+        if nuc_scheme == 2:
+            if self._lat is None or self._lon is None:
+                raise RuntimeError(
+                    "M7JaxMicrophysics needs cache_coords (lat/lon for "
+                    "the GCR-ionisation geomagnetic coordinate transform)."
+                )
+            if forcing is None or getattr(forcing, "solar", None) is None:
+                raise RuntimeError(
+                    "nucleation_scheme=2 needs forcing.solar (calendar_year/"
+                    "day_of_year/tyear) for the GCR ionisation date dependence."
+                )
+
+        has_clouds = dyn_diag.get("clouds") is not None
+        has_vdiff = dyn_diag.get("vertical_diffusion") is not None
+        has_orog = terrain is not None and getattr(terrain, "orog", None) is not None
+        forest_raw = (
+            getattr(forcing, "forest_fraction", None)
+            if forcing is not None
+            else None
+        )
+        has_forest = forest_raw is not None
+        aer_idx = tuple(tr_idx_map[nm] for nm in self._aerosol_names)
+        h2_idx = tr_idx_map[gas_name("h2so4")]
+        all_idx = (*aer_idx, h2_idx)
+        aer_state_sub = tuple(state_tr_stack[i] for i in aer_idx)
+        aer_acc_sub = tuple(acc_tr_list[i] for i in aer_idx)
+        all_acc_sub = (*aer_acc_sub, acc_tr_list[h2_idx])
+
+        prep_fn = _get_m7_stacked_prep_jit(
+            n_aer=len(aer_idx),
+            nuc_scheme=nuc_scheme,
+            has_clouds=has_clouds,
+            has_vdiff=has_vdiff,
+            has_orog=has_orog,
+            has_forest=has_forest,
+            mw_so4_g=self._mw_so4_g,
+            mw_h2so4_g=self._mw_h2so4_g,
+            so4_kappa_core=self._mps_so4_kappa_core,
+            coat_thresh=self._mps_coat_thresh,
+            kappa_bounds=self._kappa_bounds,
+        )
+        tr_in, env_in, params_f = prep_fn(
+            vec_state.temperature,
+            vec_state.specific_humidity,
+            vec_state.geopotential,
+            aer_state_sub,
+            aer_acc_sub,
+            state_tr_stack[h2_idx],
+            acc_tr_list[h2_idx],
+            jnp.asarray(dt_seconds, jnp.float32),
+            dyn_diag["air_density"],
+            dyn_diag["pressure_full"],
+            dyn_diag["clouds"].cloud_fraction if has_clouds else None,
+            dyn_diag["vertical_diffusion"].surface_friction_velocity
+            if has_vdiff
+            else None,
+            terrain.orog if has_orog else None,
+            forest_raw,
+            self._coriolis,
+            self._lat if nuc_scheme == 2 else None,
+            self._lon if nuc_scheme == 2 else None,
+            forcing.solar if nuc_scheme == 2 else None,
+            self._gcr_table if nuc_scheme == 2 else None,
+        )
+        tend_26, jam_6x7 = _m7_metal.run_m7_step_metal(
+            tr_in=tr_in,
+            env_in=env_in,
+            params_f=params_f,
+            spec_props_np=self._mps_spec_props_np,
+            kappa_growth_flat=self._kappa_growth_flat,
+            kappa_dims=self._kappa_dims,
+            kazil_axes=self._kazil_axes if nuc_scheme == 2 else None,
+            kazil_flat=self._kazil_flat if nuc_scheme == 2 else None,
+            coag_on=self._options["coagulation"],
+            cond_on=self._options["condensation"],
+            nuc_scheme=nuc_scheme,
+            org_scheme=self._options["organic_scheme"],
+        )
+        new_acc_sub, jam_state = _get_m7_stacked_post_jit(len(all_idx))(
+            all_acc_sub, tend_26, jam_6x7
+        )
+        for pos, i in enumerate(all_idx):
+            acc_tr_list[i] = new_acc_sub[pos]
+        return (
+            acc_u,
+            acc_v,
+            acc_t,
+            acc_q,
+            acc_tr_list,
+            {**dyn_diag, "_jam_state": jam_state},
+        )
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        state_tr_mx,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        forcing,
+        terrain,
+        mps_dev,
+    ):
+        if (
+            not self._core_f32
+            or self._chunk_size is not None
+            or vec_state.temperature.ndim != 2
+            or not _m7_metal.is_available()
+            or not all(nm in tr_idx_map for nm in self._mps_all_names)
+        ):
+            return None
+        if self._coriolis is None:
+            raise RuntimeError(
+                "M7JaxMicrophysics needs cache_coords (the Coriolis "
+                "parameter of ECHAM's PBL-top diagnostic)."
+            )
+        nuc_scheme = self._options["nucleation_scheme"]
+        if nuc_scheme == 2:
+            if self._lat is None or self._lon is None:
+                raise RuntimeError(
+                    "M7JaxMicrophysics needs cache_coords (lat/lon for "
+                    "the GCR-ionisation geomagnetic coordinate transform)."
+                )
+            if forcing is None or getattr(forcing, "solar", None) is None:
+                raise RuntimeError(
+                    "nucleation_scheme=2 needs forcing.solar (calendar_year/"
+                    "day_of_year/tyear) for the GCR ionisation date dependence."
+                )
+
+        import mlx.core as mx
+        import numpy as np
+        from jcm.physics._mps_staged import get_col_diag_mlx, jax_to_mx
+
+        has_clouds = dyn_diag.get("clouds") is not None
+        has_vdiff = dyn_diag.get("vertical_diffusion") is not None
+        has_orog = terrain is not None and getattr(terrain, "orog", None) is not None
+        forest_raw = (
+            getattr(forcing, "forest_fraction", None)
+            if forcing is not None
+            else None
+        )
+        aer_idx = tuple(tr_idx_map[nm] for nm in self._aerosol_names)
+        h2_idx = tr_idx_map[gas_name("h2so4")]
+        all_idx = (*aer_idx, h2_idx)
+        dt_f = float(dt_seconds)
+
+        tp_mx = mlx_ctx.get("tp_mx")
+        if tp_mx is None:
+            t_mx = jax_to_mx(vec_state.temperature)
+            p_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "pressure_full")
+            tp_mx = mx.stack([t_mx, p_mx], axis=0)
+            mlx_ctx["tp_mx"] = tp_mx
+        q_mx = mlx_ctx.get("q_mx")
+        if q_mx is None:
+            q_mx = jax_to_mx(vec_state.specific_humidity)
+            mlx_ctx["q_mx"] = q_mx
+        geop_mx = mlx_ctx.get("geop_mx")
+        if geop_mx is None:
+            geop_mx = jax_to_mx(vec_state.geopotential)
+            mlx_ctx["geop_mx"] = geop_mx
+        rho_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "air_density")
+        if has_clouds:
+            cloud_mx = mlx_ctx.get("cloud_frac_prev_mx")
+            if cloud_mx is None:
+                cloud_mx = jax_to_mx(dyn_diag["clouds"].cloud_fraction)
+                mlx_ctx["cloud_frac_prev_mx"] = cloud_mx
+        else:
+            cloud_mx = None
+
+        acc_tr_mx, jam_mx = _m7_metal.run_m7_step_fused_mlx(
+            state_tr_mx=state_tr_mx,
+            acc_tr_mx=acc_tr_mx,
+            aer_idx=aer_idx,
+            h2_idx=h2_idx,
+            tp_mx=tp_mx,
+            q_mx=q_mx,
+            geop_mx=geop_mx,
+            rho_mx=rho_mx,
+            cloud_mx=cloud_mx,
+            ustar_in=dyn_diag["vertical_diffusion"].surface_friction_velocity
+            if has_vdiff
+            else None,
+            orog_in=terrain.orog if has_orog else None,
+            forest_in=forest_raw,
+            coriolis_in=self._coriolis,
+            lat_in=self._lat if nuc_scheme == 2 else None,
+            lon_in=self._lon if nuc_scheme == 2 else None,
+            solar_in=forcing.solar if nuc_scheme == 2 else None,
+            solar_host=mlx_ctx.get("solar_host") if nuc_scheme == 2 else None,
+            gcr_table_in=self._gcr_table if nuc_scheme == 2 else None,
+            dt_f=dt_f,
+            mw_so4_g=self._mw_so4_g,
+            mw_h2so4_g=self._mw_h2so4_g,
+            so4_kappa_core=self._mps_so4_kappa_core,
+            coat_thresh=self._mps_coat_thresh,
+            kappa_bounds=self._kappa_bounds,
+            spec_props_np=self._mps_spec_props_np,
+            kappa_growth_flat=self._kappa_growth_flat,
+            kappa_dims=self._kappa_dims,
+            kazil_axes=self._kazil_axes if nuc_scheme == 2 else None,
+            kazil_flat=self._kazil_flat if nuc_scheme == 2 else None,
+            coag_on=self._options["coagulation"],
+            cond_on=self._options["condensation"],
+            nuc_scheme=nuc_scheme,
+            org_scheme=self._options["organic_scheme"],
+            thermo_consts=(
+                float(c.grav),
+                float(c.cpd),
+                float(c.vtmpc2),
+                float(c.rd / c.rv),
+                float(c.vtmpc1),
+            ),
+        )
+        stale_in_jax.update(all_idx)
+        mlx_ctx["jam_mx"] = jam_mx
+        jam_readers = mlx_ctx.get("jam_jax_readers")
+        if jam_readers == ():
+            jam_state = _m7_jam_empty_jit(vec_state.temperature)
+        elif jam_readers == ("jam_ice_nucleation",):
+            jam_sub_mx = mx.stack([jam_mx[1], jam_mx[5]], axis=0)
+            mx.eval(acc_tr_mx, jam_mx, jam_sub_mx)
+            jam_2x7_j = jax.device_put(np.array(jam_sub_mx, copy=False), mps_dev)
+            jam_state = _m7_jam_ice_only_unpack_jit(jam_2x7_j)
+        else:
+            mx.eval(acc_tr_mx, jam_mx)
+            jam_6x7_j = jax.device_put(np.array(jam_mx, copy=False), mps_dev)
+            jam_state = _m7_jam_unpack_jit(jam_6x7_j)
+        return (
+            acc_u,
+            acc_v,
+            acc_t,
+            acc_q,
+            acc_tr_mx,
+            {**dyn_diag, "_jam_state": jam_state},
+        )
+
     def _prepared_kappa_table(self, cdt):
-        """Wrap pre-transposed NumPy kappa table arrays in ``PreparedKappaTable``."""
+        """Wrap pre-transposed device kappa table arrays in ``PreparedKappaTable``."""
         sg = lambda v: jax.lax.stop_gradient(jnp.asarray(v, dtype=cdt))  # noqa: E731
         n_r, n_t, n_rh, n_k = self._kappa_dims
         b = self._kappa_bounds
         return PreparedKappaTable(
-            growth_thrk_flat=sg(self._kappa_growth_flat_np),
+            growth_thrk_flat=sg(self._kappa_growth_flat),
             n_r=n_r, n_t=n_t, n_rh=n_rh, n_k=n_k,
             r_log_lo=sg(b[0]), r_log_hi=sg(b[1]),
             t_lo=sg(b[2]), t_hi=sg(b[3]),
@@ -384,12 +800,12 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         sg = lambda v: jax.lax.stop_gradient(jnp.asarray(v, dtype=cdt))  # noqa: E731
         s_t, s_rh, s_h, s_i = self._kazil_strides
         return PreparedKazilLovejoyTable(
-            temperature=sg(self._kazil_table_np[0]),
-            relative_humidity=sg(self._kazil_table_np[1]),
-            h2so4=sg(self._kazil_table_np[2]),
-            ion_pair_rate=sg(self._kazil_table_np[3]),
-            condensation_sink=sg(self._kazil_table_np[4]),
-            log_pfr_flat=sg(self._kazil_flat_np),
+            temperature=sg(self._kazil_axes[0]),
+            relative_humidity=sg(self._kazil_axes[1]),
+            h2so4=sg(self._kazil_axes[2]),
+            ion_pair_rate=sg(self._kazil_axes[3]),
+            condensation_sink=sg(self._kazil_axes[4]),
+            log_pfr_flat=sg(self._kazil_flat),
             s_t=s_t, s_rh=s_rh, s_h=s_h, s_i=s_i,
         )
 
@@ -484,7 +900,7 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         day_of_year = jnp.asarray(solar.day_of_year, cdt)
         activity = gcr_ionisation.solar_activity(year, jnp.asarray(solar.tyear, cdt))
         gcr_table = gcr_ionisation.ObrienGcrTable(
-            *(jnp.asarray(x, dtype=cdt) for x in self._gcr_table_np))
+            *(jnp.asarray(x, dtype=cdt) for x in self._gcr_table))
         rate = gcr_ionisation.gcr_ion_pair_rate(
             lat, lon, pressure, temperature, activity, gcr_table,
             year=year, day_of_year=day_of_year,
@@ -520,3 +936,507 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
             tiny_vol=_TINY_M7_VOL,
         )
         return self.build_jam_state(dry_m, wet_m, rho_m, kappa_m, mass_m, number_mmr7)
+
+
+_M7_PREP_CACHE: dict[tuple, object] = {}
+_M7_POST_CACHE: dict[tuple[str, ...], object] = {}
+
+
+def _get_m7_metal_prep_jit(
+    *,
+    aerosol_names: tuple[str, ...],
+    h2so4_name: str,
+    nuc_scheme: int,
+    has_clouds: bool,
+    has_vdiff: bool,
+    has_orog: bool,
+    has_forest: bool,
+    mw_so4_g: float,
+    mw_h2so4_g: float,
+    so4_kappa_core: float,
+    coat_thresh: float,
+    kappa_bounds: tuple[float, ...],
+):
+    key = (
+        aerosol_names,
+        h2so4_name,
+        nuc_scheme,
+        has_clouds,
+        has_vdiff,
+        has_orog,
+        has_forest,
+        mw_so4_g,
+        mw_h2so4_g,
+        so4_kappa_core,
+        coat_thresh,
+        kappa_bounds,
+    )
+    fn = _M7_PREP_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    @jax.jit
+    def _prep(
+        temperature,
+        q,
+        geopotential,
+        state_tr,
+        run_tr,
+        dt,
+        rho,
+        pressure,
+        cloud_frac_in,
+        ustar_in,
+        orog_in,
+        forest_in,
+        coriolis_in,
+        lat_in,
+        lon_in,
+        solar_in,
+        gcr_table_in,
+    ):
+        cdt = jnp.float32
+        shape = temperature.shape
+        nlev, ncols = shape
+        horiz = (ncols,)
+        zeros = jnp.zeros(shape, cdt)
+
+        tr_list = [
+            jnp.maximum(
+                jnp.asarray(state_tr.get(nm, zeros), cdt)
+                + dt * jnp.asarray(run_tr.get(nm, zeros), cdt),
+                0.0,
+            )
+            for nm in aerosol_names
+        ]
+        h2so4_0 = jnp.maximum(
+            jnp.asarray(state_tr.get(h2so4_name, zeros), cdt), 0.0
+        )
+        h2so4_run = jnp.asarray(run_tr.get(h2so4_name, zeros), cdt)
+        tr_list.extend((h2so4_0, h2so4_run))
+        tr_in = jnp.stack(tr_list, axis=0)
+
+        cloud_cover = (
+            jnp.clip(jnp.asarray(cloud_frac_in, cdt), 0.0, 1.0)
+            if has_clouds
+            else zeros
+        )
+        qs = saturation_specific_humidity(temperature, pressure, phase="water")
+        rh = clear_sky_relative_humidity(q, qs, cloud_cover)
+        forest = (
+            jnp.broadcast_to(jnp.asarray(forest_in, cdt).reshape(horiz), shape)
+            if has_forest
+            else zeros
+        )
+
+        ustar = (
+            jnp.asarray(ustar_in, cdt).reshape(horiz)
+            if has_vdiff
+            else jnp.zeros(horiz, cdt)
+        )
+        coriolis = jnp.asarray(coriolis_in, cdt).reshape(horiz)
+        geop = jnp.asarray(geopotential, cdt)
+        if has_orog:
+            geop = geop - c.grav * jnp.asarray(orog_in, cdt).reshape(horiz)
+        dse = geop + temperature * c.cpd * (1.0 + c.vtmpc2 * q)
+        ihpbl = pbl_top_level(dse, geop / c.grav, ustar, coriolis)
+        jk = jnp.arange(1, nlev + 1).reshape(nlev, 1)
+        in_pbl_f = (jk >= ihpbl).astype(cdt)
+
+        if nuc_scheme == 2:
+            lat = jnp.asarray(lat_in, cdt).reshape(horiz)
+            lon = jnp.asarray(lon_in, cdt).reshape(horiz)
+            year = jnp.asarray(solar_in.calendar_year, cdt)
+            doy = jnp.asarray(solar_in.day_of_year, cdt)
+            act = gcr_ionisation.solar_activity(
+                year, jnp.asarray(solar_in.tyear, cdt)
+            )
+            gtab = gcr_ionisation.ObrienGcrTable(
+                *(jnp.asarray(x, dtype=cdt) for x in gcr_table_in)
+            )
+            ipr = jnp.broadcast_to(
+                gcr_ionisation.gcr_ion_pair_rate(
+                    lat, lon, pressure, temperature, act, gtab,
+                    year=year, day_of_year=doy,
+                ),
+                shape,
+            )
+        else:
+            ipr = zeros
+
+        env_in = jnp.stack(
+            [rho, temperature, pressure, rh, cloud_cover, forest, in_pbl_f, ipr],
+            axis=0,
+        )
+        params_f = jnp.stack(
+            [
+                dt,
+                jnp.float32(mw_so4_g),
+                jnp.float32(mw_h2so4_g),
+                jnp.float32(so4_kappa_core),
+                jnp.float32(coat_thresh),
+                *(jnp.float32(v) for v in kappa_bounds),
+            ],
+            axis=0,
+        )
+        return tr_in, env_in, params_f
+
+    _M7_PREP_CACHE[key] = _prep
+    return _prep
+
+
+def _get_m7_metal_post_jit(all_names: tuple[str, ...]):
+    fn = _M7_POST_CACHE.get(all_names)
+    if fn is not None:
+        return fn
+
+    @jax.jit
+    def _post(tend_26, jam_6x7, u_wind, v_wind, temperature, specific_humidity):
+        tracers = {nm: tend_26[idx] for idx, nm in enumerate(all_names)}
+        jam_state = JamAerosolState(
+            r_dry=jam_6x7[0],
+            r_wet=jam_6x7[1],
+            rho=jam_6x7[2],
+            kappa=jam_6x7[3],
+            mass=jam_6x7[4],
+            number=jam_6x7[5],
+        )
+        tendency = PhysicsTendency(
+            u_wind=jnp.zeros_like(u_wind),
+            v_wind=jnp.zeros_like(v_wind),
+            temperature=jnp.zeros_like(temperature),
+            specific_humidity=jnp.zeros_like(specific_humidity),
+            tracers=tracers,
+        )
+        return tendency, jam_state
+
+    _M7_POST_CACHE[all_names] = _post
+    return _post
+
+
+_M7_STACKED_PREP_CACHE: dict[tuple, object] = {}
+_M7_STACKED_POST_CACHE: dict[tuple, object] = {}
+
+
+def _get_m7_stacked_prep_jit(
+    *,
+    n_aer: int,
+    nuc_scheme: int,
+    has_clouds: bool,
+    has_vdiff: bool,
+    has_orog: bool,
+    has_forest: bool,
+    mw_so4_g: float,
+    mw_h2so4_g: float,
+    so4_kappa_core: float,
+    coat_thresh: float,
+    kappa_bounds: tuple[float, ...],
+):
+    key = (
+        n_aer,
+        nuc_scheme,
+        has_clouds,
+        has_vdiff,
+        has_orog,
+        has_forest,
+        mw_so4_g,
+        mw_h2so4_g,
+        so4_kappa_core,
+        coat_thresh,
+        kappa_bounds,
+    )
+    fn = _M7_STACKED_PREP_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    @jax.jit
+    def _prep(
+        temperature,
+        specific_humidity,
+        geopotential,
+        aer_state_sub,
+        aer_acc_sub,
+        h2_state,
+        h2_acc,
+        dt,
+        air_density,
+        pressure_full,
+        cloud_frac_in,
+        ustar_in,
+        orog_in,
+        forest_in,
+        coriolis_in,
+        lat_in,
+        lon_in,
+        solar_in,
+        gcr_table_in,
+    ):
+        cdt = jnp.float32
+        shape = temperature.shape
+        nlev = shape[0]
+        horiz = shape[1:]
+        temperature = jnp.asarray(temperature, cdt)
+        q = jnp.asarray(specific_humidity, cdt)
+        rho = jnp.asarray(air_density, cdt)
+        pressure = jnp.asarray(pressure_full, cdt)
+        zeros = jnp.zeros(shape, dtype=cdt)
+
+        tr_in = jnp.stack(
+            [
+                *(
+                    jnp.maximum(aer_state_sub[k] + dt * aer_acc_sub[k], 0.0)
+                    for k in range(n_aer)
+                ),
+                jnp.maximum(h2_state, 0.0),
+                h2_acc,
+            ],
+            axis=0,
+        )
+
+        cloud_cover = (
+            jnp.clip(jnp.asarray(cloud_frac_in, cdt), 0.0, 1.0)
+            if has_clouds
+            else zeros
+        )
+        qs = saturation_specific_humidity(temperature, pressure, phase="water")
+        rh = clear_sky_relative_humidity(q, qs, cloud_cover)
+        forest = (
+            jnp.broadcast_to(jnp.asarray(forest_in, cdt).reshape(horiz), shape)
+            if has_forest
+            else zeros
+        )
+        ustar = (
+            jnp.asarray(ustar_in, cdt).reshape(horiz)
+            if has_vdiff
+            else jnp.zeros(horiz, cdt)
+        )
+        coriolis = jnp.asarray(coriolis_in, cdt).reshape(horiz)
+        geop = jnp.asarray(geopotential, cdt)
+        if has_orog:
+            geop = geop - c.grav * jnp.asarray(orog_in, cdt).reshape(horiz)
+        dse = geop + temperature * c.cpd * (1.0 + c.vtmpc2 * q)
+        ihpbl = pbl_top_level(dse, geop / c.grav, ustar, coriolis)
+        jk = jnp.arange(1, nlev + 1).reshape(nlev, 1)
+        in_pbl_f = (jk >= ihpbl).astype(cdt)
+
+        if nuc_scheme == 2:
+            lat = jnp.asarray(lat_in, cdt).reshape(horiz)
+            lon = jnp.asarray(lon_in, cdt).reshape(horiz)
+            year = jnp.asarray(solar_in.calendar_year, cdt)
+            doy = jnp.asarray(solar_in.day_of_year, cdt)
+            act = gcr_ionisation.solar_activity(
+                year, jnp.asarray(solar_in.tyear, cdt)
+            )
+            gtab = gcr_ionisation.ObrienGcrTable(
+                *(jnp.asarray(x, dtype=cdt) for x in gcr_table_in)
+            )
+            ipr = jnp.broadcast_to(
+                gcr_ionisation.gcr_ion_pair_rate(
+                    lat, lon, pressure, temperature, act, gtab,
+                    year=year, day_of_year=doy,
+                ),
+                shape,
+            )
+        else:
+            ipr = zeros
+
+        env_in = jnp.stack(
+            [rho, temperature, pressure, rh, cloud_cover, forest, in_pbl_f, ipr],
+            axis=0,
+        )
+        params_f = jnp.stack(
+            [
+                dt,
+                jnp.float32(mw_so4_g),
+                jnp.float32(mw_h2so4_g),
+                jnp.float32(so4_kappa_core),
+                jnp.float32(coat_thresh),
+                *(jnp.float32(v) for v in kappa_bounds),
+            ],
+            axis=0,
+        )
+        return tr_in, env_in, params_f
+
+    _M7_STACKED_PREP_CACHE[key] = _prep
+    return _prep
+
+
+@jax.jit
+def _m7_jam_unpack_jit(jam_6x7):
+    return JamAerosolState(
+        r_dry=jam_6x7[0],
+        r_wet=jam_6x7[1],
+        rho=jam_6x7[2],
+        kappa=jam_6x7[3],
+        mass=jam_6x7[4],
+        number=jam_6x7[5],
+    )
+
+
+@jax.jit
+def _m7_jam_ice_only_unpack_jit(jam_2x7):
+    z = jnp.zeros((1,), dtype=jam_2x7.dtype)
+    return JamAerosolState(
+        r_dry=z,
+        r_wet=jam_2x7[0],
+        rho=z,
+        kappa=z,
+        mass=z,
+        number=jam_2x7[1],
+    )
+
+
+@jax.jit
+def _m7_jam_empty_jit(temp_ref):
+    z = jnp.zeros((1,), dtype=temp_ref.dtype)
+    return JamAerosolState(
+        r_dry=z, r_wet=z, rho=z, kappa=z, mass=z, number=z
+    )
+
+
+def _get_m7_env_prep_jit(
+    *,
+    nuc_scheme: int,
+    has_clouds: bool,
+    has_vdiff: bool,
+    has_orog: bool,
+    has_forest: bool,
+    mw_so4_g: float,
+    mw_h2so4_g: float,
+    so4_kappa_core: float,
+    coat_thresh: float,
+    kappa_bounds: tuple[float, ...],
+):
+    key = (
+        "env_only",
+        nuc_scheme,
+        has_clouds,
+        has_vdiff,
+        has_orog,
+        has_forest,
+        mw_so4_g,
+        mw_h2so4_g,
+        so4_kappa_core,
+        coat_thresh,
+        kappa_bounds,
+    )
+    fn = _M7_STACKED_PREP_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    @jax.jit
+    def _prep(
+        temperature,
+        specific_humidity,
+        geopotential,
+        dt,
+        air_density,
+        pressure_full,
+        cloud_frac_in,
+        ustar_in,
+        orog_in,
+        forest_in,
+        coriolis_in,
+        lat_in,
+        lon_in,
+        solar_in,
+        gcr_table_in,
+    ):
+        cdt = jnp.float32
+        shape = temperature.shape
+        nlev = shape[0]
+        horiz = shape[1:]
+        temperature = jnp.asarray(temperature, cdt)
+        q = jnp.asarray(specific_humidity, cdt)
+        rho = jnp.asarray(air_density, cdt)
+        pressure = jnp.asarray(pressure_full, cdt)
+        zeros = jnp.zeros(shape, dtype=cdt)
+
+        cloud_cover = (
+            jnp.clip(jnp.asarray(cloud_frac_in, cdt), 0.0, 1.0)
+            if has_clouds
+            else zeros
+        )
+        qs = saturation_specific_humidity(temperature, pressure, phase="water")
+        rh = clear_sky_relative_humidity(q, qs, cloud_cover)
+        forest = (
+            jnp.broadcast_to(jnp.asarray(forest_in, cdt).reshape(horiz), shape)
+            if has_forest
+            else zeros
+        )
+        ustar = (
+            jnp.asarray(ustar_in, cdt).reshape(horiz)
+            if has_vdiff
+            else jnp.zeros(horiz, cdt)
+        )
+        coriolis = jnp.asarray(coriolis_in, cdt).reshape(horiz)
+        geop = jnp.asarray(geopotential, cdt)
+        if has_orog:
+            geop = geop - c.grav * jnp.asarray(orog_in, cdt).reshape(horiz)
+        dse = geop + temperature * c.cpd * (1.0 + c.vtmpc2 * q)
+        ihpbl = pbl_top_level(dse, geop / c.grav, ustar, coriolis)
+        jk = jnp.arange(1, nlev + 1).reshape(nlev, 1)
+        in_pbl_f = (jk >= ihpbl).astype(cdt)
+
+        if nuc_scheme == 2:
+            lat = jnp.asarray(lat_in, cdt).reshape(horiz)
+            lon = jnp.asarray(lon_in, cdt).reshape(horiz)
+            year = jnp.asarray(solar_in.calendar_year, cdt)
+            doy = jnp.asarray(solar_in.day_of_year, cdt)
+            act = gcr_ionisation.solar_activity(
+                year, jnp.asarray(solar_in.tyear, cdt)
+            )
+            gtab = gcr_ionisation.ObrienGcrTable(
+                *(jnp.asarray(x, dtype=cdt) for x in gcr_table_in)
+            )
+            ipr = jnp.broadcast_to(
+                gcr_ionisation.gcr_ion_pair_rate(
+                    lat, lon, pressure, temperature, act, gtab,
+                    year=year, day_of_year=doy,
+                ),
+                shape,
+            )
+        else:
+            ipr = zeros
+
+        env_in = jnp.stack(
+            [rho, temperature, pressure, rh, cloud_cover, forest, in_pbl_f, ipr],
+            axis=0,
+        )
+        params_f = jnp.stack(
+            [
+                dt,
+                jnp.float32(mw_so4_g),
+                jnp.float32(mw_h2so4_g),
+                jnp.float32(so4_kappa_core),
+                jnp.float32(coat_thresh),
+                *(jnp.float32(v) for v in kappa_bounds),
+            ],
+            axis=0,
+        )
+        return env_in, params_f
+
+    _M7_STACKED_PREP_CACHE[key] = _prep
+    return _prep
+
+
+def _get_m7_stacked_post_jit(n_all: int):
+    fn = _M7_STACKED_POST_CACHE.get(n_all)
+    if fn is not None:
+        return fn
+
+    @jax.jit
+    def _post(all_acc_sub, tend_26, jam_6x7):
+        new_acc = tuple(all_acc_sub[k] + tend_26[k] for k in range(n_all))
+        jam_state = JamAerosolState(
+            r_dry=jam_6x7[0],
+            r_wet=jam_6x7[1],
+            rho=jam_6x7[2],
+            kappa=jam_6x7[3],
+            mass=jam_6x7[4],
+            number=jam_6x7[5],
+        )
+        return new_acc, jam_state
+
+    _M7_STACKED_POST_CACHE[n_all] = _post
+    return _post

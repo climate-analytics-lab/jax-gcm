@@ -568,3 +568,42 @@ class AqueousSulfur(PhysicsTerm):
             tracers=tracer_tends,
         )
         return tendency, diagnostics
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        state_tr_mx,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        forcing,
+        terrain,
+        mps_dev,
+    ):
+        del forcing, terrain, mps_dev
+        from . import _sulfur_metal
+
+        if not _sulfur_metal.is_available():
+            return None
+        new_acc_tr_mx = _sulfur_metal.run_aqueous_sulfur_mlx(
+            term=self,
+            vec_state=vec_state,
+            state_tr_mx=state_tr_mx,
+            acc_tr_mx=acc_tr_mx,
+            stale_in_jax=stale_in_jax,
+            mlx_ctx=mlx_ctx,
+            tr_idx_map=tr_idx_map,
+            dyn_diag=dyn_diag,
+            dt_seconds=dt_seconds,
+        )
+        if new_acc_tr_mx is None:
+            return None
+        return acc_u, acc_v, acc_t, acc_q, new_acc_tr_mx, dyn_diag

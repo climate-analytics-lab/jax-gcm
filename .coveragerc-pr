@@ -118,8 +118,37 @@ omit =
     # unreachable as the adapter; gcr_ionisation_test.py covers it in the fast
     # tier against compiled Fortran.
     jcm/physics/aerosol/jam/chemistry/gcr_ionisation.py
+    # Apple Silicon Metal (``jax-mps`` + ``mlx``) kernels and staged dispatch:
+    # unreachable on ``ubuntu-latest`` x86_64 CI runners (same rationale as the
+    # base ``.coveragerc`` and the optional-extra adapters above).
+    jcm/_mps_run.py
+    jcm/dycore/dinosaur/_sl_fast.py
+    jcm/dycore/dinosaur/_sl_metal.py
+    jcm/physics/_mps_staged.py
+    jcm/physics/aerosol/jam/activation/_ham_activation_metal.py
+    jcm/physics/aerosol/jam/chemistry/_sulfur_metal.py
+    jcm/physics/aerosol/jam/emissions/_emissions_metal.py
+    jcm/physics/aerosol/jam/ice_nucleation/_ice_nuc_metal.py
+    jcm/physics/aerosol/jam/microphysics/_m7_metal.py
+    jcm/physics/aerosol/jam/optics/_ham_optics_metal.py
+    jcm/physics/aerosol/jam/wetdep/_wetdep_metal.py
+    jcm/physics/clouds/lohmann_2m/_lohmann_2m_metal.py
+    jcm/physics/convection/_conv_tracer_metal.py
+    jcm/physics/convection/tiedtke_nordeng/_convection_metal.py
+    jcm/physics/gravity_waves/hines/_hines_metal.py
+    jcm/physics/gravity_waves/sso/_sso_metal.py
+    jcm/physics/radiation/_mcica_metal.py
+    jcm/physics/vertical_diffusion/_tracer_vdiff_metal.py
+    jcm/physics/vertical_diffusion/tte_tke/_tte_tke_metal.py
 
 [report]
+exclude_also =
+    def _call_mps_(mlx|concrete|stacked|metal)\b
+    def run_vdiff_and_conv_mps_(stacked|mlx)\b
+    def _compute_fields_mps_concrete\b
+    def _mps_boundary_health_state\b
+    def _(get_|run_|pack_|accumulate_)?(conv|2m|m7|ham_arg|ham_optics|drydep|sedi|stokes_sedi|wetdep|vdiff|vdiff_conv|raw_conv|term_col_minor|replay_sw_only|replay_radiation)\w*_(jit|mlx|mx|metal|add_t)\b
+    if (\(\s*)?jax\.default_backend\(\) == ["']mps["']
 # See the identical block in the base ``.coveragerc``: ``fail_under`` is judged
 # at the *reported* precision, so the default precision of 0 turned this file's
 # 80 floor into a 79.5 floor and let 79.68% pass while printing FAIL (#786).

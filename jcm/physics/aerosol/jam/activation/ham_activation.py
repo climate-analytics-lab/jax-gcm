@@ -610,6 +610,140 @@ def ham_arg(r_dry, number_vol, a_coef, b_coef, can_activate, sigma_g,
     return cdncact, number_frac, activated_number, sm, smax, rc
 
 
+def ham_arg_fractions(
+    r_dry,
+    number_vol,
+    a_coef,
+    b_coef,
+    active_indices: tuple[int, ...],
+    sigma_g: tuple[float, ...],
+    cmedr2mmedr: tuple[float, ...],
+    updraft,
+    pwpdf,
+    temperature,
+    pressure,
+    specific_humidity,
+    esw,
+):
+    """Compute ``(cdncact, number_frac, mass_frac)`` for :class:`HamActivation`.
+
+    Identical equations and float32 operations to calling :func:`ham_arg`
+    followed by :func:`ham_logtail`'s mass branch, while evaluating only the
+    static ``can_activate`` modes one mode at a time over ``(n_w, *cell)`` so
+    inactive modes are never expanded across ``n_w`` and the ``(n_modes, n_w,
+    *cell)`` critical-radius tensor is never retained in memory.
+    """
+    n_modes = r_dry.shape[0]
+    cell_shape = temperature.shape
+    dtype = r_dry.dtype
+    zero_cell = jnp.zeros(cell_shape, dtype=dtype)
+    if not active_indices:
+        zeros_mode = jnp.zeros((n_modes,) + cell_shape, dtype=dtype)
+        return zero_cell, zeros_mode, zeros_mode
+
+    t, p, q = temperature, pressure, specific_humidity
+    zdif = 0.211e-4 * (t / _TMELT) ** 1.94 * (101325.0 / p)
+    zxv = q * (_AMD / _AMW)
+    zka = (5.69 + 0.017 * (t - 273.15)) * 1.0e-5
+    zkv = (3.78 + 0.020 * (t - 273.15)) * 1.0e-5
+    zk = zka * (1.0 - (1.17 - 1.02 * zkv / zka) * zxv) * 418.68
+
+    zgrowth = 1.0 / (
+        (_RHOH2O * _RGAS * t) / (esw * zdif * _AMW)
+        + (_ALV * _RHOH2O / (zk * t)) * (_ALV * _AMW / (_RGAS * t) - 1.0)
+    )
+    zalpha = (_GRAV * _AMW * _ALV) / (_CPD * _RGAS * t ** 2) - (_GRAV * _AMD) / (_RGAS * t)
+    zgamma = (_RGAS * t) / (esw * _AMW) + (_AMW * _ALV ** 2) / (_CPD * p * _AMD * t)
+
+    aw_over_g = zalpha[jnp.newaxis, ...] * updraft / zgrowth[jnp.newaxis, ...]
+    n_w = updraft.shape[0]
+    outer_ok = ((n_w > 1) | (updraft[0] > ZEPS)) & (q > ZEPS) & (t > _CTHOMI)
+
+    aw_pos = aw_over_g > 0.0
+    sqrt_aw = jnp.where(aw_pos, jnp.sqrt(jnp.where(aw_pos, aw_over_g, 1.0)), 0.0)
+    aw_pow15 = aw_over_g ** 1.5
+    denom_gamma = 2.0 * jnp.pi * _RHOH2O * zgamma[jnp.newaxis, ...]
+    pw_ok = updraft > ZEPS
+
+    inv_smax2 = jnp.zeros_like(updraft)
+    mode_cache: dict[int, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]] = {}
+    for idx in active_indices:
+        r_m = r_dry[idx]
+        n_m = number_vol[idx]
+        a_m = a_coef[idx]
+        b_m = b_coef[idx]
+        ln_sig = jnp.log(sigma_g[idx])
+        f_co = 0.5 * jnp.exp(2.5 * ln_sig ** 2)
+        g_co = 1.0 + 0.25 * ln_sig
+
+        mask1 = outer_ok & (n_m > ZEPS) & (r_m > 1.0e-9) & (a_m > ZEPS) & (b_m > ZEPS)
+        sm_m = jnp.where(
+            mask1,
+            2.0 / jnp.sqrt(jnp.where(mask1, b_m, 1.0))
+            * (a_m / jnp.where(mask1, 3.0 * r_m, 1.0)) ** 1.5,
+            0.0,
+        )
+        sm_safe = jnp.where(mask1, sm_m, 1.0)
+        safe_n = jnp.where(mask1, n_m, 1.0)
+
+        zxi = (2.0 / 3.0) * a_m[jnp.newaxis, ...] * sqrt_aw
+        zeta = aw_pow15 / (denom_gamma * safe_n[jnp.newaxis, ...])
+        term = f_co * (zxi / jnp.where(zeta > ZEPS, zeta, 1.0)) ** 1.5 + g_co * (
+            sm_safe[jnp.newaxis, ...] ** 2
+            / jnp.where(zeta + 3.0 * zxi > ZEPS, zeta + 3.0 * zxi, 1.0)
+        ) ** 0.75
+        contrib = jnp.where(
+            mask1[jnp.newaxis, ...] & pw_ok,
+            term / sm_safe[jnp.newaxis, ...] ** 2,
+            0.0,
+        )
+        inv_smax2 = inv_smax2 + contrib
+        mode_cache[idx] = (mask1, sm_m, sm_safe, ln_sig, cmedr2mmedr[idx])
+
+    smax_ok = outer_ok[jnp.newaxis, ...] & (inv_smax2 > ZEPS)
+    smax = jnp.where(smax_ok, 1.0 / jnp.sqrt(jnp.where(smax_ok, inv_smax2, 1.0)), 0.0)
+
+    bot = jnp.sum(pwpdf, axis=0)
+    bot_ok_num = bot > ZEPS
+    bot_safe_num = jnp.where(bot_ok_num, bot, 1.0)
+    bot_ok_mass = bot > 0.0
+    bot_safe_mass = jnp.where(bot_ok_mass, bot, 1.0)
+
+    number_frac_list = []
+    mass_frac_list = []
+    cdncact = zero_cell
+    for idx in range(n_modes):
+        if idx not in mode_cache:
+            number_frac_list.append(zero_cell)
+            mass_frac_list.append(zero_cell)
+            continue
+        mask1, sm_m, sm_safe, ln_sig, mass_factor = mode_cache[idx]
+        r_m = r_dry[idx]
+        r_m_w = r_m[jnp.newaxis, ...]
+        mask2 = smax_ok & (sm_m[jnp.newaxis, ...] > ZEPS) & mask1[jnp.newaxis, ...]
+        smax_safe = jnp.where(mask2, smax, 1.0)
+        rc_m = jnp.where(
+            mask2,
+            r_m_w * (sm_safe[jnp.newaxis, ...] / smax_safe) ** (2.0 / 3.0),
+            1.0,
+        )
+        fracn_m = ham_logtail(r_m_w, rc_m, ln_sig)
+        fracm_m = ham_logtail(r_m_w, rc_m, ln_sig, mass_factor=mass_factor)
+        top_num = jnp.sum(fracn_m * pwpdf, axis=0)
+        top_mass = jnp.sum(fracm_m * pwpdf, axis=0)
+        nf = jnp.where(bot_ok_num, top_num / bot_safe_num, 0.0)
+        mf = jnp.where(bot_ok_mass, top_mass / bot_safe_mass, 0.0)
+        number_frac_list.append(nf)
+        mass_frac_list.append(mf)
+        cdncact = cdncact + nf * number_vol[idx]
+
+    return (
+        cdncact,
+        jnp.stack(number_frac_list, axis=0),
+        jnp.stack(mass_frac_list, axis=0),
+    )
+
+
 def _lin_leaitch_available(number_vol, can_activate, wet_radius, sigmaln, crcut):
     """Available number [m^-3] above the instrument cut-off ``crcut``.
 

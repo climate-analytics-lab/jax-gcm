@@ -104,6 +104,7 @@ import jax.numpy as jnp
 import tree_math
 from flax import nnx
 
+from jcm.physics.convection import _conv_tracer_metal
 from jcm.physics.convection import record as convection_record
 from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics_interface import PhysicsTendency, working_tracers
@@ -174,11 +175,421 @@ def release_scavenged(removed: jnp.ndarray, evap_fraction: jnp.ndarray
         rel = e_k[jnp.newaxis] * total
         return total - rel, rel
 
+    nlev = removed.shape[1]
+    unroll = nlev if (jax.default_backend() == "mps" and nlev <= 96) else 1
     surface, released = jax.lax.scan(
         fall, jnp.zeros_like(removed[:, 0]),
         (jnp.moveaxis(removed, 1, 0), e),
+        unroll=unroll,
     )
     return jnp.moveaxis(released, 0, 1), surface
+
+
+@jax.jit
+def _conv_ledger_prep_jit(
+    mfu,
+    entrain,
+    air_density,
+    layer_thickness,
+    dt,
+    mfd,
+    entrain_down,
+    has_mfd_arr,
+    csr_conv,
+    precip_efficiency,
+    plume_condensate,
+    evap_fraction,
+    has_scav_arr,
+    has_evap_arr,
+    k_tot_dummy,
+):
+    dm = air_density * layer_thickness
+    mfu = jnp.maximum(mfu, 0.0)
+    mfu = jnp.concatenate([jnp.zeros_like(mfu[:1]), mfu[1:]], axis=0)
+    entrain = jnp.maximum(entrain, 0.0)
+    mfu_below = jnp.concatenate([mfu[1:], jnp.zeros_like(mfu[:1])], axis=0)
+    delta = mfu - mfu_below
+    detrain = jnp.maximum(entrain - delta, 0.0)
+    entrain_eff = detrain + delta
+
+    md_in = jnp.where(has_mfd_arr, jnp.maximum(-mfd, 0.0), 0.0)
+    md_out = jnp.concatenate([md_in[1:], jnp.zeros_like(md_in[:1])], axis=0)
+    e_dn_raw = jnp.where(has_mfd_arr, jnp.maximum(entrain_down, 0.0), 0.0)
+    delta_dn = md_out - md_in
+    detrain_dn = jnp.maximum(e_dn_raw - delta_dn, 0.0)
+    entrain_dn = detrain_dn + delta_dn
+
+    courant = jnp.max(
+        (entrain_eff + mfu_below + entrain_dn + md_in) * dt / dm,
+        axis=0,
+        keepdims=True,
+    )
+    scale = jnp.minimum(1.0, 1.0 / jnp.maximum(courant, 1.0))
+    mfu = mfu * scale
+    mfu_below = mfu_below * scale
+    detrain = detrain * scale
+    entrain_eff = entrain_eff * scale
+    md_out = md_out * scale
+    md_in = md_in * scale
+    detrain_dn = detrain_dn * scale
+    entrain_dn = entrain_dn * scale
+
+    live_up = mfu > _MF_FLOOR
+    base_frac = jnp.where(
+        has_scav_arr & live_up, jnp.clip(precip_efficiency, 0.0, 1.0), 0.0
+    )
+    cloudy_i32 = jnp.where(
+        has_scav_arr & (plume_condensate > _COND_MIN) & live_up,
+        jnp.int32(1),
+        jnp.int32(0),
+    )
+    w_csr = jnp.where(
+        has_scav_arr, jnp.clip(csr_conv, 0.0, 1.0), jnp.zeros_like(k_tot_dummy)
+    )
+    evap_frac = jnp.where(
+        has_evap_arr, jnp.clip(evap_fraction, 0.0, 1.0), jnp.zeros_like(mfu)
+    )
+    col_active_i32 = jnp.any(
+        (mfu > 0.0) | (entrain_eff > 0.0) | (md_in > 0.0) | (entrain_dn > 0.0),
+        axis=0,
+    ).astype(jnp.int32)
+    ledger = jnp.stack(
+        [
+            mfu,
+            mfu_below,
+            entrain_eff,
+            detrain,
+            md_in,
+            md_out,
+            entrain_dn,
+            detrain_dn,
+            base_frac,
+            evap_frac,
+        ],
+        axis=0,
+    )
+    return ledger, dm, cloudy_i32, col_active_i32, w_csr
+
+
+_CONV_PREP_CACHE: dict[tuple, object] = {}
+_CONV_POST_CACHE: dict[tuple, object] = {}
+
+
+def _get_conv_term_prep_jit(tracer_names: tuple[str, ...], has_csr: bool):
+    key = (tracer_names, has_csr)
+    fn = _CONV_PREP_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    k_tot = len(tracer_names)
+
+    @jax.jit
+    def _prep(
+        params,
+        temp_like,
+        state_tr,
+        run_tr,
+        dt,
+        mfu_in,
+        entrain_in,
+        mfd_in,
+        entrain_down_in,
+        peff_in,
+        qc_conv_in,
+        qi_conv_in,
+        evap_f_in,
+        air_density,
+        layer_thickness,
+    ):
+        zeros = jnp.zeros_like(temp_like)
+        dt_f = jnp.asarray(dt, dtype=jnp.float32)
+        q = jnp.stack(
+            [
+                state_tr.get(nm, zeros) + run_tr.get(nm, zeros) * dt_f
+                for nm in tracer_names
+            ],
+            axis=0,
+        )
+        tscale = params.transport_scale
+        mfu = tscale * mfu_in
+        entrain = tscale * entrain_in
+        mfd = tscale * mfd_in
+        entrain_down = tscale * entrain_down_in
+        z1 = jnp.zeros((k_tot,), dtype=jnp.float32)
+        if has_csr:
+            csr_arr = (
+                jnp.asarray(params.csr_conv, dtype=jnp.float32)
+                * params.conv_scav_scale
+            )
+            peff = peff_in
+            pcond = qc_conv_in + qi_conv_in
+            evap_f = evap_f_in
+        else:
+            csr_arr = z1
+            peff = zeros
+            pcond = zeros
+            evap_f = zeros
+        ledger, dm, cloudy_i32, col_active_i32, w_csr = _conv_ledger_prep_jit(
+            mfu,
+            entrain,
+            air_density,
+            layer_thickness,
+            dt_f,
+            mfd,
+            entrain_down,
+            jnp.bool_(True),
+            csr_arr,
+            peff,
+            pcond,
+            evap_f,
+            jnp.bool_(has_csr),
+            jnp.bool_(has_csr),
+            z1,
+        )
+        return q, ledger, dm, cloudy_i32, col_active_i32, w_csr
+
+    _CONV_PREP_CACHE[key] = _prep
+    return _prep
+
+
+def _get_conv_term_post_jit(
+    tracer_names: tuple[str, ...],
+    scav_pairs: tuple[tuple[int, str], ...],
+):
+    key = (tracer_names, scav_pairs)
+    fn = _CONV_POST_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    @jax.jit
+    def _post(dq, scav_flux, u_wind, v_wind, temperature, specific_humidity):
+        tracer_tends = {nm: dq[k] for k, nm in enumerate(tracer_names)}
+        scav_dict = {nm: scav_flux[k] for k, nm in scav_pairs}
+        tend = PhysicsTendency(
+            u_wind=jnp.zeros_like(u_wind),
+            v_wind=jnp.zeros_like(v_wind),
+            temperature=jnp.zeros_like(temperature),
+            specific_humidity=jnp.zeros_like(specific_humidity),
+            tracers=tracer_tends,
+        )
+        return tend, scav_dict
+
+    _CONV_POST_CACHE[key] = _post
+    return _post
+
+
+_CONV_STACKED_PREP_CACHE: dict[tuple, object] = {}
+_CONV_STACKED_POST_CACHE: dict[tuple, object] = {}
+
+
+def _get_conv_stacked_prep_jit(
+    k_tot: int,
+    has_csr: bool,
+    with_vdiff: bool,
+):
+    key = (k_tot, has_csr, with_vdiff)
+    fn = _CONV_STACKED_PREP_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    @jax.jit
+    def _prep(
+        params,
+        state_sub_tup,
+        acc_sub_tup,
+        dt,
+        conv,
+        air_density,
+        layer_thickness,
+        vdiff_kh,
+    ):
+        dt_f = jnp.asarray(dt, dtype=jnp.float32)
+        q = jnp.stack(
+            [state_sub_tup[k] + acc_sub_tup[k] * dt_f for k in range(k_tot)],
+            axis=0,
+        )
+        zeros = jnp.zeros_like(air_density)
+        tscale = params.transport_scale
+        mfu = tscale * conv.mass_flux_up
+        entrain = tscale * conv.entrain_up
+        mfd = tscale * conv.mass_flux_down
+        entrain_down = tscale * conv.entrain_down
+        z1 = jnp.zeros((k_tot,), dtype=jnp.float32)
+        if has_csr:
+            csr_arr = (
+                jnp.asarray(params.csr_conv, dtype=jnp.float32)
+                * params.conv_scav_scale
+            )
+            peff = conv.precip_efficiency
+            pcond = conv.qc_conv + conv.qi_conv
+            evap_f = conv.precip_evap_fraction
+        else:
+            csr_arr = z1
+            peff = zeros
+            pcond = zeros
+            evap_f = zeros
+        ledger, dm, cloudy_i32, col_active_i32, w_csr = _conv_ledger_prep_jit(
+            mfu,
+            entrain,
+            air_density,
+            layer_thickness,
+            dt_f,
+            mfd,
+            entrain_down,
+            jnp.bool_(True),
+            csr_arr,
+            peff,
+            pcond,
+            evap_f,
+            jnp.bool_(has_csr),
+            jnp.bool_(has_csr),
+            z1,
+        )
+        vdiff_env = (
+            jnp.stack([vdiff_kh, air_density, layer_thickness], axis=0)
+            if with_vdiff
+            else jnp.zeros((1,), dtype=jnp.float32)
+        )
+        return q, vdiff_env, ledger, dm, cloudy_i32, col_active_i32, w_csr
+
+    _CONV_STACKED_PREP_CACHE[key] = _prep
+    return _prep
+
+
+def _get_raw_conv_pack_jit(has_csr: bool, with_vdiff: bool):
+    key = ("raw_pack", has_csr, with_vdiff)
+    fn = _CONV_STACKED_PREP_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    @jax.jit
+    def _pack(
+        mfu,
+        entrain_up,
+        mfd,
+        entrain_down,
+        peff,
+        qc_conv,
+        qi_conv,
+        evap_f,
+        air_density,
+        layer_thickness,
+        vdiff_kh,
+    ):
+        conv_fields = [mfu, entrain_up, mfd, entrain_down]
+        if has_csr:
+            conv_fields.extend([peff, qc_conv + qi_conv, evap_f])
+        raw_conv = jnp.stack(conv_fields, axis=0)
+        vdiff_env = (
+            jnp.stack([vdiff_kh, air_density, layer_thickness], axis=0)
+            if with_vdiff
+            else jnp.stack([air_density, layer_thickness], axis=0)
+        )
+        return vdiff_env, raw_conv
+
+    _CONV_STACKED_PREP_CACHE[key] = _pack
+    return _pack
+
+
+def _get_conv_env_prep_jit(
+    k_tot: int,
+    has_csr: bool,
+    with_vdiff: bool,
+):
+    key = ("env_only", k_tot, has_csr, with_vdiff)
+    fn = _CONV_STACKED_PREP_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    @jax.jit
+    def _prep(
+        params,
+        dt,
+        conv,
+        air_density,
+        layer_thickness,
+        vdiff_kh,
+    ):
+        dt_f = jnp.asarray(dt, dtype=jnp.float32)
+        zeros = jnp.zeros_like(air_density)
+        tscale = params.transport_scale
+        mfu = tscale * conv.mass_flux_up
+        entrain = tscale * conv.entrain_up
+        mfd = tscale * conv.mass_flux_down
+        entrain_down = tscale * conv.entrain_down
+        z1 = jnp.zeros((k_tot,), dtype=jnp.float32)
+        if has_csr:
+            csr_arr = (
+                jnp.asarray(params.csr_conv, dtype=jnp.float32)
+                * params.conv_scav_scale
+            )
+            peff = conv.precip_efficiency
+            pcond = conv.qc_conv + conv.qi_conv
+            evap_f = conv.precip_evap_fraction
+        else:
+            csr_arr = z1
+            peff = zeros
+            pcond = zeros
+            evap_f = zeros
+        ledger, dm, cloudy_i32, col_active_i32, w_csr = _conv_ledger_prep_jit(
+            mfu,
+            entrain,
+            air_density,
+            layer_thickness,
+            dt_f,
+            mfd,
+            entrain_down,
+            jnp.bool_(True),
+            csr_arr,
+            peff,
+            pcond,
+            evap_f,
+            jnp.bool_(has_csr),
+            jnp.bool_(has_csr),
+            z1,
+        )
+        vdiff_env = (
+            jnp.stack([vdiff_kh, air_density, layer_thickness], axis=0)
+            if with_vdiff
+            else jnp.zeros((1,), dtype=jnp.float32)
+        )
+        return vdiff_env, ledger, dm, cloudy_i32, col_active_i32, w_csr
+
+    _CONV_STACKED_PREP_CACHE[key] = _prep
+    return _prep
+
+
+def _get_conv_scav_post_jit(scav_pairs: tuple[tuple[int, str], ...]):
+    key = ("scav_only", scav_pairs)
+    fn = _CONV_STACKED_POST_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    @jax.jit
+    def _post(scav_flux):
+        return {nm: scav_flux[k] for k, nm in scav_pairs}
+
+    _CONV_STACKED_POST_CACHE[key] = _post
+    return _post
+
+
+def _get_conv_stacked_post_jit(
+    k_tot: int,
+    scav_pairs: tuple[tuple[int, str], ...],
+):
+    key = (k_tot, scav_pairs)
+    fn = _CONV_STACKED_POST_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    @jax.jit
+    def _post(acc_sub_tup, dq, scav_flux):
+        new_sub = tuple(acc_sub_tup[k] + dq[k] for k in range(k_tot))
+        scav_dict = {nm: scav_flux[k] for k, nm in scav_pairs}
+        return new_sub, scav_dict
+
+    _CONV_STACKED_POST_CACHE[key] = _post
+    return _post
 
 
 def convective_tracer_tendency(
@@ -209,6 +620,56 @@ def convective_tracer_tendency(
     Scavenging acts when ``csr_conv`` is given, with ``precip_efficiency``
     and ``plume_condensate``; ``evap_fraction`` (optional) releases.
     """
+    if (
+        q.ndim == 3
+        and q.shape[1] <= _conv_tracer_metal.MAX_NLEV
+        and q.dtype == jnp.float32
+        and jax.default_backend() == "mps"
+        and _conv_tracer_metal.is_available()
+        and not _conv_tracer_metal.has_tracer(
+            q,
+            mfu,
+            entrain,
+            air_density,
+            layer_thickness,
+            dt,
+            mfd,
+            entrain_down,
+            csr_conv,
+            precip_efficiency,
+            plume_condensate,
+            evap_fraction,
+        )
+    ):
+        z2 = jnp.zeros_like(mfu)
+        z1 = jnp.zeros((q.shape[0],), dtype=jnp.float32)
+        ledger, dm, cloudy_i32, col_active_i32, w_csr = _conv_ledger_prep_jit(
+            mfu,
+            entrain,
+            air_density,
+            layer_thickness,
+            jnp.asarray(dt, dtype=jnp.float32),
+            z2 if mfd is None else mfd,
+            z2 if entrain_down is None else entrain_down,
+            jnp.bool_(mfd is not None),
+            z1 if csr_conv is None else jnp.asarray(csr_conv, dtype=jnp.float32),
+            z2 if precip_efficiency is None else precip_efficiency,
+            z2 if plume_condensate is None else plume_condensate,
+            z2 if evap_fraction is None else evap_fraction,
+            jnp.bool_(csr_conv is not None),
+            jnp.bool_(evap_fraction is not None),
+            z1,
+        )
+        return _conv_tracer_metal.run_conv_tracer_metal(
+            q,
+            ledger,
+            dm,
+            cloudy_i32,
+            col_active_i32,
+            w_csr,
+            has_evap=(evap_fraction is not None),
+        )
+
     dm = air_density * layer_thickness
     mfu = jnp.maximum(mfu, 0.0)
     # No flux through the model top: a residual plume reaching the top
@@ -372,12 +833,15 @@ def convective_tracer_tendency(
         return (act, inact, fresh), (det_k, r_k)
 
     q_lev = jnp.moveaxis(q, 1, 0)                     # (nlev, K, ncols)
+    nlev = q_lev.shape[0]
+    unroll = nlev if (jax.default_backend() == "mps" and nlev <= 96) else 1
     zero_pool = jnp.zeros_like(q_lev[-1])
     _, (det_rev, r_rev) = jax.lax.scan(
         ascend,
         (zero_pool, zero_pool, q_lev[-1]),            # seeded, overwritten at base
         (mfu_below, entrain_eff, detrain, mfu, q_lev, base_frac, cloudy),
         reverse=True,
+        unroll=unroll,
     )
     det_up = jnp.moveaxis(det_rev, 0, 1)              # (K, nlev, ncols)
     removed = jnp.moveaxis(r_rev, 0, 1)               # (K, nlev, ncols)
@@ -413,6 +877,7 @@ def convective_tracer_tendency(
         descend,
         q_lev[0],                                     # seeded, overwritten at LFS
         (md_in, entrain_dn, detrain_dn, md_out, q_lev),
+        unroll=unroll,
     )
     det_dn = jnp.moveaxis(det_dn_lev, 0, 1)           # (K, nlev, ncols)
 
@@ -487,6 +952,15 @@ class ConvectiveTracerTransport(PhysicsTerm):
         self._csr_conv = (
             tuple(float(x) for x in csr_conv) if csr_conv is not None else None
         )
+        self._scav_pairs = (
+            tuple(
+                (k, nm)
+                for k, nm in enumerate(self._tracer_names)
+                if self._csr_conv[k] > 0.0
+            )
+            if self._csr_conv is not None
+            else ()
+        )
         layout = (self._csr_conv if self._csr_conv is not None
                   else (0.0,) * len(tracer_names))
         if params is None:
@@ -527,6 +1001,94 @@ class ConvectiveTracerTransport(PhysicsTerm):
                    if self._csr_conv is not None else ()),
                 consumer="Convective tracer transport")
             dt = diagnostics.get("_dt_seconds", 1800.0)
+            has_csr = self._csr_conv is not None
+            conv_csr_fields = (
+                (
+                    conv.precip_efficiency,
+                    conv.qc_conv,
+                    conv.qi_conv,
+                    conv.precip_evap_fraction,
+                )
+                if has_csr
+                else (zeros, zeros, zeros, zeros)
+            )
+            if (
+                state.temperature.ndim == 2
+                and state.temperature.shape[0] <= _conv_tracer_metal.MAX_NLEV
+                and state.temperature.dtype == jnp.float32
+                and jax.default_backend() == "mps"
+                and _conv_tracer_metal.is_available()
+                and not _conv_tracer_metal.has_tracer(
+                    state,
+                    params,
+                    dt,
+                    diagnostics["air_density"],
+                    diagnostics["layer_thickness"],
+                    diagnostics.get("_tendency_run"),
+                    conv.mass_flux_up,
+                    conv.entrain_up,
+                    conv.mass_flux_down,
+                    conv.entrain_down,
+                    conv_csr_fields,
+                )
+            ):
+                state_tr = {
+                    k: state.tracers[k]
+                    for k in self._tracer_names
+                    if k in state.tracers
+                }
+                raw_run = (diagnostics.get("_tendency_run") or {}).get("tracers", {})
+                run_tr = {
+                    k: raw_run[k] for k in self._tracer_names if k in raw_run
+                }
+                (
+                    q,
+                    ledger,
+                    dm,
+                    cloudy_i32,
+                    col_active_i32,
+                    w_csr,
+                ) = _get_conv_term_prep_jit(self._tracer_names, has_csr)(
+                    params,
+                    state.temperature,
+                    state_tr,
+                    run_tr,
+                    dt,
+                    conv.mass_flux_up,
+                    conv.entrain_up,
+                    conv.mass_flux_down,
+                    conv.entrain_down,
+                    conv_csr_fields[0],
+                    conv_csr_fields[1],
+                    conv_csr_fields[2],
+                    conv_csr_fields[3],
+                    diagnostics["air_density"],
+                    diagnostics["layer_thickness"],
+                )
+                dq, scav_flux = _conv_tracer_metal.run_conv_tracer_metal(
+                    q,
+                    ledger,
+                    dm,
+                    cloudy_i32,
+                    col_active_i32,
+                    w_csr,
+                    has_evap=has_csr,
+                )
+                tendency, scav_dict = _get_conv_term_post_jit(
+                    self._tracer_names, self._scav_pairs
+                )(
+                    dq,
+                    scav_flux,
+                    state.u_wind,
+                    state.v_wind,
+                    state.temperature,
+                    state.specific_humidity,
+                )
+                if has_csr:
+                    diagnostics = dict(diagnostics)
+                    diagnostics["_conv_scav_flux"] = scav_dict
+                return tendency, diagnostics
+
             # Convection follows surface emissions and turbulent mixing;
             # entrain the population they left, returning only plume changes.
             view = working_tracers(state, diagnostics)
@@ -585,3 +1147,506 @@ class ConvectiveTracerTransport(PhysicsTerm):
             tracers=tracer_tends,
         )
         return tendency, diagnostics
+
+    def _call_mps_stacked(
+        self,
+        vec_state,
+        state_tr_tup,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_list,
+        tracer_keys,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        band_config,
+        forcing,
+        terrain,
+    ):
+        del tracer_keys, band_config, forcing, terrain
+        conv = dyn_diag.get("convection")
+        if (
+            conv is None
+            or vec_state.temperature.ndim != 2
+            or vec_state.temperature.shape[0] > _conv_tracer_metal.MAX_NLEV
+            or not _conv_tracer_metal.is_available()
+            or not all(nm in tr_idx_map for nm in self._tracer_names)
+        ):
+            return None
+        convection_record.require_fields(
+            conv,
+            ("mass_flux_up", "entrain_up", "mass_flux_down", "entrain_down")
+            + (
+                (
+                    "precip_efficiency",
+                    "qc_conv",
+                    "qi_conv",
+                    "precip_evap_fraction",
+                )
+                if self._csr_conv is not None
+                else ()
+            ),
+            consumer="Convective tracer transport",
+        )
+        params = self.params.get_value()
+        has_csr = self._csr_conv is not None
+        idx_tuple = tuple(tr_idx_map[nm] for nm in self._tracer_names)
+        k_len = len(idx_tuple)
+        state_sub = tuple(state_tr_tup[i] for i in idx_tuple)
+        acc_sub = tuple(acc_tr_list[i] for i in idx_tuple)
+        (
+            q,
+            _,
+            ledger,
+            dm,
+            cloudy_i32,
+            col_active_i32,
+            w_csr,
+        ) = _get_conv_stacked_prep_jit(k_len, has_csr, False)(
+            params,
+            state_sub,
+            acc_sub,
+            dt_seconds,
+            conv,
+            dyn_diag["air_density"],
+            dyn_diag["layer_thickness"],
+            None,
+        )
+        dq, scav_flux = _conv_tracer_metal.run_conv_tracer_metal(
+            q, ledger, dm, cloudy_i32, col_active_i32, w_csr, has_evap=has_csr
+        )
+        new_sub, scav_dict = _get_conv_stacked_post_jit(
+            k_len, self._scav_pairs
+        )(acc_sub, dq, scav_flux)
+        for pos, i in enumerate(idx_tuple):
+            acc_tr_list[i] = new_sub[pos]
+        if has_csr:
+            dyn_diag = {**dyn_diag, "_conv_scav_flux": scav_dict}
+        return acc_u, acc_v, acc_t, acc_q, acc_tr_list, dyn_diag
+
+    def run_vdiff_and_conv_mps_stacked(
+        self,
+        vdiff_term,
+        vec_state,
+        state_tr_tup,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_list,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+    ):
+        """Fuse adjacent ``TracerVerticalDiffusion`` + ``ConvectiveTracerTransport`` in MLX."""
+        vd = dyn_diag.get("vertical_diffusion")
+        conv = dyn_diag.get("convection")
+        if (
+            vd is None
+            or conv is None
+            or vdiff_term._tracer_names != self._tracer_names
+            or vec_state.temperature.ndim != 2
+            or vec_state.temperature.shape[0] > _conv_tracer_metal.MAX_NLEV
+            or not _conv_tracer_metal.is_available()
+            or not all(nm in tr_idx_map for nm in self._tracer_names)
+        ):
+            return None
+        from jcm.physics.vertical_diffusion import _tracer_vdiff_metal
+
+        if not _tracer_vdiff_metal.is_available():
+            return None
+        import mlx.core as mx
+        import numpy as np
+
+        convection_record.require_fields(
+            conv,
+            ("mass_flux_up", "entrain_up", "mass_flux_down", "entrain_down")
+            + (
+                (
+                    "precip_efficiency",
+                    "qc_conv",
+                    "qi_conv",
+                    "precip_evap_fraction",
+                )
+                if self._csr_conv is not None
+                else ()
+            ),
+            consumer="Convective tracer transport",
+        )
+        params = self.params.get_value()
+        vd_params = vdiff_term.params.get_value()
+        has_csr = self._csr_conv is not None
+        idx_tuple = tuple(tr_idx_map[nm] for nm in self._tracer_names)
+        k_len = len(idx_tuple)
+        state_sub = tuple(state_tr_tup[i] for i in idx_tuple)
+        acc_sub = tuple(acc_tr_list[i] for i in idx_tuple)
+        dt_f = float(dt_seconds)
+        diff_scale = float(np.asarray(vd_params.diffusion_scale))
+
+        (
+            q0,
+            vdiff_env,
+            ledger,
+            dm,
+            cloudy_i32,
+            col_active_i32,
+            w_csr,
+        ) = _get_conv_stacked_prep_jit(k_len, has_csr, True)(
+            params,
+            state_sub,
+            acc_sub,
+            dt_f,
+            conv,
+            dyn_diag["air_density"],
+            dyn_diag["layer_thickness"],
+            vd.kh,
+        )
+        q0_mx = _tracer_vdiff_metal._as_f32_mx(q0)
+        vd_env_mx = _tracer_vdiff_metal._as_f32_mx(vdiff_env)
+        vd_params_mx = mx.array(np.array([dt_f, diff_scale], dtype=np.float32))
+        dq1_mx = _tracer_vdiff_metal.run_tracer_vdiff_mlx(
+            q0_mx, vd_env_mx, vd_params_mx
+        )
+        q1_mx = q0_mx + mx.array(np.float32(dt_f)) * dq1_mx
+        dq2_mx, scav_mx = _conv_tracer_metal.run_conv_tracer_mlx(
+            q1_mx, ledger, dm, cloudy_i32, col_active_i32, w_csr, has_evap=has_csr
+        )
+        dq_tot_mx = dq1_mx + dq2_mx
+        mx.eval(dq_tot_mx, scav_mx)
+        mps_dev = jax.devices("mps")[0]
+        dq_tot = jax.device_put(np.array(dq_tot_mx, copy=False), mps_dev)
+        scav_flux = jax.device_put(np.array(scav_mx, copy=False), mps_dev)
+        new_sub, scav_dict = _get_conv_stacked_post_jit(
+            k_len, self._scav_pairs
+        )(acc_sub, dq_tot, scav_flux)
+        for pos, i in enumerate(idx_tuple):
+            acc_tr_list[i] = new_sub[pos]
+        if has_csr:
+            dyn_diag = {**dyn_diag, "_conv_scav_flux": scav_dict}
+        return acc_u, acc_v, acc_t, acc_q, acc_tr_list, dyn_diag
+
+    def _call_mps_mlx(
+        self,
+        *,
+        vec_state,
+        state_tr_mx,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        mlx_ctx,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        forcing,
+        terrain,
+        mps_dev,
+    ):
+        del forcing, terrain
+        conv = dyn_diag.get("convection")
+        if (
+            conv is None
+            or vec_state.temperature.ndim != 2
+            or vec_state.temperature.shape[0] > _conv_tracer_metal.MAX_NLEV
+            or not _conv_tracer_metal.is_available()
+            or not all(nm in tr_idx_map for nm in self._tracer_names)
+        ):
+            return None
+        import mlx.core as mx
+        import numpy as np
+        from jcm.physics._mps_staged import (
+            accum_tracer_dq_mlx,
+            gather_working_tracers_mlx,
+        )
+
+        convection_record.require_fields(
+            conv,
+            ("mass_flux_up", "entrain_up", "mass_flux_down", "entrain_down")
+            + (
+                (
+                    "precip_efficiency",
+                    "qc_conv",
+                    "qi_conv",
+                    "precip_evap_fraction",
+                )
+                if self._csr_conv is not None
+                else ()
+            ),
+            consumer="Convective tracer transport",
+        )
+        params = self.params.get_value()
+        has_csr = self._csr_conv is not None
+        idx_tuple = tuple(tr_idx_map[nm] for nm in self._tracer_names)
+        k_len = len(idx_tuple)
+        dt_f = float(dt_seconds)
+        tscale_f = float(np.asarray(params.transport_scale))
+        vdiff_env, raw_conv = _get_raw_conv_pack_jit(has_csr, False)(
+            conv.mass_flux_up,
+            conv.entrain_up,
+            conv.mass_flux_down,
+            conv.entrain_down,
+            conv.precip_efficiency if has_csr else None,
+            conv.qc_conv if has_csr else None,
+            conv.qi_conv if has_csr else None,
+            conv.precip_evap_fraction if has_csr else None,
+            dyn_diag["air_density"],
+            dyn_diag["layer_thickness"],
+            None,
+        )
+        from jcm.physics._mps_staged import jax_to_mx
+
+        rho_dz_mx = jax_to_mx(vdiff_env)
+        raw_conv_mx = jax_to_mx(raw_conv)
+        ledger_mx, dm_mx, cloudy_mx, col_act_mx = (
+            _conv_tracer_metal.build_conv_ledger_mlx(
+                raw_conv_mx,
+                rho_dz_mx[0],
+                rho_dz_mx[1],
+                dt_f=dt_f,
+                tscale_f=tscale_f,
+                has_csr=has_csr,
+            )
+        )
+        if has_csr:
+            w_np = np.clip(
+                np.asarray(params.csr_conv, dtype=np.float32)
+                * float(np.asarray(params.conv_scav_scale)),
+                0.0,
+                1.0,
+            )
+        else:
+            w_np = np.zeros((k_len,), dtype=np.float32)
+        w_mx = mx.array(w_np)
+        q_mx = gather_working_tracers_mlx(
+            state_tr_mx, acc_tr_mx, idx_tuple, dt_f, floor_zero=False
+        )
+        dq_mx, scav_mx = _conv_tracer_metal.run_conv_tracer_from_mx(
+            q_mx,
+            ledger_mx,
+            dm_mx,
+            cloudy_mx,
+            col_act_mx,
+            w_mx,
+            has_evap=has_csr,
+        )
+        acc_tr_mx = accum_tracer_dq_mlx(acc_tr_mx, dq_mx, idx_tuple)
+        stale_in_jax.update(idx_tuple)
+        if has_csr:
+            if mlx_ctx is not None:
+                mlx_ctx["conv_scav_pack_mx"] = (self._scav_pairs, scav_mx)
+                mlx_out3d_accum = mlx_ctx.get("mlx_out3d_accum")
+                if mlx_out3d_accum is not None:
+                    prev_cs = mlx_out3d_accum.get("conv_scav_1d")
+                    mlx_out3d_accum["conv_scav_1d"] = (
+                        scav_mx if prev_cs is None else (prev_cs + scav_mx)
+                    )
+                    if not mlx_ctx.get("materialize_final_carry", False):
+                        return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag
+            mx.eval(acc_tr_mx, scav_mx)
+            scav_flux = jax.device_put(np.array(scav_mx, copy=False), mps_dev)
+            scav_dict = _get_conv_scav_post_jit(self._scav_pairs)(scav_flux)
+            dyn_diag = {**dyn_diag, "_conv_scav_flux": scav_dict}
+        return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag
+
+    def run_vdiff_and_conv_mps_mlx(
+        self,
+        *,
+        vdiff_term,
+        vec_state,
+        state_tr_mx,
+        acc_u,
+        acc_v,
+        acc_t,
+        acc_q,
+        acc_tr_mx,
+        stale_in_jax,
+        tr_idx_map,
+        dyn_diag,
+        dt_seconds,
+        mps_dev,
+        mlx_ctx=None,
+    ):
+        """Fuse adjacent ``TracerVerticalDiffusion`` + ``ConvectiveTracerTransport`` in MLX."""
+        vd = dyn_diag.get("vertical_diffusion")
+        conv = dyn_diag.get("convection")
+        if (
+            vd is None
+            or conv is None
+            or vdiff_term._tracer_names != self._tracer_names
+            or vec_state.temperature.ndim != 2
+            or vec_state.temperature.shape[0] > _conv_tracer_metal.MAX_NLEV
+            or not _conv_tracer_metal.is_available()
+            or not all(nm in tr_idx_map for nm in self._tracer_names)
+        ):
+            return None
+        from jcm.physics.vertical_diffusion import _tracer_vdiff_metal
+
+        if not _tracer_vdiff_metal.is_available():
+            return None
+        import mlx.core as mx
+        import numpy as np
+
+        convection_record.require_fields(
+            conv,
+            ("mass_flux_up", "entrain_up", "mass_flux_down", "entrain_down")
+            + (
+                (
+                    "precip_efficiency",
+                    "qc_conv",
+                    "qi_conv",
+                    "precip_evap_fraction",
+                )
+                if self._csr_conv is not None
+                else ()
+            ),
+            consumer="Convective tracer transport",
+        )
+        params = self.params.get_value()
+        vd_params = vdiff_term.params.get_value()
+        has_csr = self._csr_conv is not None
+        idx_tuple = tuple(tr_idx_map[nm] for nm in self._tracer_names)
+        k_len = len(idx_tuple)
+        dt_f = float(dt_seconds)
+        diff_scale, tscale_f, w_mx = _get_vdiff_conv_params_mx(
+            vd_params, params, has_csr, k_len
+        )
+
+        prev_conv_mx = (
+            mlx_ctx.get("prev_conv_raw_mx") if mlx_ctx is not None else None
+        )
+        prev_kh_mx = (
+            mlx_ctx.get("prev_kh_mx") if mlx_ctx is not None else None
+        )
+        if prev_conv_mx is not None and prev_kh_mx is not None:
+            from jcm.physics._mps_staged import get_col_diag_mlx
+
+            rho_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "air_density")
+            dz_mx = get_col_diag_mlx(mlx_ctx, dyn_diag, "layer_thickness")
+            mlx_ctx["air_density_mx"] = rho_mx
+            mlx_ctx["dz_mx"] = dz_mx
+            kh_mx = prev_kh_mx
+            raw_conv_mx = prev_conv_mx
+        else:
+            vdiff_env, raw_conv = _get_raw_conv_pack_jit(has_csr, True)(
+                conv.mass_flux_up,
+                conv.entrain_up,
+                conv.mass_flux_down,
+                conv.mass_flux_down * 0.0
+                if conv.entrain_down is None
+                else conv.entrain_down,
+                conv.precip_efficiency if has_csr else None,
+                conv.qc_conv if has_csr else None,
+                conv.qi_conv if has_csr else None,
+                conv.precip_evap_fraction if has_csr else None,
+                dyn_diag["air_density"],
+                dyn_diag["layer_thickness"],
+                vd.kh,
+            )
+            from jcm.physics._mps_staged import jax_to_mx
+
+            vd_env_mx = jax_to_mx(vdiff_env)
+            raw_conv_mx = jax_to_mx(raw_conv)
+            kh_mx = vd_env_mx[0]
+            rho_mx = vd_env_mx[1]
+            dz_mx = vd_env_mx[2]
+
+        if mlx_ctx is not None:
+            mlx_ctx["air_density_mx"] = rho_mx
+            mlx_ctx["dz_mx"] = dz_mx
+            col_cache = mlx_ctx.setdefault("_col_diag_mx", {})
+            col_cache["air_density"] = (dyn_diag["air_density"], rho_mx)
+            col_cache["layer_thickness"] = (dyn_diag["layer_thickness"], dz_mx)
+
+        acc_tr_mx, scav_mx = _conv_tracer_metal.run_vdiff_and_conv_fused_mlx(
+            state_tr_mx=state_tr_mx,
+            acc_tr_mx=acc_tr_mx,
+            idx_tuple=idx_tuple,
+            kh_mx=kh_mx,
+            rho_mx=rho_mx,
+            dz_mx=dz_mx,
+            raw_conv_mx=raw_conv_mx,
+            w_mx=w_mx,
+            dt_f=dt_f,
+            diff_scale=diff_scale,
+            tscale_f=tscale_f,
+            has_csr=has_csr,
+        )
+        stale_in_jax.update(idx_tuple)
+        if has_csr:
+            if mlx_ctx is not None:
+                mlx_ctx["conv_scav_pack_mx"] = (self._scav_pairs, scav_mx)
+                mlx_out3d_accum = mlx_ctx.get("mlx_out3d_accum")
+                if mlx_out3d_accum is not None:
+                    prev_cs = mlx_out3d_accum.get("conv_scav_1d")
+                    mlx_out3d_accum["conv_scav_1d"] = (
+                        scav_mx if prev_cs is None else (prev_cs + scav_mx)
+                    )
+                    if not mlx_ctx.get("materialize_final_carry", False):
+                        return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag
+            mx.eval(acc_tr_mx, scav_mx)
+            scav_flux = jax.device_put(np.array(scav_mx, copy=False), mps_dev)
+            scav_dict = _get_conv_scav_post_jit(self._scav_pairs)(scav_flux)
+            dyn_diag = {**dyn_diag, "_conv_scav_flux": scav_dict}
+        return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag
+
+
+_VDIFF_CONV_PARAM_CACHE: dict[tuple[object, ...], tuple[tuple[object, ...], float, float, object]] = {}
+
+
+def _get_vdiff_conv_params_mx(vd_params: object, params: object, has_csr: bool, k_len: int):
+    import mlx.core as mx
+    import numpy as np
+
+    refs = (
+        vd_params.diffusion_scale,
+        params.transport_scale,
+        params.csr_conv if has_csr else None,
+        params.conv_scav_scale if has_csr else None,
+    )
+    key = (has_csr, k_len, *(id(v) for v in refs))
+    cached = _VDIFF_CONV_PARAM_CACHE.get(key)
+    if cached is not None and all(a is b for a, b in zip(cached[0], refs)):
+        return cached[1], cached[2], cached[3]
+    ds_raw = vd_params.diffusion_scale
+    diff_scale = (
+        float(ds_raw)
+        if isinstance(ds_raw, (int, float, np.number))
+        else float(np.asarray(ds_raw))
+    )
+    ts_raw = params.transport_scale
+    tscale_f = (
+        float(ts_raw)
+        if isinstance(ts_raw, (int, float, np.number))
+        else float(np.asarray(ts_raw))
+    )
+    if has_csr:
+        cs_raw = params.conv_scav_scale
+        cs_f = (
+            float(cs_raw)
+            if isinstance(cs_raw, (int, float, np.number))
+            else float(np.asarray(cs_raw))
+        )
+        w_np = np.clip(
+            np.asarray(params.csr_conv, dtype=np.float32) * cs_f,
+            0.0,
+            1.0,
+        )
+    else:
+        w_np = np.zeros((k_len,), dtype=np.float32)
+    w_mx = mx.array(w_np)
+    mx.eval(w_mx)
+    if len(_VDIFF_CONV_PARAM_CACHE) >= 8:
+        _VDIFF_CONV_PARAM_CACHE.clear()
+    _VDIFF_CONV_PARAM_CACHE[key] = (refs, diff_scale, tscale_f, w_mx)
+    return diff_scale, tscale_f, w_mx
+
+
+@jax.jit
+def _pack_rho_dz_jit(rho, dz):
+    return jnp.stack(
+        [jnp.asarray(rho, jnp.float32), jnp.asarray(dz, jnp.float32)], axis=0
+    )

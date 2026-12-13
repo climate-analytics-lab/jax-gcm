@@ -141,8 +141,16 @@ def _aerosol_nodes(mr_um, variant):
     mr = jax.lax.stop_gradient(mr_um)
     live = mr > _ZEPS
     if variant != "ham_r7492":
-        lower = jnp.searchsorted(jnp.asarray(CAERORAD_UM), mr, side="right") - 1
-        i1 = jnp.where(live, jnp.clip(lower, 0, 59), 0).astype(jnp.int32)
+        nodes = jnp.asarray(CAERORAD_UM)
+        n = int(nodes.shape[0])
+        lo = jnp.full(mr.shape, -1, dtype=jnp.int32)
+        hi = jnp.full(mr.shape, n, dtype=jnp.int32)
+        for _ in range(n.bit_length()):
+            mid = jnp.clip((lo + hi) >> 1, 0, n - 1)
+            ge = mr >= nodes[mid]
+            lo = jnp.where(ge, mid, lo)
+            hi = jnp.where(ge, hi, mid)
+        i1 = jnp.where(live, jnp.clip(lo, 0, 59), 0).astype(jnp.int32)
         return i1, jnp.where(live, i1 + 1, 0).astype(jnp.int32)
     z = jnp.floor(3.0 * (jnp.log(1.0e4 * jnp.where(live, mr, 1.0))
                          / math.log(2.0)) + 1.0)
@@ -210,25 +218,30 @@ def scavcoef_bilinterp(x, y, x1, x2, y1, y2, q11, q12, q21, q22):
     )
 
 
-def _interpolate(table, x_axis, x, i1, i2, mr_um, variant):
+def _interpolate(table, x_axis, x, i1, i2, mr_um, variant, aerosol_bins=None):
     """Gather the four corners as the variant fills them and interpolate."""
     tab = _const(table, x)
     xa = _const(x_axis, x)
     ya = _const(CAERORAD_UM, x)
-    j1, j2 = _aerosol_nodes(mr_um, variant)
-    q11 = tab[i1, j1]
-    q22 = tab[i2, j2]
+    j1, j2 = _aerosol_nodes(mr_um, variant) if aerosol_bins is None else aerosol_bins
+    n_cols = tab.shape[1]
+    flat = tab.reshape(-1)
+    r1 = i1 * n_cols
+    r2 = i2 * n_cols
+    q11 = flat[r1 + j1]
+    q22 = flat[r2 + j2]
     if variant == "ham_r7492":
         # ic_scav_imp's own filling: Q12 <- (x2, y1), Q21 <- (x1, y2).
-        q12, q21 = tab[i2, j1], tab[i1, j2]
+        q12, q21 = flat[r2 + j1], flat[r1 + j2]
     else:
-        q12, q21 = tab[i1, j2], tab[i2, j1]
+        q12, q21 = flat[r1 + j2], flat[r2 + j1]
     return scavcoef_bilinterp(x, mr_um, xa[i1], xa[i2], ya[j1], ya[j2],
                               q11, q12, q21, q22)
 
 
 def droplet_impaction_fraction(reffl_um, mr_um, moment: str,
-                               variant: str = "ham"):
+                               variant: str = "ham", *,
+                               droplet_bins=None, aerosol_bins=None):
     """Fraction of a mode's interstitial aerosol cloud droplets collect [-].
 
     ``ic_scav_imp``'s water phase: ``SCAVDROPN`` (number) or ``SCAVDROPM``
@@ -250,13 +263,15 @@ def droplet_impaction_fraction(reffl_um, mr_um, moment: str,
     reffl_um, mr_um = jnp.broadcast_arrays(reffl_um, mr_um)
     table = SCAVDROPN if moment == "number" else SCAVDROPM
     axis = CDROPRAD_UM_R7492 if variant == "ham_r7492" else CDROPRAD_UM
-    i1, i2 = _droplet_nodes(reffl_um)
-    frac = _interpolate(table, axis, reffl_um, i1, i2, mr_um, variant)
+    i1, i2 = _droplet_nodes(reffl_um) if droplet_bins is None else droplet_bins
+    frac = _interpolate(table, axis, reffl_um, i1, i2, mr_um, variant,
+                        aerosol_bins=aerosol_bins)
     return jnp.clip(frac, 0.0, 1.0)
 
 
 def crystal_impaction_fraction(reffi_um, icnc_m3, mr_um, dt,
-                               variant: str = "ham"):
+                               variant: str = "ham", *,
+                               plate_bins=None, aerosol_bins=None):
     """Fraction of a mode's interstitial aerosol ice crystals collect in ``dt`` [-].
 
     ``ic_scav_imp``'s ice phase: the plate kernel ``K`` from
@@ -279,9 +294,12 @@ def crystal_impaction_fraction(reffi_um, icnc_m3, mr_um, dt,
     _check_variant(variant)
     reffi_um, icnc_m3, mr_um = jnp.broadcast_arrays(reffi_um, icnc_m3, mr_um)
     step = 50.0 if variant == "ham_r7492" else 25.0
-    i1, i2 = _plate_nodes(reffi_um, icnc_m3, step)
+    i1, i2 = (
+        _plate_nodes(reffi_um, icnc_m3, step)
+        if plate_bins is None else plate_bins
+    )
     kernel = _interpolate(SCAVICEPLATE, CPLATERAD_UM, reffi_um, i1, i2,
-                          mr_um, variant)
+                          mr_um, variant, aerosol_bins=aerosol_bins)
     # r7492's plate index extrapolates, and the kernel can go negative; HAM's
     # clip then zeroes the fraction. Flooring the kernel first gives the same
     # value and keeps exp(+x) from overflowing, which would turn the clip's

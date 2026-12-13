@@ -710,6 +710,20 @@ class ComposablePhysics(nnx.Module, Physics):
 
         """
         if self.vectorize_columns:
+            if jax.default_backend() == "mps" and not isinstance(
+                state.temperature, jax.core.Tracer
+            ):
+                from jcm.physics._mps_staged import (
+                    can_use_mps_staged,
+                    compute_tendencies_columns_mps,
+                )
+
+                if can_use_mps_staged(
+                    self, state, forcing, terrain, prev_physics_data
+                ):
+                    return compute_tendencies_columns_mps(
+                        self, state, forcing, terrain, prev_physics_data
+                    )
             tendencies, diagnostics = self._compute_tendencies_columns(
                 state, forcing, terrain, prev_physics_data,
             )
