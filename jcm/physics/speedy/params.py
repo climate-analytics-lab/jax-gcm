@@ -39,6 +39,16 @@ class ConvectionParameters:
     # through the decision-free parts of the scheme (see speedy_convection._diluted_parcel_mse).
     entrainment_eps: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
 
+    # Lateral detrainment of the updraft below its top. SPEEDY keeps the whole plume mass flux
+    # up to the single cloud-top layer; here a fraction of it leaves at each level between
+    # detrain_sigma and the cloud top, so that the mass flux arriving at the top is
+    # (1 - detrain_fraction) of what the plume carried below detrain_sigma. The fraction that
+    # has left grows linearly in sigma from 0 at detrain_sigma to detrain_fraction at the top
+    # interface (speedy_convection._survival). detrain_fraction in [0, 0.99]: 0 is SPEEDY's
+    # scheme exactly; detrain_sigma is a sigma value (interface units, not a level index).
+    detrain_fraction: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
+    detrain_sigma: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.5))
+
     # Latitude-dependent top of the troposphere: a layer whose centre has sigma below the
     # profile is stratospheric (jcm.physics.speedy.speedy_coords.stratosphere_sigma_top: the
     # tropical value equatorward of lat_tropical_deg, the polar value poleward of
