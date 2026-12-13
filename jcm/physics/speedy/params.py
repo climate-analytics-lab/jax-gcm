@@ -31,6 +31,14 @@ class ConvectionParameters:
     precnv_smoothing: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
     psmin_smoothing: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
 
+    # Fractional entrainment of environmental air into the rising parcel that the cloud-top
+    # and trigger tests lift, per unit ln(sigma) [dimensionless]. The parcel's moist static
+    # energy relaxes toward the environment's as h_p -> h_env + (h_p - h_env) exp(-eps dlnsigma)
+    # layer by layer; 0 is SPEEDY's undiluted parcel. It sets which levels the parcel stays
+    # buoyant at, a hard decision, so the gradient with respect to it reaches the result only
+    # through the decision-free parts of the scheme (see speedy_convection._diluted_parcel_mse).
+    entrainment_eps: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
+
     # Latitude-dependent top of the troposphere: a layer whose centre has sigma below the
     # profile is stratospheric (jcm.physics.speedy.speedy_coords.stratosphere_sigma_top: the
     # tropical value equatorward of lat_tropical_deg, the polar value poleward of

@@ -4,6 +4,7 @@ version of the Tiedtke (1993) mass-flux convection scheme.
 from jax import jit
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jcm.terrain import TerrainData
 from jcm.forcing import ForcingData
 from jcm.physics.speedy.params import Parameters
@@ -122,6 +123,55 @@ def _smooth_precnv(fuq_top, fmass_top, qsatb, cbmf, unit_excess, width):
 _surrogate_precnv = surrogate_pair(_precnv, _smooth_precnv)
 
 
+def _diluted_parcel_mse(h_base, h_env, hsg, eps, candidate_levels):
+    """Moist static energy of a parcel that entrains environmental air as it rises.
+
+    A cloud's buoyancy is set by its moist static energy against the saturation
+    moist static energy of the environment (``h_p > h*_env``). An undiluted parcel
+    keeps ``h_base`` all the way up, so cloud top depends only on the boundary layer
+    and the temperature profile, not on how dry the free troposphere is. A real
+    plume mixes with the air it passes through, which lowers its moist static
+    energy more the drier that air is. Here the parcel crosses each layer ``j``
+    (between half-levels ``hsg[j]`` and ``hsg[j+1]``) and relaxes toward that
+    layer's environment ``h_env[j]`` with fractional entrainment ``eps`` per unit
+    ``ln(sigma)``: ``h_p -> h_p + (1 - exp(-eps dln))(h_env - h_p)`` with
+    ``dln = ln(hsg[j+1]/hsg[j])``. The exponential form is the exact integral over
+    the layer, so it is stable for any ``eps``; ``-expm1`` keeps the update exactly
+    0 at ``eps = 0``, which returns ``h_base`` bit for bit. The parcel starts at the
+    top of the boundary layer (``kx-1``) and the candidate cloud-top test of layer
+    ``m`` reads it at ``hsg[m+1]``, the interface below that layer (the interface
+    ``mss2[m]`` of ``_diagnose_convection``).
+
+    The returned values are piecewise smooth in ``eps`` and the environment, but the
+    cloud top picked from them is a level index, so the cloud top itself has no
+    derivative with respect to ``eps``.
+
+    Args:
+        h_base: Parcel moist static energy at the top of the boundary layer, ``(*h)``.
+        h_env: Environment moist static energy ``se + alhc*q``, ``(kx, *h)``.
+        hsg: Sigma half-levels, ``(kx+1,)``, top first.
+        eps: Fractional entrainment per unit ``ln(sigma)``.
+        candidate_levels: Static integer array of candidate cloud-top layers ``m``.
+
+    Returns:
+        ``(len(candidate_levels), *h)``: the parcel's moist static energy at the
+        interface below each candidate layer.
+
+    """
+    kx = h_env.shape[0]
+    layers = np.arange(kx - 2, int(candidate_levels[0]), -1)  # layers crossed, bottom to top
+    dln = jnp.log(hsg[layers + 1] / hsg[layers])
+    mix = (-jnp.expm1(-eps * dln)).reshape((-1,) + (1,) * h_base.ndim)
+
+    def cross_layer(h, xs):
+        h_layer, mixing = xs
+        h = h + mixing * (h_layer - h)
+        return h, h
+
+    _, h_out = jax.lax.scan(cross_layer, h_base, (h_env[layers], mix))
+    return h_out[(kx - 2) - (np.asarray(candidate_levels) + 1)]
+
+
 @jit
 def diagnose_convection(
     psa, se, qa, qsat,
@@ -233,6 +283,16 @@ def _diagnose_convection(
         physics_data.speedy_coords.fsg,
         stratosphere_sigma_top_for(physics_data.speedy_coords, parameters.convection))
     not_strat_cand = ~strat_mask[possible_cltop_levels]
+    # Both tests lift a parcel that has entrained environmental air on the way up
+    # (entrainment_eps; 0 is the undiluted parcel). Dilution is monotone in the
+    # parcel's starting value, so mse1 <= mss0 still gives ktop2 < kx only where
+    # ktop1 < kx.
+    eps = parameters.convection.entrainment_eps
+    hsg = physics_data.speedy_coords.hsg
+    candidates = np.arange(1, kx-3)
+    h_env = se + alhc * qa
+    parcel1 = _diluted_parcel_mse(mss0, h_env, hsg, eps, candidates)
+    parcel2 = _diluted_parcel_mse(mse1, h_env, hsg, eps, candidates)
     get_cloud_top = lambda instability_mask: jnp.where(
         jnp.any(instability_mask, axis=0),
         (possible_cltop_levels+1)[jnp.argmax(instability_mask, axis=0)],
@@ -240,10 +300,10 @@ def _diagnose_convection(
     )
 
     # Check 1: conditional instability (MSS in PBL > MSS at top level)
-    ktop1 = get_cloud_top((mss0 > mss2[1:kx-3]) & not_strat_cand)
+    ktop1 = get_cloud_top((parcel1 > mss2[1:kx-3]) & not_strat_cand)
 
     # Check 2: gradient of actual moist static energy between lower and upper troposphere
-    ktop2 = get_cloud_top((mse1 > mss2[1:kx-3]) & not_strat_cand)
+    ktop2 = get_cloud_top((parcel2 > mss2[1:kx-3]) & not_strat_cand)
     msthr = jnp.squeeze(jnp.take_along_axis(mss2, ktop2[jnp.newaxis] - 1, axis=0), axis=0)
 
     # Check 3: RH > RH_c at both the surface layer and the PBL top
