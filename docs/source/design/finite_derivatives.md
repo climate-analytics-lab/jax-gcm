@@ -97,7 +97,12 @@ cloud being present, its minimum droplet number, the optical depth below which
 an aerosol layer does nothing. It is a named constant with a unit and a
 reason. It is never chosen from the float format, and it is never below the
 forward floor, because between the two the value would be floored while its
-derivative was not.
+derivative was not. Two literal thresholds in the wrong order are refused when
+the expression is built. A floor that is a tunable parameter (the Tiedtke
+minimum mass flux `cmfcmin` beside the plume-flux hold, for instance) can be
+set above the hold of its call sites after the fact, so the functions compare
+against the larger of the two: the value is the floored expression for every
+setting of the floor, and the derivative is held up to it.
 
 In the terms of [](surrogate_gradients.md) this is a surrogate derivative with
 an exact value. The surrogate is "the ratio does not respond below `hold`",
