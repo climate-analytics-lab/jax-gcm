@@ -4,6 +4,7 @@ This module provides extensive testing of the vertical diffusion scheme,
 including individual components and integrated behavior.
 """
 
+import dataclasses
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -2714,7 +2715,8 @@ class TestClosureStateDerivativeScale:
             *reversed(jax.tree_util.tree_flatten(self._params(0.3))))
         assert rebuilt.closure_state_derivative_scale == 0.3
         assert len(jax.tree_util.tree_leaves(params)) == len(
-            [f for f in params.fields if f.name != "closure_state_derivative_scale"])
+            [f for f in dataclasses.fields(params)
+             if f.name != "closure_state_derivative_scale"])
         with pytest.raises(ValueError):
             self._params(1.5)
 

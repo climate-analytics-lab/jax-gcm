@@ -4,7 +4,6 @@ This module defines the key data structures used in vertical diffusion
 calculations, following the ICON model structure.
 """
 
-import dataclasses
 from typing import NamedTuple
 import jax
 import jax.numpy as jnp
@@ -15,43 +14,7 @@ from flax import struct
 from jcm.physics.surface.echam.ocean import CHARNOCK_ALPHA_DEFAULT
 
 
-def _tree_math_struct_with_static_fields(cls):
-    """``tree_math.struct`` whose ``pytree_node=False`` fields are aux data.
-
-    ``tree_math.struct`` flattens every field into a leaf. A derivative switch
-    (``closure_state_derivative_scale``) selects a derivative rule at trace
-    time and must be neither a leaf a gradient or an optimiser can see nor a
-    tracer under ``jit``, so the fields declared with
-    ``flax.struct.field(pytree_node=False)`` are carried as static aux data,
-    exactly as flax's own struct dataclasses carry them, while the class keeps
-    the ``tree_math`` vector arithmetic over its leaves.
-    """
-    dataclass_cls = dataclasses.dataclass(cls)
-    fields = dataclasses.fields(dataclass_cls)
-    leaf_names = tuple(f.name for f in fields if f.metadata.get("pytree_node", True))
-    static_names = tuple(f.name for f in fields if not f.metadata.get("pytree_node", True))
-
-    def tree_flatten(self):
-        return (tuple(getattr(self, n) for n in leaf_names),
-                tuple(getattr(self, n) for n in static_names))
-
-    @classmethod
-    def tree_unflatten(klass, aux, children):
-        return klass(**dict(zip(leaf_names, children)), **dict(zip(static_names, aux)))
-
-    wrapped = type(cls.__name__, (tree_math.VectorMixin, dataclass_cls), {
-        "fields": property(lambda self: dataclasses.fields(self)),
-        "asdict": lambda self: {f.name: getattr(self, f.name) for f in dataclasses.fields(self)},
-        "astuple": lambda self: tuple(getattr(self, f.name) for f in dataclasses.fields(self)),
-        "replace": dataclasses.replace,
-        "tree_flatten": tree_flatten,
-        "tree_unflatten": tree_unflatten,
-        "__module__": cls.__module__,
-    })
-    return jax.tree_util.register_pytree_node_class(wrapped)
-
-
-@_tree_math_struct_with_static_fields
+@struct.dataclass
 class VDiffParameters:
     """Parameters for vertical diffusion scheme."""
 
