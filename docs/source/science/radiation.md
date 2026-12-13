@@ -648,6 +648,19 @@ defaults are SPEEDY's.
   (``emisfc`` times the flux reaching it) and ``rlus`` the part it emits, so
   ``surface_lw_down = rlds / emisfc`` and ``surface_lw_up = rlus +
   (1 − emisfc)·rlds / emisfc``; their difference is SPEEDY's net flux.
+- **Stratosphere defined by a latitude-dependent sigma top.** SPEEDY's
+  stratosphere (isothermal blackbody longwave layers with no gas absorption, the
+  stratospheric cooling ``eps1`` spread over its mass, the ozone absorption
+  weight ``50·max(0, σ_top − σ)^p``, no cloud absorptivity, and the
+  vertical-diffusion and convective cloud-top exclusions) is every layer whose
+  centre has σ below ``σ_top(lat)``. ``σ_top`` is ``strat_sigma_tropical``
+  equatorward of ``lat_tropical_deg``, ``strat_sigma_polar`` poleward of
+  ``lat_polar_deg`` and a cos²-weighted log blend between (the form of the
+  nudging top, ``jcm.nudging.LatTop``), because the tropopause is near σ = 0.1
+  in the tropics and σ = 0.3 at the poles and a layer added in between must not
+  move the interface. The defaults (both 0.2) are SPEEDY's single threshold.
+  The mask is a hard 0/1 per layer centre and is not differentiable in the four
+  parameters. Design: ``docs/source/design/speedy_variable_levels.md`` §4.0.
 - **Longwave band structure as parameters.** The longwave has four bands — a
   window, a CO₂ band and a weak and a strong water-vapour band — plus a
   fraction ``epslw`` of the spectrum exchanged only between the surface, the
