@@ -563,3 +563,141 @@ class TestConvectionDilution(unittest.TestCase):
         e0, d = 1.3, 2e-2
         fd = (f(e0 + d) - f(e0 - d)) / (2 * d)
         np.testing.assert_allclose(jax.grad(f)(jnp.array(e0)), fd, rtol=1e-2)
+
+
+class TestConvectionDetrainment(unittest.TestCase):
+    """Lateral detrainment between ``detrain_sigma`` and cloud top."""
+
+    KX, IX, IL = TestConvectionDilution.KX, TestConvectionDilution.IX, TestConvectionDilution.IL
+
+    def setUp(self):
+        TestConvectionDilution.setUp(self)
+        self.qa = jnp.where(
+            jnp.arange(self.KX)[:, jnp.newaxis, jnp.newaxis] == self.KX - 1, 0.98, 0.95) * self.qsat
+
+    def _parameters(self, delta, sigma=0.5):
+        p = self.base
+        return p.replace(convection=p.convection.replace(
+            detrain_fraction=jnp.array(delta), detrain_sigma=jnp.array(sigma)))
+
+    def _tendencies(self, delta, sigma=0.5, qa=None):
+        from jcm.constants import cpd
+        from jcm.physics.convection.speedy_convection import get_convection_tendencies
+        from jcm.physics_interface import PhysicsState
+        from jcm.physics.speedy.physics_data import HumidityData
+        kx, ix, il = self.KX, self.IX, self.IL
+        qa = self.qa if qa is None else qa
+        state = PhysicsState.zeros(
+            (kx, ix, il), temperature=self.ta, geopotential=(self.se - cpd * self.ta),
+            specific_humidity=qa, normalized_surface_pressure=self.ps)
+        pd = self.physics_data.copy(humidity=HumidityData.zeros((ix, il), kx, qsat=self.qsat))
+        tend, pd = get_convection_tendencies(state, pd, self._parameters(delta, sigma))
+        grdscp = self.speedy_coords.grdscp[:, jnp.newaxis, jnp.newaxis]
+        grdsig = self.speedy_coords.grdsig[:, jnp.newaxis, jnp.newaxis]
+        return (tend.temperature / grdscp * self.ps, tend.specific_humidity / grdsig * self.ps,
+                pd.convection.precnv)
+
+    def test_zero_detrainment_is_the_single_layer_scheme_whatever_the_base(self):
+        ref = self._tendencies(0.0, 0.5)
+        for sigma in (0.2, 0.7):
+            for a, b in zip(ref, self._tendencies(0.0, sigma)):
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+    def test_detrainment_conserves_moist_static_energy_and_water(self):
+        from jcm.physics.speedy.physical_constants import alhc
+        previous = None
+        for delta in (0.0, 0.25, 0.5, 0.9):
+            for sigma in (0.5, 0.8):
+                dfse, dfqa, precnv = self._tendencies(delta, sigma)
+                self.assertGreater(float(precnv.max()), 0.0)
+                scale = float(jnp.abs(dfqa).max())
+                np.testing.assert_allclose(dfqa.sum(0) + precnv, 0.0, atol=2e-5 * scale)
+                np.testing.assert_allclose(
+                    (dfse + alhc * dfqa).sum(0), 0.0, atol=2e-5 * float(jnp.abs(dfse).max()))
+                # the column's dry static energy gains exactly the latent heat of its rain
+                np.testing.assert_allclose(
+                    dfse.sum(0), alhc * precnv, atol=2e-5 * float(jnp.abs(dfse).max()))
+            if previous is not None:
+                # detrained condensate rains where it detaches, so the heating moves
+                self.assertGreater(float(jnp.abs(dfse - previous).max()), 0.0)
+            previous = dfse
+
+    def test_top_mass_flux_is_one_minus_delta_of_what_the_plume_carried(self):
+        from jcm.physics.convection.speedy_convection import _plume_fluxes, _survival
+        kx = self.KX
+        hsg = self.speedy_coords.hsg
+        flux_top = jnp.full((3, 2), 2)  # top of layer 2 (sigma 0.14): above the base at 0.5
+        base = jnp.full((3, 2), 1.7)
+        # entrainment only below the detrainment base (layers 5 and 6, sigma > 0.6)
+        en = jnp.zeros((kx, 3, 2)).at[5].set(0.3).at[6].set(0.2)
+        for delta in (0.0, 0.3, 0.75):
+            surv = _survival(hsg, flux_top, jnp.array(delta), jnp.array(0.5))
+            flux, shed = _plume_fluxes(base, en, surv)
+            total = 1.7 + 0.3 + 0.2
+            np.testing.assert_allclose(flux[2], (1 - delta) * total, rtol=1e-6)
+            np.testing.assert_allclose(flux[kx - 1], 1.7, rtol=1e-6)
+            self.assertGreaterEqual(float(shed.min()), 0.0)
+            # what the layers shed between the base and the top is what the top did not receive
+            np.testing.assert_allclose(shed[2:].sum(0), delta * total, rtol=1e-5, atol=1e-6)
+            # nothing detrains in the layers whose top is below the base (sigma 0.6 and lower down)
+            np.testing.assert_array_equal(np.asarray(shed[5:]), 0.0)
+        # a cloud no higher than the base has no detrainment region (interfaces from its top down)
+        surv = _survival(hsg, jnp.full((3, 2), 6), jnp.array(0.5), jnp.array(0.5))
+        np.testing.assert_array_equal(np.asarray(surv[6:]), 1.0)
+
+    def test_detrainment_shifts_heating_down_and_keeps_column_shape(self):
+        # Mass leaves between the base and the top, so the compensating subsidence aloft
+        # and the top-layer cooling both weaken and the rain forms lower down.
+        dfse0, _, p0 = self._tendencies(0.0)
+        dfse1, dfqa1, p1 = self._tendencies(0.6)
+        self.assertEqual(dfse1.shape, dfse0.shape)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(dfse1))))
+        self.assertGreater(float(jnp.abs(dfse1 - dfse0).max()), 0.0)
+        # moisture detrained at saturation is left behind aloft
+        self.assertGreater(float(dfqa1[:4].sum()), float(self._tendencies(0.0)[1][:4].sum()))
+
+    def test_longitude_row_and_grid_agree(self):
+        # The stratosphere mask follows latitude, so the horizontal rank is varied in
+        # longitude only: one row and the whole grid must agree per column.
+        from jcm.constants import cpd
+        from jcm.physics.convection.speedy_convection import get_convection_tendencies
+        from jcm.physics_interface import PhysicsState
+        from jcm.physics.speedy.physics_data import HumidityData, PhysicsData
+        dfse, _, precnv = self._tendencies(0.5)
+        kx, il = self.KX, self.IL
+        sl = (slice(None), slice(3, 4), slice(None))
+        state = PhysicsState.zeros(
+            (kx, 1, il), temperature=self.ta[sl], geopotential=(self.se - cpd * self.ta)[sl],
+            specific_humidity=self.qa[sl], normalized_surface_pressure=self.ps[3:4])
+        pd = PhysicsData.zeros((1, il), kx, speedy_coords=self.speedy_coords)
+        pd = pd.copy(humidity=HumidityData.zeros((1, il), kx, qsat=self.qsat[sl]))
+        tend, pd = get_convection_tendencies(state, pd, self._parameters(0.5))
+        grdscp = self.speedy_coords.grdscp[:, jnp.newaxis, jnp.newaxis]
+        np.testing.assert_allclose(
+            tend.temperature / grdscp * self.ps[3:4], dfse[sl], rtol=1e-4, atol=1e-6)
+        np.testing.assert_allclose(pd.convection.precnv, precnv[3:4], rtol=1e-4)
+
+    def test_gradient_with_respect_to_detrainment_parameters_and_humidity(self):
+        from jcm.testing import check_gradients
+
+        def tendencies(delta, sigma, qa):
+            dfse, dfqa, precnv = self._tendencies(delta, sigma, qa)
+            return dfse[:, :4, :4], dfqa[:, :4, :4], precnv[:4, :4]
+
+        # Humidity: the library's central difference (the response is large enough for float32).
+        check_gradients(lambda qa: tendencies(jnp.array(0.4), jnp.array(0.55), qa), (self.qa,),
+                        rtol=1e-2, adjoint_rtol=1e-3)
+        # The two detrainment parameters move the output by far less per relative step than
+        # float32 resolves at the library's step sizes, so they are differenced over a wide
+        # step, the response being smooth and close to polynomial in each.
+        def scalar(delta, sigma):
+            dfse, dfqa, precnv = tendencies(delta, sigma, self.qa)
+            return jnp.sum(dfse ** 2) + jnp.sum(dfqa ** 2) + jnp.sum(precnv ** 2)
+        d0, s0, h = 0.4, 0.55, 2e-2
+        g_delta, g_sigma = jax.grad(scalar, argnums=(0, 1))(jnp.array(d0), jnp.array(s0))
+        fd_delta = (scalar(d0 + h, s0) - scalar(d0 - h, s0)) / (2 * h)
+        fd_sigma = (scalar(d0, s0 + h) - scalar(d0, s0 - h)) / (2 * h)
+        np.testing.assert_allclose(g_delta, fd_delta, rtol=3e-2)
+        np.testing.assert_allclose(g_sigma, fd_sigma, rtol=3e-2)
+        self.assertNotEqual(float(g_delta), 0.0)
+        self.assertNotEqual(float(g_sigma), 0.0)

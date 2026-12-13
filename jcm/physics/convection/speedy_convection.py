@@ -172,6 +172,70 @@ def _diluted_parcel_mse(h_base, h_env, hsg, eps, candidate_levels):
     return h_out[(kx - 2) - (np.asarray(candidate_levels) + 1)]
 
 
+def _survival(hsg, flux_top, detrain_fraction, detrain_sigma):
+    """Fraction of the plume mass flux still rising at each interface, ``(kx, *horiz)``.
+
+    The plume keeps all of its mass up to ``detrain_sigma`` (survival 1). Above
+    it the surviving fraction falls linearly in sigma to ``1 - detrain_fraction``
+    at the cloud-top interface ``flux_top`` (the top of the lowest layer that
+    still carries the plume), so the mass flux reaching the top layer is
+    ``1 - detrain_fraction`` of what the plume carried below ``detrain_sigma``
+    and a deep cloud sheds mass over every level in between rather than all at
+    its top. Where the cloud top is at or below ``detrain_sigma`` there is no
+    detrainment region and the survival is 1 everywhere, so shallow convection is
+    SPEEDY's single-layer detrainment. The survival is non-increasing with height,
+    which keeps every layer's detrained mass non-negative, and is exactly 1 at
+    ``detrain_fraction = 0``.
+
+    Args:
+        hsg: Sigma half-levels ``(kx+1,)``, top first; ``hsg[m]`` is the top of layer ``m``.
+        flux_top: Cloud-top interface per column, ``(*horiz)``; ``kx+1`` flags no convection.
+        detrain_fraction: Total detrained fraction of the mass flux.
+        detrain_sigma: Sigma above which the plume starts to detrain.
+
+    """
+    kx = hsg.shape[0] - 1
+    sigma_top = hsg[jnp.minimum(flux_top, kx)]
+    depth = jnp.maximum(detrain_sigma - sigma_top, 1e-6)
+    sigma_m = hsg[:kx].reshape((kx,) + (1,) * flux_top.ndim)
+    shed = jnp.clip((detrain_sigma - sigma_m) / depth, 0.0, 1.0)
+    survival = 1.0 - detrain_fraction * shed
+    # The cloud-base interface carries the whole base flux (the PBL budget is
+    # written with it), whatever detrain_sigma is.
+    return survival.at[kx - 1].set(1.0)
+
+
+def _plume_fluxes(base, enmass_tracer, survival):
+    """Upward plume flux of a quantity at every interface, and what each layer detrains.
+
+    ``base`` is the flux at the cloud-base interface and ``enmass_tracer`` the
+    flux the plume entrains in each layer (zero outside the entraining layers).
+    Air entrained at an interface enters with survival 1 and thereafter
+    survives to a higher interface in the ratio of the two interfaces'
+    survivals, so the flux at interface ``m`` is
+    ``survival[m] * A[m]`` with
+    ``A[m] = base + sum_{l >= m} enmass_tracer[l] / survival[l]``.
+    That is the plume's mass, dry static energy or moisture with the detrained
+    share of every layer removed at the composition it had when it entered the
+    plume. At survival 1 the flux is the plain cumulative sum, SPEEDY's
+    undetrained plume, bit for bit.
+
+    Returns:
+        ``(flux, shed)``: ``flux`` ``(kx, *horiz)`` at the interfaces and ``shed``
+        ``(kx-1, *horiz)`` the amount layer ``m`` detrains, the flux into it from
+        below plus what it entrains less the flux out of its top:
+        ``(s[m+1] - s[m]) A[m+1] + (1 - s[m]) enmass_tracer[m]``, which is
+        non-negative for a survival that does not increase with height and
+        exactly 0 at survival 1.
+
+    """
+    safe = jnp.maximum(survival, 1e-3)
+    accumulated = base + jnp.cumsum((enmass_tracer / safe)[::-1], axis=0)[::-1]
+    shed = ((survival[1:] - survival[:-1]) * accumulated[1:]
+            + (1.0 - survival[:-1]) * enmass_tracer[:-1])
+    return survival * accumulated, shed
+
+
 @jit
 def diagnose_convection(
     psa, se, qa, qsat,
@@ -447,18 +511,44 @@ def get_convection_tendencies(
     #start by making entrainment profile:
     _enmass_3d = loop_mask * _zeros_3d().at[1:-1].set(entr[:, jnp.newaxis, jnp.newaxis] * psa * cbmf)
 
-    # Upward fluxes at upper boundary of mass, energy, moisture
-    _fmass_3d, _fus_3d, _fuq_3d = (
-        base_flux + jnp.cumsum((_enmass_3d * tracer)[::-1], axis=0)[::-1]
-        for base_flux, tracer in ((fmass, 1), (fus, se), (fuq, qa))
-    )
+    # Upward fluxes at upper boundary of mass, energy, moisture. Between
+    # detrain_sigma and cloud top the plume sheds mass at each interface
+    # (_survival); the shed air carries the plume's own dry static energy and
+    # moisture, and its condensate is removed below. At detrain_fraction = 0
+    # the survival is 1 and these are SPEEDY's undetrained plume fluxes.
+    survival = _survival(
+        physics_data.speedy_coords.hsg, flux_top,
+        parameters.convection.detrain_fraction, parameters.convection.detrain_sigma)
+    plume = [_plume_fluxes(base_flux, _enmass_3d * tracer, survival)
+             for base_flux, tracer in ((fmass, 1), (fus, se), (fuq, qa))]
+    (_fmass_3d, shed_m), (_fus_3d, _), (_fuq_3d, shed_q) = plume
 
     # Downward fluxes
     _fds_3d, _fdq_3d = (_fmass_3d * _sb_3d).at[-1].set(fds), (_fmass_3d * _qb_3d).at[-1].set(fdq)
 
-    # Calculate flux convergences
-    dfse = dfse.at[:-1].set(loop_mask[:-1] * (jnp.diff(_fus_3d - _fds_3d, axis=0)))
-    dfqa = dfqa.at[:-1].set(loop_mask[:-1] * (jnp.diff(_fuq_3d - _fdq_3d, axis=0)))
+    # Detrained condensate. The air detrained in layer m is what the plume had
+    # on entering it (the flux through the interface below plus what layer m
+    # entrains) less what it keeps: mass D, moisture Q_d. It leaves the plume
+    # saturated at the layer's own temperature, so the moisture it holds
+    # beyond D * qsat condenses and rains out (the same excess over saturation
+    # that SPEEDY rains out at the single top layer), the latent heat warming
+    # the layer it detrains into. The detrained air thereby keeps its moist
+    # static energy and the rain leaves with none, so column moist static
+    # energy and water close as they do for the top-layer precipitation.
+    # Where the plume is drier than saturation nothing condenses and the
+    # detrained air keeps its own moisture. Formed per unit cloud-base mass
+    # flux for the derivative, as the top-layer onset is (_surrogate_precnv).
+    _enmass_unit_3d = loop_mask * _zeros_3d().at[1:-1].set(entr[:, jnp.newaxis, jnp.newaxis] * psa)
+    (unit_fmass_3d, unit_shed_m), (unit_fuq_3d, unit_shed_q) = (
+        _plume_fluxes(base, _enmass_unit_3d * tracer, survival)
+        for base, tracer in ((1.0, 1), (qmax, qa)))
+    condensate = loop_mask[:-1] * _surrogate_precnv(
+        shed_q, shed_m, qsat[:-1], cbmf, unit_shed_q - unit_shed_m * qsat[:-1],
+        parameters.convection.precnv_smoothing)
+
+    # Calculate flux convergences, with the detrained condensate's rain and its latent heat
+    dfse = dfse.at[:-1].set(loop_mask[:-1] * (jnp.diff(_fus_3d - _fds_3d, axis=0)) + alhc * condensate)
+    dfqa = dfqa.at[:-1].set(loop_mask[:-1] * (jnp.diff(_fuq_3d - _fdq_3d, axis=0)) - condensate)
 
     # Secondary moisture flux
     delq = loop_mask * (parameters.convection.rhil * qsat - qa)
@@ -486,19 +576,20 @@ def get_convection_tendencies(
     # hinge on the fluxes; precnv_smoothing > 0 [g/kg per unit cloud-base
     # mass flux] gives it the derivative of a softplus of that half-width.
     qsatb = index_array(pad_array(interpolate(qsat)), k)
-    _enmass_unit_3d = loop_mask * _zeros_3d().at[1:-1].set(entr[:, jnp.newaxis, jnp.newaxis] * psa)
     fmass_unit, fuq_unit = (
-        index_array(pad_array(base + jnp.cumsum((_enmass_unit_3d * tracer)[::-1], axis=0)[::-1]), flux_top)
-        for base, tracer in ((1.0, 1), (qmax, qa))
+        index_array(pad_array(unit_flux_3d), flux_top)
+        for unit_flux_3d in (unit_fmass_3d, unit_fuq_3d)
     )
     unit_excess = fuq_unit - fmass_unit * qsatb
-    precnv = _surrogate_precnv(
+    precnv_top = _surrogate_precnv(
         fuq, fmass, qsatb, cbmf, unit_excess, parameters.convection.precnv_smoothing)
+    # Precipitation is the top layer's plus every detraining layer's condensate.
+    precnv = precnv_top + jnp.sum(condensate, axis=0)
 
     # Net flux of dry static energy and moisture
     i, j = jnp.meshgrid(jnp.arange(ix), jnp.arange(il), indexing="ij")
-    dfse = dfse.at[k, i, j].set(fus - fds + alhc * precnv)
-    dfqa = dfqa.at[k, i, j].set(fuq - fdq - precnv)
+    dfse = dfse.at[k, i, j].set(fus - fds + alhc * precnv_top)
+    dfqa = dfqa.at[k, i, j].set(fuq - fdq - precnv_top)
 
     # convection in Speedy generates net *flux* -- not tendencies, so we convert dfse and dfqa to tendencies here
     # Another important note is that this goes from 2:kx in the fortran
