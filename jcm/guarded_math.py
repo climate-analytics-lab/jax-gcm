@@ -273,7 +273,9 @@ def _scaled_derivative(x, scale):
 @_scaled_derivative.defjvp
 def _scaled_derivative_jvp(scale, primals, tangents):
     (x,), (dx,) = primals, tangents
-    return x, dx * scale
+    # The primal output goes through the rule again, so a derivative of this
+    # derivative is scaled too and a Hessian through the helper is symmetric.
+    return _scaled_derivative(x, scale), dx * scale
 
 
 def scale_derivative(x, scale):

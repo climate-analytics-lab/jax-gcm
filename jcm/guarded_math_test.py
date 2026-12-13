@@ -199,3 +199,22 @@ def test_scale_derivative_tree_skips_none_and_non_floating():
     g = jax.grad(lambda t: jnp.sum(gm.scale_derivative_tree(t, 0.5)["f"]))(
         {**tree, "i": tree["i"].astype(F32), "b": tree["b"].astype(F32)})
     np.testing.assert_allclose(g["f"], [0.5, 0.5])
+
+
+def test_scale_derivative_scales_every_order_consistently():
+    """Second derivatives see the scale at each differentiation.
+
+    ``g = scale_derivative(., s)`` has ``g' = s`` and ``g'' = 0``, so
+    ``(f(g(x)))'' = s² f''`` and a mixed Hessian is symmetric.
+    """
+    scale = 0.5
+    x = jnp.asarray(0.7, jnp.float32)
+    f = lambda v: jnp.sin(v) * v ** 2
+    exact = jax.hessian(f)(x)
+    scaled = jax.hessian(lambda v: f(gm.scale_derivative(v, scale)))(x)
+    np.testing.assert_allclose(scaled, scale ** 2 * exact, rtol=1e-6)
+
+    product = lambda a: a[0] * gm.scale_derivative(a[1], scale)
+    hess = np.asarray(jax.hessian(product)(jnp.asarray([1.3, -0.4], jnp.float32)))
+    np.testing.assert_allclose(hess, hess.T, atol=0.0)
+    np.testing.assert_allclose(hess[0, 1], scale, rtol=1e-6)
