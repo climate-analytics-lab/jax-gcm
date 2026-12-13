@@ -81,6 +81,20 @@ parameters fitted around it against CERES, GPCP, ERA5, ESA-CCI and MERRA-2
 ({doc}`../design/speedy_retune`). ``physics=speedy`` and ``speedy_physics()``
 keep SPEEDY's own parameter values.
 
+``speedy-t42-l16`` is ``speedy-t31`` on a finer grid, and is not a member of the
+release-validation matrix: T42 (``grid/speedy_t42_l16.yaml``), sixteen sigma layers with
+28-47 hPa layers between about 60 and 250 hPa, and a stratosphere whose base is at
+sigma 0.085 in the tropics and 0.2 at the poles (``physics.stratosphere``, a cos² blend
+of ln sigma between 20 and 50 degrees; the tropopause is near sigma 0.1 in the tropics
+and 0.3 at the poles, so one threshold cannot place the interface at both). Each choice
+was measured against the T31L8 configuration with its parameters unchanged: the finer
+horizontal grid lowers the pr, rlut, prw and ta_zm errors, the added layers lower the
+ta_zm error at 100 and 250 hPa, and the latitude-dependent top removes most of the 100 hPa
+error that a single threshold leaves at sixteen layers. The speedy-t31 parameters were
+fitted at T31L8 and are inherited as the starting point of a refit, not as a calibration
+of this grid. The diffusion filter keeps the T31 timescales; ECHAM's truncation-scaled
+timescales (``dampth`` in setdyn.f90) gave larger errors at T42.
+
 ``t63-echam-jam`` (matrix member ``echam-jam-m7-t63-l47``), the default JAM
 configuration, is the ECHAM-HAM M7 aerosol population (``M7_SPEC``) and
 microphysics core on the same JAM harness as ``echam-jam``, mirroring

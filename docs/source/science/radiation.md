@@ -658,7 +658,9 @@ defaults are SPEEDY's.
   ``lat_polar_deg`` and a cos²-weighted log blend between (the form of the
   nudging top, ``jcm.nudging.LatTop``), because the tropopause is near σ = 0.1
   in the tropics and σ = 0.3 at the poles and a layer added in between must not
-  move the interface. The defaults (both 0.2) are SPEEDY's single threshold.
+  move the interface. The defaults (both 0.2) are SPEEDY's single threshold. The
+  ``speedy`` physics preset sets the four numbers once, as ``physics.stratosphere``,
+  for every term that holds them.
   The mask is a hard 0/1 per layer centre and is not differentiable in the four
   parameters. Design: ``docs/source/design/speedy_variable_levels.md`` §4.0.
 - **Longwave band structure as parameters.** The longwave has four bands — a
