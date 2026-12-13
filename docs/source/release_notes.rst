@@ -351,6 +351,24 @@ New capabilities
   it converts ``geopotential`` to ``zg`` with the model's own ``c.grav``, and
   it no longer leaves a partly written file behind.
 
+- **Multi-step derivatives of the ECHAM column physics stay bounded.** Three
+  closures whose linearisation amplifies a perturbation at every step,
+  although the forward model is stable, are differentiated differently by
+  default: the TTE-TKE closure at the frozen trajectory state
+  (``VDiffParameters.closure_state_derivative_scale``, default 0); the
+  Sundqvist cover with its humidity and pressure dependence at half weight
+  and its temperature dependence exact
+  (``CloudParameters.state_derivative_scale``, default 0.5); and the Tiedtke
+  cloud-top buoyancy test and cloud base at their reference derivative
+  (``ascent_buoyancy_width`` 0, ``cloud_base_interpolation`` off). Forward
+  values are bitwise unchanged and each switch has a setting for the exact
+  derivative. On ``t63-echam-2m`` the tangents of global-mean cloud cover,
+  water paths, column water vapour and outgoing longwave with respect to a
+  cloud parameter, an SST offset and a convection parameter stay within a
+  factor of two of the finite-difference response at 24 h; with the exact
+  derivatives they exceed it a hundredfold after 2 h.
+  ``jcm.guarded_math.scale_derivative`` is the helper. See
+  :doc:`design/bounded_multi_step_derivatives`.
 - **Gradients through the column physics stay finite at empty reservoirs.** A
   gradient through ECHAM-2M, JAM, RRTMGP-driven or COSP-diagnosed physics no
   longer contains an ``inf`` or ``nan`` local derivative at a state with an
@@ -392,8 +410,7 @@ Bug fixes
   derivatives interpolate neighboring plume outputs at the dry parcel's
   saturation crossing, including each candidate's moisture budget, closure
   and heat/water ledger; it is off by default, which holds the base index
-  fixed in the derivative, and ``ascent_buoyancy_width`` defaults to 0 (the
-  step, with its zero derivative).
+  fixed in the derivative.
   Downdraft-start interpolation likewise carries both candidate descents
   through their closures and final ledgers; ``lfs_interpolation=False``
   restores the fixed-start derivative. The separate CAPE/CIN diagnostic

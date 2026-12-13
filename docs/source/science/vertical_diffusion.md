@@ -170,6 +170,18 @@ handed over at l.1099-1102.
   ``zktest = 1``, the floors). Each is differentiated on the branch it selects;
   the mixing length jumps when the extension moves a level (see
   {doc}`../design/surrogate_gradients`).
+- `differentiability` — the interior closure is differentiated at the frozen
+  trajectory state by default
+  (``VDiffParameters.closure_state_derivative_scale = 0``): its buoyancy,
+  shear, Richardson number, mixing length and exchange coefficients do not
+  respond to a perturbation of the state in the derivative, while the implicit
+  solve, the surface exchange and every parameter keep their exact
+  derivative. The coefficients are diagnosed from the profile they then
+  diffuse, and the linearisation of that explicit feedback amplifies a
+  perturbation at every step although the scheme is stable, as in the
+  linearised vertical diffusion of variational assimilation (Mahfouf 1999;
+  Laroche et al. 2002). Values are the same for every setting and 1.0 is the
+  exact derivative ({doc}`../design/bounded_multi_step_derivatives`).
 
 - `differentiability` — the square root of the Louis stability correction on
   the unstable side of the interior closure is a constant in the derivative

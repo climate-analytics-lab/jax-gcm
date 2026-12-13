@@ -133,7 +133,9 @@ the division by the layer air mass is differentiated exactly, so the tangent
 column budgets close under a surface-pressure perturbation too. This removes
 the base-level jump from that interpolant while leaving other discrete
 decisions in place. The default ``False`` holds the base index fixed in the
-derivative.
+derivative: the interpolated base, like a logistic of the cloud-top buoyancy
+test, has a derivative that amplifies a perturbation at every step of a
+multi-step tangent ({doc}`../design/bounded_multi_step_derivatives`).
 The default ``lfs_interpolation=True`` similarly interpolates neighboring
 downdraft starts at zero mixture buoyancy. Both candidates must pass the
 reference cloud/rain eligibility tests, and each feeds its own closure,

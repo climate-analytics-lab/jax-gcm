@@ -426,6 +426,18 @@ soluble-aerosol number from a CCN climatology with a floor of 10⁷ kg⁻¹.
   whole enhancement wherever two levels compete. The ``lo2`` phase switch
   keeps its reference derivative (that of the branch in use). Widths of zero
   select the reference derivatives.
+- Cover, `differentiability` over many steps — the cover is diagnosed from
+  the relative humidity and sets the condensation that changes it; the
+  linearisation of that loop through the humidity has a gain above one per
+  step, so a multi-step derivative with the exact cover grows without bound
+  within hours although the cover itself is bounded. By default the
+  derivative of the cover with respect to humidity, cloud ice, pressure,
+  surface pressure and geopotential is weighted by one half
+  (``CloudParameters.state_derivative_scale = 0.5``), which bounds the loop;
+  its derivative with respect to temperature, which is stable and carries the
+  response to a warming, and with respect to its parameters is exact. Values
+  are the same for every setting and 1.0 is the exact derivative
+  ({doc}`../design/bounded_multi_step_derivatives`).
 - Cover, saturation vapour pressure — ECHAM's: the Sonntag (1990) fit that
   ECHAM's lookup tables hold (``mo_echam_convect_tables.f90``), evaluated
   analytically rather than through the 0.025 K spline (they agree to 1e-10),
