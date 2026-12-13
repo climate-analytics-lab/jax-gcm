@@ -824,6 +824,21 @@ def build_diffusion(cfg: DictConfig) -> DiffusionFilter:
     if heating is not None:
         base = dataclasses.replace(base, frictional_heating=bool(heating))
 
+    # Upper-level drag and extra diffusion (SPEEDY ``tdrs`` / ``thds``): off
+    # unless a timescale is given. The unit conversion lives here so the
+    # filter and the dycore deal in seconds only.
+    upper = None if diffusion is None else diffusion.get("upper", None)
+    if upper is not None:
+        drag_d = upper.get("drag_timescale_days", None)
+        diff_h = upper.get("diffusion_timescale_hours", None)
+        taper = upper.get("taper_sigma", None)
+        base = dataclasses.replace(
+            base,
+            upper_drag_timescale=None if drag_d is None else float(drag_d) * 86400.0,
+            upper_diffusion_timescale=None if diff_h is None else float(diff_h) * 3600.0,
+            upper_taper_sigma=None if taper is None else float(taper),
+        )
+
     base.validate_layers(layers)
     return base.scaled(scale)
 

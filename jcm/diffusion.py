@@ -21,6 +21,7 @@ import math
 from typing import Optional
 
 import jax.numpy as jnp
+import numpy as np
 import tree_math
 from jax import tree_util
 
@@ -262,6 +263,24 @@ class DiffusionFilter:
     # :meth:`jcm.dycore.dinosaur.dycore.DinosaurDycore.resolve_frictional_heating`.
     frictional_heating: Optional[bool] = None
 
+    # Upper-level dissipation of SPEEDY's ``time_stepping.f90::step``
+    # ("Stratospheric diffusion and zonal wind damping"); see
+    # :func:`upper_level_weights` and
+    # :meth:`jcm.dycore.dinosaur.dycore.DinosaurDycore._make_upper_dissipation_filter`.
+    # Each is ``None`` (term off, the default, and the model is then
+    # bit-identical to one without the field) or a positive timescale in
+    # seconds. ``upper_drag_timescale`` is ``tdrs``, the e-folding time of a
+    # linear drag on the zonal-mean (m = 0) vorticity and divergence at full
+    # strength in the top layer; ``upper_diffusion_timescale`` is ``thds``,
+    # the e-folding time of an extra del^2 diffusion of vorticity, divergence
+    # and temperature at the largest wavenumber of the truncation.
+    # ``upper_taper_sigma`` is the sigma at which both strengths have
+    # tapered linearly to zero (``None``: the top layer only, SPEEDY's own
+    # extent).
+    upper_drag_timescale: Optional[float] = None
+    upper_diffusion_timescale: Optional[float] = None
+    upper_taper_sigma: Optional[float] = None
+
     @classmethod
     def default(cls):
         """SPEEDY defaults (temp 24h, vor_q 12h, div 2h); uniform order."""
@@ -420,7 +439,16 @@ class DiffusionFilter:
             level_orders_temp=self.level_orders_temp,
             diffuse_zonal_mean=self.diffuse_zonal_mean,
             frictional_heating=self.frictional_heating,
+            upper_drag_timescale=self.upper_drag_timescale,
+            upper_diffusion_timescale=self.upper_diffusion_timescale,
+            upper_taper_sigma=self.upper_taper_sigma,
         )
+
+    @property
+    def has_upper_dissipation(self) -> bool:
+        """Whether the upper drag or the upper extra diffusion is on."""
+        return (self.upper_drag_timescale is not None
+                or self.upper_diffusion_timescale is not None)
 
     @property
     def diffuses_zonal_mean(self) -> bool:
@@ -503,3 +531,40 @@ def uniform_scaling(
     # under SPMD sharding (see :func:`level_dependent_scaling`).
     norm_eig = pos_eig / pos_eig.max()
     return jnp.exp(-(time_step / timescale) * norm_eig ** order)
+
+
+def upper_level_weights(sigma_centres, taper_sigma=None) -> np.ndarray:
+    """Vertical profile of the upper-level dissipation, top-first, in [0, 1].
+
+    SPEEDY applies its stratospheric drag and extra diffusion to the single
+    top layer (``time_stepping.f90::step``: ``vordt(1,n,1)``). This is that
+    profile generalised to any level count: weight 1 in the top layer and,
+    when ``taper_sigma`` is given, a linear fall to 0 at ``taper_sigma`` in
+    the layer-centre sigma, so a deeper layer set is damped smoothly instead
+    of by a step at an interface. ``taper_sigma=None`` is the top layer only.
+
+    Args:
+        sigma_centres: layer-centre sigma, top-first and increasing, shape
+            ``(nlev,)``.
+        taper_sigma: sigma at which the weight reaches 0; must be larger than
+            the top layer's centre sigma.
+
+    Returns:
+        ``(nlev,)`` float64 weights.
+
+    Raises:
+        ValueError: if ``taper_sigma`` does not exceed the top layer's centre
+            sigma (the profile would be undefined).
+
+    """
+    sigma = np.asarray(sigma_centres, dtype=np.float64)
+    w = np.zeros_like(sigma)
+    w[0] = 1.0
+    if taper_sigma is None:
+        return w
+    if taper_sigma <= sigma[0]:
+        raise ValueError(
+            f"upper_taper_sigma={taper_sigma} must exceed the top layer's "
+            f"centre sigma {sigma[0]:.4f}; leave it unset for the top layer "
+            "only.")
+    return np.clip((taper_sigma - sigma) / (taper_sigma - sigma[0]), 0.0, 1.0)

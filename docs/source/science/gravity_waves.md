@@ -85,6 +85,29 @@ a Newtonian relaxation of the top-level *temperatures* toward a reference profil
 Rayleigh-friction wind branch following CAM's ``rayleigh_friction.F90`` tanh
 profile (Euler-backward, dissipated KE returned as heat).
 
+SPEEDY's own upper-level dissipation is the complement of the sponge and is an
+option of the dycore's modal filters
+(``jcm/dycore/dinosaur/dycore.py::DinosaurDycore._make_upper_dissipation_filter``;
+Hydra keys ``diffusion.upper.*``, off by default). It is
+``time_stepping.f90::step`` ("Stratospheric diffusion and zonal wind
+damping"): a linear drag with e-folding time ``tdrs`` (30 days in SPEEDY) on the
+**zonal-mean** (m = 0) vorticity and divergence of the top layer, plus an extra
+∇² diffusion of vorticity, divergence and temperature whose e-folding time at
+the largest wavenumber is ``thds`` (12 h), both implicit
+(``implicit.f90``: ``1/(1 + dmps·Δt)``). Per layer ``k`` and spectral
+coefficient ``(n, m)`` the filter multiplies by
+``1/(1 + Δt·w_k·(δ_m0/τ_drag + [n(n+1)/N(N+1)]/τ_diff))``. The m = 0 drag stands
+in for the unresolved wave drag that drives the stratospheric residual
+circulation: by downward control a momentum sink on the zonal-mean flow forces
+poleward flow aloft, polar downwelling and tropical upwelling. SPEEDY applies both
+to the single top layer; ``w_k`` generalises this to a linear taper from 1 in
+the top layer to 0 at ``diffusion.upper.taper_sigma`` (``null``: top layer only).
+- `science` — like SPEEDY, the drag returns no frictional heat, and is applied
+  to the stepped modal state rather than inside the leapfrog tendency.
+- `compute` — the m = 0 drag is a factor on spectral coefficients (the
+  zonal-mean winds are linear in them), so no grid-point round trip is needed, and
+  the implicit form is stable for any timescale.
+
 **What ECHAM/CAM does.** Hines (1997, *JGR*, Doppler-spread parameterization) is
 ECHAM's ``gwspectrum`` (``mo_gwspectrum.f90``). Lott & Miller (1997, *QJRMS*)
 sub-grid orographic drag is ECHAM's ``ssodrag`` (``mo_ssodrag.f90``). The frontal

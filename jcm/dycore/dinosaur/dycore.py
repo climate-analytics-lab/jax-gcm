@@ -30,7 +30,8 @@ from dinosaur.spherical_harmonic import vor_div_to_uv_nodal
 
 import jcm.constants as jcm_constants
 from jcm.constants import PhysicalConstants
-from jcm.diffusion import DiffusionFilter, level_dependent_scaling
+from jcm.diffusion import (DiffusionFilter, level_dependent_scaling,
+                           upper_level_weights)
 from jcm.dycore.base import DynamicalCore, Predictions
 from jcm.dycore.dinosaur.state_bridge import (
     CONDENSATE_TRACERS,
@@ -846,6 +847,86 @@ class DinosaurDycore(DynamicalCore):
             return replace_fn(u_next, u_temp)
         return diffusion_filter
 
+    def _make_upper_dissipation_filter(self):
+        """SPEEDY's stratospheric drag and extra diffusion as one modal filter.
+
+        ``time_stepping.f90::step`` ("Stratospheric diffusion and zonal wind
+        damping") gives the top layer (a) a linear drag
+        ``-vor(m=0)/tdrs``, ``-div(m=0)/tdrs`` on the zonal-mean vorticity and
+        divergence, and (b) an extra del^2 diffusion of vorticity,
+        divergence and temperature with rate ``thds^-1 n(n+1)/(N(N+1))``
+        (``horizontal_diffusion.f90``: ``dmps = hdifs*elap``), both integrated
+        implicitly (``implicit.f90``: ``dmp1s = 1/(1 + dmps*dt)``). Per level
+        k with vertical weight ``w_k`` (:func:`jcm.diffusion.upper_level_weights`)
+        and spectral coefficient x of (n, m)::
+
+            x -> x / (1 + dt * w_k * (delta_m0 / tau_drag
+                                      + (n(n+1)/N(N+1)) / tau_diff))
+
+        This is a filter on the stepped state, in the family of the
+        hyperdiffusion above, for three reasons. The drag has to act on the
+        m = 0 *spectral* coefficients: the zonal-mean (u, v) are linear in
+        them, so one factor on vorticity and divergence damps both
+        zonal-mean wind components exactly, with no grid-point round trip.
+        The extra diffusion needs the total wavenumber n, which exists only
+        here. And the implicit form is unconditionally stable, so a
+        timescale shorter than the step cannot blow up. The drag removes no
+        eddy and exchanges no angular momentum between levels: it is a
+        sink of zonal-mean momentum standing in for the unresolved wave drag
+        that drives the stratospheric residual circulation. Like SPEEDY's,
+        it returns no frictional heat.
+
+        Unlike the sponge, which damps the zonal anomalies (m != 0), this
+        drag damps the zonal mean (m = 0) and is its complement.
+        Returns ``None`` when neither term is configured.
+        """
+        d = self.diffusion
+        if not d.has_upper_dissipation:
+            return None
+        for name in ("upper_drag_timescale", "upper_diffusion_timescale"):
+            tau = getattr(d, name)
+            if tau is not None and not tau > 0:
+                raise ValueError(f"DiffusionFilter.{name} must be positive, got {tau}")
+        m_axis = np.asarray(self.coords.horizontal.modal_axes[0])
+        if m_axis[0] != 0:
+            raise ValueError(
+                "the upper drag needs the m = 0 coefficients first on the "
+                f"longitude-mode axis; this grid's modal axis starts with m = {m_axis[0]}")
+        sigma = np.asarray(self.coords.vertical.centers, dtype=np.float64)
+        w = upper_level_weights(sigma, d.upper_taper_sigma)[:, None, None]
+        eig = np.abs(np.asarray(self.coords.horizontal.laplacian_eigenvalues))
+        elap = (eig / eig.max())[None, None, :]
+        # Timescales and the step are both in seconds here (``dt_seconds``).
+        shape = (len(sigma), len(m_axis), eig.shape[0])
+        rate_drag = np.zeros(shape)
+        if d.upper_drag_timescale is not None:
+            rate_drag = np.broadcast_to(
+                (w / d.upper_drag_timescale) * (m_axis == 0)[None, :, None], shape)
+        rate_diff = np.zeros(shape)
+        if d.upper_diffusion_timescale is not None:
+            rate_diff = np.broadcast_to(
+                (w / d.upper_diffusion_timescale) * elap, shape)
+        # Drag: vorticity and divergence only (the zonal-mean wind). Extra
+        # diffusion: vorticity, divergence and temperature, as in SPEEDY.
+        factor_wind = 1.0 / (1.0 + self.dt_seconds * (rate_drag + rate_diff))
+        factor_temp = 1.0 / (1.0 + self.dt_seconds * rate_diff)
+
+        def upper_dissipation(u, u_next):
+            del u
+
+            def scale(x, f):
+                if not hasattr(x, "shape") or np.shape(x) != f.shape:
+                    return x
+                return x * f.astype(x.dtype)
+
+            return u_next.replace(
+                vorticity=scale(u_next.vorticity, factor_wind),
+                divergence=scale(u_next.divergence, factor_wind),
+                temperature_variation=scale(
+                    u_next.temperature_variation, factor_temp),
+            )
+        return upper_dissipation
+
     def _build_filters(self):
         diffuse_div = self._make_diffusion_fn(
             self.diffusion.div_timescale,
@@ -882,6 +963,9 @@ class DinosaurDycore(DynamicalCore):
             filters.append(diffuse_momentum_with_heating)
         else:
             filters += [diffuse_div, diffuse_vor_q]
+        upper = self._make_upper_dissipation_filter()
+        if upper is not None:
+            filters.append(upper)
         if self._nodal_tracers:
             # Modal hyperdiffusion masks are shaped like the spectral basis —
             # meaningless (and shape-incompatible) for the nodal tracers the

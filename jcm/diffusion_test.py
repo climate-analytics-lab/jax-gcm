@@ -505,5 +505,111 @@ class UserLevelTableProfileTest(unittest.TestCase):
         self.assertIsNone(fallback.level_orders_temp)
 
 
+
+class UpperDissipationTest(unittest.TestCase):
+    """SPEEDY's stratospheric drag (``tdrs``) and extra diffusion (``thds``)."""
+
+    DT = 1800.0
+
+    def _dycore(self, **upper):
+        import dataclasses
+
+        from jcm.dycore.dinosaur.dycore import DinosaurDycore
+        from jcm.physics.speedy.speedy_coords import get_speedy_coords
+        from jcm.terrain import TerrainData
+
+        coords = get_speedy_coords(layers=8, spectral_truncation=21)
+        diffusion = dataclasses.replace(DiffusionFilter.default(), **upper)
+        return DinosaurDycore(coords=coords, terrain=TerrainData.aquaplanet(coords),
+                              dt_seconds=self.DT, diffusion=diffusion)
+
+    def _apply(self, dycore):
+        import jax
+
+        grid = dycore.coords.horizontal
+        state = dycore.initial_state(None, random_seed=0)
+        key = jax.random.split(jax.random.PRNGKey(1), 3)
+        shape = state.vorticity.shape
+        state = state.replace(
+            vorticity=grid.clip_wavenumbers(jax.random.normal(key[0], shape)),
+            divergence=grid.clip_wavenumbers(jax.random.normal(key[1], shape)),
+            temperature_variation=grid.clip_wavenumbers(
+                jax.random.normal(key[2], shape)))
+        filt = dycore._make_upper_dissipation_filter()
+        out = filt(state, state)
+        as_np = lambda s: (np.asarray(s.vorticity), np.asarray(s.divergence),  # noqa: E731
+                           np.asarray(s.temperature_variation))
+        return as_np(state), as_np(out), grid
+
+    def test_off_by_default_adds_no_filter(self):
+        d = self._dycore()
+        self.assertIsNone(d._make_upper_dissipation_filter())
+        self.assertEqual(len(d._filters), len(self._dycore(upper_drag_timescale=1e6)._filters) - 1)
+
+    def test_drag_damps_only_the_top_layer_zonal_mean_wind(self):
+        tau = 2.0 * 86400.0
+        before, after, grid = self._apply(self._dycore(upper_drag_timescale=tau))
+        expect = 1.0 / (1.0 + self.DT / tau)
+        for b, a in zip(before[:2], after[:2]):          # vorticity, divergence
+            npt.assert_allclose(a[0, 0, :], b[0, 0, :] * expect, rtol=1e-6)
+            npt.assert_array_equal(a[0, 1:, :], b[0, 1:, :])   # anomalies untouched
+            npt.assert_array_equal(a[1:], b[1:])               # other layers untouched
+        npt.assert_array_equal(after[2], before[2])            # no temperature drag
+
+    def test_diffusion_damps_the_largest_wavenumber_at_the_stated_rate(self):
+        tau = 6.0 * 3600.0
+        d = self._dycore(upper_diffusion_timescale=tau)
+        before, after, grid = self._apply(d)
+        eig = np.abs(np.asarray(grid.laplacian_eigenvalues))
+        elap = eig / eig.max()
+        expect = 1.0 / (1.0 + self.DT / tau * elap)
+        self.assertAlmostEqual(expect[-1], 1.0 / (1.0 + self.DT / tau))
+        for b, a in zip(before, after):        # vorticity, divergence, temperature
+            npt.assert_allclose(a[0], b[0] * expect[None, :], rtol=1e-6)
+            npt.assert_array_equal(a[1:], b[1:])
+
+    def test_taper_reaches_zero_at_the_given_sigma(self):
+        from jcm.diffusion import upper_level_weights
+
+        sigma = np.array([0.025, 0.095, 0.2, 0.35])
+        npt.assert_array_equal(upper_level_weights(sigma), [1, 0, 0, 0])
+        npt.assert_allclose(upper_level_weights(sigma, 0.2),
+                            [1.0, (0.2 - 0.095) / 0.175, 0.0, 0.0])
+        with self.assertRaises(ValueError):
+            upper_level_weights(sigma, 0.025)
+
+    def test_taper_reaches_deeper_layers(self):
+        tau = 86400.0
+        before, after, _ = self._apply(self._dycore(upper_drag_timescale=tau,
+                                                    upper_taper_sigma=0.2))
+        # SPEEDY L8 centres 0.025, 0.095, 0.2, ...: layers 0 and 1 are damped
+        self.assertTrue(np.any(after[0][1, 0] != before[0][1, 0]))
+        npt.assert_array_equal(after[0][2:], before[0][2:])
+
+    def test_nonpositive_timescale_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self._dycore(upper_drag_timescale=0.0)._make_upper_dissipation_filter()
+
+    def test_hydra_door_converts_units_and_defaults_off(self):
+        from omegaconf import OmegaConf
+
+        from jcm.runners import build_diffusion
+
+        grid = {"layers": 8, "spectral_truncation": 21, "vertical": "sigma"}
+        cfg = OmegaConf.create({"diffusion": {"kind": "default", "scale": 1.0,
+                                              "upper": {"drag_timescale_days": 10.0,
+                                                        "diffusion_timescale_hours": 12.0,
+                                                        "taper_sigma": 0.1}},
+                                "grid": grid})
+        f = build_diffusion(cfg)
+        self.assertEqual(f.upper_drag_timescale, 10.0 * 86400.0)
+        self.assertEqual(f.upper_diffusion_timescale, 12.0 * 3600.0)
+        self.assertEqual(f.upper_taper_sigma, 0.1)
+        off = OmegaConf.create({"diffusion": {"kind": "default", "upper": {
+            "drag_timescale_days": None, "diffusion_timescale_hours": None,
+            "taper_sigma": None}}, "grid": grid})
+        self.assertFalse(build_diffusion(off).has_upper_dissipation)
+
+
 if __name__ == "__main__":
     unittest.main()

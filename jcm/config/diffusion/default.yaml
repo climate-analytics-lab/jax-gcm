@@ -50,3 +50,20 @@ frictional_heating: null
 # bit-exact no-op wherever tracers are already non-negative, so ``auto`` costs
 # nothing on runs that don't ring.
 tracer_positivity: auto
+
+# Upper-level drag and extra diffusion: SPEEDY's ``tdrs`` and ``thds``
+# ("Stratospheric diffusion and zonal wind damping", time_stepping.f90::step).
+# A linear drag on the zonal-mean (m = 0) vorticity and divergence, and an
+# extra del^2 diffusion of vorticity, divergence and temperature whose
+# timescale is that at the largest wavenumber, both integrated implicitly and
+# both at full strength in the top layer. The drag stands in for the
+# unresolved wave drag that drives the stratospheric residual circulation
+# (complementary to ``run.sponge``, which damps the zonal anomalies). Off by
+# default (``null``), so a run without them is unchanged. SPEEDY's own values
+# are 30 days and 12 hours. ``taper_sigma`` is the sigma at which both
+# strengths have fallen linearly to zero from the top layer's full value;
+# ``null`` damps the top layer only, as SPEEDY does. Dinosaur backend only.
+upper:
+  drag_timescale_days: null
+  diffusion_timescale_hours: null
+  taper_sigma: null
