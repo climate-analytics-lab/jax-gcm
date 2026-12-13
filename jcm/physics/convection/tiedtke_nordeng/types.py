@@ -59,10 +59,11 @@ class ConvectionParameters:
     ``docs/source/design/surrogate_gradients.md``). A width of zero selects
     the reference derivative; this is the default for the deep/shallow
     choice and for the updraft cloud-top buoyancy gate
-    (``ascent_buoyancy_width``). Both of those and the cloud-base
+    (``ascent_buoyancy_width``). The buoyancy gate and the cloud-base
     interpolation below carry the slope of a step across a decision that the
     next step's state feeds back on, which gives a multi-step tangent a
-    per-step gain above one although the forward model is stable, so the
+    per-step gain above one although the forward model is stable
+    (``docs/source/design/bounded_multi_step_derivatives.md``), so the
     defaults keep the reference derivative there; the surrogate is one static
     setting away. ``cloud_base_interpolation`` is a separate static switch:
     when True, derivatives interpolate complete neighboring cloud-base plumes

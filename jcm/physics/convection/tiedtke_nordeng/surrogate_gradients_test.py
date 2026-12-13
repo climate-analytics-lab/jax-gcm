@@ -48,6 +48,10 @@ _INPUTS = ("temperature", "humidity", "pressure", "layer_thickness", "rho",
 _ZERO_WIDTHS = {name: 0.0 for name in SURROGATE_WIDTH_FIELDS}
 _ZERO_WIDTHS["cloud_base_interpolation"] = False
 _ZERO_WIDTHS["lfs_interpolation"] = False
+# Every surrogate selected, the ones that are off by default included.
+_ALL_SURROGATES = dict(
+    ascent_buoyancy_width=0.01, deep_convergence_width=2e-7,
+    cloud_base_interpolation=True, lfs_interpolation=True)
 
 
 @functools.lru_cache(maxsize=1)
@@ -82,10 +86,14 @@ def test_forward_value_does_not_depend_on_the_widths(precision):
         args = _reference_columns(dtype)
         default = jax.jit(jax.vmap(_column_call(
             ConvectionParameters.default())))(*args)
+        surrogates = jax.jit(jax.vmap(_column_call(
+            ConvectionParameters.default(**_ALL_SURROGATES))))(*args)
         reference = jax.jit(jax.vmap(_column_call(
             ConvectionParameters.default(**_ZERO_WIDTHS))))(*args)
-    for got, want in zip(jax.tree.leaves(default), jax.tree.leaves(reference)):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    for values in (default, surrogates):
+        for got, want in zip(jax.tree.leaves(values),
+                             jax.tree.leaves(reference)):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     # The columns include ones that convect and ones that do not.
     ktype = np.asarray(default[1].ktype)
     assert np.any(ktype == 0) and np.any(ktype == 1) and np.any(ktype == 2)
