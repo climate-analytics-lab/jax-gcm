@@ -1161,10 +1161,37 @@ def _drop_outputs(out: dict, skip_outputs: tuple[str, ...]) -> dict:
     return kept
 
 
+# The static switch that weights each of these terms' own dependence on the
+# trajectory state in the derivative (0 by default: the scheme is
+# differentiated at the frozen state), and its name on the term's parameters.
+_STATE_DERIVATIVE_SWITCH = {
+    "tte_tke_vertical_diffusion": "closure_state_derivative_scale",
+    "sundqvist_cloud_fraction": "state_derivative_scale",
+}
+
+
+def _with_exact_state_derivative(term):
+    """Return a copy of ``term`` whose derivative keeps its own state dependence.
+
+    Only the two terms of ``_STATE_DERIVATIVE_SWITCH`` change; the copy leaves
+    the replay's shared term (and every other test's view of it) alone.
+    """
+    switch = _STATE_DERIVATIVE_SWITCH.get(term.name)
+    if switch is None:
+        return term
+    term = nnx.clone(term)
+    term.params.set_value(term.params.get_value().replace(**{switch: 1.0}))
+    return term
+
+
 def _term_function(replay: _Replay, term_name: str,
                    outputs: str = "all", skip_outputs: tuple[str, ...] = (),
-                   jitted: bool = False):
+                   jitted: bool = False, exact_derivative: bool = False):
     """``(state, diagnostics, forcing, terrain) -> (tendency, provided)``.
+
+    ``exact_derivative`` takes the terms of ``_STATE_DERIVATIVE_SWITCH`` with
+    their exact derivative, for the checks against a difference quotient or
+    an adjoint of the whole term.
 
     ``diagnostics`` here is only the part that is an independent input: the
     plumbing keys and the state-derived column geometry are closed over (see
@@ -1173,6 +1200,8 @@ def _term_function(replay: _Replay, term_name: str,
     and each eager call dispatches every operation of it.
     """
     term = next(t for t in replay.physics.terms if t.name == term_name)
+    if exact_derivative:
+        term = _with_exact_state_derivative(term)
     snapshot = replay.snapshots[term_name]
     fixed = {k: v for k, v in snapshot.items()
              if k.startswith("_") or k in _FIXED_GEOMETRY}
@@ -1547,7 +1576,8 @@ def test_term_gradients_against_a_reference(term_name, point_name):
     check = _check_for(term_name, point_name)
     f, args = _term_function(
         _replay(point_name), term_name,
-        outputs=check.outputs, skip_outputs=check.skip_outputs)
+        outputs=check.outputs, skip_outputs=check.skip_outputs,
+        exact_derivative=True)
     if check.off:
         outputs = f(*args)
         ledger = [k for k in outputs
@@ -1657,7 +1687,8 @@ def test_land_tile_term_gradients(term_name, point_name):
     skip = _LAND_TILE_SKIP + (("u_wind", "v_wind", "specific_humidity")
                               if term_name == "echam_surface" else ())
     f, (state, free, forcing, terrain) = _term_function(
-        _warm_replay(point_name, "echam"), term_name, skip_outputs=skip)
+        _warm_replay(point_name, "echam"), term_name, skip_outputs=skip,
+        exact_derivative=True)
     args = (state, free, *_as_land(forcing, terrain))
     _assert_derivatives_are_finite(f, args, f"{term_name}/land/{point_name}")
     if term_name in _LAND_TILE_IN_FLOAT64:
