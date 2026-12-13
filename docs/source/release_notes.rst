@@ -379,6 +379,15 @@ New capabilities
   McICA sampling of cloud occurrence has no pathwise derivative.
   ``jcm.guarded_math.scale_derivative`` is the helper. See
   :doc:`design/bounded_multi_step_derivatives`.
+- **The cirrus homogeneous-freezing coefficient keeps float32 headroom in
+  its derivative.** ``XFRZHOM``'s ``A3`` is one double-precision coefficient
+  over ``p·T`` (``jcm/physics/clouds/lohmann_2m/cirrus.py``). Evaluated term
+  by term its cgs denominator reaches 4e37, and the tangent of a partial
+  product left the float32 range once a state tangent exceeded about a
+  hundred times the state: a multi-step derivative on ``t63-echam-jam`` with
+  the aerosol sinks detached turned non-finite after 15 h. The value agrees
+  with the term-by-term one to 3e-7 relative. See
+  :doc:`design/finite_derivatives`.
 - **Gradients through the column physics stay finite at empty reservoirs.** A
   gradient through ECHAM-2M, JAM, RRTMGP-driven or COSP-diagnosed physics no
   longer contains an ``inf`` or ``nan`` local derivative at a state with an
