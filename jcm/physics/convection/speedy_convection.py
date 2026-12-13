@@ -10,7 +10,7 @@ from jcm.physics.speedy.params import Parameters
 from jcm.physics_interface import PhysicsTendency, PhysicsState
 from jcm.physics.speedy.physics_data import PhysicsData
 from jcm.physics.speedy.speedy_coords import (
-    PBL_TOP_SIGMA, interp_to_sigma, stratosphere_mask,
+    PBL_TOP_SIGMA, interp_to_sigma, stratosphere_mask, stratosphere_sigma_top_for,
 )
 import jcm.constants as c
 # alhc is the SPEEDY latent heat in J/g (consistent with q in g/kg); it is a
@@ -226,8 +226,13 @@ def _diagnose_convection(
     # of the instability test so it is never chosen. The cloud *base* is the PBL
     # (lowest layer), which is already physical. strat_mask is static (fsg).
     possible_cltop_levels = jnp.arange(1, kx-3)
-    strat_mask = stratosphere_mask(physics_data.speedy_coords.fsg)
-    not_strat_cand = (~strat_mask[possible_cltop_levels])[:, jnp.newaxis, jnp.newaxis]
+    # The mask is (kx, 1, il): the stratosphere top follows latitude, so the
+    # candidate gate is per column and broadcasts against the (nlev, ix, il)
+    # instability tests.
+    strat_mask = stratosphere_mask(
+        physics_data.speedy_coords.fsg,
+        stratosphere_sigma_top_for(physics_data.speedy_coords, parameters.convection))
+    not_strat_cand = ~strat_mask[possible_cltop_levels]
     get_cloud_top = lambda instability_mask: jnp.where(
         jnp.any(instability_mask, axis=0),
         (possible_cltop_levels+1)[jnp.argmax(instability_mask, axis=0)],

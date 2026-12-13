@@ -119,5 +119,54 @@ class InterpToSigmaTest(unittest.TestCase):
         self.assertEqual(hsg.shape, (6,))
 
 
+
+class TestStratosphereProfile(unittest.TestCase):
+    """The latitude-dependent top of the troposphere (stratosphere_sigma_top)."""
+
+    def test_default_is_exactly_the_global_constant(self):
+        from jcm.physics.speedy.speedy_coords import (
+            stratosphere_mask, stratosphere_sigma_top)
+        lat = jnp.linspace(-1.5, 1.5, 48)
+        top = stratosphere_sigma_top(lat)
+        np.testing.assert_array_equal(np.asarray(top), np.full(48, np.float32(0.2)))
+        fsg = jnp.asarray(compute_speedy_vertical_coords(8)[1])
+        np.testing.assert_array_equal(
+            np.asarray(stratosphere_mask(fsg, top)),
+            np.broadcast_to(np.asarray(stratosphere_mask(fsg))[:, None], (8, 48)))
+
+    def test_end_values_and_log_blend(self):
+        from jcm.physics.speedy.speedy_coords import stratosphere_sigma_top
+        lat = jnp.radians(jnp.array([0.0, 20.0, 35.0, 50.0, 80.0, -80.0]))
+        top = np.asarray(stratosphere_sigma_top(lat, 0.085, 0.28, 20.0, 50.0))
+        np.testing.assert_allclose(top[[0, 1]], 0.085, rtol=1e-6)
+        np.testing.assert_allclose(top[[3, 4, 5]], 0.28, rtol=1e-6)
+        # mid-blend: cos^2(pi/4) = 1/2, i.e. the geometric mean
+        np.testing.assert_allclose(top[2], np.sqrt(0.085 * 0.28), rtol=1e-5)
+
+    def test_mask_broadcasts_over_any_horizontal_shape(self):
+        from jcm.physics.speedy.speedy_coords import stratosphere_mask, stratosphere_sigma_top
+        fsg = jnp.asarray(compute_speedy_vertical_coords(16, boundaries=[
+            0, .05, .075, .104, .136, .172, .212, .258, .309, .367, .432, .505,
+            .587, .679, .783, .9, 1.0])[1])
+        lat = jnp.radians(jnp.linspace(-85, 85, 12))
+        m1 = stratosphere_mask(fsg, stratosphere_sigma_top(lat, 0.085, 0.28, 20.0, 50.0))
+        # (kx, ix, il) layout: the (1, il) profile gives (kx, 1, il)
+        m3 = stratosphere_mask(fsg, stratosphere_sigma_top(lat[None], 0.085, 0.28, 20.0, 50.0))
+        np.testing.assert_array_equal(np.asarray(m1), np.asarray(m3)[:, 0])
+        # one column at a time (a (kx,) block per latitude) agrees column by column
+        for j in range(12):
+            mj = stratosphere_mask(fsg, stratosphere_sigma_top(lat[j], 0.085, 0.28, 20.0, 50.0))
+            np.testing.assert_array_equal(np.asarray(mj), np.asarray(m1)[:, j])
+        # more layers are stratospheric at the poles than in the tropics
+        assert int(m1[:, 0].sum()) > int(m1[:, 6].sum())
+
+    def test_ozone_weight_follows_profile_and_default(self):
+        from jcm.physics.speedy.speedy_coords import ozone_sigma_weight, stratosphere_sigma_top
+        fsg = jnp.asarray(compute_speedy_vertical_coords(8)[1])
+        np.testing.assert_array_equal(
+            np.asarray(ozone_sigma_weight(fsg, 1.0, stratosphere_sigma_top(jnp.zeros(3)))),
+            np.broadcast_to(np.asarray(ozone_sigma_weight(fsg, 1.0))[:, None], (8, 3)))
+
+
 if __name__ == "__main__":
     unittest.main()

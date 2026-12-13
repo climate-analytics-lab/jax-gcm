@@ -14,13 +14,24 @@ from jcm.utils import get_coords
 # stratospheric, giving a physically far-too-thin stratosphere. Following
 # SpeedyWeather.jl (which distributes shortwave ozone with the weight
 # 50*max(0, 1/5 - sigma), i.e. ozone where sigma<0.2), we identify the
-# stratosphere by the *physical* sigma threshold below instead of by index, so
-# the stratospheric level range scales with the grid.
+# stratosphere by a *physical* sigma threshold instead of by index, so the
+# stratospheric level range scales with the grid.
 #
-# fsg (sigma layer midpoints) is fixed at coords-build time, so every mask
-# derived from this threshold is a STATIC boolean array -> fully differentiable
-# (no traced predicate, no jnp.where on state needed).
-STRATOSPHERE_SIGMA_THRESHOLD = 0.14  # DIAGNOSTIC ONLY (levels worker): puts the strat/trop interface of refined tops at L8's sigma 0.14
+# The tropopause is near sigma 0.1 in the tropics and near 0.3 at the poles, so
+# one global threshold cannot place the interface right at both. The threshold
+# is therefore a function of latitude (:func:`stratosphere_sigma_top`) with the
+# same form as the nudging top (``jcm.nudging.LatTop``): a tropical value
+# equatorward of ``lat_tropical_deg``, a polar value poleward of
+# ``lat_polar_deg`` and a cos^2 blend in log sigma between. Both values default
+# to 0.2, SPEEDY's single threshold, which makes the profile (and every
+# consumer of it) identical to the former global constant.
+#
+# fsg (sigma layer midpoints) and the latitudes are fixed at coords-build time
+# and the profile parameters are concrete config values, so the mask is a hard
+# 0/1 per (layer, latitude) that is not differentiable in the profile
+# parameters (a layer flips between the two regimes). The one smooth consumer,
+# the ozone weight, does see the threshold as a differentiable leaf.
+STRATOSPHERE_SIGMA_THRESHOLD = 0.2  # default of both strat_sigma_tropical and strat_sigma_polar
 
 # A layer midpoint that lands mathematically exactly on the threshold (e.g. the
 # SPEEDY 8-level table puts a midpoint at sigma=0.2 exactly: (0.14+0.26)/2) is
@@ -32,33 +43,87 @@ STRATOSPHERE_SIGMA_THRESHOLD = 0.14  # DIAGNOSTIC ONLY (levels worker): puts the
 _STRAT_EPS = 1e-5
 
 
-def stratosphere_mask(fsg: jnp.ndarray) -> jnp.ndarray:
-    """Boolean mask (shape ``(kx,)``) selecting stratospheric layers.
+def stratosphere_sigma_top(lat_rad, strat_sigma_tropical=STRATOSPHERE_SIGMA_THRESHOLD,
+                           strat_sigma_polar=STRATOSPHERE_SIGMA_THRESHOLD,
+                           lat_tropical_deg=20.0, lat_polar_deg=50.0) -> jnp.ndarray:
+    """Sigma below which a layer centre is stratospheric, per latitude.
 
-    A layer is stratospheric when its sigma midpoint is below
-    :data:`STRATOSPHERE_SIGMA_THRESHOLD` (0.2), with a tiny tolerance so a
-    midpoint sitting exactly on 0.2 (the troposphere top) is excluded despite
-    float32 rounding. Because ``fsg`` is static this mask is a compile-time
-    constant and fully differentiable.
+    ``strat_sigma_tropical`` for ``|lat| <= lat_tropical_deg``,
+    ``strat_sigma_polar`` for ``|lat| >= lat_polar_deg`` and between them
+    ``ln s = w ln s_tropical + (1 - w) ln s_polar`` with
+    ``w = cos^2(pi/2 (|lat| - lat_tropical_deg) / (lat_polar_deg - lat_tropical_deg))``
+    (the :class:`jcm.nudging.LatTop` blend, applied to sigma). Equal end values
+    return that value exactly, not through ``exp(log(.))``, so the default
+    profile is bit-identical to a constant. Works on any ``lat_rad`` shape; the
+    result has the same shape (broadcasting-native).
     """
-    return fsg < (STRATOSPHERE_SIGMA_THRESHOLD - _STRAT_EPS)
+    lat_deg = jnp.abs(jnp.degrees(jnp.asarray(lat_rad)))
+    span = jnp.maximum(lat_polar_deg - lat_tropical_deg, 1e-6)
+    x = jnp.clip((lat_deg - lat_tropical_deg) / span, 0.0, 1.0)
+    w_trop = jnp.cos(0.5 * jnp.pi * x) ** 2
+    blended = jnp.exp(w_trop * jnp.log(strat_sigma_tropical)
+                      + (1.0 - w_trop) * jnp.log(strat_sigma_polar))
+    same = jnp.asarray(strat_sigma_tropical) == jnp.asarray(strat_sigma_polar)
+    return jnp.where(same, jnp.asarray(strat_sigma_tropical, dtype=blended.dtype), blended)
 
 
-def ozone_sigma_weight(fsg: jnp.ndarray, power=1.0) -> jnp.ndarray:
-    """Ozone distribution weight per layer (shape ``(kx,)``).
+def stratosphere_sigma_top_for(speedy_coords, strat_params) -> jnp.ndarray:
+    """Threshold profile for the model's latitudes, shaped to broadcast on ``(kx, ix, il)``.
 
-    Returns ``50 * max(0, 1/5 - sigma)**power`` evaluated at the sigma midpoints
-    ``fsg``; ``power = 1`` is the SpeedyWeather.jl distribution used by the
-    shortwave scheme. It is non-zero only where ``sigma < 0.2`` (the
-    stratosphere) and increases toward the model top, more steeply for
-    ``power > 1``. It is multiplied by the layer thickness ``dhs`` and
-    normalised when applied, so the exponent changes the vertical split of
-    the absorbed ozone flux and not its column total. ``fsg`` is static;
-    ``power`` is a differentiable parameter, so the base is masked to 1 where
-    the weight is zero: ``x**power`` at ``x = 0`` has an infinite ``log(x)``
-    derivative that would otherwise reach the gradient as 0 * inf = NaN.
+    ``strat_params`` is any parameter record carrying ``strat_sigma_tropical``,
+    ``strat_sigma_polar``, ``lat_tropical_deg`` and ``lat_polar_deg``. The
+    latitudes are ``(il,)`` on the grid and ``(1, 1)`` for a single column;
+    ``atleast_2d`` makes both ``(1, il)`` / ``(1, 1)``, so the result is
+    ``(1, il)`` and a ``(kx,)`` level array gets the same layout through
+    :func:`stratosphere_mask`.
     """
-    x = jnp.maximum(0.0, 0.2 - fsg)
+    lat = jnp.atleast_2d(speedy_coords.radang)
+    return stratosphere_sigma_top(
+        lat, strat_params.strat_sigma_tropical, strat_params.strat_sigma_polar,
+        strat_params.lat_tropical_deg, strat_params.lat_polar_deg)
+
+
+def stratosphere_mask(fsg: jnp.ndarray, sigma_top=None) -> jnp.ndarray:
+    """Boolean stratosphere mask.
+
+    ``sigma_top=None`` gives the global-threshold mask of shape ``(kx,)``.
+    Otherwise ``sigma_top`` is a threshold profile of any horizontal shape
+    ``(*h)`` (:func:`stratosphere_sigma_top_for`) and the result is
+    ``(kx, *h)``: level on axis 0, horizontal axes broadcasting, so the same
+    call serves a single column, a ``(kx, ncols)`` block and a ``(kx, ix, il)``
+    grid. A layer is stratospheric when its sigma midpoint is below the
+    threshold, with a tiny tolerance so a midpoint sitting exactly on it (the
+    troposphere top) is excluded despite float32 rounding.
+    """
+    if sigma_top is None:
+        return fsg < (STRATOSPHERE_SIGMA_THRESHOLD - _STRAT_EPS)
+    sigma_top = jnp.asarray(sigma_top)
+    fsg_b = fsg.reshape((-1,) + (1,) * sigma_top.ndim)
+    return fsg_b < (sigma_top[jnp.newaxis] - _STRAT_EPS)
+
+
+def ozone_sigma_weight(fsg: jnp.ndarray, power=1.0, sigma_top=None) -> jnp.ndarray:
+    """Ozone distribution weight per layer.
+
+    Returns ``50 * max(0, sigma_top - sigma)**power`` evaluated at the sigma
+    midpoints ``fsg``; ``power = 1`` and ``sigma_top = 0.2`` (the default) is
+    the SpeedyWeather.jl distribution used by the shortwave scheme. It is
+    non-zero only where ``sigma < sigma_top`` (the stratosphere) and increases
+    toward the model top, more steeply for ``power > 1``. With ``sigma_top`` a
+    latitude profile ``(*h)`` the result is ``(kx, *h)``, otherwise ``(kx,)``.
+    It is multiplied by the layer thickness ``dhs`` and normalised when
+    applied, so the exponent changes the vertical split of the absorbed ozone
+    flux and not its column total. ``fsg`` is static; ``power`` is a
+    differentiable parameter, so the base is masked to 1 where the weight is
+    zero: ``x**power`` at ``x = 0`` has an infinite ``log(x)`` derivative that
+    would otherwise reach the gradient as 0 * inf = NaN.
+    """
+    if sigma_top is None:
+        top, fsg_b = 0.2, fsg
+    else:
+        top = jnp.asarray(sigma_top)[jnp.newaxis]
+        fsg_b = fsg.reshape((-1,) + (1,) * (top.ndim - 1))
+    x = jnp.maximum(0.0, top - fsg_b)
     inside = x > 0.0
     return 50.0 * jnp.where(inside, jnp.where(inside, x, 1.0) ** power, 0.0)
 

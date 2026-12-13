@@ -31,6 +31,19 @@ class ConvectionParameters:
     precnv_smoothing: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
     psmin_smoothing: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
 
+    # Latitude-dependent top of the troposphere: a layer whose centre has sigma below the
+    # profile is stratospheric (jcm.physics.speedy.speedy_coords.stratosphere_sigma_top: the
+    # tropical value equatorward of lat_tropical_deg, the polar value poleward of
+    # lat_polar_deg, a cos^2 blend in log sigma between, as jcm.nudging.LatTop). The defaults
+    # are SPEEDY's one global 0.2. The mask they define is a hard 0/1, so these are not
+    # differentiable through the mask. Every term that reads the mask holds its own copy
+    # (shortwave+clouds: ShortwaveRadiationParameters; longwave: ModRadConParameters;
+    # convection; vertical diffusion) and all copies must be set to the same values.
+    strat_sigma_tropical: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.2))
+    strat_sigma_polar: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.2))
+    lat_tropical_deg: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(20.0))
+    lat_polar_deg: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(50.0))
+
     @classmethod
     def default(cls, trigger_smoothing=0.0, precnv_smoothing=0.0, psmin_smoothing=0.0):
         return cls(
@@ -134,6 +147,19 @@ class ShortwaveRadiationParameters:
     # layer, below 1 towards the lower stratospheric layers. Read by the shortwave term only.
     oz_weight_power: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(1.0))
 
+    # Latitude-dependent top of the troposphere: a layer whose centre has sigma below the
+    # profile is stratospheric (jcm.physics.speedy.speedy_coords.stratosphere_sigma_top: the
+    # tropical value equatorward of lat_tropical_deg, the polar value poleward of
+    # lat_polar_deg, a cos^2 blend in log sigma between, as jcm.nudging.LatTop). The defaults
+    # are SPEEDY's one global 0.2. The mask they define is a hard 0/1, so these are not
+    # differentiable through the mask. Every term that reads the mask holds its own copy
+    # (shortwave+clouds: ShortwaveRadiationParameters; longwave: ModRadConParameters;
+    # convection; vertical diffusion) and all copies must be set to the same values.
+    strat_sigma_tropical: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.2))
+    strat_sigma_polar: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.2))
+    lat_tropical_deg: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(20.0))
+    lat_polar_deg: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(50.0))
+
     @classmethod
     def default(cls, cover_smoothing=0.0):
         return cls(
@@ -216,6 +242,19 @@ class ModRadConParameters:
     # Polar-night cooling of the top layer, ``max(fs0 - insolation, 0)`` [W m-2]: the longwave
     # term's stratospheric-cooling source where the sun is low; 0 switches it off.
     fs0: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(6.0))
+
+    # Latitude-dependent top of the troposphere: a layer whose centre has sigma below the
+    # profile is stratospheric (jcm.physics.speedy.speedy_coords.stratosphere_sigma_top: the
+    # tropical value equatorward of lat_tropical_deg, the polar value poleward of
+    # lat_polar_deg, a cos^2 blend in log sigma between, as jcm.nudging.LatTop). The defaults
+    # are SPEEDY's one global 0.2. The mask they define is a hard 0/1, so these are not
+    # differentiable through the mask. Every term that reads the mask holds its own copy
+    # (shortwave+clouds: ShortwaveRadiationParameters; longwave: ModRadConParameters;
+    # convection; vertical diffusion) and all copies must be set to the same values.
+    strat_sigma_tropical: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.2))
+    strat_sigma_polar: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.2))
+    lat_tropical_deg: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(20.0))
+    lat_polar_deg: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(50.0))
 
     @classmethod
     def default(cls):
@@ -357,6 +396,19 @@ class VerticalDiffusionParameters:
     # reason, and shallow convection's drh >= 0, a kink.
     mse_gate_smoothing: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
     rh_gate_smoothing: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.0))
+
+    # Latitude-dependent top of the troposphere: a layer whose centre has sigma below the
+    # profile is stratospheric (jcm.physics.speedy.speedy_coords.stratosphere_sigma_top: the
+    # tropical value equatorward of lat_tropical_deg, the polar value poleward of
+    # lat_polar_deg, a cos^2 blend in log sigma between, as jcm.nudging.LatTop). The defaults
+    # are SPEEDY's one global 0.2. The mask they define is a hard 0/1, so these are not
+    # differentiable through the mask. Every term that reads the mask holds its own copy
+    # (shortwave+clouds: ShortwaveRadiationParameters; longwave: ModRadConParameters;
+    # convection; vertical diffusion) and all copies must be set to the same values.
+    strat_sigma_tropical: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.2))
+    strat_sigma_polar: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(0.2))
+    lat_tropical_deg: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(20.0))
+    lat_polar_deg: jnp.ndarray = dataclasses.field(default_factory=lambda: jnp.array(50.0))
 
     @classmethod
     def default(cls, mse_gate_smoothing=0.0, rh_gate_smoothing=0.0):

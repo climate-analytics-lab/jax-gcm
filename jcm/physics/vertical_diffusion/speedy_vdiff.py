@@ -1,6 +1,6 @@
 import jax.numpy as jnp
 from jax import jit
-from jcm.physics.speedy.speedy_coords import stratosphere_mask
+from jcm.physics.speedy.speedy_coords import stratosphere_mask, stratosphere_sigma_top_for
 from jcm.terrain import TerrainData
 from jcm.forcing import ForcingData
 from jcm.physics.speedy.params import Parameters
@@ -164,10 +164,14 @@ def get_vertical_diffusion_tend(
     # layers), and keep the original sigma>0.5 gate. The stratosphere mask is
     # static (fsg-derived) so the per-interface gate is a compile-time constant.
     k_range = jnp.arange(1, kx - 2)
-    strat_mask = stratosphere_mask(physics_data.speedy_coords.fsg)
+    # (kx, 1, il): the stratosphere top follows latitude, so the interface gate is
+    # per column.
+    strat_mask = stratosphere_mask(
+        physics_data.speedy_coords.fsg,
+        stratosphere_sigma_top_for(physics_data.speedy_coords, parameters.vertical_diffusion))
     # Skip an interface whose upper layer k is in the stratosphere.
     not_strat = ~strat_mask[k_range]
-    condition = (physics_data.speedy_coords.hsg[k_range + 1] > 0.5) & not_strat
+    condition = (physics_data.speedy_coords.hsg[k_range + 1] > 0.5)[:, jnp.newaxis, jnp.newaxis] & not_strat
 
     # Vectorized calculation of drh0 and fvdiq2 for all selected k values
     drh0 = parameters.vertical_diffusion.rhgrad * (physics_data.speedy_coords.fsg[k_range + 1] - physics_data.speedy_coords.fsg[k_range])  # Shape: (len(k_range),)
@@ -182,7 +186,7 @@ def get_vertical_diffusion_tend(
     # per-interface sigma condition is static and stays hard.
     g_rh3 = surrogate_gate(drh, drh0[:, jnp.newaxis, jnp.newaxis], w_rh)
     fluxq = jnp.where(
-        condition[:, jnp.newaxis, jnp.newaxis],
+        condition,
         g_rh3 * fvdiq2[:, jnp.newaxis, jnp.newaxis] * qsat[k_range] * drh,
         0
     )

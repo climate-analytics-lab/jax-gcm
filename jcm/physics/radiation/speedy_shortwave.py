@@ -12,7 +12,7 @@ from jcm.utils import cast_like
 from jcm.physics.speedy.physics_data import PhysicsData
 from jcm.physics.speedy.speedy_coords import (
     PBL_TOP_SIGMA, SpeedyCoords, interp_to_sigma, ozone_sigma_weight,
-    stratosphere_mask,
+    stratosphere_mask, stratosphere_sigma_top_for,
 )
 from jcm.physics.speedy.smoothing import (
     surrogate_clip01, surrogate_min, surrogate_max, surrogate_pos, surrogate_sqrt,
@@ -224,10 +224,15 @@ def shortwave_rad_fluxes(operand):
     # two levels are the only ones with sigma<0.2). oz_lev is a (kx,ix,il)
     # per-layer ozone absorption field; fsg/dhs are static so the weights are
     # compile-time constants.
-    oz_weight = ozone_sigma_weight(fsg, parameters.shortwave_radiation.oz_weight_power) * dhs                      # (kx,)
-    oz_weight = oz_weight / jnp.maximum(jnp.sum(oz_weight), epsilon)
+    # The ozone top follows the same latitude profile as the stratosphere mask, so
+    # the weight is (kx, 1, il) and each column's weights are normalised over its
+    # own stratospheric layers (axis 0): every latitude absorbs its full ozupp +
+    # ozone however many layers its stratosphere has.
+    sigma_top = stratosphere_sigma_top_for(physics_data.speedy_coords, parameters.shortwave_radiation)
+    oz_weight = ozone_sigma_weight(fsg, parameters.shortwave_radiation.oz_weight_power, sigma_top) * dhs[:, jnp.newaxis, jnp.newaxis]  # (kx,1,il)
+    oz_weight = oz_weight / jnp.maximum(jnp.sum(oz_weight, axis=0, keepdims=True), epsilon)
     oz_total = physics_data.shortwave_rad.ozupp + physics_data.shortwave_rad.ozone  # (ix,il)
-    oz_lev = oz_weight[:, jnp.newaxis, jnp.newaxis] * oz_total[jnp.newaxis] * psa    # (kx,ix,il)
+    oz_lev = oz_weight * oz_total[jnp.newaxis] * psa    # (kx,ix,il)
 
     # 3.3 Single downward-flux pass over the whole column.
     #
@@ -322,9 +327,9 @@ def shortwave_rad_fluxes(operand):
     # statement nlev-independent. strat_mask is static. The window band keeps
     # its continuum term there: q^2 * p/p0 is negligible at those levels, and
     # the fitted longwave (speedy_longwave_fit.md) was fitted with it in place.
-    strat_mask = stratosphere_mask(fsg)
+    strat_mask = stratosphere_mask(fsg, sigma_top)  # (kx, 1, il)
     absorptivity = absorptivity.at[:, :, :, 2:].set(
-        jnp.where(strat_mask[:, jnp.newaxis, jnp.newaxis, jnp.newaxis], 0.0, absorptivity[:, :, :, 2:])
+        jnp.where(strat_mask[..., jnp.newaxis], 0.0, absorptivity[:, :, :, 2:])
     )
 
     # Cloud absorptivity is added only in the free troposphere: below the
@@ -332,7 +337,7 @@ def shortwave_rad_fluxes(operand):
     # leaves cloud-free). SPEEDY hardcoded this range as k=2..kx-2; we replace
     # the top boundary with the stratosphere sigma mask so it scales with nlev,
     # and keep the single-layer PBL exclusion at the bottom.
-    trop_cloud_mask = (~strat_mask)[:, jnp.newaxis, jnp.newaxis]
+    trop_cloud_mask = ~strat_mask
     trop_cloud_mask = trop_cloud_mask.at[kx - 1].set(False)  # PBL: cloud-free
     acloud = cloudc * parameters.shortwave_radiation.ablcl2
     acloud1 = jnp.where(jnp.arange(kx)[:, jnp.newaxis, jnp.newaxis] + 1 < icltop, acloud, cloudc * parameters.shortwave_radiation.ablcl1)
@@ -365,8 +370,10 @@ def shortwave_rad_fluxes(operand):
     # of the stratosphere. SPEEDY used dhs[0]+dhs[1] (the top two layers); we use
     # the total thickness of all layers with sigma<0.2 so the correction scales
     # with the (now nlev-dependent) stratosphere depth. strat_mask/dhs are static.
-    strat_mask = stratosphere_mask(fsg)
-    strat_dsig = jnp.sum(jnp.where(strat_mask, dhs, 0.0))
+    # The stratosphere depth is per column (the mask varies with latitude), so
+    # each column spreads the same epslw over its own stratospheric mass; the
+    # longwave term applies the correction on the same mask.
+    strat_dsig = jnp.sum(jnp.where(strat_mask, dhs[:, jnp.newaxis, jnp.newaxis], 0.0), axis=0)  # (1, il)
     eps1 = parameters.mod_radcon.epslw / jnp.maximum(strat_dsig, epsilon)
     stratc = jnp.zeros((ix, il, 2))
     stratc = stratc.at[:,:,0].set(physics_data.shortwave_rad.stratz*psa)
@@ -570,12 +577,14 @@ def clouds(operand):
     # (the two lowest layers, handled by the "first for loop" above). The search
     # is done over the whole column with invalid layers masked out, so no
     # fixed-index slice survives. fsg-derived masks are static.
-    strat_mask = stratosphere_mask(physics_data.speedy_coords.fsg)
+    strat_mask = stratosphere_mask(
+        physics_data.speedy_coords.fsg,
+        stratosphere_sigma_top_for(physics_data.speedy_coords, parameters.shortwave_radiation))  # (kx, 1, il)
     drh = humidity.rh - parameters.shortwave_radiation.rhcl1
     level = jnp.arange(kx)[:, jnp.newaxis, jnp.newaxis]
     search_mask = (
         (state.specific_humidity > parameters.shortwave_radiation.qacl)
-        & (~strat_mask)[:, jnp.newaxis, jnp.newaxis]
+        & ~strat_mask
         & (level < kx - 2)
     )
 

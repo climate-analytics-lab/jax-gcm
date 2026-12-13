@@ -9,7 +9,9 @@ import jcm.constants as c
 # from jcm.constants.
 from jcm.physics_interface import PhysicsState, PhysicsTendency
 from jcm.physics.speedy.physics_data import PhysicsData
-from jcm.physics.speedy.speedy_coords import stratosphere_mask
+from jcm.physics.speedy.speedy_coords import (
+    stratosphere_mask, stratosphere_sigma_top_for,
+)
 
 nband = 4
 
@@ -61,8 +63,16 @@ def get_downward_longwave_rad_fluxes(
     # keeps the blackbody construction differentiable. (See speedy_coords for the
     # shared threshold.) This deviates from SpeedyWeather, which replaces this
     # whole scheme with a T-relaxation; the deviation is intentional.
-    strat_mask = stratosphere_mask(physics_data.speedy_coords.fsg)  # (kx,)
-    strat3 = strat_mask[:, jnp.newaxis, jnp.newaxis]
+    #
+    # The threshold is a function of latitude (the tropopause is near sigma 0.1 in
+    # the tropics and 0.3 at the poles), so the mask is (kx, 1, il): level on axis
+    # 0, latitude on the trailing axis, broadcasting against every (kx, ix, il)
+    # field below. A column that is troposphere in the tropics and stratosphere at
+    # the poles at the same level k takes the matching branch of every `where`.
+    strat_mask = stratosphere_mask(
+        physics_data.speedy_coords.fsg,
+        stratosphere_sigma_top_for(physics_data.speedy_coords, parameters.mod_radcon))
+    strat3 = strat_mask
     # The topmost stratospheric layer (k=0) is treated isothermal above TOA;
     # all other stratospheric layers are interior (boundaries above and below).
     is_top = jnp.zeros((kx,), dtype=bool).at[0].set(True)
@@ -93,8 +103,8 @@ def get_downward_longwave_rad_fluxes(
     trop_grad = 0.5 * anis * jnp.maximum(st4a[:, :, :, 0] - tbound_above, 0.0)
     pbl_grad = anis * jnp.maximum(ta - tbound_above, 0.0)
     is_pbl = jnp.zeros((kx,), dtype=bool).at[kx - 1].set(True)
-    trop_mask = (~strat_mask) & (~is_pbl)
-    st4a = st4a.at[:, :, :, 1].set(jnp.where(trop_mask[:, jnp.newaxis, jnp.newaxis], trop_grad, st4a[:, :, :, 1]))
+    trop_mask = (~strat_mask) & (~is_pbl)[:, jnp.newaxis, jnp.newaxis]
+    st4a = st4a.at[:, :, :, 1].set(jnp.where(trop_mask, trop_grad, st4a[:, :, :, 1]))
     st4a = st4a.at[:, :, :, 1].set(jnp.where(is_pbl[:, jnp.newaxis, jnp.newaxis], pbl_grad, st4a[:, :, :, 1]))
 
     # Blackbody emission in the stratosphere: emit at the mean temperature, and
@@ -104,7 +114,7 @@ def get_downward_longwave_rad_fluxes(
     st4a = st4a.at[:, :, :, 1].set(jnp.where(strat3, 0.0, st4a[:, :, :, 1]))
 
     # Blackbody emission in the troposphere (sigma>=0.2).
-    trop3 = (~strat_mask)[:, jnp.newaxis, jnp.newaxis]
+    trop3 = ~strat_mask
     st3a = c.sbc * ta ** 3.0
     st4a = st4a.at[:, :, :, 0].set(jnp.where(trop3, st3a * ta, st4a[:, :, :, 0]))
     st4a = st4a.at[:, :, :, 1].set(jnp.where(trop3, 4.0 * st3a * st4a[:, :, :, 1], st4a[:, :, :, 1]))
@@ -240,10 +250,12 @@ def get_upward_longwave_rad_fluxes(
     # already carries eps1 = epslw/sum(dhs over strat) (set in the shortwave
     # routine), so the column-integrated cooling is preserved. strat_mask/dhs
     # are static; ftop is the column sum of the corrections (TOA outgoing).
-    strat_mask = stratosphere_mask(physics_data.speedy_coords.fsg)
+    strat_mask = stratosphere_mask(
+        physics_data.speedy_coords.fsg,
+        stratosphere_sigma_top_for(physics_data.speedy_coords, parameters.mod_radcon))
     dhs = physics_data.speedy_coords.dhs
     corlw = dhs[:, jnp.newaxis, jnp.newaxis] * stratc[:, :, 1][jnp.newaxis] * st4a[:, :, :, 0]
-    corlw = jnp.where(strat_mask[:, jnp.newaxis, jnp.newaxis], corlw, 0.0)
+    corlw = jnp.where(strat_mask, corlw, 0.0)
     corlw = corlw.at[0].add(stratc[:, :, 0])  # polar-night cooling at the top layer
     dfabs = dfabs - corlw
     ftop = jnp.sum(corlw, axis=0)

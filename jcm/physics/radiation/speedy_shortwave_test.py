@@ -11,6 +11,12 @@ from jax.test_util import check_vjp, check_jvp
 from jcm.testing import check_gradients
 # truth for test cases are generated from https://github.com/duncanwp/speedy_test
 
+# The stratosphere mask is a hard selector on the sigma midpoints, the latitudes and
+# the four profile parameters (speedy_coords.stratosphere_mask), so none of them has a
+# two-sided derivative; the rest of the grid and the parameters stay live.
+STRAT_SELECTOR_LEAVES = ["speedy_coords/fsg", "speedy_coords/radang", "strat_sigma_tropical",
+                         "strat_sigma_polar", "lat_tropical_deg", "lat_polar_deg"]
+
 class TestSolar(unittest.TestCase):
 
     def setUp(self):
@@ -924,7 +930,7 @@ class TestShortWaveRadiation(unittest.TestCase):
         # depend on it (it shapes only the derivative), so its difference
         # quotient and its AD gradient are both exactly zero.
         check_gradients(f, (physics_data_floats, state_floats, parameters_floats, forcing_floats, terrain_floats), rtol=1e-3,
-                        fixed_inputs=["speedy_coords/fsg"])
+                        fixed_inputs=STRAT_SELECTOR_LEAVES)
 
 class TestClearSkyAndBackscatter(unittest.TestCase):
     """The diagnostic clear-sky pass and the clear-sky backscatter reflectance."""

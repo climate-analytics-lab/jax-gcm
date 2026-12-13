@@ -24,6 +24,12 @@ def initialize_arrays(ix, il, kx):
     
     return ta, rlds, st4a, flux
 
+# The stratosphere mask is a hard selector on the sigma midpoints, the latitudes and
+# the four profile parameters (speedy_coords.stratosphere_mask), so none of them has a
+# two-sided derivative; the rest of the grid and the parameters stay live.
+STRAT_SELECTOR_LEAVES = ["speedy_coords/fsg", "speedy_coords/radang", "strat_sigma_tropical",
+                         "strat_sigma_polar", "lat_tropical_deg", "lat_polar_deg"]
+
 class TestLongwave(unittest.TestCase):
     
     def setUp(self):
@@ -279,7 +285,7 @@ class TestLongwave(unittest.TestCase):
         # directions used here converge on the first rung.
         for seed in (1, 2):
             check_gradients(f, (physics_data_floats, state_floats, parameters_floats, forcing_floats, terrain_floats), rtol=1e-2,
-                            seed=seed, fixed_inputs=["speedy_coords/fsg"])
+                            seed=seed, fixed_inputs=STRAT_SELECTOR_LEAVES)
 
 
     def test_upward_longwave_rad_fluxes_gradient_check(self):
@@ -331,7 +337,7 @@ class TestLongwave(unittest.TestCase):
         # interpolation weights wvi — are ordinary differentiable inputs here
         # and are left live.
         check_gradients(f, (physics_data_floats, state_floats, parameters_floats, forcing_floats, terrain_floats), rtol=1e-2,
-                        fixed_inputs=["speedy_coords/fsg"])
+                        fixed_inputs=STRAT_SELECTOR_LEAVES)
 
 
 
