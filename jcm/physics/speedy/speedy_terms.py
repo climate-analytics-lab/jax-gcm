@@ -82,13 +82,13 @@ def _tendency_from_legacy_speedy_units(
     )
 
 
-def _call_legacy_speedy(routine, state: PhysicsState, *args):
+def _call_legacy_speedy(routine, state: PhysicsState, *args, **kwargs):
     """Call one translated SPEEDY routine across the humidity-unit boundary.
 
     The routine returns ``(tendency, data)`` and possibly further outputs,
     which are passed through unchanged after those two.
     """
-    tendency, data, *rest = routine(_state_in_legacy_speedy_units(state), *args)
+    tendency, data, *rest = routine(_state_in_legacy_speedy_units(state), *args, **kwargs)
     return (_tendency_from_legacy_speedy_units(tendency), data, *rest)
 
 
@@ -454,9 +454,14 @@ class SpeedyConvection(SpeedyTermBase):
         data = self._build_data(diagnostics)
         params = _params_with(convection=self.params.get_value())
 
+        from jcm.physics.clouds.rain_evaporation import is_switched_off
         from jcm.physics.convection.speedy_convection import get_convection_tendencies
+        conv = self.params.get_value()
+        # The rain-sink block is left out of the compiled step when its
+        # parameters are concrete zeros (see is_switched_off).
         tend, data = _call_legacy_speedy(
             get_convection_tendencies, state, data, params, forcing, terrain,
+            rain_sinks=not is_switched_off(conv.rain_evap_coef, conv.downdraft_fraction),
         )
 
         diagnostics = _diagnostics_from_data(diagnostics, data)
@@ -480,12 +485,14 @@ class SpeedyLargeScaleCondensation(SpeedyTermBase):
         data = self._build_data(diagnostics)
         params = _params_with(condensation=self.params.get_value())
 
+        from jcm.physics.clouds.rain_evaporation import is_switched_off
         from jcm.physics.clouds.speedy_condensation import (
             get_large_scale_condensation_tendencies,
         )
         tend, data = _call_legacy_speedy(
             get_large_scale_condensation_tendencies,
             state, data, params, forcing, terrain,
+            rain_sinks=not is_switched_off(self.params.get_value().rain_evap_coef),
         )
 
         diagnostics = _diagnostics_from_data(diagnostics, data)

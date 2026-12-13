@@ -715,7 +715,7 @@ class TestConvectionRainEvaporationAndDowndraft(unittest.TestCase):
         # rain falling into it evaporates; convection still fires on the conditional instability.
         self.qa = jnp.where(level == self.KX - 1, 0.7, 0.95) * self.qsat
 
-    def _tendencies(self, qa=None, grid=None, **conv):
+    def _tendencies(self, qa=None, rain_sinks=True, **conv):
         from jcm.constants import cpd
         from jcm.physics.convection.speedy_convection import get_convection_tendencies
         from jcm.physics_interface import PhysicsState
@@ -728,7 +728,7 @@ class TestConvectionRainEvaporationAndDowndraft(unittest.TestCase):
             (kx, ix, il), temperature=self.ta, geopotential=(self.se - cpd * self.ta),
             specific_humidity=qa, normalized_surface_pressure=self.ps)
         pd = self.physics_data.copy(humidity=HumidityData.zeros((ix, il), kx, qsat=self.qsat))
-        tend, pd = get_convection_tendencies(state, pd, p)
+        tend, pd = get_convection_tendencies(state, pd, p, rain_sinks=rain_sinks)
         grdscp = self.speedy_coords.grdscp[:, jnp.newaxis, jnp.newaxis]
         grdsig = self.speedy_coords.grdsig[:, jnp.newaxis, jnp.newaxis]
         return (tend.temperature / grdscp * self.ps, tend.specific_humidity / grdsig * self.ps,
@@ -743,15 +743,11 @@ class TestConvectionRainEvaporationAndDowndraft(unittest.TestCase):
         for a, b in zip(ref, other):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
-    def test_traced_zero_parameters_give_the_same_tendencies_as_concrete_zeros(self):
-        # With the parameters traced the evaporation and downdraft block is built, and at
-        # zero its terms vanish: the same tendencies as the program that leaves it out.
-        ref = self._tendencies()
-
-        @jax.jit
-        def traced(coef, eta):
-            return self._tendencies(rain_evap_coef=coef, downdraft_fraction=eta)
-        for a, b in zip(ref, traced(jnp.array(0.0), jnp.array(0.0))):
+    def test_building_the_block_at_zero_parameters_changes_nothing(self):
+        # rain_sinks=False is the program without the evaporation and downdraft block (what the
+        # physics term compiles for concrete zeros); the block built at zero adds exact zeros.
+        ref = self._tendencies(rain_sinks=False)
+        for a, b in zip(ref, self._tendencies(rain_sinks=True)):
             np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-6, atol=1e-9)
 
     def test_column_water_and_moist_static_energy_close_with_each_piece_on(self):

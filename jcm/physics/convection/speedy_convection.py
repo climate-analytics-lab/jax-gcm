@@ -1,6 +1,7 @@
 """Parametrization of convection. Convection is modelled using a simplified
 version of the Tiedtke (1993) mass-flux convection scheme.
 """
+from functools import partial
 from jax import jit
 import jax
 import jax.numpy as jnp
@@ -21,7 +22,7 @@ from jcm.physics.speedy.physical_constants import alhc
 from jcm.physics.speedy.smoothing import (
     _safe_width, smooth_gate, smooth_pos, surrogate_of, surrogate_pair,
 )
-from jcm.physics.clouds.rain_evaporation import is_switched_off, layer_rain_evaporation
+from jcm.physics.clouds.rain_evaporation import layer_rain_evaporation
 
 def _humidity_trigger(qa_surface, qthr_surface, qsat_surface, qa_pbl_top, qthr_pbl_top, qsat_pbl_top, width):
     """``qdif`` on the humidity-trigger branch: the gated surface-layer excess.
@@ -529,13 +530,14 @@ def _diagnose_convection(
     qdif = jnp.where(mask_psa, excess, 0.0)
     return iptop, flux_top, qdif, excess
 
-@jit
+@partial(jit, static_argnames=('rain_sinks',))
 def get_convection_tendencies(
     state: PhysicsState,
     physics_data: PhysicsData,
     parameters: Parameters,
     forcing: ForcingData=None,
-    terrain: TerrainData=None
+    terrain: TerrainData=None,
+    rain_sinks: bool=True,
 ) -> tuple[PhysicsTendency, PhysicsData]:
     """Compute convective fluxes of dry static energy and moisture using a simplified mass-flux scheme.
 
@@ -544,6 +546,12 @@ def get_convection_tendencies(
     se: Dry static energy [c_p.T + g.z]
     qa: Specific humidity [g/kg] in the adapter-provided legacy state.
     qsat: Saturation specific humidity [g/kg] - humidity.qsat
+    rain_sinks: Static. False leaves the rain evaporation and downdraft block out
+        of the program; it is only right where ``rain_evap_coef`` and
+        ``downdraft_fraction`` are zero, when the block's terms are all exactly 0
+        and omitting it keeps the compiled scheme identical to the one without
+        them. The physics term sets it from the concrete parameters
+        (``rain_evaporation.is_switched_off``); True always builds the block.
 
     Returns:
     iptop: Top of convection (layer index)
@@ -711,9 +719,9 @@ def get_convection_tendencies(
     # (the top layer's and every detraining layer's) and move water and moist
     # static energy between layers; the surface precipitation loses the rain
     # they take. Concrete zeros of rain_evap_coef and downdraft_fraction leave
-    # the block out of the program (is_switched_off), so the scheme is then the
-    # one without them bit for bit; traced values always build it.
-    if not is_switched_off(parameters.convection.rain_evap_coef, parameters.convection.downdraft_fraction):
+    # the block out of the program (rain_sinks False), so the scheme is then the
+    # one without them bit for bit.
+    if rain_sinks:
         rain_made = (jnp.arange(kx)[:, jnp.newaxis, jnp.newaxis] == (flux_top - 1)[jnp.newaxis]) * precnv_top[jnp.newaxis]
         rain_made = rain_made.at[:-1].add(condensate)
         ev_dfse, ev_dfqa, removed = _rain_evaporation_and_downdraft(

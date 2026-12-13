@@ -1,4 +1,5 @@
 """Parametrization of large-scale condensation."""
+from functools import partial
 from jax import jit
 import jax.numpy as jnp
 from jcm.terrain import TerrainData
@@ -11,15 +12,16 @@ import jcm.constants as c
 # and read as module attributes from jcm.constants.
 from jcm.physics.speedy.physical_constants import alhc
 from jcm.physics.speedy.smoothing import surrogate_max, surrogate_min
-from jcm.physics.clouds.rain_evaporation import is_switched_off, layer_rain_evaporation
+from jcm.physics.clouds.rain_evaporation import layer_rain_evaporation
 
-@jit
+@partial(jit, static_argnames=('rain_sinks',))
 def get_large_scale_condensation_tendencies(
     state: PhysicsState,
     physics_data: PhysicsData,
     parameters: Parameters,
     forcing: ForcingData,
-    terrain: TerrainData
+    terrain: TerrainData,
+    rain_sinks: bool = True,
 ) -> tuple[PhysicsTendency, PhysicsData]:
     """Compute large-scale condensation and associated tendencies of temperature and moisture
 
@@ -28,6 +30,9 @@ def get_large_scale_condensation_tendencies(
         qa: Specific humidity [g/kg] in the adapter-provided legacy state.
         qsat: Saturation specific humidity [g/kg] - humidity.qsat
         iptop: Cloud top diagnosed from precipitation due to convection and large-scale condensation conv.iptop
+        rain_sinks: Static. False leaves the rain evaporation block out of the program;
+            only right where ``rain_evap_coef`` is zero (the physics term sets it from
+            the concrete parameter, ``rain_evaporation.is_switched_off``).
 
     Returns:
         iptop: Cloud top diagnosed from precipitation due to convection and large-scale condensation
@@ -122,9 +127,9 @@ def get_large_scale_condensation_tendencies(
     # as vapour (dqlsc) and removes its latent heat (dtlsc), and the surface
     # precipitation loses the column total, so water and moist static energy
     # are exactly as they were. A concrete rain_evap_coef of 0 leaves the block
-    # out of the program (is_switched_off), so the scheme is then the one
-    # without evaporation bit for bit; a traced coefficient always builds it.
-    if not is_switched_off(parameters.condensation.rain_evap_coef):
+    # out of the program (rain_sinks False), so the scheme is then the one
+    # without evaporation bit for bit.
+    if rain_sinks:
         psa = state.normalized_surface_pressure
         kx = state.specific_humidity.shape[0]
         layer_dp = physics_data.speedy_coords.dhs[:, jnp.newaxis, jnp.newaxis] * c.p0 * psa

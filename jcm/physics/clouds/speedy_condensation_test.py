@@ -155,7 +155,7 @@ class TestLargeScaleRainEvaporation(unittest.TestCase):
         self.qsat = qsat[:, None, None]
         self.qa = (jnp.where((level == 3) | (level == 4), 1.1, 0.4) * qsat)[:, None, None]
 
-    def _run(self, qa=None, **cond):
+    def _run(self, qa=None, rain_sinks=True, **cond):
         from jcm.forcing import ForcingData
         from jcm.terrain import TerrainData
         from jcm.physics.clouds.speedy_condensation import get_large_scale_condensation_tendencies
@@ -171,7 +171,7 @@ class TestLargeScaleRainEvaporation(unittest.TestCase):
             xy, kx, humidity=HumidityData.zeros(xy, kx, qsat=self.qsat),
             convection=ConvectionData.zeros(xy, kx, iptop=jnp.full(xy, kx)), speedy_coords=self.coords)
         tend, pd = get_large_scale_condensation_tendencies(
-            state, pd, p, ForcingData.ones(xy), TerrainData.single_column())
+            state, pd, p, ForcingData.ones(xy), TerrainData.single_column(), rain_sinks=rain_sinks)
         return tend.temperature, tend.specific_humidity, pd.condensation.precls
 
     def test_off_is_the_scheme_without_evaporation(self):
@@ -180,13 +180,9 @@ class TestLargeScaleRainEvaporation(unittest.TestCase):
         for a, b in zip(ref, self._run(rain_evap_rh_max=0.3, rain_evap_tau=0.1)):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
-    def test_traced_zero_coefficient_gives_the_same_tendencies_as_a_concrete_zero(self):
-        ref = self._run()
-
-        @jax.jit
-        def traced(coef):
-            return self._run(rain_evap_coef=coef)
-        for a, b in zip(ref, traced(jnp.array(0.0))):
+    def test_building_the_block_at_a_zero_coefficient_changes_nothing(self):
+        ref = self._run(rain_sinks=False)
+        for a, b in zip(ref, self._run(rain_sinks=True)):
             np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-6, atol=1e-12)
 
     def test_dry_layers_below_the_cloud_evaporate_rain_and_water_and_energy_close(self):

@@ -73,7 +73,7 @@ def layer_rain_evaporation(rain, q, qsat, dp, sigma, coef, rh_max, tau_hours, ga
 
 
 def is_switched_off(*parameters):
-    """True when every parameter is a concrete zero, so the schemes' extra terms are all exactly 0.
+    """Say whether every parameter is a concrete zero, so the extra terms are all exactly 0.
 
     The evaporation and downdraft terms are exactly 0 at a zero coefficient, but
     adding them changes how XLA fuses the surrounding old terms (and hence which
