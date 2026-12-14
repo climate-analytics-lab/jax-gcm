@@ -9,9 +9,12 @@ genuinely *static* switches — ``nic_cirrus`` (cirrus-scheme selector),
 ``ldyn_cdnc_min`` (dynamic-vs-fixed CDNC floor), ``aerosol_free_freezing``
 (:class:`AerosolFreeFreezing`, #1149) and the two ice-sedimentation fall
 speed switches ``sediment_inflow_at_own_speed`` and
-``sediment_mean_mass_cover_floor`` — select
+``sediment_mean_mass_cover_floor`` and the derivative switch
+``sediment_inflow_speed_held`` — select
 code paths with ordinary Python ``if`` at trace time, so they are
 ``pytree_node=False`` aux data and must stay plain ``int``/``bool``/``enum``.
+The switch's threshold ``sediment_inflow_hold_share`` is static too: it
+places a derivative-only hold and is not a tunable of the forward model.
 
 There is deliberately no module-level default instance: parameters reach
 the scheme only through the threaded struct, so overrides (and gradients
@@ -275,6 +278,34 @@ class CloudParams2M:
     # raw cover there. The number bookkeeping of the routine is unchanged.
     sediment_mean_mass_cover_floor: bool = struct.field(
         pytree_node=False, default=False)
+    # ``sediment_inflow_speed_held`` (derivative only; read where
+    # ``sediment_inflow_at_own_speed`` is False): the value is ECHAM's. Where
+    # the ice already in the layer is less than ``sediment_inflow_hold_share``
+    # of that ice plus the ice entering it in one step (g*F*dt/dp), the
+    # derivative holds the speed at which the incoming ice relaxes. That speed
+    # comes from the layer's mean crystal mass rho*q/N, so v ~ q**beta and the
+    # hold-up of the incoming flux, F/(rho*v), has a slope of
+    # -beta*holdup/q with respect to the layer's ice q. The forward model has
+    # that slope only for perturbations smaller than q; a larger one releases
+    # the whole hold-up, so where q is a trace beside the inflow (1e-11 to
+    # 2e-8 kg/kg against 1e-6 to 5e-5 per step at the #1281 bursts and the
+    # census columns, with N at the icemin floor or up to ~700 crystals per
+    # m3) the map is a step of the hold-up's size and its local slope
+    # (one-step gains of 35-160, Jacobian spectral radii of 24-360) represents
+    # no finite perturbation. Held, the hold-up keeps its exact slope with
+    # respect to F and the trace keeps the slope of its own decay,
+    # q*exp(-a(v(q))); every other layer keeps the exact derivative. False is
+    # the exact derivative of ECHAM's form.
+    sediment_inflow_speed_held: bool = struct.field(
+        pytree_node=False, default=True)
+    # Resident share below which ``sediment_inflow_speed_held`` holds the
+    # speed. At 1 % it holds every layer whose hold-up set a #1281 burst or a
+    # census column's spectral radius (shares 1e-10 to 4.4e-3), and it leaves
+    # unchanged the one-step gains of the bursts driven through the crystal
+    # number, whose exact slopes the forward model follows over finite
+    # perturbations.
+    sediment_inflow_hold_share: float = struct.field(
+        pytree_node=False, default=0.01)
 
     # The truncation whose resolution defaults the parameters were built from
     # (metadata for the host's grid check; not read by the scheme). ``None`` is

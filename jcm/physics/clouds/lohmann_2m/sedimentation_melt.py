@@ -4,6 +4,7 @@ Split out of the monolithic ``lohmann_2m.py`` module (pure move, no
 numerical change).
 """
 
+import jax
 import jax.numpy as jnp
 
 import jcm.constants as c
@@ -376,10 +377,10 @@ def sedimentation_ice(
     # ``sediment_mean_mass_cover_floor`` floors the cover at clc_min, the
     # in-cloud convention of the rest of the scheme (see CloudParams2M).
     if params.sediment_mean_mass_cover_floor:
-        zicnc_for_mass = jnp.maximum(
-            icnc_in_cloud * jnp.maximum(cloud_fraction, params.clc_min), params.icemin)
+        zicnc_for_mass_raw = icnc_in_cloud * jnp.maximum(cloud_fraction, params.clc_min)
     else:
-        zicnc_for_mass = zicnc_gridmean
+        zicnc_for_mass_raw = icnc_in_cloud * cloud_fraction
+    zicnc_for_mass = jnp.maximum(zicnc_for_mass_raw, params.icemin)
     zmmean = air_density * ice_mmr_gridmean / jnp.maximum(zicnc_for_mass, params.eps)
     zmmean = jnp.maximum(zmmean, params.mi)
 
@@ -406,6 +407,17 @@ def sedimentation_ice(
             zmmean)
         zmmean_in = jnp.maximum(zmmean_in, params.mi)
         zxifall_in = _ice_fall_speed(zmmean_in, air_density_correction, params)
+    elif params.sediment_inflow_speed_held:
+        # ECHAM's value, v_in = v. Where the ice already in the layer is a
+        # trace beside the ice entering it in one step, the derivative holds
+        # that speed for the incoming ice (see the switch on CloudParams2M):
+        # the hold-up F/(rho*v) keeps its exact slope with respect to the
+        # incoming flux F and loses only its slope, through v, with respect to
+        # the trace.
+        inflow_per_step = ice_flux * ztmst * c.grav / jnp.maximum(pressure_thickness, params.eps)
+        resident_share = zxi_bf_sed / jnp.maximum(zxi_bf_sed + inflow_per_step, params.eps)
+        zxifall_in = jnp.where(resident_share < params.sediment_inflow_hold_share,
+                               jax.lax.stop_gradient(zxifallmc), zxifallmc)
     else:
         zxifall_in = zxifallmc
     zxifallnc = zxifallmc
