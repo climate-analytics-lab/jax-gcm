@@ -1907,17 +1907,23 @@ def _lexicographic_upper_bound(days: jnp.ndarray, seconds: jnp.ndarray,
         s = jnp.take(seconds, i)
         return (d < query_day) | ((d == query_day) & (s <= query_second))
 
-    def body(_, carry):
-        lo, hi = carry
+    # The ``depth`` bisection steps are unrolled at trace time rather than
+    # run as a ``lax.fori_loop``. The depth is a static function of the axis
+    # length (at most ~20 even for a decades-long hourly axis), so the unrolled
+    # chain is a handful of scalar gathers and selects that XLA fuses into
+    # one small kernel. A ``fori_loop`` lowers to a device ``while``, which on
+    # a GPU costs a kernel launch and a host round trip for its predicate per
+    # bisection step, per time-varying forcing leaf, per model step: for the
+    # nine monthly leaves of a SPEEDY BY_DATE forcing that dwarfed the gathers
+    # the lookup exists to feed. The arithmetic is the same step for step, so
+    # the returned index is identical for every input.
+    lo = jnp.zeros((), dtype=jnp.int32)
+    hi = jnp.asarray(n, dtype=jnp.int32)
+    for _ in range(depth):
         mid = (lo + hi) // 2
         le = at_or_before(mid)
         lo = jnp.where(le, mid + 1, lo)
         hi = jnp.where(le, hi, mid)
-        return lo, hi
-
-    lo, _ = jax.lax.fori_loop(
-        0, depth, body,
-        (jnp.zeros((), dtype=jnp.int32), jnp.asarray(n, dtype=jnp.int32)))
     return lo
 
 
