@@ -17,6 +17,7 @@ bottom) to interface ``k`` (its top); the per-layer ledgers (``pdmfup``,
 ``plude``, ``dmfen``) belong to the layer the plume just crossed.
 """
 
+import jax
 import jax.numpy as jnp
 from jax import lax
 from typing import NamedTuple
@@ -303,6 +304,24 @@ def saturated_mse_hat(env: HalfLevelEnvironment) -> jnp.ndarray:
         (zzz + zgam * zzz) / (1.0 + zgam * zzz / zalvs)
         * jnp.maximum(env.qsenh - env.qenh, 0.0)
     )
+
+
+def organized_detrainment_cap(hcbase, zmse, znevn, dzg, mfu_b,
+                              hold_ratio: bool) -> jnp.ndarray:
+    """ECHAM ``zodmax``: the cap on organized detrainment below ``khmin``.
+
+    ``max((zhcbase − zmse)/znevn · zdprho · pmfu, 0)`` (mo_cuascent.f90:
+    375-382): the detrainment that leaves the plume's moist static energy
+    at its cloud-base value by cloud top. The value is ECHAM's. With
+    ``hold_ratio`` the moist-static-energy ratio ``(zhcbase − zmse)/znevn``
+    is held in the derivative (``ConvectionParameters.
+    organized_detrainment_cap_derivative`` says why): the cap then varies
+    with the plume flux and layer depth only.
+    """
+    ratio = (hcbase - zmse) / znevn
+    if hold_ratio:
+        ratio = jax.lax.stop_gradient(ratio)
+    return jnp.maximum(ratio * dzg * mfu_b, 0.0)
 
 
 def cloud_base_mse(env: HalfLevelEnvironment, kcbot, tu, qu) -> jnp.ndarray:
@@ -782,8 +801,9 @@ def calculate_updraft(
             znevn = ((env.geoh[kctop0] - env.geoh[b])
                      * (zmse - hhatt[b]) / c.grav)
             znevn = jnp.where(znevn <= 0.0, 1.0, znevn)
-            zodmax = jnp.maximum(
-                (hcbase - zmse) / znevn * dzg * mfu_b, 0.0)
+            zodmax = organized_detrainment_cap(
+                hcbase, zmse, znevn, dzg, mfu_b,
+                config.organized_detrainment_cap_derivative)
             zodetr = jnp.where(
                 mixes & zodmax_on_k,
                 jnp.minimum(zodetr_raw, zodmax), zodetr_raw)

@@ -828,5 +828,99 @@ class TestUpdraftDerivativesAtWeakPlumes(unittest.TestCase):
         self.assertGreater(float(jnp.max(jnp.abs(tangent[0]))), 0.0)
 
 
+class TestOrganizedDetrainmentCap(unittest.TestCase):
+    """``zodmax``: ECHAM's value, with the moist-static-energy ratio held."""
+
+    @staticmethod
+    def _cap(dtype, hold):
+        from jcm.physics.convection.tiedtke_nordeng.updraft import (
+            organized_detrainment_cap,
+        )
+        hhatt = jnp.asarray(3.0e5, dtype)
+        dzg = jnp.asarray(40.0, dtype)
+
+        def cap(hcbase, zmse, mfu_b):
+            # ``znevn`` is formed from ``zmse`` as in the scheme, so the
+            # derivative of the ratio includes both of its paths.
+            znevn = 1.2e4 * (zmse - hhatt) / c.grav
+            return organized_detrainment_cap(hcbase, zmse, znevn, dzg, mfu_b,
+                                             hold)
+        return cap
+
+    @staticmethod
+    def _args(dtype):
+        # Plume MSE one f32 ulp below the cloud-base value, 2 J/kg above the
+        # reduced saturation MSE: the rounding-set ratio the switch is for.
+        return (jnp.asarray(300002.03125, dtype), jnp.asarray(300002.0, dtype),
+                jnp.asarray(0.03, dtype))
+
+    def test_value_is_echams_bitwise(self):
+        for dtype in (jnp.float32, jnp.float64):
+            with jax.enable_x64(dtype == jnp.float64):
+                args = self._args(dtype)
+                held = jax.jit(self._cap(dtype, True))(*args)
+                exact = jax.jit(self._cap(dtype, False))(*args)
+                self.assertEqual(held.dtype, dtype)
+                self.assertEqual(np.asarray(held).tobytes(),
+                                 np.asarray(exact).tobytes())
+                self.assertGreater(float(exact), 0.0)
+
+    @jax.enable_x64(True)
+    def test_derivative_holds_the_ratio(self):
+        args = self._args(jnp.float64)
+        hc, zmse, mfu = (float(a) for a in args)
+        znevn = 1.2e4 * (zmse - 3.0e5) / c.grav
+        ratio = (hc - zmse) / znevn
+        g_held = jax.grad(self._cap(jnp.float64, True), argnums=(0, 1, 2))(*args)
+        np.testing.assert_allclose([float(g) for g in g_held],
+                                   [0.0, 0.0, ratio * 40.0], rtol=1e-12)
+        # As written, the derivative carries the ratio's own slope.
+        g_exact = jax.grad(self._cap(jnp.float64, False), argnums=1)(*args)
+        dznevn = 1.2e4 / c.grav
+        slope = -1.0 / znevn - (hc - zmse) * dznevn / znevn ** 2
+        np.testing.assert_allclose(float(g_exact), slope * 40.0 * mfu,
+                                   rtol=1e-9)
+
+    def test_derivative_is_finite_where_the_cap_vanishes(self):
+        cap = self._cap(jnp.float32, True)
+        args = (jnp.asarray(300002.0, jnp.float32),) * 2 + (
+            jnp.asarray(0.03, jnp.float32),)
+        grads = jax.grad(cap, argnums=(0, 1, 2))(*args)
+        self.assertTrue(all(np.isfinite(np.asarray(g)) for g in grads))
+
+    def test_default_holds_and_is_static(self):
+        import dataclasses
+        from jcm.physics.convection.tiedtke_nordeng.types import (
+            ConvectionParameters,
+        )
+        config = ConvectionParameters.default()
+        self.assertTrue(config.organized_detrainment_cap_derivative)
+        field = {f.name: f for f in dataclasses.fields(config)}[
+            "organized_detrainment_cap_derivative"]
+        self.assertFalse(field.metadata.get("pytree_node", True))
+
+    def test_column_value_is_unchanged_by_the_switch(self):
+        from jcm.physics.convection.tiedtke_nordeng.column_surrogate_test import (
+            _inputs,
+        )
+        from jcm.physics.convection.tiedtke_nordeng.tiedtke_nordeng import (
+            tiedtke_nordeng_convection,
+        )
+        from jcm.physics.convection.tiedtke_nordeng.types import (
+            ConvectionParameters,
+        )
+        inputs, _ = _inputs()
+        inputs = jax.tree.map(lambda x: jnp.asarray(x, jnp.float32), inputs)
+
+        def run(hold):
+            config = ConvectionParameters.default(
+                organized_detrainment_cap_derivative=hold)
+            tend, _ = jax.jit(lambda col: tiedtke_nordeng_convection(
+                **col, config=config))(inputs)
+            return tend
+        for a, b in zip(run(True), run(False)):
+            self.assertEqual(np.asarray(a).tobytes(), np.asarray(b).tobytes())
+
+
 if __name__ == "__main__":
     unittest.main()
