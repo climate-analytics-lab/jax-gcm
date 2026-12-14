@@ -2980,6 +2980,30 @@ def _to_netcdf_with_retry(ds, path, *, max_attempts: int = 4,
             time.sleep(backoff)
 
 
+def _lower_thread_priority(niceness: int) -> None:
+    """Give the calling thread scheduling niceness ``niceness`` (Linux).
+
+    The chunk I/O thread's host work (device fetch, reductions, file writes)
+    runs beside the next chunk's integration. A GCM step is launch-bound, so
+    the integration depends on the threads that feed the GPU getting a core
+    whenever they want one; on a host with few cores the I/O thread, left at
+    the default priority, takes cores from them and the integration slows by
+    as much as the host work overlaps it. A positive niceness makes the I/O
+    thread yield those cores while still using the idle ones. ``setpriority``
+    on a thread id changes that thread only; it needs no privilege to raise
+    niceness, and a platform without it (or a refusal) leaves the priority
+    unchanged, as does ``niceness <= 0``.
+    """
+    if niceness <= 0 or not hasattr(os, "setpriority"):
+        return
+    import threading
+
+    try:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), niceness)
+    except OSError:
+        pass
+
+
 @dataclasses.dataclass(frozen=True)
 class _ChunkJob:
     """What one integrated chunk's host work needs, captured at its end.
@@ -3239,6 +3263,20 @@ def run_chunked(
         """
         nonlocal last_params, last_ckpt_seconds, have_ckpt
         host_t0 = time.perf_counter()
+        # Wall seconds per host stage, for the ``Host:`` line: the host work
+        # shares the machine's few cores with the next chunk's kernel
+        # launches, so which stage is costly is what decides whether it can
+        # be made cheaper.
+        stage_wall: dict[str, float] = {}
+
+        @contextlib.contextmanager
+        def stage(name):
+            t = time.perf_counter()
+            try:
+                yield
+            finally:
+                stage_wall[name] = stage_wall.get(name, 0.0) + (
+                    time.perf_counter() - t)
         elapsed_sim_days = job.elapsed_seconds / 86400.0
         # ``ds_full`` holds what the model computed; the gate and the budget
         # report read it, and ``ds`` is the selection that is written.
@@ -3246,12 +3284,16 @@ def run_chunked(
         # laid out. Everything below reads the chunk's fields while the next
         # chunk holds the device, and fetched one variable at a time each
         # read queued behind that integration.
-        ds_full = job.preds.on_host().to_xarray()
-        ds = out_selection.filter_dataset(ds_full)
+        with stage("fetch"):
+            host_preds = job.preds.on_host()
+        with stage("convert"):
+            ds_full = host_preds.to_xarray()
+            ds = out_selection.filter_dataset(ds_full)
         # Feed the monthly stream before provenance attrs (which carry the
         # per-chunk wall time) are stamped on the chunk dataset.
-        closed_months = (accumulator.update(_monthly_input(ds))
-                         if accumulator is not None else None)
+        with stage("monthly"):
+            closed_months = (accumulator.update(_monthly_input(ds))
+                             if accumulator is not None else None)
         # Codex review finding (#903/#258): ``job.chunk_idx`` alone is a
         # stale proxy for "this is the run's bootstrap interval" once
         # chunks are not all ``chunk_seconds`` long -- a monthly schedule's
@@ -3280,12 +3322,14 @@ def run_chunked(
             dycore.to_physics_state(job.run_state.dynamics)
             if dycore is not None and hasattr(job.run_state, "dynamics")
             else None)
-        ok, report = check_health(ds_full, job.chunk_idx, elapsed_sim_days,
-                                  is_bootstrap_chunk=is_bootstrap_chunk,
-                                  max_wind_speed=max_wind_speed,
-                                  max_temperature=max_temperature,
-                                  max_q_gkg=max_q_gkg,
-                                  boundary_state=boundary_state)
+        with stage("health"):
+            ok, report = check_health(
+                ds_full, job.chunk_idx, elapsed_sim_days,
+                is_bootstrap_chunk=is_bootstrap_chunk,
+                max_wind_speed=max_wind_speed,
+                max_temperature=max_temperature,
+                max_q_gkg=max_q_gkg,
+                boundary_state=boundary_state)
         report["wall_seconds"] = job.chunk_wall
         reports.append(report)
         print_report(report)
@@ -3297,8 +3341,9 @@ def run_chunked(
         # model's actual timestep is authoritative even when a caller passes
         # a separately assembled cfg with a conflicting explicit value.
         dt_seconds = float(model.dt_si.m)
-        for _line in aerosol_budget_report(ds_full, dt_seconds):
-            print(_line)
+        with stage("budget"):
+            for _line in aerosol_budget_report(ds_full, dt_seconds):
+                print(_line)
 
         # ``:.12g`` (not the default 6-significant-digit ``:g``): past
         # ~1000 sim-days, plain ``:g`` cannot distinguish a whole chunk
@@ -3323,7 +3368,9 @@ def run_chunked(
                 _apply_pressure_levels(ds, pressure_levels_hpa), nc_path)
             provenance.write_sidecar(nc_path, params)
             print(f"  Saved {nc_path}")
-        _write_monthly(closed_months, output_prefix, params, pressure_levels_hpa)
+        with stage("write"):
+            _write_monthly(closed_months, output_prefix, params,
+                           pressure_levels_hpa)
         snap_ds = getattr(job.preds, "snapshot_dataset", lambda: None)()
         if snap_ds is not None:
             snap_path = (f"{output_prefix}_day{elapsed_sim_days:.12g}"
@@ -3453,8 +3500,9 @@ def run_chunked(
                 f"  Wall: {job.chunk_wall:.1f}s this chunk, "
                 f"{job.total_wall:.0f}s total ({sdph:.0f} sim days/hr)"
             )
+        breakdown = ", ".join(f"{k} {v:.1f}" for k, v in stage_wall.items())
         print(f"  Host: {time.perf_counter() - host_t0:.1f}s output and "
-              "checkpoint work for this chunk")
+              f"checkpoint work for this chunk ({breakdown})")
         return False
 
     # One worker: chunks' host work must stay in order (the monthly stream
@@ -3465,8 +3513,10 @@ def run_chunked(
 
     with _progress.bar(n_chunks_remaining, desc="jcm chunks",
                        enabled=progress_bar) as chunk_bar:
-        io_pool = ThreadPoolExecutor(max_workers=1,
-                                     thread_name_prefix="jcm-chunk-io")
+        io_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="jcm-chunk-io",
+            initializer=_lower_thread_priority,
+            initargs=(int(cfg.run.get("io_thread_nice", 0) or 0),))
         pending = None
         try:
             while elapsed_seconds < total_seconds:

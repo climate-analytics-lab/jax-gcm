@@ -178,6 +178,14 @@ checkpoint_every: 0
 # ``checkpoint_path`` is set.
 archive_ckpt_every: 0
 
+# Linux scheduling niceness of the chunk I/O thread (the thread that fetches a
+# finished chunk, reduces it to monthly means, writes files and checkpoints
+# while the next chunk integrates). 0 leaves it at the process priority. A
+# positive value makes that thread yield cores to the threads that launch the
+# GPU kernels, which matters on a host with only a few cores because a step is
+# launch-bound; it changes how fast the run goes, never what it computes.
+io_thread_nice: 0
+
 # Chunked-mode health gate: with ``chunk_days > 0`` the state is checked
 # between chunks and, when ``true`` (the runner default), the run aborts on
 # the first unhealthy chunk instead of continuing. Set ``false`` to log the
