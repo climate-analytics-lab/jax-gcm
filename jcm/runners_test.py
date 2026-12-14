@@ -8464,3 +8464,64 @@ class TestMaybeAddNudgingLatTop(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._term({"min_pressure_hpa": 200.0, "lat_top": {
                 "p_tropical_hpa": 150.0, "p_polar_hpa": 400.0}})
+
+
+@pytest.mark.skipif(not hasattr(os, "setpriority"),
+                    reason="needs os.setpriority (Linux)")
+class TestLowerThreadPriority(unittest.TestCase):
+    """``run.io_thread_nice``: the I/O thread yields cores, the process does not."""
+
+    @staticmethod
+    def _niceness_after(value):
+        import threading
+
+        from jcm.runners import _lower_thread_priority
+
+        seen = {}
+
+        def work():
+            tid = threading.get_native_id()
+            seen["before"] = os.getpriority(os.PRIO_PROCESS, tid)
+            _lower_thread_priority(value)
+            seen["after"] = os.getpriority(os.PRIO_PROCESS, tid)
+
+        main_before = os.getpriority(os.PRIO_PROCESS, 0)
+        worker = threading.Thread(target=work)
+        worker.start()
+        worker.join()
+        return seen, main_before, os.getpriority(os.PRIO_PROCESS, 0)
+
+    def test_positive_niceness_applies_to_that_thread_only(self):
+        seen, main_before, main_after = self._niceness_after(7)
+        self.assertEqual(seen["after"], seen["before"] + 7
+                         if seen["before"] + 7 <= 19 else 19)
+        self.assertEqual(main_before, main_after)
+
+    def test_zero_leaves_priority_alone(self):
+        seen, _, _ = self._niceness_after(0)
+        self.assertEqual(seen["after"], seen["before"])
+
+    def test_refused_setpriority_is_ignored(self):
+        from jcm.runners import _lower_thread_priority
+
+        with mock.patch("os.setpriority", side_effect=PermissionError):
+            _lower_thread_priority(5)  # must not raise
+
+
+def test_chunked_run_reports_host_stage_breakdown(capsys, tmp_path):
+    """The ``Host:`` line names the stages the I/O thread spent its time in."""
+    import re
+
+    cfg = _compose([
+        "physics=held_suarez", "grid=held_suarez_t31_l8",
+        "run.time_step=180", "run.total_time=2", "run.save_interval=1",
+        "run.chunk_days=1", f"run.output_prefix={tmp_path}/chunk",
+        "run.io_thread_nice=5",
+    ])
+    run(cfg)
+    out = capsys.readouterr().out
+    line = re.findall(r"Host: [0-9.]+s output and checkpoint work for this "
+                      r"chunk \((.*)\)", out)
+    assert line, out
+    for stage in ("fetch", "convert", "monthly", "health", "budget", "write"):
+        assert stage in line[0], line[0]
