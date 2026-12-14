@@ -215,7 +215,13 @@ carry, a base control value and a direction, and does the following.
   members is measured, not assumed. With a single member, one extra rollout
   from a perturbed state supplies the twin that the resolution test needs.
 - The growth of the dycore-state tangent at each horizon relative to the first
-  horizon, and the first non-finite step.
+  horizon, and the first non-finite step. The growth is reported per state
+  leaf, each leaf's tangent RMS against its own value at the first horizon,
+  because the leaves carry different units: a number concentration per
+  kilogram sits ten or more decades above a mixing ratio, so an unscaled norm
+  over the whole state would report the number tracers alone. The summary
+  prints the median over leaves and names the leaf that grew most, which is
+  where an amplifier acts.
 
 The verdict arithmetic is a pure function of numbers (`verdict`), tested on
 hand-made values. The result is a dataclass with `to_dataset()`, an

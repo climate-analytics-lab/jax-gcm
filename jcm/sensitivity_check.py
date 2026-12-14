@@ -818,9 +818,20 @@ class SensitivityCheckResult:
     first_nonfinite_step : int
         First step at which the tangent state had a non-finite entry, or -1.
     tangent_growth : numpy.ndarray
-        Per horizon, RMS of the dycore-state tangent (root of the summed
-        per-leaf mean squares) relative to the first horizon; NaN where the
-        tangent did not reach the horizon.
+        Per horizon, the median over the dycore-state leaves of
+        ``tangent_growth_by_leaf``; NaN where the tangent did not reach the
+        horizon.
+    state_leaves : tuple of str
+        Names of the dycore-state leaves, the rows of
+        ``tangent_growth_by_leaf``.
+    tangent_growth_by_leaf : numpy.ndarray
+        ``(state leaf, horizon)``: RMS of each state leaf's tangent relative
+        to that leaf's own RMS at the first horizon. The leaves have different
+        units (a number concentration per kilogram is ten or more decades
+        above a mixing ratio), so each is normalised by itself and no sum over
+        leaves is formed: an unscaled sum reports only the leaf with the
+        largest numbers. NaN for a leaf whose tangent is zero at the first
+        horizon and where the tangent did not reach the horizon.
     members : int
         Ensemble size.
     fd_step, factor, noise_multiple : float
@@ -843,6 +854,8 @@ class SensitivityCheckResult:
     informative: np.ndarray
     first_nonfinite_step: int
     tangent_growth: np.ndarray
+    state_leaves: tuple
+    tangent_growth_by_leaf: np.ndarray
     members: int
     fd_step: float
     factor: float
@@ -889,7 +902,10 @@ class SensitivityCheckResult:
             "resolved": (oh, self.resolved.astype(np.int8)),
             "informative": (oh, self.informative.astype(np.int8)),
             "tangent_growth": (("horizon",), self.tangent_growth),
+            "tangent_growth_by_leaf": (("state_leaf", "horizon"),
+                                       self.tangent_growth_by_leaf),
         }
+        coords["state_leaf"] = list(self.state_leaves)
         return xr.Dataset(data, coords=coords, attrs={
             "first_nonfinite_step": int(self.first_nonfinite_step),
             "dt_seconds": float(self.dt_seconds),
@@ -931,7 +947,16 @@ class SensitivityCheckResult:
             f"first non-finite tangent step: {first}")
         growth = ", ".join(f"{d:g} d: {g:.3g}" for d, g in
                            zip(self.horizons_days, self.tangent_growth))
-        lines.append(f"state tangent RMS growth vs first horizon: {growth}")
+        lines.append("state tangent RMS growth vs first horizon, median over "
+                     f"state leaves: {growth}")
+        by_leaf = self.tangent_growth_by_leaf
+        if by_leaf.size and np.isfinite(by_leaf[:, -1]).any():
+            # The leaf that grew most by the last horizon names where an
+            # amplifier acts, which the median is built not to show.
+            i = int(np.nanargmax(by_leaf[:, -1]))
+            worst = ", ".join(f"{d:g} d: {g:.3g}" for d, g in
+                              zip(self.horizons_days, by_leaf[i]))
+            lines.append(f"largest growth, {self.state_leaves[i]}: {worst}")
         return "\n".join(lines)
 
 
@@ -956,15 +981,35 @@ def _shift(theta, direction, h: float):
         theta, direction)
 
 
-def _state_growth(res, horizons: np.ndarray) -> np.ndarray:
-    """State-tangent RMS at each horizon relative to the first, NaN if unreached."""
+def _state_growth(res, horizons: np.ndarray) -> tuple[tuple, np.ndarray]:
+    """Per state leaf, tangent RMS at each horizon relative to the first.
+
+    Returns the leaf names and a ``(leaf, horizon)`` array. Each leaf is
+    normalised by its own RMS at the first horizon, because the leaves carry
+    different units; the entry is NaN where the horizon was not reached or
+    the leaf's tangent is zero or non-finite at the first horizon.
+    """
     idx = [i for i, n in enumerate(res.leaf_names) if n.startswith("state")]
+    names = tuple(res.leaf_names[i] for i in idx)
+    out = np.full((len(idx), len(horizons)), np.nan)
     if not idx or res.monitor.shape[0] == 0:
-        return np.full(len(horizons), np.nan)
-    rms = np.sqrt((res.monitor[:, idx, 1].astype(float) ** 2).sum(axis=1))
-    g = _at(res.steps_run, rms, horizons)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return g / g[0] if np.isfinite(g[0]) else np.full(len(horizons), np.nan)
+        return names, out
+    for row, i in enumerate(idx):
+        g = _at(res.steps_run, res.monitor[:, i, 1].astype(float), horizons)
+        if np.isfinite(g[0]) and g[0] > 0:
+            out[row] = g / g[0]
+    return names, out
+
+
+def _median_growth(by_leaf: np.ndarray) -> np.ndarray:
+    """Median over leaves of the per-leaf growth, NaN where no leaf has one."""
+    out = np.full(by_leaf.shape[1], np.nan)
+    for j in range(by_leaf.shape[1]):
+        col = by_leaf[:, j]
+        col = col[np.isfinite(col)]
+        if col.size:
+            out[j] = np.median(col)
+    return out
 
 
 def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
@@ -1046,7 +1091,7 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     tangent = np.stack([_at(tan.steps, tan.d_objective[n], horizons)
                         for n in names])
     first_bad = tan.first_nonfinite_step()
-    growth = _state_growth(tan, horizons)
+    state_leaves, growth_by_leaf = _state_growth(tan, horizons)
 
     theta_p, theta_m = _shift(theta, direction, fd_step), \
         _shift(theta, direction, -fd_step)
@@ -1084,5 +1129,7 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
         twin=twin, fd_mean=v.fd_mean, fd_stderr=v.noise, twin_spread=spread,
         ratio=v.ratio, resolved=v.resolved, informative=v.informative,
         first_nonfinite_step=-1 if first_bad is None else int(first_bad),
-        tangent_growth=growth, members=members, fd_step=float(fd_step),
+        tangent_growth=_median_growth(growth_by_leaf),
+        state_leaves=state_leaves, tangent_growth_by_leaf=growth_by_leaf,
+        members=members, fd_step=float(fd_step),
         factor=float(factor), noise_multiple=float(noise_multiple))

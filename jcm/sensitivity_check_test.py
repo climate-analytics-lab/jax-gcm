@@ -134,7 +134,11 @@ def _result(*, tangent_scale=1.0, nan_at=None):
         fd_mean=v.fd_mean, fd_stderr=v.noise, twin_spread=np.zeros((2, 3)),
         ratio=v.ratio, resolved=v.resolved, informative=v.informative,
         first_nonfinite_step=-1 if nan_at is None else 3,
-        tangent_growth=np.array([1.0, 2.0, 4.0]), members=4, fd_step=0.1,
+        tangent_growth=np.array([1.0, 2.0, 4.0]),
+        state_leaves=("state.a", "state.b", "state.c"),
+        tangent_growth_by_leaf=np.array(
+            [[1.0, 1.0, 1.0], [1.0, 2.0, 4.0], [1.0, 30.0, 900.0]]),
+        members=4, fd_step=0.1,
         factor=2.0, noise_multiple=3.0)
 
 
@@ -143,7 +147,8 @@ def test_result_dataset_has_the_documented_dims_and_values():
     ds = res.to_dataset()
     assert ds.tangent.dims == ("objective", "horizon")
     assert ds.fd.dims == ("objective", "horizon", "member")
-    assert ds.sizes == {"objective": 2, "horizon": 3, "member": 4}
+    assert ds.sizes == {"objective": 2, "horizon": 3, "member": 4,
+                        "state_leaf": 3}
     assert list(ds.objective.values) == ["a", "b"]
     np.testing.assert_allclose(ds.horizon_days.values, [2 / 48, 4 / 48, 6 / 48])
     np.testing.assert_allclose(ds.fd_mean.values[0], [1.0, -2.0, 3.0])
@@ -152,6 +157,53 @@ def test_result_dataset_has_the_documented_dims_and_values():
     assert ds.attrs["first_nonfinite_step"] == -1
     # Round-trips through netCDF (no boolean or object dtypes).
     assert isinstance(ds, xr.Dataset)
+
+
+def test_state_growth_normalises_each_leaf_by_itself():
+    """A leaf in large units must not set the reported growth.
+
+    The state leaves carry different units: here ``state.number`` is fourteen
+    decades above ``state.mass``. Each leaf is measured against its own first
+    horizon, so the two report their own growth, the median is unmoved by the
+    spike in the large-unit leaf, and a leaf whose tangent starts at zero has
+    no growth to report.
+    """
+    steps = np.array([1, 2, 3])
+    rms = np.array([[1e-6, 5e8, 0.0, 9.0],
+                    [2e-6, 5e8, 1e-3, 9.0],
+                    [4e-6, 5e11, 2e-3, 9.0]])
+    monitor = np.zeros((3, 4, 3))
+    monitor[:, :, 1] = rms
+    res = SimpleNamespace(
+        leaf_names=["state.mass", "state.number", "state.silent", "carry.x"],
+        monitor=monitor, steps_run=steps)
+    names, by_leaf = sc._state_growth(res, np.array([1, 3, 5]))
+    assert names == ("state.mass", "state.number", "state.silent")
+    np.testing.assert_allclose(by_leaf[0], [1.0, 4.0, np.nan])
+    np.testing.assert_allclose(by_leaf[1], [1.0, 1000.0, np.nan])
+    assert np.isnan(by_leaf[2]).all()
+    np.testing.assert_allclose(sc._median_growth(by_leaf), [1.0, 502.0, np.nan])
+    # No state leaf, or no recorded step: an all-NaN table of the right shape.
+    empty = SimpleNamespace(leaf_names=["carry.x"], monitor=monitor,
+                                  steps_run=steps)
+    names, by_leaf = sc._state_growth(empty, np.array([1, 3]))
+    assert names == () and by_leaf.shape == (0, 2)
+    assert np.isnan(sc._median_growth(by_leaf)).all()
+
+
+def test_summary_names_the_leaf_that_grew_most():
+    res = _result()
+    text = res.summary()
+    median, largest = text.splitlines()[-2:]
+    assert median.startswith("state tangent RMS growth vs first horizon, "
+                             "median over state leaves:")
+    assert "d: 2," in median and median.endswith("d: 4")
+    assert largest.startswith("largest growth, state.c:")
+    assert largest.endswith("d: 900") and "d: 30," in largest
+    ds = res.to_dataset()
+    assert list(ds.state_leaf.values) == ["state.a", "state.b", "state.c"]
+    assert ds.tangent_growth_by_leaf.dims == ("state_leaf", "horizon")
+    assert float(ds.tangent_growth_by_leaf.sel(state_leaf="state.c")[-1]) == 900.0
 
 
 def test_result_failures_and_summary():
