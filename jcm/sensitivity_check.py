@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "Grid", "grid_geometry", "resolve_path", "carry_mean", "tracer_burden",
     "column_water_vapour", "precipitation_rate", "objectives_from_specs",
+    "objective_enforcement",
     "validate_objective", "perturb_initial_state", "Control", "build_control",
     "require_live_control",
     "Verdict", "verdict", "SensitivityCheckResult", "run_check",
@@ -412,6 +413,63 @@ def _need(spec: Mapping, key: str, kind: str):
     return spec[key]
 
 
+def _enforcement(spec: Mapping) -> tuple[bool, str]:
+    """``(enforce, known_gap)`` of an objective spec, validated.
+
+    An objective that is known not to be informative for a tracked reason stays
+    in the table so the gap stays visible, but must not fail an enforced run.
+    The two keys are therefore tied together: a gap that is still enforced
+    contradicts itself, and an exemption without a reason cannot be audited.
+    """
+    name = spec.get("name")
+    enforce = spec.get("enforce", True)
+    gap = spec.get("known_gap")
+    if not isinstance(enforce, (bool, np.bool_)):
+        raise ValueError(f"objective {name!r}: enforce must be true or false; "
+                         f"got {enforce!r}.")
+    if gap is not None and not isinstance(gap, str):
+        raise ValueError(f"objective {name!r}: known_gap must be a string; "
+                         f"got {gap!r}.")
+    gap = gap or ""
+    if gap.strip() and enforce:
+        raise ValueError(f"objective {name!r} has a known_gap but is still "
+                         "enforced; set enforce: false.")
+    if not enforce and not gap.strip():
+        raise ValueError(f"objective {name!r} is not enforced; an exemption "
+                         "needs a non-empty known_gap saying why.")
+    return bool(enforce), gap.strip()
+
+
+def objective_enforcement(specs: Sequence[Mapping]
+                          ) -> tuple[dict[str, bool], dict[str, str]]:
+    """Per-name ``enforce`` flags and ``known_gap`` texts of objective specs.
+
+    Keyed by name because the engine orders objectives by the key order of the
+    dict the objective returns (sorted), not by the order of the specs.
+
+    Parameters
+    ----------
+    specs : sequence of mapping
+        Objective specifications, as for :func:`objectives_from_specs`.
+
+    Returns
+    -------
+    enforce, known_gaps : dict
+        ``name -> bool`` (default True) and ``name -> str`` (default ``""``),
+        for :func:`run_check`.
+
+    Raises
+    ------
+    ValueError
+        If ``known_gap`` is given without ``enforce: false``, or
+        ``enforce: false`` without a non-empty ``known_gap``.
+
+    """
+    pairs = {spec.get("name"): _enforcement(spec) for spec in specs}
+    return ({n: e for n, (e, _) in pairs.items()},
+            {n: g for n, (_, g) in pairs.items()})
+
+
 #: Objective kinds accepted by :func:`objectives_from_specs`.
 OBJECTIVE_KINDS = ("carry_mean", "tracer_burden", "column_water_vapour",
                    "precipitation")
@@ -424,7 +482,9 @@ def objectives_from_specs(model, grid: Grid, specs: Sequence[Mapping]
     Each spec has ``name``, ``kind`` (one of :data:`OBJECTIVE_KINDS`) and the
     keys of the matching builder: ``carry_mean`` takes ``path``;
     ``tracer_burden`` takes ``tracers``; ``precipitation`` takes an optional
-    ``components`` list; all take optional ``box`` and ``scale``.
+    ``components`` list; all take optional ``box`` and ``scale``, and an
+    optional ``enforce`` (default true) with ``known_gap`` (see
+    :func:`objective_enforcement`).
 
     Parameters
     ----------
@@ -441,7 +501,8 @@ def objectives_from_specs(model, grid: Grid, specs: Sequence[Mapping]
     Raises
     ------
     ValueError
-        On an empty list, an unknown kind, a missing key or a duplicate name.
+        On an empty list, an unknown kind, a missing key, a duplicate name or
+        an inconsistent ``enforce``/``known_gap`` pair.
 
     """
     if not specs:
@@ -456,6 +517,7 @@ def objectives_from_specs(model, grid: Grid, specs: Sequence[Mapping]
         if kind not in OBJECTIVE_KINDS:
             raise ValueError(f"objective {name!r} has unknown kind {kind!r}; "
                              f"valid kinds: {list(OBJECTIVE_KINDS)}.")
+        _enforcement(spec)
         box, scale = spec.get("box"), spec.get("scale")
         if kind == "carry_mean":
             fn = carry_mean(grid, _need(spec, "path", kind), box=box,
@@ -852,6 +914,12 @@ class SensitivityCheckResult:
         Number of ensemble members a tangent was taken on.
     fd_step, factor, noise_multiple : float
         The settings used.
+    enforced : numpy.ndarray
+        Boolean, one per objective; ``failures`` lists only the pairs of
+        enforced objectives. All true when not given.
+    known_gaps : tuple of str
+        One per objective; the tracked reason an unenforced objective is
+        exempt, empty for an enforced one.
 
     """
 
@@ -879,6 +947,19 @@ class SensitivityCheckResult:
     fd_step: float
     factor: float
     noise_multiple: float
+    enforced: np.ndarray | None = None
+    known_gaps: tuple | None = None
+
+    def __post_init__(self):
+        """Default to every objective enforced, and check the lengths."""
+        n = len(self.objectives)
+        self.enforced = (np.ones(n, bool) if self.enforced is None
+                         else np.asarray(self.enforced, bool))
+        self.known_gaps = (("",) * n if self.known_gaps is None
+                           else tuple(self.known_gaps))
+        if self.enforced.shape != (n,) or len(self.known_gaps) != n:
+            raise ValueError("enforced and known_gaps need one entry per "
+                             f"objective ({n}).")
 
     @property
     def horizons_days(self) -> np.ndarray:
@@ -889,14 +970,18 @@ class SensitivityCheckResult:
         """``[objective, horizon]`` mask of tangents that are not finite."""
         return ~np.isfinite(self.tangent)
 
-    def failures(self) -> list[tuple[str, float]]:
+    def failures(self, *, include_unenforced: bool = False
+                 ) -> list[tuple[str, float]]:
         """``(objective, horizon in days)`` pairs that fail the check.
 
         A pair fails when its ensemble mean is resolved but the tangent is not
         informative, or when its tangent is not finite. Unresolved pairs do
-        not fail.
+        not fail. Objectives marked as not enforced (a known gap) are left out
+        unless ``include_unenforced`` is true.
         """
         bad = (self.resolved & ~self.informative) | self.tangent_nonfinite()
+        if not include_unenforced:
+            bad = bad & self.enforced[:, None]
         days = self.horizons_days
         return [(self.objectives[i], float(days[j]))
                 for i, j in zip(*np.nonzero(bad))]
@@ -925,6 +1010,9 @@ class SensitivityCheckResult:
             "resolved": (oh, self.resolved.astype(np.int8)),
             "informative": (oh, self.informative.astype(np.int8)),
             "single_informative": (oh, self.single_informative.astype(np.int8)),
+            "enforced": (("objective",), self.enforced.astype(np.int8)),
+            "known_gap": (("objective",),
+                          np.array(self.known_gaps, dtype=str)),
             "tangent_growth": (("horizon",), self.tangent_growth),
             "tangent_growth_by_leaf": (("state_leaf", "horizon"),
                                        self.tangent_growth_by_leaf),
@@ -969,7 +1057,8 @@ class SensitivityCheckResult:
                     f"{self.fd_stderr[i, j]:>12.3g}{self.ratio[i, j]:>8.2f}"
                     + (f"{f'{int(self.single_informative[i, j])}/{self.tangent_members}':>6}"
                        if many else "")
-                    + f"  {word}")
+                    + f"  {word}"
+                    + ("" if self.enforced[i] else " (not enforced)"))
         n_res = int(self.resolved.sum())
         lines.append("-" * len(head))
         first = (self.first_nonfinite_step if self.first_nonfinite_step >= 0
@@ -991,6 +1080,9 @@ class SensitivityCheckResult:
             worst = ", ".join(f"{d:g} d: {g:.3g}" for d, g in
                               zip(self.horizons_days, by_leaf[i]))
             lines.append(f"largest growth, {self.state_leaves[i]}: {worst}")
+        lines.extend(f"{name}: not enforced, {gap}" for name, gap, on in
+                     zip(self.objectives, self.known_gaps, self.enforced)
+                     if not on)
         return "\n".join(lines)
 
 
@@ -1069,7 +1161,8 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
               seed: int = 0, factor: float = 2.0, noise_multiple: float = 3.0,
               start_time=None, start_step: int = 0,
               perturb: Callable | None = None,
-              tangent_members: int = 1) -> SensitivityCheckResult:
+              tangent_members: int = 1, enforce: Mapping | None = None,
+              known_gaps: Mapping | None = None) -> SensitivityCheckResult:
     """Compare a multi-step tangent with the ensemble finite difference.
 
     One tangent rollout along ``direction`` on each of the first
@@ -1119,6 +1212,12 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     tangent_members : int
         Number of members (the first ones) a tangent is taken on, from 1 to
         ``members``; each costs one more tangent rollout.
+    enforce, known_gaps : mapping, optional
+        ``name -> bool`` and ``name -> str`` from
+        :func:`objective_enforcement`. Keyed by name because the result orders
+        objectives as the objective function returns them (sorted). Objectives
+        not named are enforced with no gap; a name the objective does not
+        return is an error.
 
     Returns
     -------
@@ -1189,6 +1288,11 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     theta_p, theta_m = _shift(theta, direction, fd_step), \
         _shift(theta, direction, -fd_step)
     nO, nH = len(names), len(horizons)
+    enforce, known_gaps = dict(enforce or {}), dict(known_gaps or {})
+    unknown = (set(enforce) | set(known_gaps)) - set(names)
+    if unknown:
+        raise ValueError(f"enforce/known_gaps name objectives {sorted(unknown)} "
+                         f"that the objective does not return ({list(names)}).")
     fd = np.full((nO, nH, members), np.nan)
     twin = np.full((nO, nH, members), np.nan)
     for m in range(members):
@@ -1234,4 +1338,6 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
         state_leaves=state_leaves, tangent_growth_by_leaf=growth_by_leaf,
         members=members, tangent_members=tangent_members,
         fd_step=float(fd_step),
-        factor=float(factor), noise_multiple=float(noise_multiple))
+        factor=float(factor), noise_multiple=float(noise_multiple),
+        enforced=np.array([enforce.get(n, True) for n in names], bool),
+        known_gaps=tuple(known_gaps.get(n, "") for n in names))

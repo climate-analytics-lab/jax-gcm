@@ -293,6 +293,14 @@ the log. With `acceptance.enforce: true` it then raises, after the dataset is
 written, listing the objective and horizon pairs that are resolved but not
 informative or whose tangent is not finite.
 
+An objective spec may carry `enforce: false` together with a `known_gap` naming
+the tracked reason (for example the McICA cloud occurrence, which has no cover
+derivative). Such an objective stays in the table, the summary (marked
+`(not enforced)`) and the dataset (`enforced`, `known_gap`), but its pairs
+cannot fail an enforced run, so a use case with a known gap can still be
+enforced. The exemption must name its reason, and a `known_gap` on an enforced
+objective is an error.
+
 ### Reading the result
 
 Three outcomes are expected and each means something different.

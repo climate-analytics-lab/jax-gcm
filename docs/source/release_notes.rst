@@ -31,6 +31,10 @@ New capabilities
   member's tangent (``tangent_by_member``) and the number of members whose own
   tangent is informative (``single_informative``). Each extra member costs one
   more tangent rollout.
+- **An objective of the sensitivity check can be reported but not enforced.**
+  ``enforce: false`` with a ``known_gap`` naming the tracked reason keeps the
+  objective in the table and the dataset but excludes it from
+  ``acceptance.enforce``.
 - **The sensitivity check reports tangent growth per state variable.** The
   state variables carry different units, so a single growth factor over the
   whole state is not meaningful. Each variable's tangent is measured against

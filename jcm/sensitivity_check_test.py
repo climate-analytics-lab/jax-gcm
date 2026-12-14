@@ -224,6 +224,96 @@ def test_result_failures_and_summary():
     assert "NOT INFORMATIVE" in bad.summary()
 
 
+def _unenforced(res=None, **kw):
+    res = res or _result(tangent_scale=5.0, **kw)
+    res.enforced = np.array([False, True])
+    res.known_gaps = ("#1093: no cover derivative", "")
+    return res
+
+
+def test_failures_skip_unenforced_objectives():
+    res = _unenforced()  # objective a fails at every horizon, and is exempt
+    assert res.failures() == []
+    full = res.failures(include_unenforced=True)
+    assert [f[0] for f in full] == ["a", "a", "a"]
+    with pytest.raises(TypeError):
+        res.failures(True)
+    # A non-finite tangent of an unenforced objective is exempt too, one of an
+    # enforced objective is not.
+    nan = _unenforced(_result(nan_at=(0, 2)))
+    assert nan.failures() == []
+    assert ("a", pytest.approx(6 / 48)) in nan.failures(include_unenforced=True)
+    assert _result(tangent_scale=5.0).failures() == res.failures(
+        include_unenforced=True)
+
+
+def test_summary_marks_unenforced_objectives_and_is_unchanged_otherwise():
+    res = _unenforced()
+    lines = res.summary().splitlines()
+    rows_a = [ln for ln in lines if ln.startswith("a ")]
+    rows_b = [ln for ln in lines if ln.startswith("b ")]
+    assert len(rows_a) == 3 and all(
+        ln.endswith("NOT INFORMATIVE (not enforced)") for ln in rows_a)
+    assert not any("not enforced" in ln for ln in rows_b)
+    assert lines[-1] == "a: not enforced, #1093: no cover derivative"
+    plain = _result(tangent_scale=5.0)
+    assert "not enforced" not in plain.summary()
+    # Every row of the unenforced summary is the enforced row plus the suffix.
+    base = plain.summary().splitlines()
+    for ln, ref in zip(lines[:len(base) - 2], base[:-2]):
+        assert ln.startswith(ref)
+
+
+def test_dataset_carries_enforced_and_known_gap():
+    ds = _unenforced().to_dataset()
+    assert ds.enforced.dims == ("objective",) and ds.enforced.dtype == np.int8
+    assert ds.enforced.values.tolist() == [0, 1]
+    assert ds.known_gap.dims == ("objective",)
+    assert ds.known_gap.values.tolist() == ["#1093: no cover derivative", ""]
+    default = _result().to_dataset()
+    assert default.enforced.values.tolist() == [1, 1]
+    assert default.known_gap.values.tolist() == ["", ""]
+
+
+def test_enforcement_specs_and_their_errors():
+    specs = [{"name": "z", "kind": "x", "enforce": False, "known_gap": " #1 "},
+             {"name": "a", "kind": "x"}]
+    assert sc.objective_enforcement(specs) == (
+        {"z": False, "a": True}, {"z": "#1", "a": ""})
+    for spec, msg in [
+        ({"name": "x", "known_gap": "#1"}, "known_gap but is still enforced"),
+        ({"name": "x", "enforce": True, "known_gap": "#1"},
+         "known_gap but is still enforced"),
+        ({"name": "x", "enforce": False}, "needs a non-empty known_gap"),
+        ({"name": "x", "enforce": False, "known_gap": "  "},
+         "needs a non-empty known_gap"),
+        ({"name": "x", "enforce": "no"}, "enforce must be true or false"),
+        ({"name": "x", "enforce": False, "known_gap": 3},
+         "known_gap must be a string"),
+    ]:
+        with pytest.raises(ValueError, match=msg):
+            sc.objective_enforcement([spec])
+
+
+def test_objective_specs_reject_inconsistent_enforcement(setup):
+    with pytest.raises(ValueError, match="known_gap but is still enforced"):
+        sc.objectives_from_specs(setup.model, setup.grid, [
+            {"name": "x", "kind": "column_water_vapour", "known_gap": "#1"}])
+    with pytest.raises(ValueError, match="needs a non-empty known_gap"):
+        sc.objectives_from_specs(setup.model, setup.grid, [
+            {"name": "x", "kind": "column_water_vapour", "enforce": False}])
+
+
+def test_run_check_orders_enforcement_by_objective_name(setup):
+    res = _check(setup, enforce={"lhf_global": False},
+                 known_gaps={"lhf_global": "#1 gap"})
+    assert res.objectives == ("cwv_global", "lhf_global", "lhf_tropics")
+    assert res.enforced.tolist() == [True, False, True]
+    assert res.known_gaps == ("", "#1 gap", "")
+    with pytest.raises(ValueError, match="do not|does not return"):
+        _check(setup, enforce={"nope": False})
+
+
 # ---------------------------------------------------------------------------
 # Geometry, objectives, controls, perturbation
 # ---------------------------------------------------------------------------
@@ -756,6 +846,42 @@ def test_door_enforce_raises_on_a_failing_check(door_model, tmp_path, monkeypatc
     # Without enforce the same result is returned, not raised.
     cfg = _door_cfg(tmp_path)
     assert runners.run(cfg, door_model) is bad
+
+
+def test_door_enforce_ignores_an_unenforced_failure(door_model, tmp_path,
+                                                    monkeypatch, caplog):
+    monkeypatch.setattr(sc, "run_check", lambda *a, **k: _unenforced())
+    cfg = _door_cfg(tmp_path, "sensitivity.acceptance.enforce=true")
+    with caplog.at_level("INFO", logger="jcm.runners"):
+        runners.run(cfg, door_model)  # only objective a fails, and it is exempt
+    assert "not enforced (known gap): a at day" in caplog.text
+    # The same failure on an enforced objective raises.
+    bad = _unenforced()
+    bad.enforced = np.array([True, True])
+    monkeypatch.setattr(sc, "run_check", lambda *a, **k: bad)
+    with pytest.raises(ValueError, match="a at day"):
+        runners.run(cfg, door_model)
+
+
+def test_door_passes_the_enforcement_of_the_specs(door_model, tmp_path,
+                                                  monkeypatch):
+    seen = {}
+
+    def fake(*a, **k):
+        seen.update(k)
+        return _result()
+
+    monkeypatch.setattr(sc, "run_check", fake)
+    cfg = _door_cfg(tmp_path)
+    first = SPEEDY_OBJECTIVES[0]["name"]
+    OmegaConf.update(cfg, "sensitivity.objectives",
+                     [{**SPEEDY_OBJECTIVES[0], "enforce": False,
+                       "known_gap": "#1 reason"}, *SPEEDY_OBJECTIVES[1:]],
+                     merge=False)
+    runners.run(cfg, door_model)
+    assert seen["enforce"][first] is False
+    assert seen["known_gaps"][first] == "#1 reason"
+    assert all(v for n, v in seen["enforce"].items() if n != first)
 
 
 def test_door_enforce_raises_on_a_nonfinite_tangent(door_model, tmp_path,
