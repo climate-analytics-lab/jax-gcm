@@ -146,6 +146,22 @@ the zonal anomalies of u, v and T, the zonal mean untouched) is enabled via the
 ``run`` group (``jcm/config/run/longrun.yaml``: the top level, 3 h, as ECHAM's
 lmidatm default; see {doc}`gravity_waves`). Resolutions T21–T425 are supported.
 
+**Per-field damping timescales and orders.** ``diffusion.field_scale.{temperature,
+vorticity,humidity,divergence}`` multiply one field's e-folding time at the
+truncation limit (composing with the global ``diffusion.scale``) and
+``diffusion.field_order.*`` set one field's Laplacian power (1 = ∇², 2 = ∇⁴,
+4 = ∇⁸) on the uniform-order profile. ECHAM sets its vorticity, divergence,
+temperature and humidity diffusion independently (``setdyn.f90``,
+``mo_hdiff.f90``), and SPEEDY's ``horizontal_diffusion.f90`` uses ∇⁸
+(``npowhd = 4``) for vorticity, temperature, divergence and humidity with its
+own 2.4 h timescale. Vorticity and the spectral tracers (humidity under the
+Eulerian core) share one filter unless the two differ, in which case each gets
+its own (``DiffusionFilter.q_timescale`` / ``q_order``); the defaults leave one
+filter and the model unchanged. The reason to expose them is that a bias that
+responds to the global factor can be attributed to one field's damping; the
+measured attribution for the fast SPEEDY T42L16 configuration is in
+{doc}`../design/horizontal_diffusion_per_field`.
+
 **Vertical coordinate: built-in and user hybrid tables.** A ``hybrid`` grid is
 ECHAM's own L47 or L95 half-level table (``jcm/physics/echam/echam_levels.py::
 get_echam_levels``, transcribed from the ``vct_a``/``vct_b`` of ECHAM initial

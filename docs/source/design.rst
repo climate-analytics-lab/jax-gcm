@@ -9,6 +9,7 @@ JAX-GCM is designed to be a fully differentiable climate model that balances eas
 
    design/composable_physics
    design/operator_split_physics
+   design/horizontal_diffusion_per_field
    design/water_positivity_conservation
    design/surrogate_gradients
    design/resolution_defaults
