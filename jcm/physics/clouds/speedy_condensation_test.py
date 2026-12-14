@@ -198,8 +198,11 @@ class TestLargeScaleRainEvaporation(unittest.TestCase):
         self.assertTrue(bool(jnp.all(dt1[5:] <= dt0[5:])) and bool(jnp.any(dt1[5:] < dt0[5:])))
         mass = self.coords.dhs[:, None, None] * c.p0 / c.grav
         np.testing.assert_allclose((mass * dq1).sum() + p1[0, 0], 0.0, atol=1e-5 * float(p0[0, 0]))
+        # the evaporation's own heating and moistening carry no net moist static energy
+        # (the condensation's heating cap can break the scheme's own, so the change is compared)
         np.testing.assert_allclose(
-            (mass * (c.cpd * dt1 + alhc * dq1)).sum(), 0.0, atol=1e-5 * alhc * float(p0[0, 0]))
+            (mass * (c.cpd * (dt1 - dt0) + alhc * (dq1 - dq0))).sum(), 0.0,
+            atol=1e-5 * alhc * float(p0[0, 0]))
         # no layer is taken past the cap in the relaxation time (tau = 1 h)
         q_after = self.qa + dq1 * 3600.0
         self.assertTrue(bool(jnp.all(q_after[5:] <= 0.8 * self.qsat[5:] + 1e-6)))
