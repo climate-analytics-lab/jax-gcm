@@ -158,13 +158,23 @@ Each chunk's report ends with
 
 ```text
   Wall: 127.7s this chunk, 1222s total (118 sim days/hr)
-  Host: 18.0s output and checkpoint work for this chunk
+  Host: 18.0s output and checkpoint work for this chunk (fetch 6.0, convert 0.1, monthly 5.0, health 1.0, budget 0.0, write 1.9)
 ```
 
 `Wall` is the integration alone, as before (the running sim-days/hour
 includes the compile in chunk 0); `Host` is that chunk's host work, which
 overlapped the following chunk's integration. A `Host` time
 approaching `Wall` means the I/O thread is about to become the critical path
-(for example on a host whose CPUs are oversubscribed). Because a chunk's
+(for example on a host whose CPUs are oversubscribed). The parenthesis
+splits it into device-to-host fetch, Dataset conversion, monthly-mean
+accumulation, health check, aerosol budget and file writes.
+
+The I/O thread shares CPU cores with the threads that launch the next
+chunk's kernels. A small-grid run is launch-bound (the GPU is idle for much
+of each step), so on a host with only a couple of cores the I/O thread's
+work delays kernel launches and lengthens `Wall`. `run.io_thread_nice`
+raises the I/O thread's niceness (Linux, per thread, not the process) so the
+launching threads win a contended core; it changes scheduling only, not
+results. The default of 0 leaves scheduling untouched. Because a chunk's
 report is printed by the I/O thread, it appears after the next chunk's
 `Model starting` line.

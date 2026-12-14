@@ -211,13 +211,28 @@ step. The installed `jax_datetime` 0.1.x `searchsorted` compares the query
 against every record, so its cost grows linearly with the axis length —
 negligible for a ~500-record AMIP bundle, measurable for a multi-decade
 hourly archive. `jcm.forcing._by_date_index` instead does a genuine binary
-search (`_lexicographic_upper_bound`, a fixed-depth `lax.fori_loop`
-comparing `(day, second-of-day)` lexicographically), exact at any date and
+search (`_lexicographic_upper_bound`, a fixed-depth bisection unrolled at
+trace time, comparing `(day, second-of-day)` lexicographically), exact at any date and
 with no int64/`jax_enable_x64` dependency (day/second-of-day stay in
 int32; collapsing them to one scalar — `day*86400 + second` — would
 overflow int32 by ~2038). See `forcing_test.py`'s `TestLexicographicSearch`
 / `TestForcingLookupScalesWithAxisLength` for the correctness and scaling
 checks.
+
+The bisection is unrolled rather than run as a `lax.fori_loop` because on a
+GPU a `fori_loop` is a device `while`: each bisection step costs kernel
+launches and a host round trip for the loop predicate, per leaf, per model
+step. The depth is a static function of the axis length (8 steps for a
+204-record monthly series, 19 for a 40-year hourly one), so the unrolled
+chain is a few scalar gathers and selects that fuse into one small kernel,
+and it returns the same index as the loop for every input. SPEEDY at T63 with
+a transient (`by_date_interp`) monthly surface forcing has nine such leaves,
+and their lookups were 98 of the roughly 700 kernels of a step. On an
+A100 (no co-tenant; 570-day runs from the T63 L16 warm state, 95-day chunks)
+the settled chunk time fell from 18.9 s to 16.2 s per 95 simulated days
+(0.199 to 0.170 s per simulated day) with nothing else changed. Both
+configurations are launch-bound (about 35 to 45 % device occupancy without
+CUDA graphs), so a kernel removed from the step is time removed from the run.
 
 Computing this lookup once per DISTINCT axis rather than once per leaf
 (many leaves — every field of one surface file, the four oxidant species,
