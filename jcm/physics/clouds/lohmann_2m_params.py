@@ -7,10 +7,9 @@ is a pytree leaf visible to ``jax.grad`` when the struct is threaded
 through the scheme (the term holds it in an ``nnx.Param``). The
 genuinely *static* switches — ``nic_cirrus`` (cirrus-scheme selector),
 ``ldyn_cdnc_min`` (dynamic-vs-fixed CDNC floor), ``aerosol_free_freezing``
-(:class:`AerosolFreeFreezing`, #1149), the two ice-sedimentation fall
+(:class:`AerosolFreeFreezing`, #1149) and the two ice-sedimentation fall
 speed switches ``sediment_inflow_at_own_speed`` and
-``sediment_mean_mass_cover_floor`` and the derivative selectors
-``sediment_surrogate_derivative`` and ``melt_surrogate_derivative`` — select
+``sediment_mean_mass_cover_floor`` — select
 code paths with ordinary Python ``if`` at trace time, so they are
 ``pytree_node=False`` aux data and must stay plain ``int``/``bool``/``enum``.
 
@@ -275,29 +274,6 @@ class CloudParams2M:
     # conversion of mass (DN/SF #473); ECHAM's sedimentation alone uses the
     # raw cover there. The number bookkeeping of the routine is unchanged.
     sediment_mean_mass_cover_floor: bool = struct.field(
-        pytree_node=False, default=False)
-    # ``sediment_surrogate_derivative``: the value of ice sedimentation is
-    # the form the two switches above select (both False: ECHAM's); True
-    # gives it the two-population form's derivative (both switches on) at the
-    # same inputs, which has no gain from a degenerate layer (#1281) but its
-    # own through the incoming flux's mean crystal mass ``pxiflux/pxifluxn``:
-    # in a 7-day T63 tangent catalogue it carried the largest one-step gains
-    # of the microphysics (232 and 103 in a column where the exact derivative
-    # gives 19 and 14 and matches the forward map's finite differences).
-    # False (the default): the exact derivative of the selected form. See
-    # ``lohmann_2m/sedimentation_melt.py::sedimentation_ice``.
-    sediment_surrogate_derivative: bool = struct.field(
-        pytree_node=False, default=False)
-    # ``melt_surrogate_derivative``: the energy limit of melting falling
-    # snow and ice has ECHAM's value; True holds the limit at that value in
-    # the derivative. Its exact slope, compounded with the same step's
-    # evaporation or sublimation of the melt, makes a layer just above tmelt
-    # map a temperature perturbation to about -6.6 or +7.5 times itself per
-    # step (#1281), but that is the forward map's own slope, and no
-    # amplification event of a 7-day T63 tangent catalogue ran through it,
-    # nor did holding it change any scored horizon. False (the default): the
-    # exact derivative. See ``lohmann_2m/types.py::melt_energy_limit_derivative``.
-    melt_surrogate_derivative: bool = struct.field(
         pytree_node=False, default=False)
 
     # The truncation whose resolution defaults the parameters were built from

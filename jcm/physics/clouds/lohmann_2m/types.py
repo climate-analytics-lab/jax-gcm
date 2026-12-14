@@ -6,7 +6,6 @@ container and the ECHAM timestep-derived constants without cycles.
 This module must not import any other module from this package.
 """
 
-import jax
 import jax.numpy as jnp
 import tree_math
 from typing import NamedTuple
@@ -139,32 +138,3 @@ def microphysics_dt_constants(dt: jnp.ndarray, params: CloudParams2M) -> tuple[j
     zcons3 = 1.0 / ( pi*params.crhosno*params.cn0s*params.cvtfall**(1.0/1.16) )**0.25
     
     return ztmst, ztmst_rcp, zcons1, zcons2, zcons3
-
-
-def melt_energy_limit_derivative(melt_capacity, params: CloudParams2M):
-    """Give the melt energy limit the derivative ``params`` selects.
-
-    ECHAM's ``melting_snow_and_ice`` limits melting by the heat that brings
-    the layer from ``ptm1`` to ``tmelt``: ``zcons2*max(0, T_m1 - tmelt)*dp
-    /(Ls - Lv)`` [kg/m^2/s], with ``Ls - Lv = Lf`` over cp. The callers form
-    that value; this returns it unchanged.
-
-    With ``params.melt_surrogate_derivative`` (off by default) its
-    derivative is that of the limit held at its value (zero). Where the limit binds,
-    the layer sits just above ``tmelt`` and its exact slope, ``cp/Lf`` per
-    kelvin of ``T_m1``, is multiplied by what the same step does with the
-    melt: in a clear layer the melt water of the falling ice evaporates
-    (scheme section 4, ``zxlevap``), cooling by ``(Lf + Lv)/Lf`` ~ 8.5 K per
-    kelvin; melted snow escapes the snow sublimation below it, warming by
-    about ``Lv/Lf``. One step then maps a temperature perturbation of the
-    layer to about -6.6 or +7.5 times itself (#1281): the forward map's own
-    slope, on the warm side of ``tmelt`` only. The forward map stays bounded
-    because the next step starts below ``tmelt``, where its slope is 1,
-    while the tangent compounds the factor at every step whose anchor lands
-    above. Held, melting still responds to the falling fluxes, and the
-    switch at ``tmelt`` keeps its (zero) reference derivative. False (the
-    default): the exact derivative, the forward map's own slope.
-    """
-    if not params.melt_surrogate_derivative:
-        return melt_capacity
-    return jax.lax.stop_gradient(melt_capacity)

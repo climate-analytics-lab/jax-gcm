@@ -1070,12 +1070,9 @@ class TestIceSourceGradients:
         )
 
     def _fn(self, col):
-        # Central differences measure the forward model's slope, so the
-        # sedimentation derivative is the exact one here, not the surrogate.
         def f(conv_effr2mvr, n_aer_coarse, det_qi, qni):
             params = _P.replace(conv_effr2mvr=conv_effr2mvr,
-                                n_aer_coarse=n_aer_coarse,
-                                sediment_surrogate_derivative=False)
+                                n_aer_coarse=n_aer_coarse)
             c2 = dict(col, det_qi=det_qi, qi=col["qi_m1"] + det_qi, qni=qni)
             return _tendency_outputs(_run(c2, params=params))
         return f

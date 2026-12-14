@@ -13,8 +13,7 @@ from ..cloud_utils import (
     consistency_number_to_mass,
     gridbox_frac_falling_hydrometeor,
 )
-from .types import melt_energy_limit_derivative, microphysics_dt_constants
-from jcm.physics.surrogate_gradient import with_surrogate_gradient
+from .types import microphysics_dt_constants
 
 
 def melt_falling_flux(
@@ -76,10 +75,12 @@ def melt_falling_flux(
     # 1) Energy-limited melt capacity (per layer) from T - tmelt
     # ------------------------------------------------------------
     ztdif = jnp.maximum(0.0, temperature_previous - c.tmelt)
-    melt_capacity = melt_energy_limit_derivative(
-        zcons2 * ztdif * pressure_thickness
-        / jnp.maximum(lsdcp - lvdcp, params.eps),
-        params)
+    melt_capacity = (
+        zcons2
+        * ztdif
+        * pressure_thickness
+        / jnp.maximum(lsdcp - lvdcp, params.eps)
+    )
 
     # ------------------------------------------------------------
     # 2) Melt snow flux -> rain flux
@@ -269,7 +270,7 @@ def _ice_fall_speed(mean_mass, air_density_correction, params):
     return jnp.clip(speed, 0.001, 2.0)
 
 
-def _sedimentation_ice_form(
+def sedimentation_ice(
     cloud_fraction: jnp.ndarray,          # paclc [0..1]
     air_density_correction: jnp.ndarray,  # paaa  (air-density correction for fall speed)
     pressure_thickness: jnp.ndarray,      # pdp [Pa]
@@ -504,51 +505,4 @@ def _sedimentation_ice_form(
         falling_ice_fraction,
         ice_sedimentation_rate_in_cloud,
     )
-
-
-def sedimentation_ice(
-    cloud_fraction, air_density_correction, pressure_thickness, air_density,
-    inv_air_density_rcp, ice_mmr_gridmean, icnc_in_cloud, ice_flux, ice_flux_n,
-    falling_ice_fraction, dt, params: CloudParams2M,
-):
-    """Sedimentation of cloud ice (mass + number) and the falling-ice fluxes.
-
-    Arguments, outputs and conventions are those of the ECHAM routine
-    (mo_cloud_micro_2m.f90::sedimentation_ice), documented on
-    :func:`_sedimentation_ice_form`, which computes it.
-
-    The value is the form the two forward switches select
-    (``params.sediment_inflow_at_own_speed`` and
-    ``params.sediment_mean_mass_cover_floor``; both ``False`` is ECHAM's).
-
-    The derivative, with ``params.sediment_surrogate_derivative`` (default
-    ``False``; see that field for why), is that of the two-population form, both forward switches on,
-    evaluated at the same inputs: every output keeps the selected form's value
-    bit for bit and carries the two-population form's tangent
-    (:func:`jcm.physics.surrogate_gradient.with_surrogate_gradient`). ECHAM
-    relaxes the incoming flux at the speed of the ice already in the layer,
-    and where that ice is a trace with no crystals of its own, or its cover is
-    far below ``clc_min``, the speed and with it the hold-up of the incoming
-    ice follow a vanishing quantity: one step has a gain of 10^2-10^3 on the
-    layer's ice and of 10-20 through its cover (#1281), although the value
-    barely moves. The two-population form has the same value wherever the
-    resident and incoming crystals are alike and the cover is above
-    ``clc_min``, and no such gain. With both forward switches on the selected
-    form is the two-population form and the derivative is its own; with one
-    on, the derivative is still the two-population form's. ``False`` (the
-    default) gives the exact derivative of the selected form.
-    """
-    args = (cloud_fraction, air_density_correction, pressure_thickness, air_density,
-            inv_air_density_rcp, ice_mmr_gridmean, icnc_in_cloud, ice_flux, ice_flux_n,
-            falling_ice_fraction, dt, params)
-    both_on = params.sediment_inflow_at_own_speed and params.sediment_mean_mass_cover_floor
-    if not params.sediment_surrogate_derivative or both_on:
-        return _sedimentation_ice_form(*args)
-
-    def surrogate(*a):
-        p = a[-1].replace(sediment_inflow_at_own_speed=True,
-                          sediment_mean_mass_cover_floor=True)
-        return _sedimentation_ice_form(*a[:-1], p)
-
-    return with_surrogate_gradient(_sedimentation_ice_form, surrogate)(*args)
 
