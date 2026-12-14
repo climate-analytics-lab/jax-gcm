@@ -522,7 +522,7 @@ def sedimentation_ice(
     ``params.sediment_mean_mass_cover_floor``; both ``False`` is ECHAM's).
 
     The derivative, with ``params.sediment_surrogate_derivative`` (default
-    ``True``), is that of the two-population form, both forward switches on,
+    ``False``; see that field for why), is that of the two-population form, both forward switches on,
     evaluated at the same inputs: every output keeps the selected form's value
     bit for bit and carries the two-population form's tangent
     (:func:`jcm.physics.surrogate_gradient.with_surrogate_gradient`). ECHAM
@@ -535,8 +535,8 @@ def sedimentation_ice(
     resident and incoming crystals are alike and the cover is above
     ``clc_min``, and no such gain. With both forward switches on the selected
     form is the two-population form and the derivative is its own; with one
-    on, the derivative is still the two-population form's. ``False`` gives the
-    exact derivative of the selected form.
+    on, the derivative is still the two-population form's. ``False`` (the
+    default) gives the exact derivative of the selected form.
     """
     args = (cloud_fraction, air_density_correction, pressure_thickness, air_density,
             inv_air_density_rcp, ice_mmr_gridmean, icnc_in_cloud, ice_flux, ice_flux_n,

@@ -4,7 +4,7 @@
 sets the speed at which the incoming ice flux relaxes in a layer: the ice
 already in the layer (ECHAM's single speed) or the incoming flux's own;
 ``sediment_mean_mass_cover_floor`` floors the cover in the resident mean mass.
-``sediment_surrogate_derivative`` keeps the selected form's value and gives it
+``sediment_surrogate_derivative`` (off by default) keeps the selected form's value and gives it
 the two-population form's derivative. The slope tests use the exact
 derivative of each form (``_ECHAM`` and friends have the selector off).
 ``melt_surrogate_derivative`` (off by default) keeps the melt energy limit's
@@ -28,6 +28,7 @@ from jcm.testing import check_gradients
 
 _DEFAULT = CloudParams2M.default()
 _ECHAM = dataclasses.replace(_DEFAULT, sediment_surrogate_derivative=False)
+_SURROGATE = dataclasses.replace(_DEFAULT, sediment_surrogate_derivative=True)
 _OWN = dataclasses.replace(_ECHAM, sediment_inflow_at_own_speed=True)
 _FLOOR = dataclasses.replace(_ECHAM, sediment_mean_mass_cover_floor=True)
 _BOTH = dataclasses.replace(_OWN, sediment_mean_mass_cover_floor=True)
@@ -182,7 +183,7 @@ def _fn(params, case, dtype):
 def test_surrogate_derivative_keeps_echams_value(case, dtype):
     """With the selector on or off the outputs are ECHAM's, bit for bit, under jit."""
     with jax.enable_x64(dtype == jnp.float64):
-        f_on, x = _fn(_DEFAULT, _CASES[case], dtype)
+        f_on, x = _fn(_SURROGATE, _CASES[case], dtype)
         f_off, _ = _fn(_ECHAM, _CASES[case], dtype)
         for a, b in zip(jax.jit(f_on)(*x), jax.jit(f_off)(*x)):
             assert a.dtype == b.dtype
@@ -197,7 +198,7 @@ def test_surrogate_derivative_is_the_two_population_forms(case):
     forward mode: with no incoming ice, ``falling_ice_fraction``'s forward and
     reverse derivatives differ in every form, ECHAM's included.
     """
-    f_on, x = _fn(_DEFAULT, _CASES[case], jnp.float32)
+    f_on, x = _fn(_SURROGATE, _CASES[case], jnp.float32)
     f_both, _ = _fn(dataclasses.replace(_BOTH, sediment_surrogate_derivative=False),
                     _CASES[case], jnp.float32)
     f_off, _ = _fn(_ECHAM, _CASES[case], jnp.float32)
@@ -220,7 +221,7 @@ def test_surrogate_derivative_bounds_the_degenerate_layer():
     slope = lambda p: float(jax.grad(  # noqa: E731
         lambda q: _held_ice(p, resident_ice=q))(jnp.asarray(1.0e-10, jnp.float32)))
     assert slope(_ECHAM) < -100.0
-    assert abs(slope(_DEFAULT)) <= 1.0
+    assert abs(slope(_SURROGATE)) <= 1.0
 
 
 def test_surrogate_derivative_with_one_forward_switch():
@@ -246,7 +247,7 @@ def test_surrogate_derivative_gradients():
     check_gradients(f, args, rtol=5e-2)
     g = jax.grad(lambda q: sum(jnp.sum(o) for o in sedimentation_ice(
         **_layer(resident_ice=q, cover=0.004, icnc=2.0e5, flux=2.0e-6, flux_n=3.0e3),
-        dt=jnp.asarray(_DT, jnp.float32), params=_DEFAULT)))(jnp.asarray(3.0e-6, jnp.float32))
+        dt=jnp.asarray(_DT, jnp.float32), params=_SURROGATE)))(jnp.asarray(3.0e-6, jnp.float32))
     assert np.isfinite(float(g))
 
 

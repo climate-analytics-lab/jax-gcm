@@ -277,13 +277,17 @@ class CloudParams2M:
     sediment_mean_mass_cover_floor: bool = struct.field(
         pytree_node=False, default=False)
     # ``sediment_surrogate_derivative``: the value of ice sedimentation is
-    # the form the two switches above select (both False: ECHAM's), and its
-    # derivative is the two-population form's (both switches on), at the same
-    # inputs: the forward model is unchanged and the tangent has no gain from
-    # a degenerate layer (#1281). False: the exact derivative of the selected
-    # form. See ``lohmann_2m/sedimentation_melt.py::sedimentation_ice``.
+    # the form the two switches above select (both False: ECHAM's); True
+    # gives it the two-population form's derivative (both switches on) at the
+    # same inputs, which has no gain from a degenerate layer (#1281) but its
+    # own through the incoming flux's mean crystal mass ``pxiflux/pxifluxn``:
+    # in a 7-day T63 tangent catalogue it carried the largest one-step gains
+    # of the microphysics (232 and 103 in a column where the exact derivative
+    # gives 19 and 14 and matches the forward map's finite differences).
+    # False (the default): the exact derivative of the selected form. See
+    # ``lohmann_2m/sedimentation_melt.py::sedimentation_ice``.
     sediment_surrogate_derivative: bool = struct.field(
-        pytree_node=False, default=True)
+        pytree_node=False, default=False)
     # ``melt_surrogate_derivative``: the energy limit of melting falling
     # snow and ice has ECHAM's value; True holds the limit at that value in
     # the derivative. Its exact slope, compounded with the same step's
