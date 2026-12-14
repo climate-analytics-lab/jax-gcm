@@ -766,7 +766,7 @@ class TestSeaIceFluxes(unittest.TestCase):
         """Cold air over ice whose ocean is held at freezing, as under a
         coupled clamping ocean: the ice's skin is the only cold surface.
         """
-        return build_inputs(aquaplanet=True, ta=250.0, rh=0.7, ua=ua, va=va,
+        return build_inputs(aquaplanet=True, ta=250.0, rh=0.7, ua=5.0, va=2.0,
                             sst=self.SSTFR, rlds=200.0, sice=sice,
                             sea_ice_temperature=t_ice)
 
@@ -802,7 +802,7 @@ class TestSeaIceSurfaceBalance(unittest.TestCase):
     ESBC = 0.98 * c.sbc
 
     def _args(self, *, balance=True, rsds=0.0, rlds=150.0, ta=250.0, sice=1.0,
-              thickness=None, conductivity=None, ua=5.0, va=2.0, **kwargs):
+              thickness=None, conductivity=None, **kwargs):
         args = build_inputs(aquaplanet=True, ta=ta, rh=0.7, ua=5.0, va=2.0,
                             sst=self.SSTFR, rsds=rsds, rlds=rlds, sice=sice,
                             **kwargs)
