@@ -13,7 +13,7 @@ from ..cloud_utils import (
     consistency_number_to_mass,
     gridbox_frac_falling_hydrometeor,
 )
-from .types import microphysics_dt_constants
+from .types import melt_energy_limit_derivative, microphysics_dt_constants
 from jcm.physics.surrogate_gradient import with_surrogate_gradient
 
 
@@ -76,12 +76,10 @@ def melt_falling_flux(
     # 1) Energy-limited melt capacity (per layer) from T - tmelt
     # ------------------------------------------------------------
     ztdif = jnp.maximum(0.0, temperature_previous - c.tmelt)
-    melt_capacity = (
-        zcons2
-        * ztdif
-        * pressure_thickness
-        / jnp.maximum(lsdcp - lvdcp, params.eps)
-    )
+    melt_capacity = melt_energy_limit_derivative(
+        zcons2 * ztdif * pressure_thickness
+        / jnp.maximum(lsdcp - lvdcp, params.eps),
+        params)
 
     # ------------------------------------------------------------
     # 2) Melt snow flux -> rain flux

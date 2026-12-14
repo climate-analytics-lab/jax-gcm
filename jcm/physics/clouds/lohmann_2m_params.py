@@ -9,8 +9,8 @@ genuinely *static* switches — ``nic_cirrus`` (cirrus-scheme selector),
 ``ldyn_cdnc_min`` (dynamic-vs-fixed CDNC floor), ``aerosol_free_freezing``
 (:class:`AerosolFreeFreezing`, #1149), the two ice-sedimentation fall
 speed switches ``sediment_inflow_at_own_speed`` and
-``sediment_mean_mass_cover_floor`` and the derivative selector
-``sediment_surrogate_derivative`` — select
+``sediment_mean_mass_cover_floor`` and the derivative selectors
+``sediment_surrogate_derivative`` and ``melt_surrogate_derivative`` — select
 code paths with ordinary Python ``if`` at trace time, so they are
 ``pytree_node=False`` aux data and must stay plain ``int``/``bool``/``enum``.
 
@@ -283,6 +283,15 @@ class CloudParams2M:
     # a degenerate layer (#1281). False: the exact derivative of the selected
     # form. See ``lohmann_2m/sedimentation_melt.py::sedimentation_ice``.
     sediment_surrogate_derivative: bool = struct.field(
+        pytree_node=False, default=True)
+    # ``melt_surrogate_derivative``: the energy limit of melting falling
+    # snow and ice has ECHAM's value and, by default, the derivative of the
+    # limit held at that value. Its exact slope, compounded with the same
+    # step's evaporation or sublimation of the melt, makes a layer just above
+    # tmelt map a temperature perturbation to about -6.6 or +7.5 times itself
+    # per step (#1281). False: the exact derivative. See
+    # ``lohmann_2m/types.py::melt_energy_limit_derivative``.
+    melt_surrogate_derivative: bool = struct.field(
         pytree_node=False, default=True)
 
     # The truncation whose resolution defaults the parameters were built from

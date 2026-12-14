@@ -22,7 +22,7 @@ from ..cloud_utils import (
     gridbox_frac_falling_hydrometeor,
     safe_cbrt_quotient,
 )
-from .types import microphysics_dt_constants
+from .types import melt_energy_limit_derivative, microphysics_dt_constants
 
 #: KK2000's droplet-number exponent, the default of
 #: ``CloudParams2M.ccraut_cdnc_expo``. Kept as a literal so the default rate
@@ -933,7 +933,10 @@ def update_precip_fluxes(
 
     # 2) Top-level Melting of Incoming Ice into Rain
     # melting capacity (per area) limited by available energy
-    melt_capacity = zcons2 * pressure_thickness / jnp.maximum(lsdcp - lvdcp, params.eps) * jnp.maximum(0.0, (temp_tmp - c.tmelt))
+    melt_capacity = melt_energy_limit_derivative(
+        zcons2 * pressure_thickness / jnp.maximum(lsdcp - lvdcp, params.eps)
+        * jnp.maximum(0.0, (temp_tmp - c.tmelt)),
+        params)
     # limit melting to a fraction xsec*zzdrs (same heuristic as Fortran)
     ztmp2 = jnp.minimum(params.xsec * zzdrs, melt_capacity)
     # apply melting where incoming ice exists and melting capacity>0

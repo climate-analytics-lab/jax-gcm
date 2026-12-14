@@ -7,6 +7,8 @@ already in the layer (ECHAM's single speed) or the incoming flux's own;
 ``sediment_surrogate_derivative`` keeps the selected form's value and gives it
 the two-population form's derivative. The slope tests use the exact
 derivative of each form (``_ECHAM`` and friends have the selector off).
+``melt_surrogate_derivative`` keeps the melt energy limit's value and holds it
+in the derivative.
 """
 
 import dataclasses
@@ -17,7 +19,10 @@ import numpy as np
 import pytest
 
 import jcm.constants as c
-from jcm.physics.clouds.lohmann_2m.sedimentation_melt import sedimentation_ice
+from jcm.physics.clouds.lohmann_2m.sedimentation_melt import (
+    melt_falling_flux,
+    sedimentation_ice,
+)
 from jcm.physics.clouds.lohmann_2m_params import CloudParams2M
 from jcm.testing import check_gradients
 
@@ -243,3 +248,66 @@ def test_surrogate_derivative_gradients():
         **_layer(resident_ice=q, cover=0.004, icnc=2.0e5, flux=2.0e-6, flux_n=3.0e3),
         dt=jnp.asarray(_DT, jnp.float32), params=_DEFAULT)))(jnp.asarray(3.0e-6, jnp.float32))
     assert np.isfinite(float(g))
+
+
+_MELT_EXACT = dataclasses.replace(_DEFAULT, melt_surrogate_derivative=False)
+# Layers just above tmelt (energy-limited melt: the 1.2 mK excess of column
+# 2803 k45 of the January state) and well above it (flux-limited melt).
+_MELT_CASES = [dict(t=273.1512, snow=2.0e-5, ice=3.0e-6),
+               dict(t=276.0, snow=2.0e-6, ice=1.0e-7)]
+
+
+def _melt(params, case, dtype=jnp.float32):
+    a = lambda v: jnp.asarray(v, dtype)  # noqa: E731
+    lvdcp, lsdcp = a(2.5e6 / 1004.0), a(2.834e6 / 1004.0)
+
+    def f(t, snow, ice):
+        return melt_falling_flux(t, a(1700.0), lsdcp, lvdcp, a(1.0e-5), snow,
+                                 ice, a(4.0e3), a(_DT), params)
+
+    return f, (a(case["t"]), a(case["snow"]), a(case["ice"]))
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("case", range(len(_MELT_CASES)))
+def test_melt_surrogate_derivative_keeps_echams_value(case, dtype):
+    """Melting with the limit held or not is ECHAM's, bit for bit, under jit."""
+    with jax.enable_x64(dtype == jnp.float64):
+        f_on, x = _melt(_DEFAULT, _MELT_CASES[case], dtype)
+        f_off, _ = _melt(_MELT_EXACT, _MELT_CASES[case], dtype)
+        for a, b in zip(jax.jit(f_on)(*x), jax.jit(f_off)(*x)):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_melt_surrogate_derivative_holds_the_energy_limit():
+    """Energy-limited: exact d(melt)/dT is cp/Lf per kelvin, held it is zero."""
+    f_on, x = _melt(_DEFAULT, _MELT_CASES[0])
+    f_off, _ = _melt(_MELT_EXACT, _MELT_CASES[0])
+    d_off = jax.jacfwd(f_off, argnums=0)(*x)
+    d_on = jax.jacfwd(f_on, argnums=0)(*x)
+    lf = (2.834e6 - 2.5e6) / 1004.0
+    # psmlt and pximlt (outputs 4, 5) both melt at the full energy limit.
+    np.testing.assert_allclose(float(d_off[4]), 1.0 / lf, rtol=1e-4)
+    np.testing.assert_allclose(float(d_off[5]), 1.0 / lf, rtol=1e-4)
+    for d in d_on:
+        assert float(d) == 0.0
+    # Reverse mode agrees.
+    g_on = jax.grad(lambda *a: f_on(*a)[5])(*x)
+    assert float(g_on) == 0.0
+
+
+def test_melt_surrogate_derivative_keeps_the_flux_slopes():
+    """Flux-limited melt keeps its exact derivative in the falling fluxes."""
+    for case in _MELT_CASES:
+        f_on, x = _melt(_DEFAULT, case)
+        f_off, _ = _melt(_MELT_EXACT, case)
+        j_on = jax.jacfwd(f_on, argnums=(1, 2))(*x)
+        j_off = jax.jacfwd(f_off, argnums=(1, 2))(*x)
+        for a, b in zip(jax.tree_util.tree_leaves(j_on),
+                        jax.tree_util.tree_leaves(j_off)):
+            assert bool(jnp.isfinite(a))
+            np.testing.assert_allclose(float(a), float(b), rtol=1e-6)
+    # Well above tmelt the melt is flux-limited and the temperature slope is
+    # zero either way.
+    f_off, x = _melt(_MELT_EXACT, _MELT_CASES[1])
+    assert float(jax.jacfwd(f_off, argnums=0)(*x)[5]) == 0.0
