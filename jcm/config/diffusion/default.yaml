@@ -17,6 +17,21 @@
 kind: auto
 scale: 1.0
 
+# Per-field multipliers on the chosen profile's damping timescales, applied
+# before ``scale`` (timescale * field_scale * scale). A value above 1 damps
+# that field more weakly. They exist because ``scale`` moves every field
+# together, so it cannot say which field's damping sets a given bias; ECHAM
+# likewise sets its vorticity, divergence, temperature and humidity
+# diffusion independently (``setdyn.f90`` / ``mo_hdiff.f90``). ``humidity``
+# also governs every other spectral tracer, as the shared vorticity+humidity
+# filter always damped them together. Setting ``vorticity`` and ``humidity``
+# differently splits that filter in two; all 1.0 leaves the model unchanged.
+field_scale:
+  temperature: 1.0
+  vorticity: 1.0
+  humidity: 1.0
+  divergence: 1.0
+
 # Whether the zonal mean (zonal wavenumber m = 0) is hyperdiffused:
 # null | true | false. null keeps the chosen profile's own choice: false for
 # the ECHAM ``lmidatm`` profiles (ECHAM's ``hdiff`` skips m = 0 at every level

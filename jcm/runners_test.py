@@ -865,6 +865,26 @@ class TestBuilders(unittest.TestCase):
             float(base.div_timescale) * 0.5,
         )
 
+    def test_build_diffusion_field_scale(self):
+        from jcm.diffusion import DiffusionFilter
+        base = DiffusionFilter.default()
+        cfg = _compose(["diffusion=default", "diffusion.scale=1.5",
+                        "diffusion.field_scale.temperature=2.0",
+                        "diffusion.field_scale.humidity=3.0"])
+        d = build_diffusion(cfg)
+        self.assertAlmostEqual(float(d.temp_timescale),
+                               float(base.temp_timescale) * 3.0)
+        self.assertAlmostEqual(float(d.vor_q_timescale),
+                               float(base.vor_q_timescale) * 1.5)
+        self.assertAlmostEqual(float(d.q_timescale),
+                               float(base.vor_q_timescale) * 4.5)
+        self.assertAlmostEqual(float(d.div_timescale),
+                               float(base.div_timescale) * 1.5)
+
+    def test_build_diffusion_default_field_scale_is_identity(self):
+        cfg = _compose(["diffusion=default"])
+        self.assertIsNone(build_diffusion(cfg).q_timescale)
+
     def test_build_model_held_suarez(self):
         cfg = _compose([
             "physics=held_suarez",

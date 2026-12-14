@@ -934,15 +934,35 @@ class DinosaurDycore(DynamicalCore):
             replace_fn=lambda u_next, u_temp: u_next.replace(divergence=u_temp.divergence),
             level_orders=self.diffusion.level_orders_div,
         )
+        # Vorticity and the tracers (humidity included) share one filter unless
+        # the config gives the tracers their own timescale (``q_timescale``),
+        # in which case each gets a filter that replaces only its own field.
+        split_q = self.diffusion.q_timescale is not None
         diffuse_vor_q = self._make_diffusion_fn(
             self.diffusion.vor_q_timescale,
             self.diffusion.vor_q_order,
-            replace_fn=lambda u_next, u_temp: u_next.replace(
-                vorticity=u_temp.vorticity,
-                tracers=dict(u_temp.tracers),
-            ),
+            replace_fn=(
+                (lambda u_next, u_temp: u_next.replace(
+                    vorticity=u_temp.vorticity))
+                if split_q else
+                (lambda u_next, u_temp: u_next.replace(
+                    vorticity=u_temp.vorticity,
+                    tracers=dict(u_temp.tracers),
+                ))),
             level_orders=self.diffusion.level_orders_vor_q,
         )
+        diffuse_q = None if not split_q else self._make_diffusion_fn(
+            self.diffusion.q_timescale,
+            self.diffusion.vor_q_order,
+            replace_fn=lambda u_next, u_temp: u_next.replace(
+                tracers=dict(u_temp.tracers)),
+            level_orders=self.diffusion.level_orders_vor_q,
+        )
+        if split_q:
+            diffuse_vor, diffuse_tracers = diffuse_vor_q, diffuse_q
+
+            def diffuse_vor_q(u, u_next):
+                return diffuse_tracers(u, diffuse_vor(u, u_next))
         diffuse_temp = self._make_diffusion_fn(
             self.diffusion.temp_timescale,
             self.diffusion.temp_order,

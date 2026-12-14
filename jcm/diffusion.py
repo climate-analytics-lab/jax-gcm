@@ -16,6 +16,7 @@ reference tables are indexed and what happens off them.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 from typing import Optional
@@ -236,6 +237,14 @@ class DiffusionFilter:
     div_timescale: jnp.float_
     div_order: jnp.int_
 
+    # Timescale of the humidity (and every other spectral tracer) damping when
+    # it is set apart from vorticity. ``None`` (the default) keeps ECHAM's and
+    # SPEEDY's single ``vor_q`` filter for vorticity and tracers together; a
+    # value splits it into a vorticity filter (``vor_q_timescale``) and a
+    # tracer filter (this timescale), both of order ``vor_q_order`` and the
+    # ``level_orders_vor_q`` profile. Set through :meth:`with_field_scales`.
+    q_timescale: Optional[float] = None
+
     # Optional per-level orders. Shape (nlev,). Leave None for uniform order.
     level_orders_div: Optional[jnp.ndarray] = None
     level_orders_vor_q: Optional[jnp.ndarray] = None
@@ -420,28 +429,57 @@ class DiffusionFilter:
             )
 
     def scaled(self, scale: float) -> "DiffusionFilter":
-        """Return a copy with all three timescales multiplied by ``scale``.
+        """Return a copy with all the timescales multiplied by ``scale``.
 
         ``scale == 1.0`` returns ``self`` unchanged (identity), so the
         SPEEDY-tuned configs stay bit-for-bit as before.
         """
         if scale == 1.0:
             return self
-        return DiffusionFilter(
+        return dataclasses.replace(
+            self,
             div_timescale=self.div_timescale * scale,
-            div_order=self.div_order,
             vor_q_timescale=self.vor_q_timescale * scale,
-            vor_q_order=self.vor_q_order,
             temp_timescale=self.temp_timescale * scale,
-            temp_order=self.temp_order,
-            level_orders_div=self.level_orders_div,
-            level_orders_vor_q=self.level_orders_vor_q,
-            level_orders_temp=self.level_orders_temp,
-            diffuse_zonal_mean=self.diffuse_zonal_mean,
-            frictional_heating=self.frictional_heating,
-            upper_drag_timescale=self.upper_drag_timescale,
-            upper_diffusion_timescale=self.upper_diffusion_timescale,
-            upper_taper_sigma=self.upper_taper_sigma,
+            q_timescale=(None if self.q_timescale is None
+                         else self.q_timescale * scale),
+        )
+
+    def with_field_scales(
+        self,
+        temperature: float = 1.0,
+        vorticity: float = 1.0,
+        humidity: float = 1.0,
+        divergence: float = 1.0,
+    ) -> "DiffusionFilter":
+        """Return a copy with each field's damping timescale scaled separately.
+
+        Each argument multiplies that field's e-folding time at the largest
+        wavenumber (a value above 1 damps it more weakly), as ECHAM sets
+        ``difvo``, ``difd``, ``dift`` and the humidity diffusion
+        independently (``setdyn.f90`` / ``mo_hdiff.f90``). ``humidity`` also
+        governs every other spectral tracer, which this filter has always
+        damped together with humidity. When ``vorticity`` and ``humidity``
+        differ the shared ``vor_q`` filter is split in two
+        (:attr:`q_timescale`); when they are equal it stays one filter, so
+        all-1.0 arguments return ``self`` and the compiled model is untouched.
+        The result composes with :meth:`scaled`.
+        """
+        if temperature == vorticity == humidity == divergence == 1.0:
+            return self
+        q_tau = None
+        if humidity != vorticity:
+            base_q = (self.vor_q_timescale if self.q_timescale is None
+                      else self.q_timescale)
+            q_tau = base_q * humidity
+        elif self.q_timescale is not None:
+            q_tau = self.q_timescale * humidity
+        return dataclasses.replace(
+            self,
+            div_timescale=self.div_timescale * divergence,
+            vor_q_timescale=self.vor_q_timescale * vorticity,
+            temp_timescale=self.temp_timescale * temperature,
+            q_timescale=q_tau,
         )
 
     @property

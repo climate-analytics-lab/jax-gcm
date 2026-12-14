@@ -780,7 +780,10 @@ def build_diffusion(cfg: DictConfig) -> DiffusionFilter:
     profile for the configured grid, or ``echam_t63_l47`` / ``echam_t85_l47``
     to pin a specific named profile regardless of grid.
     ``cfg.diffusion.scale`` still multiplies the chosen profile's timescales
-    — keep the existing SPEEDY-tuned configs working unchanged.
+    — keep the existing SPEEDY-tuned configs working unchanged — and
+    ``cfg.diffusion.field_scale.{temperature,vorticity,humidity,divergence}``
+    multiply one field's timescale each (see
+    :meth:`jcm.diffusion.DiffusionFilter.with_field_scales`).
     """
     diffusion = cfg.get("diffusion", None)
     kind = "auto" if diffusion is None else str(diffusion.get("kind", "auto"))
@@ -840,6 +843,17 @@ def build_diffusion(cfg: DictConfig) -> DiffusionFilter:
         )
 
     base.validate_layers(layers)
+
+    # Per-field multipliers on the chosen profile's timescales, applied before
+    # the global ``scale`` so the two compose (timescale * field * scale).
+    fs = None if diffusion is None else diffusion.get("field_scale", None)
+    if fs is not None:
+        base = base.with_field_scales(
+            temperature=float(fs.get("temperature", 1.0)),
+            vorticity=float(fs.get("vorticity", 1.0)),
+            humidity=float(fs.get("humidity", 1.0)),
+            divergence=float(fs.get("divergence", 1.0)),
+        )
     return base.scaled(scale)
 
 

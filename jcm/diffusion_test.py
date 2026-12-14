@@ -326,6 +326,112 @@ class DiffusionFilterScaledTest(unittest.TestCase):
 
 
 
+class FieldScalesTest(unittest.TestCase):
+    """``with_field_scales``: per-field multipliers on the damping timescales."""
+
+    def test_all_ones_is_identity(self):
+        base = DiffusionFilter.default()
+        self.assertIs(base.with_field_scales(), base)
+
+    def test_each_multiplier_touches_only_its_field(self):
+        base = DiffusionFilter.default()
+        b = {"temp": base.temp_timescale, "vor": base.vor_q_timescale,
+             "div": base.div_timescale}
+        t = base.with_field_scales(temperature=2.0)
+        self.assertEqual((t.temp_timescale, t.vor_q_timescale, t.div_timescale,
+                          t.q_timescale),
+                         (2 * b["temp"], b["vor"], b["div"], None))
+        v = base.with_field_scales(vorticity=3.0)
+        self.assertEqual((v.temp_timescale, v.vor_q_timescale, v.div_timescale,
+                          v.q_timescale),
+                         (b["temp"], 3 * b["vor"], b["div"], b["vor"]))
+        q = base.with_field_scales(humidity=4.0)
+        self.assertEqual((q.temp_timescale, q.vor_q_timescale, q.div_timescale,
+                          q.q_timescale),
+                         (b["temp"], b["vor"], b["div"], 4 * b["vor"]))
+        d = base.with_field_scales(divergence=5.0)
+        self.assertEqual((d.temp_timescale, d.vor_q_timescale, d.div_timescale,
+                          d.q_timescale),
+                         (b["temp"], b["vor"], 5 * b["div"], None))
+
+    def test_equal_vorticity_and_humidity_keep_one_filter(self):
+        f = DiffusionFilter.default().with_field_scales(vorticity=2.0, humidity=2.0)
+        self.assertIsNone(f.q_timescale)
+        self.assertEqual(f.vor_q_timescale, 2 * 12 * 3600)
+
+    def test_composes_with_global_scale(self):
+        f = DiffusionFilter.default().with_field_scales(
+            vorticity=2.0, humidity=3.0).scaled(1.5)
+        self.assertEqual(f.vor_q_timescale, 12 * 3600 * 2.0 * 1.5)
+        self.assertEqual(f.q_timescale, 12 * 3600 * 3.0 * 1.5)
+        self.assertEqual(f.temp_timescale, 24 * 3600 * 1.5)
+
+    def test_preserves_other_settings(self):
+        base = DiffusionFilter.echam_lmidatm(63, 47)
+        f = base.with_field_scales(temperature=2.0)
+        npt.assert_array_equal(f.level_orders_temp, base.level_orders_temp)
+        self.assertFalse(f.diffuses_zonal_mean)
+
+
+class FieldScalesDycoreTest(unittest.TestCase):
+    """Each multiplier changes the damping of its own field in the dycore."""
+
+    def _damping(self, diffusion):
+        """Ratio filtered/unfiltered per field for random modal fields."""
+        import jax
+
+        from jcm.dycore.dinosaur.dycore import DinosaurDycore
+        from jcm.physics.echam.echam_levels import get_echam_levels
+        from jcm.terrain import TerrainData
+        from jcm.utils import get_coords
+
+        coords = get_coords(get_echam_levels(47), spectral_truncation=21)
+        dycore = DinosaurDycore(coords=coords,
+                                terrain=TerrainData.aquaplanet(coords),
+                                dt_seconds=720.0, diffusion=diffusion)
+        state = dycore.initial_state(None, random_seed=0)
+        grid = coords.horizontal
+
+        def noise(seed, like):
+            n = jax.random.normal(jax.random.PRNGKey(seed), like.shape)
+            return grid.clip_wavenumbers(n * 1e-5)
+
+        state = state.replace(
+            vorticity=noise(1, state.vorticity),
+            divergence=noise(2, state.divergence),
+            temperature_variation=noise(3, state.temperature_variation),
+            tracers={"specific_humidity": noise(4, state.vorticity)},
+        )
+        out = state
+        for f in dycore._filters:
+            out = f(state, out)
+
+        def ratio(a, b):
+            a, b = np.asarray(a), np.asarray(b)
+            return b[:, 1, -2] / a[:, 1, -2]
+        return {
+            "temperature": ratio(state.temperature_variation,
+                                 out.temperature_variation),
+            "vorticity": ratio(state.vorticity, out.vorticity),
+            "humidity": ratio(state.tracers["specific_humidity"],
+                              out.tracers["specific_humidity"]),
+            "divergence": ratio(state.divergence, out.divergence),
+        }
+
+    def test_each_multiplier_changes_only_its_field(self):
+        base = DiffusionFilter.default()
+        ref = self._damping(base)
+        for field in ref:
+            out = self._damping(base.with_field_scales(**{field: 3.0}))
+            for other in ref:
+                if other == field:
+                    # damping rate is -log(ratio): weaker by about 3x
+                    rate_ref, rate = -np.log(ref[other]), -np.log(out[other])
+                    npt.assert_allclose(rate, rate_ref / 3.0, rtol=2e-3)
+                else:
+                    npt.assert_allclose(out[other], ref[other], rtol=1e-6)
+
+
 class ZonalMeanExemptionTest(unittest.TestCase):
     """ECHAM's ``lmidatm`` hyperdiffusion leaves the zonal mean alone.
 
