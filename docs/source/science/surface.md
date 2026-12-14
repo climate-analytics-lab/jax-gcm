@@ -227,7 +227,14 @@ evaluated at ``T``, ``T_w`` the water temperature below (``min(SST, 273.2 − 1.
 It is solved by five Newton iterations per step from the near-surface air temperature
 and enters the ice-weighted sea temperature ``tsea`` exactly as the capped SST did, so
 the emitted longwave, the sensible and latent fluxes and the published skin
-temperature all see it. A prescribed ``sea_ice_temperature`` still wins; off (the
+temperature all see it. Each iterate is projected onto [150 K, 273.15 K] and the Newton slope
+is floored by the emission slope ``4 ε σ T³`` plus the conductance, not the conductance alone:
+in a strongly stable column the turbulent flux falls with ``T`` fast enough to cancel the rest of
+the slope, and over a polar plateau, where the lapse-rate extrapolation of the lowest level to
+sea level puts the sea-tile air tens of kelvin above the surface, a conductance-only step is
+hundreds of kelvin long and lands where the Tetens saturation of ``get_qsat`` is singular. The
+sea tile has zero weight at such a land point, but a non-finite flux still enters the grid mean
+through ``sea + fmask·(land − sea)``. A prescribed ``sea_ice_temperature`` still wins; off (the
 default) is the capped SST bit for bit.
 
 **What SPEEDY does.** ``sea_model.f90`` carries a sea-ice slab: the ice temperature is

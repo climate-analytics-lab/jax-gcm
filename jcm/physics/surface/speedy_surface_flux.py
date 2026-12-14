@@ -122,6 +122,13 @@ SEA_ICE_FREEZING_TEMPERATURE = 273.2 - 1.8
 #: it cannot be warmer than 0 C however strong the sun; the surplus melts.
 SEA_ICE_MELTING_TEMPERATURE = 273.15
 
+#: Lower bound [K] of an ice-surface Newton iterate. No physical ice surface
+#: is this cold (Antarctic records are ~184 K); the bound only keeps an iterate
+#: that overshoots inside the range where the Tetens saturation of
+#: ``get_qsat`` is finite (it is singular at 35.86 K), so it never binds in a
+#: converged column.
+SEA_ICE_MIN_TEMPERATURE = 150.0
+
 #: Newton iterations of the ice-surface energy balance. The residual is a
 #: concave function of the temperature with kinks where the stability factor
 #: leaves its clipped plateaux; from the air-temperature first guess the
@@ -159,8 +166,8 @@ def _ice_surface_temperature(air, sfp, rsds, rlds, esbc, alb_ice, t_start):
     term free of any state the host would have to checkpoint.
 
     The solve is a fixed number of Newton iterations started from ``t_start``
-    (the capped SST); each iterate is capped at the melting point, which is
-    the projection of the iteration onto the physical range, and the
+    (the capped SST); each iterate is projected onto the physical range
+    ``[SEA_ICE_MIN_TEMPERATURE, SEA_ICE_MELTING_TEMPERATURE]``, and the
     stability factor is re-evaluated at each iterate. The unrolled
     iterations are differentiable end to end, so ``ice_thickness`` and
     ``ice_conductivity`` are ordinary gradient leaves (their gradient is
@@ -203,12 +210,22 @@ def _ice_surface_temperature(air, sfp, rsds, rlds, esbc, alb_ice, t_start):
         # (the factor falls from its 1 + fstab plateau to well below 1 within
         # a few kelvin) and without which the iteration crawls. It is held
         # out of the gradient (Newton's step is exact at the root whatever
-        # slope scales it), and floored by the conductance alone so a
-        # strongly stable column, where the turbulent flux decreases with
-        # ``t``, cannot flatten or flip it.
+        # slope scales it). In a strongly stable column the turbulent flux
+        # *decreases* with ``t`` fast enough to cancel the whole slope, so the
+        # slope is floored by what is always there: the emission's
+        # ``4 eps sigma t^3`` plus the conduction. Flooring by the conduction
+        # alone (about 1 W m-2 K-1, a fifth of the emission slope) lets a
+        # residual of a few hundred W m-2 throw the iterate by hundreds of
+        # kelvin, to ~4 K, where the Tetens saturation of ``get_qsat`` is
+        # singular and the NaN, merged into the grid-mean fluxes through
+        # ``sea + fmask * (land - sea)``, takes the whole spectral state with
+        # it the next step. That happens over the polar plateaux, where the
+        # lapse-rate extrapolation of the lowest level to sea level puts the
+        # "sea" air ~60 K above a sea tile that has zero weight there.
         residual, dresidual = jax.jvp(imbalance, (t,), (jnp.ones_like(t),))
-        slope = jnp.maximum(-jax.lax.stop_gradient(dresidual), conductance)
-        t = jnp.minimum(t + residual / slope, tmelt)
+        slope = jnp.maximum(-jax.lax.stop_gradient(dresidual),
+                            conductance + 4.0 * esbc * jax.lax.stop_gradient(t) ** 3.0)
+        t = jnp.clip(t + residual / slope, SEA_ICE_MIN_TEMPERATURE, tmelt)
     return t
 
 

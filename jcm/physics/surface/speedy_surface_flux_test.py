@@ -30,8 +30,8 @@ from jcm.physics.speedy.speedy_coords import (
     SpeedyCoords, compute_speedy_vertical_coords, get_speedy_coords)
 from jcm.physics.speedy.test_utils import convert_to_speedy_latitudes
 from jcm.physics.surface.speedy_surface_flux import (
-    SEA_ICE_FREEZING_TEMPERATURE, SEA_ICE_MELTING_TEMPERATURE,
-    _extrapolate_to_surface, _stability_factor, drag_heating,
+    SEA_ICE_FREEZING_TEMPERATURE, SEA_ICE_MELTING_TEMPERATURE, SEA_ICE_MIN_TEMPERATURE,
+    NearSurfaceAir, _extrapolate_to_surface, _ice_surface_temperature, _stability_factor, drag_heating,
     get_orog_land_sfc_drag, get_surface_fluxes)
 from jcm.physics_interface import PhysicsState, PhysicsTendency
 
@@ -766,7 +766,7 @@ class TestSeaIceFluxes(unittest.TestCase):
         """Cold air over ice whose ocean is held at freezing, as under a
         coupled clamping ocean: the ice's skin is the only cold surface.
         """
-        return build_inputs(aquaplanet=True, ta=250.0, rh=0.7, ua=5.0, va=2.0,
+        return build_inputs(aquaplanet=True, ta=250.0, rh=0.7, ua=ua, va=va,
                             sst=self.SSTFR, rlds=200.0, sice=sice,
                             sea_ice_temperature=t_ice)
 
@@ -802,7 +802,7 @@ class TestSeaIceSurfaceBalance(unittest.TestCase):
     ESBC = 0.98 * c.sbc
 
     def _args(self, *, balance=True, rsds=0.0, rlds=150.0, ta=250.0, sice=1.0,
-              thickness=None, conductivity=None, **kwargs):
+              thickness=None, conductivity=None, ua=5.0, va=2.0, **kwargs):
         args = build_inputs(aquaplanet=True, ta=ta, rh=0.7, ua=5.0, va=2.0,
                             sst=self.SSTFR, rsds=rsds, rlds=rlds, sice=sice,
                             **kwargs)
@@ -876,6 +876,47 @@ class TestSeaIceSurfaceBalance(unittest.TestCase):
         self.assertTrue(jnp.allclose(t, SEA_ICE_MELTING_TEMPERATURE, atol=1e-4))
         # the cap holds because the uncapped balance would be warmer still
         self.assertGreater(float(jnp.min(self._balance_residual(args, t))), 0.0)
+
+    def test_strongly_stable_column_over_a_warm_extrapolated_air_stays_finite(self):
+        """The columns that sent a Newton iterate to ~4 K and the model to NaN.
+
+        Over the East Antarctic plateau the lapse-rate extrapolation of the
+        lowest level to sea level puts the (zero-weight) sea tile's air at
+        291 K, 17 K above its dry-adiabatic reference and 20 K above the ice
+        first guess. The stability factor then falls with ``t`` so fast that
+        the turbulent flux's slope cancels the balance's (``dresidual`` > 0 at
+        the first guess), the old slope floor (the conduction alone,
+        0.85 W m-2 K-1) turned a -220 W m-2 residual into a -260 K step, and
+        ``get_qsat`` is singular at 35.9 K. The numbers are those of the step
+        that failed, swept over the density-wind product (the NaN band of the
+        old solver is 9 to 14 kg m-2 s-1 there). The step is scaled by at
+        least the emission and conduction slopes, so every iterate stays in
+        range and the balance closes.
+        """
+        sfp = dataclasses.replace(Parameters.default().surface_flux,
+                                  lice_balance=jnp.asarray(True), fstab=0.6396, dtheta=1.547)
+        rho_wind = jnp.linspace(8.0, 40.0, 60)
+        ones = jnp.ones_like(rho_wind)
+        air = NearSurfaceAir(
+            psa=0.6665 * ones, u_wind=0.0 * ones, v_wind=0.0 * ones,
+            u_bottom=0.0 * ones, v_bottom=0.0 * ones,
+            t_land=290.88 * ones, t_sea=290.88 * ones,
+            t2_land=274.03 * ones, t2_sea=274.03 * ones,
+            q_land=0.0 * ones, q_sea=0.0 * ones, rho_wind=rho_wind)
+        absorbed = 39.6 * ones
+        t = _ice_surface_temperature(
+            air, sfp, 0.0 * ones, absorbed, 0.98 * c.sbc, 0.6,
+            SEA_ICE_FREEZING_TEMPERATURE * ones)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(t))))
+        self.assertTrue(bool(jnp.all(t >= SEA_ICE_MIN_TEMPERATURE)))
+        self.assertTrue(bool(jnp.all(t <= SEA_ICE_MELTING_TEMPERATURE)))
+        # in range is not enough: the fixed iteration must also have closed the balance
+        turb = sfp.chs * rho_wind * _stability_factor(t, air.t2_sea, sfp)
+        conduction = (sfp.ice_conductivity / sfp.ice_thickness
+                      * (SEA_ICE_FREEZING_TEMPERATURE - t))
+        residual = (absorbed - 0.98 * c.sbc * t ** 4 - turb * c.cpd * (t - air.t_sea)
+                    - alhc * turb * (get_qsat(t, air.psa, 1.0) - air.q_sea) + conduction)
+        self.assertLess(float(jnp.max(jnp.abs(residual))), 1.0)
 
     def test_ice_fraction_weights_the_balance_temperature(self):
         full = get_surface_fluxes(**self._args(sice=1.0))[1].surface_flux.tsfc
