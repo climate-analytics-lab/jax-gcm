@@ -149,8 +149,8 @@ def melt_energy_limit_derivative(melt_capacity, params: CloudParams2M):
     /(Ls - Lv)`` [kg/m^2/s], with ``Ls - Lv = Lf`` over cp. The callers form
     that value; this returns it unchanged.
 
-    With ``params.melt_surrogate_derivative`` (the default) its derivative
-    is that of the limit held at its value (zero). Where the limit binds,
+    With ``params.melt_surrogate_derivative`` (off by default) its
+    derivative is that of the limit held at its value (zero). Where the limit binds,
     the layer sits just above ``tmelt`` and its exact slope, ``cp/Lf`` per
     kelvin of ``T_m1``, is multiplied by what the same step does with the
     melt: in a clear layer the melt water of the falling ice evaporates
@@ -162,8 +162,8 @@ def melt_energy_limit_derivative(melt_capacity, params: CloudParams2M):
     because the next step starts below ``tmelt``, where its slope is 1,
     while the tangent compounds the factor at every step whose anchor lands
     above. Held, melting still responds to the falling fluxes, and the
-    switch at ``tmelt`` keeps its (zero) reference derivative. False: the
-    exact derivative.
+    switch at ``tmelt`` keeps its (zero) reference derivative. False (the
+    default): the exact derivative, the forward map's own slope.
     """
     if not params.melt_surrogate_derivative:
         return melt_capacity

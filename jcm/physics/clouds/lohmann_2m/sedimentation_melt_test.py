@@ -7,8 +7,8 @@ already in the layer (ECHAM's single speed) or the incoming flux's own;
 ``sediment_surrogate_derivative`` keeps the selected form's value and gives it
 the two-population form's derivative. The slope tests use the exact
 derivative of each form (``_ECHAM`` and friends have the selector off).
-``melt_surrogate_derivative`` keeps the melt energy limit's value and holds it
-in the derivative.
+``melt_surrogate_derivative`` (off by default) keeps the melt energy limit's
+value and holds it in the derivative.
 """
 
 import dataclasses
@@ -251,6 +251,7 @@ def test_surrogate_derivative_gradients():
 
 
 _MELT_EXACT = dataclasses.replace(_DEFAULT, melt_surrogate_derivative=False)
+_MELT_HELD = dataclasses.replace(_DEFAULT, melt_surrogate_derivative=True)
 # Layers just above tmelt (energy-limited melt: the 1.2 mK excess of column
 # 2803 k45 of the January state) and well above it (flux-limited melt).
 _MELT_CASES = [dict(t=273.1512, snow=2.0e-5, ice=3.0e-6),
@@ -273,7 +274,7 @@ def _melt(params, case, dtype=jnp.float32):
 def test_melt_surrogate_derivative_keeps_echams_value(case, dtype):
     """Melting with the limit held or not is ECHAM's, bit for bit, under jit."""
     with jax.enable_x64(dtype == jnp.float64):
-        f_on, x = _melt(_DEFAULT, _MELT_CASES[case], dtype)
+        f_on, x = _melt(_MELT_HELD, _MELT_CASES[case], dtype)
         f_off, _ = _melt(_MELT_EXACT, _MELT_CASES[case], dtype)
         for a, b in zip(jax.jit(f_on)(*x), jax.jit(f_off)(*x)):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
@@ -281,7 +282,7 @@ def test_melt_surrogate_derivative_keeps_echams_value(case, dtype):
 
 def test_melt_surrogate_derivative_holds_the_energy_limit():
     """Energy-limited: exact d(melt)/dT is cp/Lf per kelvin, held it is zero."""
-    f_on, x = _melt(_DEFAULT, _MELT_CASES[0])
+    f_on, x = _melt(_MELT_HELD, _MELT_CASES[0])
     f_off, _ = _melt(_MELT_EXACT, _MELT_CASES[0])
     d_off = jax.jacfwd(f_off, argnums=0)(*x)
     d_on = jax.jacfwd(f_on, argnums=0)(*x)
@@ -299,7 +300,7 @@ def test_melt_surrogate_derivative_holds_the_energy_limit():
 def test_melt_surrogate_derivative_keeps_the_flux_slopes():
     """Flux-limited melt keeps its exact derivative in the falling fluxes."""
     for case in _MELT_CASES:
-        f_on, x = _melt(_DEFAULT, case)
+        f_on, x = _melt(_MELT_HELD, case)
         f_off, _ = _melt(_MELT_EXACT, case)
         j_on = jax.jacfwd(f_on, argnums=(1, 2))(*x)
         j_off = jax.jacfwd(f_off, argnums=(1, 2))(*x)

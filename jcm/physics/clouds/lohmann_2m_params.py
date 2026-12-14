@@ -285,14 +285,16 @@ class CloudParams2M:
     sediment_surrogate_derivative: bool = struct.field(
         pytree_node=False, default=True)
     # ``melt_surrogate_derivative``: the energy limit of melting falling
-    # snow and ice has ECHAM's value and, by default, the derivative of the
-    # limit held at that value. Its exact slope, compounded with the same
-    # step's evaporation or sublimation of the melt, makes a layer just above
-    # tmelt map a temperature perturbation to about -6.6 or +7.5 times itself
-    # per step (#1281). False: the exact derivative. See
-    # ``lohmann_2m/types.py::melt_energy_limit_derivative``.
+    # snow and ice has ECHAM's value; True holds the limit at that value in
+    # the derivative. Its exact slope, compounded with the same step's
+    # evaporation or sublimation of the melt, makes a layer just above tmelt
+    # map a temperature perturbation to about -6.6 or +7.5 times itself per
+    # step (#1281), but that is the forward map's own slope, and no
+    # amplification event of a 7-day T63 tangent catalogue ran through it,
+    # nor did holding it change any scored horizon. False (the default): the
+    # exact derivative. See ``lohmann_2m/types.py::melt_energy_limit_derivative``.
     melt_surrogate_derivative: bool = struct.field(
-        pytree_node=False, default=True)
+        pytree_node=False, default=False)
 
     # The truncation whose resolution defaults the parameters were built from
     # (metadata for the host's grid check; not read by the scheme). ``None`` is
