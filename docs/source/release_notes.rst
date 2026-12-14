@@ -24,6 +24,13 @@ New capabilities
   non-finite; named controls cover an SST offset, a convection and a cloud
   parameter, and sea-salt and SO2 emission scales. See
   :doc:`design/multi_step_differentiation`.
+- **The sensitivity check can take its tangent on several ensemble members.**
+  ``sensitivity.tangent.members=N`` runs a tangent from the initial state of
+  each of the first N finite-difference members and reports the median, which a
+  burst in one trajectory's tangent does not move. The dataset carries every
+  member's tangent (``tangent_by_member``) and the number of members whose own
+  tangent is informative (``single_informative``). Each extra member costs one
+  more tangent rollout.
 - **The sensitivity check reports tangent growth per state variable.** The
   state variables carry different units, so a single growth factor over the
   whole state is not meaningful. Each variable's tangent is measured against

@@ -199,9 +199,24 @@ scored: the number of informative pairs, and the horizon at which they stop.
 `jcm.sensitivity_check.run_check` takes a `Rollout`, an initial state and
 carry, a base control value and a direction, and does the following.
 
-- One tangent rollout on the unperturbed member along the direction. If the
-  tangent goes non-finite the step is recorded and the tangent stops; the
-  finite differences carry on and fill every horizon.
+- One tangent rollout along the direction on each of the first
+  `tangent_members` members (default 1), each from the initial state that
+  member's finite differences start from. If a tangent goes non-finite the
+  step is recorded and that tangent stops; the finite differences carry on and
+  fill every horizon. The tangent of the check is the median over the
+  members' tangents. A tangent can be dominated by a single column for a few
+  steps, and the step at which that happens differs between trajectories that
+  differ by round-off, so one tangent is a noisy estimate of the derivative in
+  the same way one finite-difference pair is. A median over trajectories
+  discards a burst on a minority of them; a mean would be dragged by it. The
+  median is formed from the members that are finite at the horizon, and the
+  horizon is reported non-finite when fewer than `ceil(n / 2)` of the `n`
+  tangent members are finite there, so a median is never formed from a
+  minority. Every member's own tangent is kept (`tangent_by_member`), and
+  `single_informative` counts, per objective and horizon, the members whose own
+  tangent would pass the informative test; the summary shows it as `k/N`. Each
+  extra tangent member costs one more tangent rollout, about three forward
+  runs.
 - Two primal rollouts per member, at `theta +- h d`. Member 0 is unperturbed;
   member `m` adds nodal white noise of standard deviation `amplitude * 250 K`
   (default `amplitude = 1e-6`, 2.5e-4 K), spectrally truncated, to the
@@ -225,7 +240,8 @@ carry, a base control value and a direction, and does the following.
 
 The verdict arithmetic is a pure function of numbers (`verdict`), tested on
 hand-made values. The result is a dataclass with `to_dataset()`, an
-`xarray.Dataset` with dimensions `objective`, `horizon` and `member`, and a
+`xarray.Dataset` with dimensions `objective`, `horizon`, `member` and
+`tangent_member`, and a
 `summary()` table for the log.
 
 ### Objectives

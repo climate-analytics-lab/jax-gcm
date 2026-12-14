@@ -678,6 +678,8 @@ the tangent, the ensemble-mean finite difference and whether the tangent is
 informative, and writes the result as a netCDF file. The named files in
 ``jcm/config/sensitivity/`` cover an SST offset, convection and cloud
 parameters, and sea-salt and SO2 emission scales.
+``sensitivity.tangent.members=N`` takes the tangent on N ensemble members
+and reports the median.
 :doc:`design/multi_step_differentiation` defines "informative", explains why
 a single-trajectory finite difference is not a reference, and covers detached
 terms and fixed-meteorology runs.
