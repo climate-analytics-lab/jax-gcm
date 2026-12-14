@@ -3,7 +3,6 @@ import math
 import warnings
 from typing import Any
 
-import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
