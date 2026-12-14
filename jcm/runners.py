@@ -854,6 +854,15 @@ def build_diffusion(cfg: DictConfig) -> DiffusionFilter:
             humidity=float(fs.get("humidity", 1.0)),
             divergence=float(fs.get("divergence", 1.0)),
         )
+    # Per-field Laplacian power (null keeps the profile's own order).
+    fo = None if diffusion is None else diffusion.get("field_order", None)
+    if fo is not None:
+        def _o(k):
+            v = fo.get(k, None)
+            return None if v is None else int(v)
+        base = base.with_field_orders(
+            temperature=_o("temperature"), vorticity=_o("vorticity"),
+            humidity=_o("humidity"), divergence=_o("divergence"))
     return base.scaled(scale)
 
 

@@ -935,9 +935,17 @@ class DinosaurDycore(DynamicalCore):
             level_orders=self.diffusion.level_orders_div,
         )
         # Vorticity and the tracers (humidity included) share one filter unless
-        # the config gives the tracers their own timescale (``q_timescale``),
+        # the config gives the tracers their own timescale or order (``q_timescale``,
+        # ``q_order``),
         # in which case each gets a filter that replaces only its own field.
-        split_q = self.diffusion.q_timescale is not None
+        split_q = (self.diffusion.q_timescale is not None
+                   or self.diffusion.q_order is not None)
+        q_tau = (self.diffusion.vor_q_timescale
+                 if self.diffusion.q_timescale is None
+                 else self.diffusion.q_timescale)
+        q_order = (self.diffusion.vor_q_order
+                   if self.diffusion.q_order is None
+                   else self.diffusion.q_order)
         diffuse_vor_q = self._make_diffusion_fn(
             self.diffusion.vor_q_timescale,
             self.diffusion.vor_q_order,
@@ -952,8 +960,8 @@ class DinosaurDycore(DynamicalCore):
             level_orders=self.diffusion.level_orders_vor_q,
         )
         diffuse_q = None if not split_q else self._make_diffusion_fn(
-            self.diffusion.q_timescale,
-            self.diffusion.vor_q_order,
+            q_tau,
+            q_order,
             replace_fn=lambda u_next, u_temp: u_next.replace(
                 tracers=dict(u_temp.tracers)),
             level_orders=self.diffusion.level_orders_vor_q,

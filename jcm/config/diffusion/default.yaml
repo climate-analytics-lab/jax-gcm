@@ -32,6 +32,21 @@ field_scale:
   humidity: 1.0
   divergence: 1.0
 
+# Per-field order p of the damping exp(-dt/tau * (n(n+1)/(N(N+1)))**p), i.e.
+# del^(2p): 1 = del^2, 2 = del^4, 4 = del^8; null keeps the profile's own
+# order (SPEEDY default: divergence 1, vorticity/humidity/temperature 2).
+# tau stays the e-folding time at the truncation limit N, so a higher order
+# spares the larger scales without loosening the smallest ones. SPEEDY's own
+# ``horizontal_diffusion.f90`` uses p = 4 (``npowhd``) for all of them.
+# Uniform-order profiles only (``kind: default``); a per-level ECHAM profile
+# rejects an override. Leaving humidity null while changing vorticity keeps
+# humidity at its present order.
+field_order:
+  temperature: null
+  vorticity: null
+  humidity: null
+  divergence: null
+
 # Whether the zonal mean (zonal wavenumber m = 0) is hyperdiffused:
 # null | true | false. null keeps the chosen profile's own choice: false for
 # the ECHAM ``lmidatm`` profiles (ECHAM's ``hdiff`` skips m = 0 at every level

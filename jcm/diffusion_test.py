@@ -373,11 +373,44 @@ class FieldScalesTest(unittest.TestCase):
         self.assertFalse(f.diffuses_zonal_mean)
 
 
+class FieldOrdersTest(unittest.TestCase):
+    """``with_field_orders``: per-field Laplacian power."""
+
+    def test_all_none_is_identity(self):
+        base = DiffusionFilter.default()
+        self.assertIs(base.with_field_orders(), base)
+
+    def test_each_order_touches_only_its_field(self):
+        base = DiffusionFilter.default()
+        d = base.with_field_orders(divergence=2)
+        self.assertEqual((d.div_order, d.vor_q_order, d.temp_order, d.q_order),
+                         (2, 2, 2, None))
+        t = base.with_field_orders(temperature=4)
+        self.assertEqual((t.div_order, t.vor_q_order, t.temp_order, t.q_order),
+                         (1, 2, 4, None))
+        v = base.with_field_orders(vorticity=4)
+        # humidity keeps order 2, so the shared filter splits
+        self.assertEqual((v.vor_q_order, v.q_order), (4, 2))
+        q = base.with_field_orders(humidity=4)
+        self.assertEqual((q.vor_q_order, q.q_order), (2, 4))
+        both = base.with_field_orders(vorticity=4, humidity=4)
+        self.assertEqual((both.vor_q_order, both.q_order), (4, None))
+
+    def test_level_profile_rejects_override(self):
+        with self.assertRaises(ValueError):
+            DiffusionFilter.echam_lmidatm(63, 47).with_field_orders(divergence=2)
+
+
 class FieldScalesDycoreTest(unittest.TestCase):
     """Each multiplier changes the damping of its own field in the dycore."""
 
     def _damping(self, diffusion):
-        """Ratio filtered/unfiltered per field for random modal fields."""
+        """Ratio filtered/unfiltered per field for random modal fields.
+
+        Eulerian advection keeps humidity a spectral field, which is the
+        case the humidity filter acts on (semi-Lagrangian humidity is nodal
+        and never diffused).
+        """
         import jax
 
         from jcm.dycore.dinosaur.dycore import DinosaurDycore
@@ -388,7 +421,8 @@ class FieldScalesDycoreTest(unittest.TestCase):
         coords = get_coords(get_echam_levels(47), spectral_truncation=21)
         dycore = DinosaurDycore(coords=coords,
                                 terrain=TerrainData.aquaplanet(coords),
-                                dt_seconds=720.0, diffusion=diffusion)
+                                dt_seconds=720.0, diffusion=diffusion,
+                                advection="eulerian")
         state = dycore.initial_state(None, random_seed=0)
         grid = coords.horizontal
 
@@ -408,7 +442,7 @@ class FieldScalesDycoreTest(unittest.TestCase):
 
         def ratio(a, b):
             a, b = np.asarray(a), np.asarray(b)
-            return b[:, 1, -2] / a[:, 1, -2]
+            return b[:, 1, 12] / a[:, 1, 12]
         return {
             "temperature": ratio(state.temperature_variation,
                                  out.temperature_variation),
@@ -428,6 +462,19 @@ class FieldScalesDycoreTest(unittest.TestCase):
                     # damping rate is -log(ratio): weaker by about 3x
                     rate_ref, rate = -np.log(ref[other]), -np.log(out[other])
                     npt.assert_allclose(rate, rate_ref / 3.0, rtol=2e-3)
+                else:
+                    npt.assert_allclose(out[other], ref[other], rtol=1e-6)
+
+
+    def test_each_order_changes_only_its_field(self):
+        base = DiffusionFilter.default()
+        ref = self._damping(base)
+        for field in ref:
+            out = self._damping(base.with_field_orders(**{field: 4}))
+            for other in ref:
+                if other == field:
+                    # a mid-spectrum mode is damped less at higher order
+                    self.assertTrue(np.all(out[other] > ref[other]))
                 else:
                     npt.assert_allclose(out[other], ref[other], rtol=1e-6)
 

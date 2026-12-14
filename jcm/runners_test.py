@@ -881,6 +881,13 @@ class TestBuilders(unittest.TestCase):
         self.assertAlmostEqual(float(d.div_timescale),
                                float(base.div_timescale) * 1.5)
 
+    def test_build_diffusion_field_order(self):
+        cfg = _compose(["diffusion=default", "diffusion.field_order.divergence=2",
+                        "diffusion.field_order.vorticity=4"])
+        d = build_diffusion(cfg)
+        self.assertEqual((int(d.div_order), int(d.vor_q_order),
+                          int(d.q_order), int(d.temp_order)), (2, 4, 2, 2))
+
     def test_build_diffusion_default_field_scale_is_identity(self):
         cfg = _compose(["diffusion=default"])
         self.assertIsNone(build_diffusion(cfg).q_timescale)

@@ -244,6 +244,10 @@ class DiffusionFilter:
     # tracer filter (this timescale), both of order ``vor_q_order`` and the
     # ``level_orders_vor_q`` profile. Set through :meth:`with_field_scales`.
     q_timescale: Optional[float] = None
+    # Order of the tracer damping when it differs from ``vor_q_order``
+    # (``None``: the same order as vorticity). Like ``q_timescale`` it splits
+    # the shared filter; set through :meth:`with_field_orders`.
+    q_order: Optional[int] = None
 
     # Optional per-level orders. Shape (nlev,). Leave None for uniform order.
     level_orders_div: Optional[jnp.ndarray] = None
@@ -480,6 +484,52 @@ class DiffusionFilter:
             vor_q_timescale=self.vor_q_timescale * vorticity,
             temp_timescale=self.temp_timescale * temperature,
             q_timescale=q_tau,
+        )
+
+    def with_field_orders(
+        self,
+        temperature: Optional[int] = None,
+        vorticity: Optional[int] = None,
+        humidity: Optional[int] = None,
+        divergence: Optional[int] = None,
+    ) -> "DiffusionFilter":
+        """Return a copy with the Laplacian power of chosen fields replaced.
+
+        An order ``p`` damps total wavenumber ``n`` by
+        ``exp(-dt/tau * (n(n+1)/(N(N+1)))**p)``, i.e. ``del^(2p)``: 1 is del^2,
+        2 del^4, 4 del^8. The timescale ``tau`` stays the e-folding time at
+        the truncation limit ``N``, so a higher order leaves the smallest
+        scales as strongly damped and spares the larger ones. SPEEDY's own
+        ``horizontal_diffusion.f90`` uses ``p = 4`` (``npowhd``) for vorticity,
+        temperature and divergence. ``None`` keeps a field's order; all
+        ``None`` returns ``self``. Humidity keeps its present order when only
+        vorticity is changed, so the shared filter is split only if the two
+        then differ. Applies to the uniform-order profiles; a level-dependent
+        (ECHAM ``lmidatm``) profile already fixes each level's order, so
+        asking to override one raises ``ValueError``.
+        """
+        if temperature is None and vorticity is None \
+                and humidity is None and divergence is None:
+            return self
+        for orders, fields in ((self.level_orders_div, divergence),
+                               (self.level_orders_vor_q, (vorticity, humidity)),
+                               (self.level_orders_temp, temperature)):
+            asked = fields if isinstance(fields, tuple) else (fields,)
+            if orders is not None and any(f is not None for f in asked):
+                raise ValueError(
+                    "diffusion.field_order overrides a uniform-order profile; "
+                    "this profile has per-level orders (ECHAM lmidatm). Use "
+                    "diffusion.kind=default.")
+        q_old = self.vor_q_order if self.q_order is None else self.q_order
+        vor_new = self.vor_q_order if vorticity is None else vorticity
+        q_new = q_old if humidity is None else humidity
+        split = (q_new != vor_new) or self.q_timescale is not None
+        return dataclasses.replace(
+            self,
+            div_order=self.div_order if divergence is None else divergence,
+            vor_q_order=vor_new,
+            temp_order=self.temp_order if temperature is None else temperature,
+            q_order=q_new if split else None,
         )
 
     @property
