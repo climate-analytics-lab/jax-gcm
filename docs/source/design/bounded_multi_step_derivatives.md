@@ -87,6 +87,9 @@ surrogate instead.
 | Sundqvist cloud cover (`clouds/sundqvist.py::calculate_cloud_fraction`) | The dependence of the cover on humidity, cloud ice, pressure, surface pressure and geopotential (`COVER_DAMPED_STATE_INPUTS`) is weighted by one half. | `CloudParameters.state_derivative_scale = 0.5` | `1.0` |
 | Tiedtke-Nordeng plume decisions (`convection/tiedtke_nordeng/switches.py`, `tiedtke_nordeng.py`) | The five tests that switch a whole plume on or off (sub-cloud moisture supply and cloud-base excess of the `zlo1` gate, deep or shallow, and the condensate and buoyancy tests that end the ascent) are the reference step, with zero derivative across the decision. | `ConvectionParameters.sub_cloud_supply_width`, `cloud_base_excess_width`, `deep_convergence_width`, `ascent_condensate_width`, `ascent_buoyancy_width`, all `0.0` | not applicable: a positive width selects a logistic surrogate |
 | Tiedtke-Nordeng cloud base (`tiedtke_nordeng.py::_convection_surrogate`) | The cloud-base level is held fixed in the derivative. | `ConvectionParameters.cloud_base_interpolation = False` | not applicable: `True` selects the interpolating surrogate |
+| Tiedtke-Nordeng organized-detrainment cap (`convection/tiedtke_nordeng/updraft.py::organized_detrainment_cap`) | The moist-static-energy ratio of `zodmax` is held where its numerator is under a relative `organized_detrainment_hold_gap` of the cloud-base energy. | `ConvectionParameters.organized_detrainment_cap_derivative = True`, `organized_detrainment_hold_gap = 1e-5` | `organized_detrainment_cap_derivative = False` |
+| Two-moment ice sedimentation (`clouds/lohmann_2m/sedimentation_melt.py::sedimentation_ice`) | The fall speed applied to the incoming ice is held where the resident ice is under a share of resident plus incoming ice. | `CloudParams2M.sediment_inflow_speed_held = True`, `sediment_inflow_hold_share = 0.01` | `sediment_inflow_speed_held = False` |
+| Two-moment snow collection (`clouds/lohmann_2m/precip.py::precip_formation_cold`) | The snow mixing ratio in the riming and accretion rates is held below a trace. | `CloudParams2M.snow_collection_trace_hold = 1e-8` kg/kg | `snow_collection_trace_hold = 0.0` |
 
 The first two use `jcm.guarded_math.scale_derivative(x, scale)`: the value is
 `x` itself, and its derivative is multiplied by `scale` in forward and reverse
@@ -208,6 +211,58 @@ The cloud-base interpolation is the same kind of derivative one level lower:
 it moves the base between two candidate columns, each with its own closure and
 budget, and the difference between the candidates enters the derivative
 divided by a small saturation deficit. It is off by default.
+
+### Trace states and unresolved differences
+
+A slope is only worth carrying through a step if the forward model has it over
+some perturbation the step can make. Three terms contain a factor whose slope
+is real only over a range smaller than any such perturbation, and in each the
+value is ECHAM's and the factor is held in the derivative
+([](surrogate_gradients.md) lists the sites and the Hydra keys). The remaining
+factors keep their exact derivatives, so the term still responds to the state
+and the fluxes it multiplies.
+
+- **The organized-detrainment cap `zodmax`** (`mo_cuascent.f90:375-382`) is
+  proportional to `(zhcbase − zmse)/znevn`. Near cloud base the numerator is
+  the difference of two moist static energies of about 3×10⁵ J/kg and can be a
+  single float32 rounding unit, over a small `znevn`. The slope exists over
+  about 10⁻⁵ K, and which side of a rounding unit the numerator lands on
+  differs between CPU and GPU. The ratio is held where the numerator is under
+  `organized_detrainment_hold_gap` of `zhcbase`, and the cap keeps its
+  dependence on the mass flux and the layer depth. Elsewhere the ratio is a
+  physical quantity (270-8800 J/kg in deep tropical plumes) and its
+  derivative is exact. One-step column gains at nine events of a 7-day tangent
+  are 163 (median) and 517 (largest) without the hold and at most 1.02 with
+  it.
+- **The speed of the incoming ice in two-moment sedimentation** is ECHAM's
+  single speed per layer, set by the mean crystal mass of the ice already
+  there. Where that ice is a trace beside the flux entering the layer in the
+  step (2×10⁻¹¹ to 2×10⁻⁸ kg/kg against 10⁻⁶ to 5×10⁻⁵ kg/kg), the hold-up of
+  the incoming flux depends on the trace through the speed, with
+  `d q_new / d q` of −74 to −2212. The forward model has that slope only for
+  perturbations smaller than the trace: a finite difference equals the
+  derivative up to a step of the resident mass, a quarter of it at ten times
+  the resident mass, a hundredth at a thousand times. The speed is held in the
+  derivative where the resident share is under 1 %: the hold-up keeps its exact
+  slope in the incoming flux, and the trace keeps the slope of its own decay.
+  Held layers have shares up to 0.44 % and the nearest layers whose exact slope
+  is valid are at 1.3-1.8 %. One-step gains of 35 to 156 at six events become
+  0.9-1.2, and the columns of a January state with a one-step gain above 10
+  number 27 and 35 without the hold and none with it. The hold is not read
+  when `sediment_inflow_at_own_speed` selects a speed set by the incoming ice
+  itself ({doc}`../science/clouds_microphysics`).
+- **Snow collection** (riming and accretion) is proportional to
+  `zxsp**0.8125`, with relative slope `0.8125/zxsp`. At a snow mixing ratio of
+  4×10⁻¹⁰ kg/kg the one-step column gain is 109 and the forward finite
+  difference is 0.056, 0.009 and 0.001 of the derivative at relative steps of
+  10⁻⁴, 10⁻³ and 10⁻². The snow is held below `snow_collection_trace_hold` and
+  the gain is 0.8. A threshold of 10⁻⁹ kg/kg leaves a gain of 35.
+
+What the three share is a difference or a trace that carries no information at
+the scale of a step: the slope of a rounding unit, or of a mixing ratio far
+below the flux that is about to replace it. The thresholds are placed at the
+edge of what the forward model resolves, and above it the exact derivative is
+kept.
 
 ## How the defaults were chosen
 

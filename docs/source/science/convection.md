@@ -280,6 +280,26 @@ is Betts & Miller (1986) as simplified by Frierson, D.M.W. (2007), *J. Atmos. Sc
   below 1e-9 kg/kg Pa and the boundary-layer moistening below 1e-9 kg m⁻² per
   step. The water the precipitation-flux floor creates is differentiated only
   where it exceeds 1e-12 kg m⁻² s⁻¹, its value being the floor's.
+- `differentiability` — the organized-detrainment cap ``zodmax``
+  (``mo_cuascent.f90`` lines 375-382, ``updraft.py::organized_detrainment_cap``)
+  is ``max((zhcbase − zmse)/znevn · Δp/ρ · pmfu, 0)``. Near cloud base its
+  numerator is the difference of two moist static energies of about
+  3×10⁵ J/kg and can be a single float32 rounding unit over a small ``znevn``,
+  so the ratio there is set by rounding and its slope, of order ``1/znevn``,
+  exists only over about 10⁻⁵ K; which side of a rounding unit the numerator
+  lands on differs between CPU and GPU. The value is ECHAM's bit for bit.
+  Where ``|zhcbase − zmse| < organized_detrainment_hold_gap · |zhcbase|``
+  (``ConvectionParameters.organized_detrainment_hold_gap``, 10⁻⁵, about 3.5 J/kg)
+  the ratio is held constant in the derivative, so the cap still scales with
+  the plume flux and the layer depth; elsewhere, including the deep tropical
+  plumes whose numerator is 270-8800 J/kg, the derivative is exact.
+  ``organized_detrainment_cap_derivative=False`` (static) differentiates the
+  ratio as written everywhere. Measured at nine events of a 7-day tangent, the
+  one-step column gain is 163 (median) and 517 (largest) without the hold and
+  at most 1.02 with it. The hold belongs to the ill-conditioned forward
+  behaviour catalogued in #1284
+  ({doc}`../design/bounded_multi_step_derivatives`,
+  {doc}`../design/surrogate_gradients`).
 
 **Status & known limitations.**
 - A ``cubase`` column whose sub-cloud layer loses moisture (vertical

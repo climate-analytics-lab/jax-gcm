@@ -24,6 +24,12 @@ New capabilities
   non-finite; named controls cover an SST offset, a convection and a cloud
   parameter, and sea-salt and SO2 emission scales. See
   :doc:`design/multi_step_differentiation`.
+- **The sensitivity check reports tangent growth per state variable.** The
+  state variables carry different units, so a single growth factor over the
+  whole state is not meaningful. Each variable's tangent is measured against
+  its own first horizon; the check reports the median over variables and names
+  the fastest-growing one, and the dataset carries every variable's growth as
+  ``tangent_growth_by_leaf``.
 - **SPEEDY can run the SLIM land.** ``physics.land_model=slim`` on a SPEEDY
   preset (``speedy_physics(land_model="slim")``) replaces the slab land with
   SLIM's soil-water and snow buckets and ten-layer soil column, under
@@ -379,6 +385,32 @@ New capabilities
   McICA sampling of cloud occurrence has no pathwise derivative.
   ``jcm.guarded_math.scale_derivative`` is the helper. See
   :doc:`design/bounded_multi_step_derivatives`.
+- **Three more derivatives hold a factor that no step resolves.** The value is
+  ECHAM's in each, and the held factor is cut from the derivative only where it
+  is unresolved: the moist-static-energy ratio of the Tiedtke organized-detrainment
+  cap ``zodmax`` where its numerator is under
+  ``organized_detrainment_hold_gap`` (1e-5) of the cloud-base energy
+  (``ConvectionParameters.organized_detrainment_cap_derivative``, default
+  true); the fall speed applied to the ice entering a layer in two-moment
+  sedimentation where the layer's own ice is under 1 % of resident plus
+  incoming ice (``CloudParams2M.sediment_inflow_speed_held`` and
+  ``sediment_inflow_hold_share``); and the snow mixing ratio in the riming and
+  accretion rates below ``CloudParams2M.snow_collection_trace_hold`` (1e-8
+  kg/kg). One-step column gains of 35 to 517 at the events that set them fall
+  to 0.8-1.2. ``organized_detrainment_cap_derivative=false``,
+  ``sediment_inflow_speed_held=false`` and ``snow_collection_trace_hold=0``
+  give the exact derivatives. See :doc:`design/surrogate_gradients` and
+  :doc:`design/bounded_multi_step_derivatives`.
+- **Two opt-in switches for two-moment ice sedimentation.**
+  ``CloudParams2M.sediment_inflow_at_own_speed`` relaxes the ice falling into a
+  layer at the fall speed of its own mean crystal mass, and
+  ``sediment_mean_mass_cover_floor`` takes the cover in the layer's mean
+  crystal mass no smaller than ``clc_min``. Both default to false, ECHAM's
+  single speed per layer, so values are unchanged. With both on, the largest
+  one-step spectral radius of the microphysics is about 8 instead of
+  252-1755; a 30-day January A/B moves the days 5-10 liquid water path by
+  +0.57 % and the top-of-atmosphere shortwave by +0.32 W m⁻², below the
+  threshold for changing the default. See :doc:`science/clouds_microphysics`.
 - **The cirrus homogeneous-freezing coefficient keeps float32 headroom in
   its derivative.** ``XFRZHOM``'s ``A3`` is one double-precision coefficient
   over ``p·T`` (``jcm/physics/clouds/lohmann_2m/cirrus.py``). Evaluated term

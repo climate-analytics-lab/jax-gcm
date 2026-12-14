@@ -111,6 +111,34 @@ test fails, and a chain through it hands the tangent a reversed flux. A block
 like that is one surrogate whose smooth function evaluates each branch as the
 scheme does (`speedy_vdiff._pbl_moisture_flux`).
 
+## Holds
+
+Some derivatives are neither zero nor unbounded but are real only over a range
+smaller than any perturbation the model makes in a step: a ratio whose
+numerator is a rounding unit, a rate that depends on a trace of a species
+beside the flux that is about to overwhelm it. For these the derivative is
+cut, not replaced: a factor is wrapped in `jax.lax.stop_gradient` where it is
+unresolved, so the value is the reference's bit for bit and the remaining
+factors keep their exact derivatives. There is no surrogate function, and the
+rules above do not apply to it, except that
+
+- the **region** where the factor is held is a static threshold, a
+  `pytree_node=False` field of the scheme's parameters with the reference
+  derivative one override away, and the held factor is selected with
+  `jnp.where(unresolved, stop_gradient(x), x)`, so the derivative is exact
+  everywhere else;
+- the hold is **local to one factor of one expression**: the quantities it
+  multiplies (a mass flux, a layer depth) keep their derivatives, and the
+  tendency stays a function of every argument it had;
+- the page of the process in `docs/source/science/` records the threshold, the
+  size of the slope it removes and the finite-difference evidence that the
+  slope is not one the model follows.
+
+It is the device of [](finite_derivatives.md), where a quantity is held below a
+floor, applied to a factor whose value is large and whose slope is not meaningful.
+Why a multi-step derivative holds such a factor is in
+[](bounded_multi_step_derivatives.md).
+
 ## Where it is used
 
 | Site | Exact value | Surrogate | Width |
@@ -127,6 +155,27 @@ scheme does (`speedy_vdiff._pbl_moisture_flux`).
 
 The cloud cover and the one-moment microphysics use it as recorded in their
 science pages.
+
+Three sites hold a factor in the derivative (see "Holds" above); each is
+static configuration with the exact derivative one override away. On a
+term-list preset the Hydra keys are
+`+physics.terms.tiedtke_convection.params.<field>=...` and
+`+physics.terms.lohmann_2m_microphysics.params.<field>=...`.
+
+| Site | Exact value | Held factor | Region, default, exact derivative |
+|---|---|---|---|
+| Tiedtke organized-detrainment cap `zodmax` (`convection/tiedtke_nordeng/updraft.py::organized_detrainment_cap`) | `max((zhcbase − zmse)/znevn · Δp/ρ · pmfu, 0)` (`mo_cuascent.f90:375-382`) | the moist-static-energy ratio `(zhcbase − zmse)/znevn`, whose numerator is two energies of about 3e5 J/kg and can be one float32 rounding unit; the cap still scales with the mass flux and layer depth | where `\|zhcbase − zmse\| < organized_detrainment_hold_gap · \|zhcbase\|`, gap 1e-5 (3.5 J/kg); `organized_detrainment_cap_derivative=True` by default, `False` differentiates the ratio everywhere |
+| 2M ice sedimentation, speed of the incoming ice (`clouds/lohmann_2m/sedimentation_melt.py::sedimentation_ice`) | ECHAM's single fall speed per layer, from the mean crystal mass of the ice already there (`mo_cloud_micro_2m.f90:2206-2248`), applied to the ice falling in from above | that speed, as applied to the incoming ice: the hold-up of the incoming flux keeps its exact slope in the flux, the resident trace the slope of its own decay | where resident ice is under `sediment_inflow_hold_share` (1 %) of resident plus incoming ice of the step; `sediment_inflow_speed_held=True` by default, `False` is exact; not read when `sediment_inflow_at_own_speed` is on |
+| 2M snow collection (`clouds/lohmann_2m/precip.py::precip_formation_cold`) | riming and accretion rates proportional to `zxsp**0.8125` (`mo_cloud_micro_2m.f90:3253,3292`) | the snow mixing ratio `zxsp` inside those two rates | where `zxsp` is under `snow_collection_trace_hold`, 1e-8 kg/kg; 0 disables the hold |
+
+The slope each hold removes is real only over a perturbation of the factor's
+own size, which no step supplies: the held ratio's slope exists over about
+1e-5 K; the sedimentation hold-up's slope is steep for perturbations below the
+resident mass and a hundredth of its size at a thousand times it; the snow
+rate's forward finite difference is 0.056 of the derivative at a relative step
+of 1e-4. The measurements are in {doc}`bounded_multi_step_derivatives` and in the
+science pages ({doc}`../science/convection`, {doc}`../science/clouds_microphysics`).
+
 
 The Tiedtke plume on/off gates (the ascent condensate and buoyancy tests, the
 deep/shallow type and the two `zlo1` terms) default to width 0, the reference
