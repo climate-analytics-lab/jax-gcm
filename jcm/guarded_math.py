@@ -25,9 +25,13 @@ the argument is above a ``hold`` threshold and zero at and below it: an
 intensive property of an empty reservoir is treated as a constant. ``hold`` is
 a physical statement (below this the reservoir is empty for the purposes of
 the scheme), chosen per call site from the scheme's own scales and never from
-the float format; it must be at least the forward ``floor`` it accompanies,
-so that above ``hold`` the value is the unfloored expression and its
-derivative is the derivative of what is returned.
+the float format; it is at least the forward ``floor`` it accompanies, so
+that above ``hold`` the value is the unfloored expression and its derivative
+is the derivative of what is returned. A static ``hold`` below a static
+``floor`` is refused; where the floor is an array (a tunable parameter) the
+order is not known when the expression is traced, and the larger of the two
+is the hold, so the value is the floored or masked expression for every
+setting of the floor.
 
 The singular operation is evaluated on a benign argument wherever the result
 is held (the double ``where``), so neither AD mode ever forms the singular
@@ -46,12 +50,22 @@ import jax.numpy as jnp
 from jax import lax
 
 
-def _check_thresholds(floor, hold):
-    """Refuse a static ``hold`` below a static ``floor``."""
-    if isinstance(floor, (int, float)) and isinstance(hold, (int, float)) and hold < floor:
-        raise ValueError(
-            f"hold ({hold}) must be at least floor ({floor}): between the two the "
-            f"value would be floored while its derivative was taken unfloored.")
+def _resolve_hold(floor, hold):
+    """Return the hold to compare against: ``hold``, never below ``floor``.
+
+    Two static thresholds in the wrong order are a coding error and raise.
+    When either is an array the order cannot be decided at trace time (a
+    floor that is a parameter leaf can be set above a call site's fixed
+    hold), so the larger is returned: a live argument is then above the
+    floor, which keeps the value the floored or masked expression.
+    """
+    if isinstance(floor, (int, float)) and isinstance(hold, (int, float)):
+        if hold < floor:
+            raise ValueError(
+                f"hold ({hold}) must be at least floor ({floor}): between the two the "
+                f"value would be floored while its derivative was taken unfloored.")
+        return hold
+    return jnp.maximum(hold, floor)
 
 
 def clamped_divide(numerator, denominator, *, floor, hold=None):
@@ -68,14 +82,13 @@ def clamped_divide(numerator, denominator, *, floor, hold=None):
             ``abs``-ed: pass a magnitude.
         floor: Forward floor on the denominator (positive).
         hold: Denominators at or below this have a held (zero) derivative;
-            ``floor`` by default. Must be ``>= floor``.
+            ``floor`` by default, and at least ``floor``.
 
     Returns:
         ``numerator / maximum(denominator, floor)``.
 
     """
-    hold = floor if hold is None else hold
-    _check_thresholds(floor, hold)
+    hold = floor if hold is None else _resolve_hold(floor, hold)
     live = denominator > hold
     quotient = numerator / jnp.where(live, denominator, 1.0)
     held = lax.stop_gradient(numerator) / jnp.maximum(lax.stop_gradient(denominator), floor)
@@ -98,7 +111,7 @@ def masked_divide(numerator, denominator, *, floor=0.0, hold=None, fill=0.0):
         floor: Denominators at or below this return ``fill`` (default 0: a
             division guarded only against zero).
         hold: Denominators at or below this have a held (zero) derivative;
-            ``floor`` by default. Must be ``>= floor``.
+            ``floor`` by default, and at least ``floor``.
         fill: Value where the quotient is masked; its derivative is not
             propagated.
 
@@ -106,8 +119,7 @@ def masked_divide(numerator, denominator, *, floor=0.0, hold=None, fill=0.0):
         The masked quotient.
 
     """
-    hold = floor if hold is None else hold
-    _check_thresholds(floor, hold)
+    hold = floor if hold is None else _resolve_hold(floor, hold)
     live = denominator > hold
     quotient = numerator / jnp.where(live, denominator, 1.0)
     frozen_den = lax.stop_gradient(denominator)
@@ -137,7 +149,7 @@ def guarded_sqrt(x, *, hold=0.0):
         ``sqrt(maximum(x, 0))``.
 
     """
-    _check_thresholds(0.0, hold)
+    _resolve_hold(0.0, hold)
     live = x > hold
     root = jnp.sqrt(jnp.where(live, x, 1.0))
     held = jnp.sqrt(jnp.maximum(lax.stop_gradient(x), 0.0))
@@ -185,7 +197,7 @@ def guarded_power(base, exponent, *, floor=None, hold=None):
             at every base: a negative base stays NaN, and a zero base under a
             negative exponent stays infinite, as in the plain power.
         hold: Bases at or below this have a held (zero) derivative. Defaults
-            to ``floor`` and is required without one; must be ``>= floor``.
+            to ``floor`` and is required without one; at least ``floor``.
 
     Returns:
         ``base ** exponent``, floored as ``floor`` says.
@@ -196,8 +208,7 @@ def guarded_power(base, exponent, *, floor=None, hold=None):
             raise ValueError("guarded_power needs a hold when it has no floor.")
         held_base = lax.stop_gradient(base)
     else:
-        hold = floor if hold is None else hold
-        _check_thresholds(floor, hold)
+        hold = floor if hold is None else _resolve_hold(floor, hold)
         held_base = jnp.maximum(lax.stop_gradient(base), floor)
     live = base > hold
     power = jnp.where(live, base, 1.0) ** exponent
@@ -212,14 +223,13 @@ def guarded_log(x, *, floor, hold=None):
         x: Array or scalar (non-negative).
         floor: Forward floor on the argument (positive).
         hold: Arguments at or below this have a held (zero) derivative;
-            ``floor`` by default. Must be ``>= floor``.
+            ``floor`` by default, and at least ``floor``.
 
     Returns:
         ``log(maximum(x, floor))``.
 
     """
-    hold = floor if hold is None else hold
-    _check_thresholds(floor, hold)
+    hold = floor if hold is None else _resolve_hold(floor, hold)
     live = x > hold
     logarithm = jnp.log(jnp.where(live, x, 1.0))
     held = jnp.log(jnp.maximum(lax.stop_gradient(x), floor))

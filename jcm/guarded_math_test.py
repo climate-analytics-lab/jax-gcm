@@ -108,6 +108,45 @@ def test_a_hold_below_the_floor_is_refused(call):
         call()
 
 
+_TRACED_FLOOR_CASES = {
+    "clamped_divide": (
+        lambda x, floor: gm.clamped_divide(2.0, x, floor=floor, hold=1e-6),
+        lambda x, floor: 2.0 / jnp.maximum(x, floor)),
+    "masked_divide": (
+        lambda x, floor: gm.masked_divide(2.0, x, floor=floor, hold=1e-6),
+        lambda x, floor: jnp.where(x > floor, 2.0 / x, 0.0)),
+    "guarded_power": (
+        lambda x, floor: gm.guarded_power(x, 0.5, floor=floor, hold=1e-6),
+        lambda x, floor: jnp.maximum(x, floor) ** 0.5),
+    "guarded_log": (
+        lambda x, floor: gm.guarded_log(x, floor=floor, hold=1e-6),
+        lambda x, floor: jnp.log(jnp.maximum(x, floor))),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_TRACED_FLOOR_CASES))
+def test_a_traced_floor_above_the_hold_keeps_the_floored_value(name):
+    """A floor that is a parameter leaf can be set above a call site's hold.
+
+    The value stays the plain floored or masked expression at every argument,
+    the band between the hold and the floor included, and the derivative is
+    held up to the floor.
+    """
+    guarded, plain = _TRACED_FLOOR_CASES[name]
+    x = jnp.asarray([1e-8, 1e-6, 3e-6, 1e-4, 9e-4, 1e-3, 2e-3, 0.1, 1.0],
+                    jnp.float32)
+    floor = jnp.asarray(1e-3, jnp.float32)     # above the hold of 1e-6
+    value = jax.jit(guarded)(x, floor)
+    np.testing.assert_array_equal(np.asarray(value),
+                                  np.asarray(jax.jit(plain)(x, floor)))
+    slope = jax.vmap(jax.grad(guarded), in_axes=(0, None))(x, floor)
+    reference = jax.vmap(jax.grad(plain), in_axes=(0, None))(x, floor)
+    below = np.asarray(x <= floor)
+    np.testing.assert_array_equal(np.asarray(slope)[below], 0.0)
+    np.testing.assert_allclose(np.asarray(slope)[~below],
+                               np.asarray(reference)[~below], rtol=1e-6)
+
+
 @pytest.mark.parametrize("jit", [False, True])
 def test_held_reservoir_keeps_its_value_and_loses_its_derivative(jit):
     hold = 1.0e-3
