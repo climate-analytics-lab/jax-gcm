@@ -13,8 +13,9 @@ speed switches ``sediment_inflow_at_own_speed`` and
 ``sediment_inflow_speed_held`` — select
 code paths with ordinary Python ``if`` at trace time, so they are
 ``pytree_node=False`` aux data and must stay plain ``int``/``bool``/``enum``.
-The switch's threshold ``sediment_inflow_hold_share`` is static too: it
-places a derivative-only hold and is not a tunable of the forward model.
+The switch's threshold ``sediment_inflow_hold_share`` and the trace-snow
+threshold ``snow_collection_trace_hold`` are static too: they place
+derivative-only holds and are not tunables of the forward model.
 
 There is deliberately no module-level default instance: parameters reach
 the scheme only through the threaded struct, so overrides (and gradients
@@ -306,6 +307,19 @@ class CloudParams2M:
     # perturbations.
     sediment_inflow_hold_share: float = struct.field(
         pytree_node=False, default=0.01)
+    # Snow mass mixing ratio [kg/kg] below which the collection rates of
+    # ``precip_formation_cold`` (riming of droplets, accretion of crystals:
+    # ``cons4*zxsp**0.8125``, mo_cloud_micro_2m.f90 sections 4-5) hold the
+    # snow in the derivative; the value is ECHAM's. The collection
+    # coefficient has a relative slope 0.8125/zxsp, so for a trace of snow
+    # (4e-10 kg/kg below a snow onset in the #1281 events) it is a slope
+    # the forward model has only for perturbations of the trace's own size:
+    # one-step gains of ~100, and the forward moves 1/100 of the tangent at a
+    # 1e-3 relative humidity perturbation. Held below 1e-8 kg/kg the
+    # one-step gain is 0.8 and the derivative matches that finite slope;
+    # the snow keeps its own derivative everywhere else. 0 disables the hold.
+    snow_collection_trace_hold: float = struct.field(
+        pytree_node=False, default=1.0e-8)
 
     # The truncation whose resolution defaults the parameters were built from
     # (metadata for the host's grid check; not read by the scheme). ``None`` is
