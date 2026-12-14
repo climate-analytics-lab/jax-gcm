@@ -804,7 +804,18 @@ class SensitivityCheckResult:
     value : numpy.ndarray
         Objective of the unperturbed member-0 run.
     tangent : numpy.ndarray
-        Tangent along ``direction`` (NaN at horizons the tangent did not reach).
+        Tangent along ``direction``: the median over the tangent members that
+        are finite at the horizon. NaN where fewer than ``ceil(n / 2)`` of the
+        ``n`` tangent members reached the horizon finite, so a median is never
+        formed from a minority.
+    tangent_by_member : numpy.ndarray
+        ``(objective, horizon, tangent_member)``: each tangent member's own
+        tangent, NaN where it did not reach the horizon.
+    single_informative : numpy.ndarray
+        ``(objective, horizon)`` integer count of the tangent members whose own
+        tangent passes the informative test of :func:`verdict` (same factor
+        band and sign, against the same ensemble-mean finite difference);
+        zero where the pair is not resolved.
     fd : numpy.ndarray
         Central finite difference of each member.
     twin : numpy.ndarray
@@ -816,7 +827,8 @@ class SensitivityCheckResult:
     resolved, informative : numpy.ndarray
         Boolean verdicts, see :func:`verdict`.
     first_nonfinite_step : int
-        First step at which the tangent state had a non-finite entry, or -1.
+        Earliest step, over the tangent members, at which a tangent state had
+        a non-finite entry, or -1.
     tangent_growth : numpy.ndarray
         Per horizon, the median over the dycore-state leaves of
         ``tangent_growth_by_leaf``; NaN where the tangent did not reach the
@@ -830,10 +842,14 @@ class SensitivityCheckResult:
         units (a number concentration per kilogram is ten or more decades
         above a mixing ratio), so each is normalised by itself and no sum over
         leaves is formed: an unscaled sum reports only the leaf with the
-        largest numbers. NaN for a leaf whose tangent is zero at the first
-        horizon and where the tangent did not reach the horizon.
+        largest numbers. Each tangent member is normalised by its own first
+        horizon and the entry is the median over the members; NaN for a leaf
+        that no member has a growth for (zero at the first horizon, or the
+        horizon not reached).
     members : int
         Ensemble size.
+    tangent_members : int
+        Number of ensemble members a tangent was taken on.
     fd_step, factor, noise_multiple : float
         The settings used.
 
@@ -844,6 +860,8 @@ class SensitivityCheckResult:
     dt_seconds: float
     value: np.ndarray
     tangent: np.ndarray
+    tangent_by_member: np.ndarray
+    single_informative: np.ndarray
     fd: np.ndarray
     twin: np.ndarray
     fd_mean: np.ndarray
@@ -857,6 +875,7 @@ class SensitivityCheckResult:
     state_leaves: tuple
     tangent_growth_by_leaf: np.ndarray
     members: int
+    tangent_members: int
     fd_step: float
     factor: float
     noise_multiple: float
@@ -886,21 +905,26 @@ class SensitivityCheckResult:
         """Return the result as an ``xarray.Dataset``.
 
         Dimensions ``objective``, ``horizon`` (steps, with the coordinate
-        ``horizon_days``) and ``member``; scalars are attributes.
+        ``horizon_days``), ``member`` and ``tangent_member``; scalars are
+        attributes.
         """
         oh, ohm = ("objective", "horizon"), ("objective", "horizon", "member")
         coords = {"objective": list(self.objectives),
                   "horizon": self.horizons_steps,
                   "horizon_days": ("horizon", self.horizons_days),
-                  "member": np.arange(self.members)}
+                  "member": np.arange(self.members),
+                  "tangent_member": np.arange(self.tangent_members)}
         data = {
             "value": (oh, self.value), "tangent": (oh, self.tangent),
+            "tangent_by_member": (("objective", "horizon", "tangent_member"),
+                                  self.tangent_by_member),
             "fd": (ohm, self.fd), "twin": (ohm, self.twin),
             "fd_mean": (oh, self.fd_mean), "fd_stderr": (oh, self.fd_stderr),
             "twin_spread": (oh, self.twin_spread), "ratio": (oh, self.ratio),
             # netCDF has no boolean type; the verdicts are stored as int8.
             "resolved": (oh, self.resolved.astype(np.int8)),
             "informative": (oh, self.informative.astype(np.int8)),
+            "single_informative": (oh, self.single_informative.astype(np.int8)),
             "tangent_growth": (("horizon",), self.tangent_growth),
             "tangent_growth_by_leaf": (("state_leaf", "horizon"),
                                        self.tangent_growth_by_leaf),
@@ -908,19 +932,27 @@ class SensitivityCheckResult:
         coords["state_leaf"] = list(self.state_leaves)
         return xr.Dataset(data, coords=coords, attrs={
             "first_nonfinite_step": int(self.first_nonfinite_step),
+            "tangent_members": int(self.tangent_members),
             "dt_seconds": float(self.dt_seconds),
             "fd_step": float(self.fd_step), "factor": float(self.factor),
             "noise_multiple": float(self.noise_multiple),
-            "description": ("tangent versus ensemble-mean central finite "
+            "description": ("tangent (median over tangent_members "
+                            "trajectories) versus ensemble-mean central finite "
                             "difference; informative = resolved, same sign, "
                             "ratio within factor"),
         })
 
     def summary(self) -> str:
         """Fixed-width table of every objective and horizon for the log."""
+        many = self.tangent_members > 1
         head = (f"{'objective':<28}{'day':>7}{'value':>13}{'tangent':>13}"
-                f"{'fd mean':>13}{'stderr':>12}{'ratio':>8}  verdict")
+                f"{'fd mean':>13}{'stderr':>12}{'ratio':>8}"
+                + (f"{'k/N':>6}" if many else "") + "  verdict")
         lines = [head, "-" * len(head)]
+        if many:
+            lines.insert(0, f"tangent: median over {self.tangent_members} "
+                            "ensemble members; k/N = members informative on "
+                            "their own")
         for i, name in enumerate(self.objectives):
             for j, day in enumerate(self.horizons_days):
                 if not np.isfinite(self.tangent[i, j]):
@@ -935,7 +967,9 @@ class SensitivityCheckResult:
                     f"{name:<28}{day:>7.3f}{self.value[i, j]:>13.5g}"
                     f"{self.tangent[i, j]:>13.5g}{self.fd_mean[i, j]:>13.5g}"
                     f"{self.fd_stderr[i, j]:>12.3g}{self.ratio[i, j]:>8.2f}"
-                    f"  {word}")
+                    + (f"{f'{int(self.single_informative[i, j])}/{self.tangent_members}':>6}"
+                       if many else "")
+                    + f"  {word}")
         n_res = int(self.resolved.sum())
         lines.append("-" * len(head))
         first = (self.first_nonfinite_step if self.first_nonfinite_step >= 0
@@ -1012,16 +1046,40 @@ def _median_growth(by_leaf: np.ndarray) -> np.ndarray:
     return out
 
 
+def _median_over_members(by_member: np.ndarray) -> np.ndarray:
+    """Median over the last axis of the finite members, NaN for a minority.
+
+    An entry is NaN unless at least ``ceil(n / 2)`` of the ``n`` members are
+    finite there, so that a median is never formed from a minority of the
+    members (a tangent that reached the horizon on one trajectory of six says
+    little about the typical one).
+    """
+    n = by_member.shape[-1]
+    finite = np.isfinite(by_member)
+    out = np.full(by_member.shape[:-1], np.nan)
+    for idx in np.ndindex(*out.shape):
+        col = by_member[idx][finite[idx]]
+        if col.size and col.size >= -(-n // 2):
+            out[idx] = np.median(col)
+    return out
+
+
 def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
               fd_step: float, members: int = 4, amplitude: float = 1e-6,
               seed: int = 0, factor: float = 2.0, noise_multiple: float = 3.0,
               start_time=None, start_step: int = 0,
-              perturb: Callable | None = None) -> SensitivityCheckResult:
+              perturb: Callable | None = None,
+              tangent_members: int = 1) -> SensitivityCheckResult:
     """Compare a multi-step tangent with the ensemble finite difference.
 
-    One tangent rollout on member 0 along ``direction`` (it stops at its first
-    non-finite step, which is recorded; the finite differences carry on), and
-    for each member ``m`` two primal rollouts at ``theta +- fd_step * direction``
+    One tangent rollout along ``direction`` on each of the first
+    ``tangent_members`` members, from the initial state that member's finite
+    differences start from (each stops at its first non-finite step, which is
+    recorded; the finite differences carry on). The reported tangent is the
+    median over those members: the tangent of one trajectory can be dominated
+    by a single column for a few steps, at a time that differs between
+    trajectories that differ by round-off, and a median over trajectories
+    discards that where a mean does not. For each member ``m`` two primal rollouts at ``theta +- fd_step * direction``
     from the initial state of member ``m`` (member 0 unperturbed, the others
     with the initial-condition noise of :func:`perturb_initial_state`). The
     objective of the unperturbed run of each member (the noise twin) is the
@@ -1058,6 +1116,9 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
         ``perturb(state, member_seed) -> state`` replacing the default
         initial-condition perturbation (for a dycore whose state
         :func:`perturb_initial_state` does not support).
+    tangent_members : int
+        Number of members (the first ones) a tangent is taken on, from 1 to
+        ``members``; each costs one more tangent rollout.
 
     Returns
     -------
@@ -1066,11 +1127,16 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     Raises
     ------
     ValueError
-        If ``members < 1``, ``fd_step`` is zero or the horizons are invalid.
+        If ``members < 1``, ``tangent_members`` is outside ``1..members``,
+        ``fd_step`` is zero or the horizons are invalid.
 
     """
     if members < 1:
         raise ValueError("members must be at least 1.")
+    if not 1 <= tangent_members <= members:
+        raise ValueError(
+            f"tangent_members must be between 1 and members ({members}), "
+            f"got {tangent_members}.")
     if fd_step == 0:
         raise ValueError("fd_step must be non-zero.")
     horizons = np.unique(np.asarray(list(horizons_steps), dtype=int))
@@ -1083,15 +1149,42 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     kw = dict(n_steps=n_steps, record_steps=horizons, start_time=start_time,
               start_step=start_step)
 
-    logger.info("sensitivity check: tangent on member 0 (%d steps)", n_steps)
-    tan = rollout.tangent(state, carry, theta, dtheta=direction,
-                          stop_on_nonfinite=True, **kw)
-    names = tuple(tan.objective)
-    value = np.stack([_at(tan.steps, tan.objective[n], horizons) for n in names])
-    tangent = np.stack([_at(tan.steps, tan.d_objective[n], horizons)
-                        for n in names])
-    first_bad = tan.first_nonfinite_step()
-    state_leaves, growth_by_leaf = _state_growth(tan, horizons)
+    # Each member's initial state is built once, for both its tangent and its
+    # finite differences.
+    initial = {0: state}
+
+    def initial_state(m):
+        if m not in initial:
+            initial[m] = perturb(state, seed + m)
+        return initial[m]
+
+    names = None
+    by_member, firsts, growths = [], [], []
+    for m in range(tangent_members):
+        logger.info("sensitivity check: tangent, member %d of %d (%d steps)",
+                    m + 1, tangent_members, n_steps)
+        tan = rollout.tangent(initial_state(m), carry, theta, dtheta=direction,
+                              stop_on_nonfinite=True, **kw)
+        names = tuple(tan.objective)
+        if m == 0:
+            value = np.stack([_at(tan.steps, tan.objective[n], horizons)
+                              for n in names])
+        by_member.append(np.stack([_at(tan.steps, tan.d_objective[n], horizons)
+                                   for n in names]))
+        bad = tan.first_nonfinite_step()
+        if bad is not None:
+            firsts.append(int(bad))
+        state_leaves, growth = _state_growth(tan, horizons)
+        growths.append(growth)
+    tangent_by_member = np.stack(by_member, axis=2)
+    tangent = _median_over_members(tangent_by_member)
+    first_bad = min(firsts) if firsts else -1
+    growth_by_leaf = np.full_like(growths[0], np.nan)
+    for idx in np.ndindex(*growth_by_leaf.shape):
+        col = np.array([g[idx] for g in growths])
+        col = col[np.isfinite(col)]
+        if col.size:
+            growth_by_leaf[idx] = np.median(col)
 
     theta_p, theta_m = _shift(theta, direction, fd_step), \
         _shift(theta, direction, -fd_step)
@@ -1101,7 +1194,7 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     for m in range(members):
         logger.info("sensitivity check: finite differences, member %d of %d",
                     m + 1, members)
-        x0 = state if m == 0 else perturb(state, seed + m)
+        x0 = initial_state(m)
         jp = rollout.primal(x0, carry, theta_p, **kw)
         jm = rollout.primal(x0, carry, theta_m, **kw)
         for i, n in enumerate(names):
@@ -1113,7 +1206,7 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     twin_diff = None
     if members == 1:
         logger.info("sensitivity check: single member, extra twin rollout")
-        jt = rollout.primal(perturb(state, seed + 1), carry, theta, **kw)
+        jt = rollout.primal(initial_state(1), carry, theta, **kw)
         # Noise on a central difference is ~ |dJ| / (2 h) for a pair of runs
         # that differ by dJ at the same control.
         twin_diff = np.stack([
@@ -1121,15 +1214,24 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
             for i, n in enumerate(names)])
     v = verdict(tangent, np.moveaxis(fd, 2, 0), factor=factor,
                 noise_multiple=noise_multiple, twin_diff=twin_diff)
+    fd_members = np.moveaxis(fd, 2, 0)
+    # Each member's own tangent through the same arithmetic as the median's.
+    single = np.zeros((nO, nH), dtype=int)
+    for k in range(tangent_members):
+        single += verdict(tangent_by_member[:, :, k], fd_members, factor=factor,
+                          noise_multiple=noise_multiple,
+                          twin_diff=twin_diff).informative
     with np.errstate(invalid="ignore"):
         spread = twin.std(axis=2, ddof=1) if members > 1 else np.zeros((nO, nH))
     return SensitivityCheckResult(
         objectives=names, horizons_steps=horizons,
-        dt_seconds=float(rollout._dt), value=value, tangent=tangent, fd=fd,
+        dt_seconds=float(rollout._dt), value=value, tangent=tangent,
+        tangent_by_member=tangent_by_member, single_informative=single, fd=fd,
         twin=twin, fd_mean=v.fd_mean, fd_stderr=v.noise, twin_spread=spread,
         ratio=v.ratio, resolved=v.resolved, informative=v.informative,
-        first_nonfinite_step=-1 if first_bad is None else int(first_bad),
+        first_nonfinite_step=first_bad,
         tangent_growth=_median_growth(growth_by_leaf),
         state_leaves=state_leaves, tangent_growth_by_leaf=growth_by_leaf,
-        members=members, fd_step=float(fd_step),
+        members=members, tangent_members=tangent_members,
+        fd_step=float(fd_step),
         factor=float(factor), noise_multiple=float(noise_multiple))

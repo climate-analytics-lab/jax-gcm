@@ -73,6 +73,17 @@ finite_difference:
   amplitude: 1.0e-6
   seed: 0
 
+# The tangent. `members` is the number of ensemble members (the first ones,
+# 1 <= members <= finite_difference.members) a tangent is taken on, each from
+# the initial state of its own finite-difference member; the reported tangent is
+# the MEDIAN over them. One trajectory's tangent can be dominated by a single
+# column for a few steps, at a time that differs between trajectories that differ
+# by round-off, so a median over trajectories is a steadier estimate than one
+# tangent, as the ensemble mean is for the finite difference. Each extra member
+# costs one more tangent rollout, about the cost of three forward runs.
+tangent:
+  members: 1
+
 # Fixed-meteorology mode, for aerosol and other tracer-driven controls: the
 # FORWARD run is unchanged, but the derivative flows only through the listed
 # physics terms and the dycore's transport of the listed tracers (every other

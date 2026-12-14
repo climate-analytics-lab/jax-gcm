@@ -2751,7 +2751,8 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
         ValueError: if ``cfg.sensitivity`` is incomplete or names something the
             model does not have, or if ``acceptance.enforce`` is true and any
             objective/horizon pair is resolved but not informative or has a
-            non-finite tangent.
+            non-finite tangent, or if ``sensitivity.tangent.members`` is not
+            between 1 and ``sensitivity.finite_difference.members``.
 
     """
     from jcm import sensitivity as S
@@ -2765,6 +2766,14 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
             "control: e.g. sensitivity=sst-offset (see jcm/config/sensitivity/), "
             "or set sensitivity.control.kind and sensitivity.objectives.")
     fd_cfg = scfg.get("finite_difference", {})
+    members = int(fd_cfg.get("members", 4))
+    tangent_members = int((scfg.get("tangent") or {}).get("members", 1))
+    if not 1 <= tangent_members <= members:
+        raise ValueError(
+            f"sensitivity.tangent.members must be between 1 and "
+            f"sensitivity.finite_difference.members ({members}), got "
+            f"{tangent_members}: each tangent member starts from the initial "
+            "state of one finite-difference member.")
     acc = scfg.get("acceptance", {})
     fixed = scfg.get("fixed_meteorology", {}) or {}
 
@@ -2807,7 +2816,7 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
     result = sc.run_check(
         rollout, state, carry, control.theta, control.direction,
         horizons_steps=steps, fd_step=float(fd_cfg.get("step", 0.01)),
-        members=int(fd_cfg.get("members", 4)),
+        members=members, tangent_members=tangent_members,
         amplitude=float(fd_cfg.get("amplitude", 1e-6)),
         seed=int(fd_cfg.get("seed", 0)),
         factor=float(acc.get("factor", 2.0)),

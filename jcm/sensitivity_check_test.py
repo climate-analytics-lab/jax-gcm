@@ -119,7 +119,7 @@ def test_verdict_broadcasts_over_objectives_and_horizons():
 # ---------------------------------------------------------------------------
 
 
-def _result(*, tangent_scale=1.0, nan_at=None):
+def _result(*, tangent_scale=1.0, nan_at=None, tangent_members=1):
     names = ("a", "b")
     steps = np.array([2, 4, 6])
     fd = np.stack([_fd(m, 0.01) for m in (1.0, -2.0, 3.0, 0.0, 0.0, 0.0)]
@@ -128,9 +128,11 @@ def _result(*, tangent_scale=1.0, nan_at=None):
     if nan_at is not None:
         tangent[nan_at] = np.nan
     v = sc.verdict(tangent, np.moveaxis(fd, 2, 0))
+    by_member = np.repeat(tangent[:, :, None], tangent_members, axis=2)
     return sc.SensitivityCheckResult(
         objectives=names, horizons_steps=steps, dt_seconds=1800.0,
-        value=np.ones((2, 3)), tangent=tangent, fd=fd, twin=np.ones((2, 3, 4)),
+        value=np.ones((2, 3)), tangent=tangent, tangent_by_member=by_member,
+        single_informative=v.informative.astype(int) * tangent_members, fd=fd, twin=np.ones((2, 3, 4)),
         fd_mean=v.fd_mean, fd_stderr=v.noise, twin_spread=np.zeros((2, 3)),
         ratio=v.ratio, resolved=v.resolved, informative=v.informative,
         first_nonfinite_step=-1 if nan_at is None else 3,
@@ -138,7 +140,7 @@ def _result(*, tangent_scale=1.0, nan_at=None):
         state_leaves=("state.a", "state.b", "state.c"),
         tangent_growth_by_leaf=np.array(
             [[1.0, 1.0, 1.0], [1.0, 2.0, 4.0], [1.0, 30.0, 900.0]]),
-        members=4, fd_step=0.1,
+        members=4, tangent_members=tangent_members, fd_step=0.1,
         factor=2.0, noise_multiple=3.0)
 
 
@@ -148,7 +150,10 @@ def test_result_dataset_has_the_documented_dims_and_values():
     assert ds.tangent.dims == ("objective", "horizon")
     assert ds.fd.dims == ("objective", "horizon", "member")
     assert ds.sizes == {"objective": 2, "horizon": 3, "member": 4,
-                        "state_leaf": 3}
+                        "tangent_member": 1, "state_leaf": 3}
+    assert ds.tangent_by_member.dims == ("objective", "horizon",
+                                         "tangent_member")
+    assert ds.attrs["tangent_members"] == 1
     assert list(ds.objective.values) == ["a", "b"]
     np.testing.assert_allclose(ds.horizon_days.values, [2 / 48, 4 / 48, 6 / 48])
     np.testing.assert_allclose(ds.fd_mean.values[0], [1.0, -2.0, 3.0])
@@ -544,6 +549,123 @@ def test_run_check_argument_errors(setup):
             _check(setup, **kw)
 
 
+class _MemberProxy:
+    """A Rollout whose ``k``-th ``tangent`` call is rewritten by ``edit(k, t)``."""
+
+    def __init__(self, rollout, edit):
+        self._ro, self._edit, self._k = rollout, edit, 0
+
+    def __getattr__(self, name):
+        return getattr(self._ro, name)
+
+    def tangent(self, *a, **k):
+        out = self._edit(self._k, self._ro.tangent(*a, **k))
+        self._k += 1
+        return out
+
+
+def _blow_up(t):
+    # What Rollout.tangent returns when it stops on a non-finite step 3: the
+    # recorded horizon 2, then the stopping step 3 with a NaN tangent.
+    mon = np.array(t.monitor[:3])
+    mon[2, :, 2] = 1.0
+    keep = list(t.steps).index(2)
+    d = {n: np.array([v[keep], np.nan]) for n, v in t.d_objective.items()}
+    o = {n: np.array([v[keep], v[keep]]) for n, v in t.objective.items()}
+    return dataclasses.replace(
+        t, steps=np.array([2, 3]), objective=o, d_objective=d, monitor=mon,
+        steps_run=np.array([1, 2, 3]))
+
+
+def _scaled(t, f):
+    return dataclasses.replace(
+        t, d_objective={n: f * v for n, v in t.d_objective.items()})
+
+
+def test_median_tangent_rejects_one_outlier_member(setup):
+    proxy = _MemberProxy(setup.rollout,
+                         lambda k, t: _scaled(t, 100.0) if k == 2 else t)
+    res = _check(setup, rollout=proxy, tangent_members=3)
+    assert res.tangent_by_member.shape == (3, 3, 3)
+    assert res.informative.all() and res.resolved.all(), res.summary()
+    assert (res.single_informative == 2).all()
+    # The mean would be dragged out of the band by the outlier.
+    mean_ratio = res.tangent_by_member.mean(axis=2) / res.fd_mean
+    assert (mean_ratio > 2.0).all()
+    np.testing.assert_array_equal(res.tangent,
+                                  np.median(res.tangent_by_member, axis=2))
+    assert "tangent: median over 3" in res.summary() and "2/3" in res.summary()
+
+
+def test_nonfinite_member_is_ignored_while_a_majority_is_finite(setup):
+    proxy = _MemberProxy(setup.rollout,
+                         lambda k, t: _blow_up(t) if k == 1 else t)
+    res = _check(setup, rollout=proxy, tangent_members=3)
+    assert res.first_nonfinite_step == 3
+    assert np.isnan(res.tangent_by_member[:, 1:, 1]).all()
+    assert np.isfinite(res.tangent).all()
+    assert res.informative.all()
+    assert (res.single_informative[:, 1:] == 2).all()
+    assert res.failures() == []
+
+
+def test_horizon_is_nan_when_most_members_are_nonfinite(setup):
+    proxy = _MemberProxy(setup.rollout,
+                         lambda k, t: _blow_up(t) if k >= 1 else t)
+    res = _check(setup, rollout=proxy, tangent_members=3)
+    assert np.isfinite(res.tangent[:, 0]).all()
+    assert np.isnan(res.tangent[:, 1:]).all()
+    assert (res.single_informative[:, 1:] == 1).all()
+    assert len(res.failures()) == 6
+    assert "TANGENT NON-FINITE" in res.summary()
+    # An exact half is a majority: two of four finite forms a median.
+    proxy = _MemberProxy(setup.rollout,
+                         lambda k, t: _blow_up(t) if k >= 2 else t)
+    res = _check(setup, rollout=proxy, members=4, tangent_members=4)
+    assert np.isfinite(res.tangent).all()
+
+
+def test_one_tangent_member_is_the_single_tangent_result(setup, checked):
+    res = _check(setup, tangent_members=1)
+    assert res.tangent_members == 1
+    for name in ("tangent", "value", "fd", "twin", "fd_mean", "fd_stderr",
+                 "ratio", "resolved", "informative", "tangent_growth",
+                 "tangent_growth_by_leaf"):
+        np.testing.assert_array_equal(getattr(res, name),
+                                      getattr(checked, name), err_msg=name)
+    np.testing.assert_array_equal(res.tangent_by_member[:, :, 0], res.tangent)
+    np.testing.assert_array_equal(res.single_informative,
+                                  res.informative.astype(int))
+    assert "k/N" not in res.summary()
+    assert "tangent: median over" not in res.summary()
+
+
+def test_tangent_members_run_from_each_members_own_initial_state(setup):
+    res = _check(setup, members=2, tangent_members=2)
+    assert np.isfinite(res.tangent_by_member).all()
+    # The initial states differ by round-off-level noise, so the tangents agree
+    # to float32 precision without being identical.
+    assert (res.tangent_by_member[:, :, 0] != res.tangent_by_member[:, :, 1]).any()
+    np.testing.assert_allclose(res.tangent_by_member[:, :, 0],
+                               res.tangent_by_member[:, :, 1], rtol=0.1)
+    # The median of two is their mean.
+    np.testing.assert_allclose(res.tangent, res.tangent_by_member.mean(axis=2),
+                               rtol=1e-12)
+    assert res.tangent_growth_by_leaf.shape[1] == len(HORIZONS)
+    ds = res.to_dataset()
+    assert ds.sizes["tangent_member"] == 2
+    assert ds.tangent_by_member.dims == ("objective", "horizon",
+                                         "tangent_member")
+    assert ds.single_informative.dims == ("objective", "horizon")
+    assert ds.attrs["tangent_members"] == 2
+
+
+def test_tangent_members_argument_errors(setup):
+    for tm, members in [(0, 3), (4, 3), (2, 1)]:
+        with pytest.raises(ValueError, match="tangent_members"):
+            _check(setup, members=members, tangent_members=tm)
+
+
 def test_perturb_hook_replaces_the_default_ensemble(setup):
     calls = []
 
@@ -602,6 +724,25 @@ def test_door_runs_the_check_and_writes_the_dataset(door_model, tmp_path, caplog
     assert ds.informative.values.all()
     assert "informative" in caplog.text  # the summary table reached the log
     ds.close()
+
+
+def test_door_reads_the_tangent_member_count(door_model, tmp_path, monkeypatch):
+    seen = {}
+
+    def fake(*a, **k):
+        seen.update(k)
+        return _result(tangent_members=k["tangent_members"])
+
+    monkeypatch.setattr(sc, "run_check", fake)
+    runners.run(_door_cfg(tmp_path), door_model)
+    assert seen["tangent_members"] == 1
+    runners.run(_door_cfg(tmp_path, "sensitivity.tangent.members=2"),
+                door_model)
+    assert seen["tangent_members"] == 2 and seen["members"] == 2
+    for bad in (0, 3):
+        with pytest.raises(ValueError, match="sensitivity.tangent.members"):
+            runners.run(_door_cfg(tmp_path, f"sensitivity.tangent.members={bad}"),
+                        door_model)
 
 
 def test_door_enforce_raises_on_a_failing_check(door_model, tmp_path, monkeypatch):
