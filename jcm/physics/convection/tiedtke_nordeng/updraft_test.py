@@ -829,7 +829,7 @@ class TestUpdraftDerivativesAtWeakPlumes(unittest.TestCase):
 
 
 class TestOrganizedDetrainmentCap(unittest.TestCase):
-    """``zodmax``: ECHAM's value, with the moist-static-energy ratio held."""
+    """``zodmax``: ECHAM's value, with an unresolved moist-static-energy ratio held."""
 
     @staticmethod
     def _cap(dtype, hold):
@@ -880,6 +880,32 @@ class TestOrganizedDetrainmentCap(unittest.TestCase):
         slope = -1.0 / znevn - (hc - zmse) * dznevn / znevn ** 2
         np.testing.assert_allclose(float(g_exact), slope * 40.0 * mfu,
                                    rtol=1e-9)
+
+    @jax.enable_x64(True)
+    def test_resolved_numerator_keeps_the_exact_derivative(self):
+        # 1000 J/kg below the cloud-base value (deep tropical plumes carry
+        # 270-8800 J/kg): the ratio is resolved, so the hold does not apply
+        # and value and derivative are those of the ratio as written.
+        args = (jnp.asarray(301002.0, jnp.float64), jnp.asarray(300002.0, jnp.float64),
+                jnp.asarray(0.03, jnp.float64))
+        held, exact = self._cap(jnp.float64, True), self._cap(jnp.float64, False)
+        self.assertEqual(np.asarray(held(*args)).tobytes(), np.asarray(exact(*args)).tobytes())
+        g_held = jax.grad(held, argnums=(0, 1, 2))(*args)
+        g_exact = jax.grad(exact, argnums=(0, 1, 2))(*args)
+        for a, b in zip(g_held, g_exact):
+            self.assertEqual(np.asarray(a).tobytes(), np.asarray(b).tobytes())
+        self.assertNotEqual(float(g_exact[1]), 0.0)
+
+    def test_hold_gap_default_and_static(self):
+        import dataclasses
+        from jcm.physics.convection.tiedtke_nordeng.types import (
+            ConvectionParameters,
+        )
+        config = ConvectionParameters.default()
+        self.assertEqual(config.organized_detrainment_hold_gap, 1.0e-5)
+        field = {f.name: f for f in dataclasses.fields(config)}[
+            "organized_detrainment_hold_gap"]
+        self.assertFalse(field.metadata.get("pytree_node", True))
 
     def test_derivative_is_finite_where_the_cap_vanishes(self):
         cap = self._cap(jnp.float32, True)

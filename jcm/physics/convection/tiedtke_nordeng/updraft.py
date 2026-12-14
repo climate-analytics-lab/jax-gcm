@@ -307,20 +307,23 @@ def saturated_mse_hat(env: HalfLevelEnvironment) -> jnp.ndarray:
 
 
 def organized_detrainment_cap(hcbase, zmse, znevn, dzg, mfu_b,
-                              hold_ratio: bool) -> jnp.ndarray:
+                              hold_ratio: bool,
+                              hold_gap: float = 1.0e-5) -> jnp.ndarray:
     """ECHAM ``zodmax``: the cap on organized detrainment below ``khmin``.
 
     ``max((zhcbase − zmse)/znevn · zdprho · pmfu, 0)`` (mo_cuascent.f90:
     375-382): the detrainment that leaves the plume's moist static energy
     at its cloud-base value by cloud top. The value is ECHAM's. With
     ``hold_ratio`` the moist-static-energy ratio ``(zhcbase − zmse)/znevn``
-    is held in the derivative (``ConvectionParameters.
-    organized_detrainment_cap_derivative`` says why): the cap then varies
-    with the plume flux and layer depth only.
+    is held in the derivative where its numerator is below ``hold_gap`` of
+    ``zhcbase`` (``ConvectionParameters.organized_detrainment_cap_derivative``
+    says why): there the cap varies with the plume flux and layer depth
+    only. Where the numerator is resolved the ratio keeps its own slope.
     """
     ratio = (hcbase - zmse) / znevn
     if hold_ratio:
-        ratio = jax.lax.stop_gradient(ratio)
+        unresolved = jnp.abs(hcbase - zmse) < hold_gap * jnp.abs(hcbase)
+        ratio = jnp.where(unresolved, jax.lax.stop_gradient(ratio), ratio)
     return jnp.maximum(ratio * dzg * mfu_b, 0.0)
 
 
@@ -803,7 +806,8 @@ def calculate_updraft(
             znevn = jnp.where(znevn <= 0.0, 1.0, znevn)
             zodmax = organized_detrainment_cap(
                 hcbase, zmse, znevn, dzg, mfu_b,
-                config.organized_detrainment_cap_derivative)
+                config.organized_detrainment_cap_derivative,
+                config.organized_detrainment_hold_gap)
             zodetr = jnp.where(
                 mixes & zodmax_on_k,
                 jnp.minimum(zodetr_raw, zodmax), zodetr_raw)

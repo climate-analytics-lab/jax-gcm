@@ -280,11 +280,22 @@ class ConvectionParameters:
     # a T63 tangent was measured to gain a factor 300 in one column through
     # it, while a 1e-3 K perturbation of the forward moves the column by
     # 1/200 of that. ``True`` (the default) keeps ECHAM's value and holds
-    # the ratio in the derivative, so the cap still scales with the plume
-    # flux and layer depth it multiplies; ``False`` differentiates the
-    # ratio as written.
+    # the ratio in the derivative where its numerator is unresolved (below
+    # ``organized_detrainment_hold_gap``), so the cap there still scales
+    # with the plume flux and layer depth it multiplies; ``False``
+    # differentiates the ratio as written everywhere.
     organized_detrainment_cap_derivative: bool = struct.field(
         pytree_node=False, default=True)
+    # Relative numerator ``|zhcbase − zmse|/|zhcbase|`` below which the
+    # ratio is held: 1e-5 is 3.5 J/kg, the moist static energy a 3.5e-3 K
+    # perturbation moves. The bursts the hold is for have numerators of one
+    # f32 ulp of 3e5 J/kg (0.03 J/kg, relative 1e-7). Where the numerator
+    # is resolved (270-8800 J/kg in deep tropical plumes) the ratio is a
+    # physical quantity: holding it there was measured to make the
+    # detrained-ice derivative 2.4 times the forward model's own slope, which
+    # the exact derivative matches.
+    organized_detrainment_hold_gap: float = struct.field(
+        pytree_node=False, default=1.0e-5)
 
     @classmethod
     def default(cls, entrpen=1.0e-4, entrscv=3.0e-3, entrmid=1.0e-4,

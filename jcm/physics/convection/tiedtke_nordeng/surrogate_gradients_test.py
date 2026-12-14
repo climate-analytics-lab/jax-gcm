@@ -248,8 +248,9 @@ class TestParameterGradients:
         """No NaN through any differentiable leaf of the parameters."""
         base = ConvectionParameters.default()
         leaves = {
-            k: getattr(base, k) for k in base.__dataclass_fields__
+            k: getattr(base, k) for k, f in base.__dataclass_fields__.items()
             if k not in SURROGATE_WIDTH_FIELDS
+            and f.metadata.get("pytree_node", True)
             and jnp.issubdtype(jnp.asarray(getattr(base, k)).dtype,
                                jnp.floating)}
 
