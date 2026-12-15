@@ -99,9 +99,15 @@ tangent:
 #     keep_terms: [<aerosol emission/microphysics/optics terms>]
 #     keep_tracers: [<aerosol tracers>]
 # Derivative cuts of the physics itself go through `physics.detach_terms`.
+# A kept term that updates a group of tracers jointly (a modal aerosol core:
+# its whole population) keeps the group whole once one member is kept:
+# carrying the derivative of the sulfate tracers while the other species of
+# the same modes are held turns M7's mode transfer into an amplifying tangent
+# map. `close_coupled_tracers: false` keeps exactly `keep_tracers`.
 fixed_meteorology:
   keep_terms: null
   keep_tracers: []
+  close_coupled_tracers: true
 
 # Acceptance: `factor` and `noise_multiple` define "informative" (see above).
 # With `enforce: true` the run raises (non-zero exit) after writing its dataset

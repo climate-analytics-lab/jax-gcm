@@ -222,6 +222,16 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
     optional_requires: ClassVar[tuple[str, ...]] = ("clouds", "vertical_diffusion")
     spec: ClassVar[ModalAerosolSpec] = M7_SPEC
 
+    def coupled_tracers(self) -> tuple[tuple[str, ...], ...]:
+        """Return the population plus the H2SO4 gas it condenses and nucleates from.
+
+        The gas left after condensation and nucleation is carried to the
+        next step, and how much is left depends on the modes' condensation
+        sink, so the gas and the modes are one coupled system.
+        """
+        (group,) = super().coupled_tracers()
+        return ((*group, gas_name("h2so4")),)
+
     def __init__(
         self,
         spec: ModalAerosolSpec | None = None,

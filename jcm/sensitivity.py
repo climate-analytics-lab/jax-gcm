@@ -54,6 +54,7 @@ Conventions
 from __future__ import annotations
 
 import dataclasses
+import logging
 from typing import Any, Callable, ClassVar
 
 import jax
@@ -64,6 +65,8 @@ from flax import nnx
 
 from jcm.date import DateData
 from jcm.physics_interface import POST_PHYSICS_STATE_KEY
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ParameterBinding", "split_parameters", "get_parameter", "set_parameter",
@@ -1062,7 +1065,33 @@ class Rollout:
 # ---------------------------------------------------------------------------
 
 
-def fixed_meteorology(model, *, keep_terms, keep_tracers):
+def _close_coupled_tracers(terms, keep_terms, keep_tracers, tracer_names):
+    """Return ``keep_tracers`` closed under the kept terms' coupled groups.
+
+    A group sharing a member with ``keep_tracers`` is added whole; members
+    absent from the state are skipped.
+    """
+    kept = list(keep_tracers)
+    for term in terms:
+        if term.name not in keep_terms:
+            continue
+        for group in term.coupled_tracers():
+            if not set(group) & set(kept):
+                continue
+            added = [n for n in group if n not in kept
+                     and (tracer_names is None or n in tracer_names)]
+            if added:
+                logger.warning(
+                    "fixed_meteorology: term %s updates %s jointly with the "
+                    "kept tracers; keeping them differentiable as well "
+                    "(close_coupled_tracers=False keeps the list as given).",
+                    term.name, added)
+                kept.extend(added)
+    return tuple(kept)
+
+
+def fixed_meteorology(model, *, keep_terms, keep_tracers,
+                       close_coupled_tracers=True):
     """Physics, ``detach_state`` and ``detach_carry`` that fix the meteorology.
 
     The forward run is unchanged; derivatives flow only through the terms in
@@ -1079,6 +1108,16 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers):
     the state against the anchor would otherwise see one side of the difference
     cut and the other not.
 
+    A kept term can declare groups of tracers it updates jointly
+    (:meth:`jcm.physics.physics_term.PhysicsTerm.coupled_tracers`; a modal
+    aerosol core declares its whole population). With
+    ``close_coupled_tracers`` (the default) a group one of whose members is
+    kept is kept whole, and the added names are logged: holding the
+    derivative of part of a group while the term moves all of it is not the
+    derivative of any forward model, and for the M7 mode transfer it is an
+    amplifying tangent map (``jcm.physics.aerosol.jam.microphysics.base``).
+    ``close_coupled_tracers=False`` keeps exactly ``keep_tracers``.
+
     Parameters
     ----------
     model : jcm.model.Model
@@ -1087,6 +1126,9 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers):
         Names of the terms that stay differentiable.
     keep_tracers : sequence of str
         Names of the dycore tracers whose transport stays differentiable.
+    close_coupled_tracers : bool
+        Keep every tracer of a kept term's coupled group when one member is
+        kept (default ``True``).
 
     Returns
     -------
@@ -1114,6 +1156,9 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers):
         if bad:
             raise ValueError(f"Unknown tracers {bad}; the state has "
                              f"{sorted(tracer_names)}.")
+    if close_coupled_tracers:
+        keep_tracers = _close_coupled_tracers(
+            model.physics.terms, keep_terms, keep_tracers, tracer_names)
 
     def stop(tree):
         return jax.tree_util.tree_map(

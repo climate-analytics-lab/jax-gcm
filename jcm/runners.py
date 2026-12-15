@@ -2804,7 +2804,9 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
     if fixed.get("keep_terms") is not None:
         physics, detach_state, detach_carry = S.fixed_meteorology(
             model, keep_terms=fixed["keep_terms"],
-            keep_tracers=fixed.get("keep_tracers") or ())
+            keep_tracers=fixed.get("keep_tracers") or (),
+            close_coupled_tracers=bool(
+                fixed.get("close_coupled_tracers", True)))
         rollout_kwargs = {"physics": physics, "detach_state": detach_state,
                           "detach_carry": detach_carry}
     sc.require_live_control(

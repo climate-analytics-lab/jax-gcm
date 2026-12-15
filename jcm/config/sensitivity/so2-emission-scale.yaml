@@ -43,13 +43,15 @@
 #     - jam_sedimentation
 #     - jam_dry_deposition
 #     - jam_wet_deposition
-#   # Sulfate mass and the number of every soluble mode it nucleates into,
-#   # condenses on and grows through: a mass kept without its mode's number
-#   # is differentiated as growth of the same particles. The insoluble modes
-#   # (their carbon and dust masses and n_ki, n_ai, n_ci) are left out, which
-#   # cuts the response through the ageing of insoluble particles by the
-#   # sulfate that coats them; add those masses and numbers together to keep
-#   # it.
+#   # SO2 and the sulfate tracers. The M7 term declares its whole population
+#   # and the H2SO4 gas as one coupled group, so with the default
+#   # close_coupled_tracers: true the other species and numbers of every mode
+#   # (carbon, sea salt, dust, the insoluble modes) and g_h2so4 are kept too,
+#   # and the run log names them. They have to be: M7's mode transfer moves a
+#   # fraction of every species of a mode together, and with the sulfate
+#   # carried while the rest is held the Aitken/accumulation number tangent
+#   # grows by a few per cent a step and turns the AOD derivative negative
+#   # within a day, while the forward response stays finite.
 #   keep_tracers: [g_so2, m_so4_ns, m_so4_ks, m_so4_as, m_so4_cs, n_ns, n_ks, n_as, n_cs]
 defaults:
   - default

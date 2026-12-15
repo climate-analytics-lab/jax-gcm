@@ -242,6 +242,19 @@ class PhysicsTerm(nnx.Module):
         """
         return ()
 
+    def coupled_tracers(self) -> tuple[tuple[str, ...], ...]:
+        """Declare groups of tracers whose derivatives this term couples.
+
+        A group is a set of tracers that the term updates jointly, so that
+        a derivative carried through some members of the group while the
+        others are held is not the derivative of any forward model (for
+        a modal aerosol core, the mode-to-mode transfer moves every species
+        of a mode by the same fraction). ``jcm.sensitivity.fixed_meteorology``
+        keeps a whole group differentiable when a kept term declares it and
+        one of its members is kept. Default is ``()``: no coupling.
+        """
+        return ()
+
     def initial_carry_state(self, coords) -> dict[str, Any]:
         """Return this term's initial cross-step carry-state slots.
 
