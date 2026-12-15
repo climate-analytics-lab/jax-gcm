@@ -113,6 +113,12 @@ class HamLutOpticsTerm(JamOpticsTerm):
                 tables = default_ham_mie_tables()
                 self.table_source = "jcm_built"
         logger.info("HamLutOpticsTerm: using %s Mie tables.", self.table_source)
+        # The slope channels are four times the tables (about 260 MB for the
+        # four of them in float32) and only the interpolated derivative reads
+        # them, so a term with the exact derivative does not carry them.
+        if not self._interpolated_derivative:
+            tables = {name: lut.replace(node_slopes=None)
+                      for name, lut in tables.items()}
         self._ham_tables = nnx.data({
             name: jax.tree_util.tree_map(jnp.asarray, lut)
             for name, lut in tables.items()})

@@ -172,8 +172,9 @@ The modal aerosol (M7) holds two factors and differentiates two table lookups
 through a surrogate. All four are static, change no value, and are set on a
 factory preset with `++physics.jam_microphysics_options.<name>=...` (the
 microphysics) and `++physics.jam_optics_interpolated_derivative=...` (the
-optics). The microphysics ones live in the `m7-jax` core; with a core that
-lacks one the adapter warns and runs that derivative exact.
+optics). The microphysics ones live in the `m7-jax` core, in releases after
+0.2.0; with a core that lacks one the adapter warns and runs that derivative
+exact.
 
 | Site | Exact value | Held factor | Region, default, exact derivative |
 |---|---|---|---|
@@ -183,7 +184,7 @@ lacks one the adapter warns and runs that derivative exact.
 | Site | Exact value | Surrogate | Width |
 |---|---|---|---|
 | M7 water uptake (`m7-jax` `properties.py::_growth_lookup`, `m7_kappa`) | growth factor at the nearest node of the kappa table in temperature, humidity, dry radius and kappa: piecewise constant, exact derivative zero | the table's slope at the node read (central differences of the neighbouring nodes, precomputed with the table) times the derivative of the continuous index positions; equal to the slope of the multilinear interpolant averaged over the two cells around the node | none: `interpolated_growth_derivative=True` by default, `False` is exact |
-| HAM aerosol optics (`aerosol/jam/optics/ham_mie_tables.py::ham_rad_fitplus`, `mo_ham_rad.f90::ham_rad_fitplus`) | extinction, single-scattering albedo and asymmetry at the nearest node of the Mie table in size parameter and refractive index: piecewise constant, exact derivative zero | the same construction (`node_slope_table`; the extinction, a power of the size parameter, is differenced in its logarithm), read with one gather at the lookup's own indices | none: `jam_optics_interpolated_derivative`, `False` is exact |
+| HAM aerosol optics (`aerosol/jam/optics/ham_mie_tables.py::ham_rad_fitplus`, `mo_ham_rad.f90::ham_rad_fitplus`) | extinction, single-scattering albedo and asymmetry at the nearest node of the Mie table in size parameter and refractive index: piecewise constant, exact derivative zero | the same construction (`node_slope_table`; the extinction, a power of the size parameter, is differenced in its logarithm), read with one gather at the lookup's own indices | none: `jam_optics_interpolated_derivative=True` by default, `False` is exact |
 
 The two lookups share one argument. A finite change of the aerosol moves cells
 across table nodes and changes the optical depth in proportion (0.143 and

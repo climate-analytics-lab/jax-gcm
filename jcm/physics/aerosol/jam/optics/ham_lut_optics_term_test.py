@@ -366,6 +366,14 @@ def test_interpolated_derivative_changes_no_optics_value():
         outs.append(jax.jit(lambda st, dg, t=term: t(st, dg, None, None)[1]["_jam_optics"])(state, diagnostics))
     for a, b in zip(jax.tree_util.tree_leaves(outs[0]), jax.tree_util.tree_leaves(outs[1])):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    # The slope channels ride only on a term that differentiates through them.
+    assert all(lut.node_slopes is None for lut in term._ham_tables.values())
+
+
+def test_default_term_carries_the_slope_channels():
+    spec, *_ = _spread_radius_setup()
+    term = HamLutOpticsTerm(spec=spec, tables=default_ham_mie_tables())
+    assert all(lut.node_slopes is not None for lut in term._ham_tables.values())
 
 
 def test_aod_derivative_wrt_wet_radius_follows_the_finite_amplitude_slope():

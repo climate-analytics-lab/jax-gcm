@@ -378,8 +378,9 @@ its tangent grows a hundredfold in five steps.
 
 An aerosol-source control on this host is read at fixed meteorology
 ({doc}`multi_step_differentiation`), and four further things decide whether
-its tangent follows the finite-amplitude response over a week. Each was found
-as a failure of the SO2 or sea-salt configuration and is a default now:
+its tangent follows the finite-amplitude response over a week. Each is a
+default, and each alone is enough to lose the SO2 or the sea-salt
+configuration when it is missing:
 
 - *The whole modal population is kept.* Carrying the derivative of part of a
   mode is an amplifying tangent map of M7's mode transfer.
@@ -389,7 +390,7 @@ as a failure of the SO2 or sea-salt configuration and is a default now:
   nucleation mode's residents where they are a trace beside the step's new
   particles (one-step gain 4.4e6 exact, at most 1 held), and the radius of an
   insoluble mode emptied of its mass (one-step gain 4e4 exact, 0.74 held).
-  Without the second the coarse-insoluble number tangent grew by 10⁷ over a
+  Without the second the coarse-insoluble number tangent grows by 10⁷ over a
   week from single Arctic cells.
 - *The two nearest-node lookups are differentiated through the table's slope*
   (HAM's Mie tables and M7's kappa growth factor). Their exact derivative is
@@ -411,7 +412,7 @@ Tangent over the ensemble finite-amplitude response at 1, 3, 5 and 7 days
 Every one of the three tangents is informative on its own wherever the median
 is. The median growth of the state tangent over the week is 1.6 for the SO2
 control and 9.6 for the sea-salt one; with the exact M7 derivatives and
-lookups it was 8600 and 4200, and the optical-depth row read 0.42, 0.40, 0.53
+lookups it is 8600 and 4200, and the optical-depth row reads 0.42, 0.40, 0.53
 and 0.30. The free-running tangent of the same SO2 control follows the burdens
 for three days (sulfate 1.00 and 1.02 at days 1 and 3) and is lost by day 5 to
 the growth of the meteorological perturbation, which is the reason for fixed
@@ -495,8 +496,9 @@ to the tangent and not to the reference.
   gives the same derivative to a `Rollout` in an optimisation. The burdens and
   the optical depth then follow a source over a week; the free-running
   tangent follows them for about three days. The M7 derivative settings are
-  on by default and need an `m7-jax` that has them (the adapter warns when it
-  does not); `++physics.jam_optics_interpolated_derivative=false` and
+  on by default and need an `m7-jax` later than 0.2.0 (with that release the
+  adapter warns and uses the exact ones);
+  `++physics.jam_optics_interpolated_derivative=false` and
   `++physics.jam_microphysics_options.interpolated_growth_derivative=false`,
   `.resident_hold_share=0` and `.insoluble_residue_hold=0` give the exact
   derivatives.

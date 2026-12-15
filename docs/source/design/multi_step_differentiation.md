@@ -179,8 +179,8 @@ eigenvalue above one. On `t63-echam-jam` with only the sulfur tracers kept, the
 tangent of the sulfate burden to an SO2 emission scale left the ensemble finite
 difference after day 1 (ratios 0.98 and -20 at days 1 and 3) and the
 nucleation-mode number tangent grew by 10^13 over a week; with the group
-closed the same ratios are 0.99 and 1.05 and the median growth of the state
-tangent over the week is 1.8. Cutting the insoluble modes instead, which the
+closed the same ratios are 0.99 and 1.06 and the median growth of the state
+tangent over the week is 1.6. Cutting the insoluble modes instead, which the
 sulfur never enters as mass, is also wrong: the accumulation-mode number
 tangent is then three times the finite difference.
 
@@ -327,7 +327,9 @@ a week and why).
 The mode writes the result dataset into the run directory and the summary to
 the log. With `acceptance.enforce: true` it then raises, after the dataset is
 written, listing the objective and horizon pairs that are resolved but not
-informative or whose tangent is not finite.
+informative or whose tangent, the median over the tangent members, is not
+finite. A tangent that goes non-finite on a minority of the members does not
+fail the run; the summary reports its first non-finite step.
 
 An objective spec may carry `enforce: false` together with a `known_gap` naming
 the tracked reason (for example the McICA cloud occurrence, which has no cover

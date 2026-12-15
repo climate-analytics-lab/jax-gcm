@@ -439,9 +439,10 @@ New capabilities
   mode emptied of its mass (``insoluble_residue_hold``, 0.1). Over a week at
   fixed meteorology the optical-depth tangent to an SO2 emission scale goes
   from 0.4 to 0.89-1.29 of the ensemble finite difference, and the growth of
-  the state tangent from 8600 to 1.6. The M7 settings need an ``m7-jax`` that
-  has them; with an older one the adapter warns and uses the exact
-  derivative. See :doc:`design/surrogate_gradients`.
+  the state tangent from 8600 to 1.6. The M7 settings need an ``m7-jax``
+  later than 0.2.0; with that release the adapter warns and uses the exact
+  derivative for them, and the Mie derivative and the fixed-meteorology
+  changes still apply. See :doc:`design/surrogate_gradients`.
 - **The named sensitivity configurations state what they enforce.** The three
   two-moment configurations take the median over six tangent trajectories and
   the two aerosol ones run at fixed meteorology with every term kept, a

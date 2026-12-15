@@ -314,6 +314,7 @@ class ConvectionParameters:
                  cloud_base_interpolation=False,
                  lfs_interpolation=True,
                  organized_detrainment_cap_derivative=True,
+                 organized_detrainment_hold_gap=1.0e-5,
                  **widths) -> 'ConvectionParameters':
         """Return default convection parameters.
 
@@ -323,6 +324,8 @@ class ConvectionParameters:
         ``lfs_interpolation`` select neighboring-level derivatives, and
         ``organized_detrainment_cap_derivative`` the derivative of the
         ``zodmax`` cap; all three stay Python bools.
+        ``organized_detrainment_hold_gap`` is that derivative's static
+        threshold, a Python float.
         """
         unknown = sorted(set(widths) - set(SURROGATE_WIDTH_FIELDS))
         if unknown:
@@ -361,6 +364,7 @@ class ConvectionParameters:
             lfs_interpolation=bool(lfs_interpolation),
             organized_detrainment_cap_derivative=bool(
                 organized_detrainment_cap_derivative),
+            organized_detrainment_hold_gap=float(organized_detrainment_hold_gap),
             **{k: float(v) for k, v in widths.items()},
         )
         params.validate()

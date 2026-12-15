@@ -906,6 +906,9 @@ class TestOrganizedDetrainmentCap(unittest.TestCase):
         field = {f.name: f for f in dataclasses.fields(config)}[
             "organized_detrainment_hold_gap"]
         self.assertFalse(field.metadata.get("pytree_node", True))
+        wide = ConvectionParameters.default(organized_detrainment_hold_gap=1e-3)
+        self.assertEqual(wide.organized_detrainment_hold_gap, 1.0e-3)
+        self.assertIsInstance(wide.organized_detrainment_hold_gap, float)
 
     def test_derivative_is_finite_where_the_cap_vanishes(self):
         cap = self._cap(jnp.float32, True)

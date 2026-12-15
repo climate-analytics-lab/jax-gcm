@@ -686,6 +686,22 @@ def _xfail_without_sulfate_arguments():
         pytest.xfail(f"step_all_soa has no {sorted(missing)} argument(s) yet")
 
 
+def _xfail_without_derivative_argument(name):
+    """Declare the test an expected failure on a core lacking ``name``.
+
+    The derivative settings of the adapter are arguments of ``step_all_soa``
+    that the pinned ``m7-jax`` may not have yet; the adapter then runs the
+    exact derivative. As for the sulfate arguments above, the absence is an
+    xfail, which the extras job allows and reports, not a skip.
+    """
+    import inspect
+
+    from m7_jax.model import step_all_soa
+
+    if name not in inspect.signature(step_all_soa).parameters:
+        pytest.xfail(f"step_all_soa has no {name} argument yet")
+
+
 def _run_core(**options):
     import jax
 
@@ -838,14 +854,10 @@ def test_interpolated_growth_derivative_changes_no_value_and_restores_the_size_r
     its sulfate (through kappa and dry size) more than the exact derivative,
     which carries only the dry-size part.
     """
-    import inspect
-
     import jax
-    from m7_jax.model import step_all_soa
 
     from jcm.physics.aerosol.jam.microphysics.m7_jax import M7JaxMicrophysics
-    if "interpolated_growth_derivative" not in inspect.signature(step_all_soa).parameters:
-        pytest.skip("installed m7-jax has no interpolated_growth_derivative")
+    _xfail_without_derivative_argument("interpolated_growth_derivative")
     coriolis = jax.numpy.asarray(2 * 7.292e-5 * np.sin([-0.5, 0.0, 0.8]))
     smooth = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1)
     exact = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1, interpolated_growth_derivative=False)
@@ -881,14 +893,10 @@ def test_insoluble_residue_hold_changes_no_value_and_holds_an_emptied_coarse_mod
     exact derivative with respect to that mass is large and the held one is
     of ordinary size; in an ordinary column both agree.
     """
-    import inspect
-
     import jax
-    from m7_jax.model import step_all_soa
 
     from jcm.physics.aerosol.jam.microphysics.m7_jax import INSOLUBLE_RESIDUE_HOLD, M7JaxMicrophysics
-    if "insoluble_residue_hold" not in inspect.signature(step_all_soa).parameters:
-        pytest.skip("installed m7-jax has no insoluble_residue_hold")
+    _xfail_without_derivative_argument("insoluble_residue_hold")
     coriolis = jax.numpy.asarray(2 * 7.292e-5 * np.sin([-0.5, 0.0, 0.8]))
     held = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1)
     exact = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1, insoluble_residue_hold=0.0)
