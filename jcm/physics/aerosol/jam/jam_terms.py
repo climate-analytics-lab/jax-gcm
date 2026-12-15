@@ -315,6 +315,7 @@ def jam_aerosol_physics(
     optics_diagnostics: bool = False,
     split_deposition_fluxes: bool = False,
     ham_optics_tables_dir: str | os.PathLike | None = None,
+    ham_optics_interpolated_derivative: bool = False,
     optics_ni_550: Mapping[str, float] | None = None,
     seasalt: SeaSaltParameters | None = None,
     seasalt_scheme: str = "gong",
@@ -375,6 +376,9 @@ def jam_aerosol_physics(
             ``ham_mie_tables.load_ham_mie_tables``). ``None`` (default)
             reads the ``HAM_INPUT_DIR`` environment variable; ignored for
             ``optics_backend="jcm"``.
+        ham_optics_interpolated_derivative: ``HamLutOpticsTerm``'s
+            ``interpolated_derivative`` for ``optics_backend="ham_lut"``
+            (static, derivative only); ignored for ``optics_backend="jcm"``.
         optics_ni_550: imaginary refractive index at 550 nm per species,
             ``{"bc": 0.4}`` (``JamOpticsTerm``'s ``species_ni_550``). Both
             backends read it. ``None`` (default) leaves the tabulated indices.
@@ -690,7 +694,9 @@ def jam_aerosol_physics(
         # HAM's own authentic Mie LUTs (#1017): loaded from HAM_INPUT_DIR
         # (or this explicit override) at construction, never built by jcm
         # itself -- see ham_mie_tables.py's module docstring for why.
-        optics_extra_kwargs = {"tables_dir": ham_optics_tables_dir}
+        optics_extra_kwargs = {
+            "tables_dir": ham_optics_tables_dir,
+            "interpolated_derivative": ham_optics_interpolated_derivative}
         optics_cls = HamLutOpticsTerm
     else:
         raise ValueError(

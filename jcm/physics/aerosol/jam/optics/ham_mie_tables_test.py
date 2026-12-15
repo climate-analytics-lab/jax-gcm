@@ -346,3 +346,96 @@ def test_built_tables_vs_authentic_measured_tolerance():
             assert p99 <= tol_p99, f"{name}.{field} p99 {p99} > {tol_p99}"
             assert mx <= tol_max, f"{name}.{field} max {mx} > {tol_max}"
     print("\n".join(summary))
+
+
+def _sample_points(lut, n, seed):
+    """Size parameters spread over (and just beyond) the table, indices in range."""
+    rng = np.random.default_rng(seed)
+    logx = rng.uniform(math.log(lut.x_min) - 0.3, math.log(lut.x_max) + 0.3, n)
+    mr = rng.uniform(lut.nr_min, lut.nr_max, n)
+    mi = np.exp(rng.uniform(math.log(lut.ni_min), math.log(lut.ni_max), n))
+    return np.exp(logx), mr, mi
+
+
+@pytest.mark.parametrize("x64", [False, True])
+@pytest.mark.parametrize("name", ["sw_fine", "sw_coarse", "lw_fine"])
+def test_interpolated_derivative_keeps_every_value(tables, name, x64):
+    """The derivative switch changes no value: every output, bit for bit,
+
+    in float32 and float64, inside and outside the table's range.
+    """
+    previous = bool(jax.config.jax_enable_x64)
+    jax.config.update("jax_enable_x64", x64)
+    try:
+        import jax.numpy as jnp
+        dt = jnp.float64 if x64 else jnp.float32
+        lut = jax.tree_util.tree_map(jnp.asarray, tables[name])
+        x, mr, mi = (jnp.asarray(a, dt) for a in _sample_points(lut, 4000, 1))
+        exact = jax.jit(lambda *a: ham_rad_fitplus(lut, *a))(x, mr, mi)
+        smooth = jax.jit(lambda *a: ham_rad_fitplus(lut, *a, interpolated_derivative=True))(x, mr, mi)
+        for e, s in zip(exact, smooth):
+            assert e.dtype == s.dtype
+            np.testing.assert_array_equal(np.asarray(s), np.asarray(e))
+    finally:
+        jax.config.update("jax_enable_x64", previous)
+
+
+def test_node_slope_surrogate_has_the_lookup_value(tables):
+    """The derivative surrogate's value is the lookup's, everywhere (in and out of range)."""
+    import jax.numpy as jnp
+
+    from jcm.physics.aerosol.jam.optics.ham_mie_tables import _ham_rad_fitplus_node_slope
+    for name in ("sw_fine", "lw_fine"):
+        lut = jax.tree_util.tree_map(jnp.asarray, tables[name])
+        args = tuple(jnp.asarray(a, jnp.float32) for a in _sample_points(lut, 4000, 2))
+        for a, b in zip(_ham_rad_fitplus_node_slope(lut, *args), ham_rad_fitplus(lut, *args)):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-6, atol=0)
+
+
+def test_node_slopes_are_central_differences(tables):
+    """Interior slopes are half the difference of the neighbouring nodes; edges one-sided."""
+    from jcm.physics.aerosol.jam.optics.ham_mie_tables import node_slope_table
+    lut = tables["sw_fine"]
+    t = node_slope_table(lut.q_ext, lut.ssa, lut.g)
+    assert t.shape == lut.q_ext.shape + (12,)
+    log_q = np.log(np.asarray(lut.q_ext, np.float64))
+    np.testing.assert_allclose(t[40, 13, 50, 1], 0.5 * (log_q[41, 13, 50] - log_q[39, 13, 50]), rtol=1e-5)
+    np.testing.assert_allclose(t[0, 13, 50, 1], log_q[1, 13, 50] - log_q[0, 13, 50], rtol=1e-5)
+    ssa = np.asarray(lut.ssa, np.float64)
+    np.testing.assert_allclose(t[40, 13, 50, 7], 0.5 * (ssa[40, 13, 51] - ssa[40, 13, 49]), rtol=1e-4, atol=1e-7)
+    assert lut.node_slopes is not None and lut.node_slopes.shape == t.shape
+
+
+def test_interpolated_derivative_follows_the_lookup_across_bins(tables):
+    """The exact derivative of the lookup is zero; the node-slope one,
+
+    integrated across a span of bins, gives the change of the lookup's own
+    values between the span's end nodes -- the change a finite perturbation
+    of the aerosol sees.
+    """
+    import jax.numpy as jnp
+
+    from jcm.physics.aerosol.jam.optics.ham_mie_tables import NDISMAX
+    lut = jax.tree_util.tree_map(jnp.asarray, tables["sw_fine"])
+    span = lut.log_x_max - lut.log_x_min
+
+    def node(i):
+        return math.exp(lut.log_x_min + i / NDISMAX * span)
+
+    def q(x, flag):
+        x = jnp.asarray(x)
+        mr, mi = jnp.full(x.shape, 1.45), jnp.full(x.shape, 1.0e-3)
+        return ham_rad_fitplus(lut, x, mr, mi, interpolated_derivative=flag)[0]
+
+    x = jnp.asarray(np.exp(np.linspace(math.log(node(40)), math.log(node(60)), 4001)))
+    exact = jax.jvp(lambda v: q(v, False), (x,), (x,))[1]
+    np.testing.assert_array_equal(np.asarray(exact), 0.0)
+    value, slope = jax.jvp(lambda v: q(v, True), (x,), (x,))  # dq/dlog x
+    assert np.all(np.asarray(slope) > 0.0)
+    for a, b in ((40, 45), (45, 60), (40, 60)):
+        sel = (np.asarray(x) >= node(a) * (1 - 1e-6)) & (np.asarray(x) <= node(b) * (1 + 1e-6))
+        integral = np.trapezoid(np.asarray(slope)[sel], np.log(np.asarray(x)[sel]))
+        change = float(q(np.array([node(b)]), False)[0] - q(np.array([node(a)]), False)[0])
+        # q_node * (log-q slope) per bin matches the per-bin change of q to second
+        # order in the per-bin log change (a few per cent here, where q grows ~15 %/bin).
+        np.testing.assert_allclose(integral, change, rtol=0.05)

@@ -45,7 +45,8 @@ class HamLutOpticsTerm(JamOpticsTerm):
     """HAM M7's own nearest-neighbour Mie-table optics, as a ``_mode_optics`` backend."""
 
     def __init__(self, *, tables_dir: str | os.PathLike | None = None,
-                 tables: dict[str, HamRadLUT] | None = None, **kwargs):
+                 tables: dict[str, HamRadLUT] | None = None,
+                 interpolated_derivative: bool = False, **kwargs):
         """Pick HAM's authentic tables, or jcm's own built fallback, now --
 
         outside any traced function. Held as module data (pytree leaves
@@ -73,6 +74,19 @@ class HamLutOpticsTerm(JamOpticsTerm):
             selection, gradients, the nucleation-mode gate) and want a
             specific, deterministic table regardless of ``HAM_INPUT_DIR``'s
             ambient state. No production config passes this.
+        interpolated_derivative
+            Static. HAM's lookup is nearest-neighbour, so its value is
+            piecewise constant in the size parameter and the refractive
+            index, and its exact derivative with respect to particle size
+            and water uptake is zero: a tangent through this term sees an
+            optical depth that responds to the aerosol only through its
+            number. ``True`` keeps every value bit for bit and takes the
+            derivative from the table's slope at the node the value came
+            from (``ham_mie_tables.ham_rad_fitplus``). ``False`` (default)
+            gives the exact derivative: inside the full fixed-meteorology
+            jvp step of ``t63-echam-jam`` the ``True`` program fails on an
+            A100 with ``CUDA_ERROR_ILLEGAL_ADDRESS`` (it runs on CPU), so it
+            is opt-in until that is resolved.
 
         ``self.table_source`` records which path was used --
         ``"authentic"``, ``"jcm_built"`` or ``"explicit"`` -- logged once
@@ -80,6 +94,7 @@ class HamLutOpticsTerm(JamOpticsTerm):
 
         """
         super().__init__(**kwargs)
+        self._interpolated_derivative = bool(interpolated_derivative)
         # The spec names its nucleation class by name or short; resolve it to
         # the short the per-mode inputs carry (a name the spec lacks raises).
         nucleation = self._spec.nucleation_mode
@@ -150,7 +165,9 @@ class HamLutOpticsTerm(JamOpticsTerm):
             lut = tables["lw_fine"] if fine else tables["lw_coarse"]
 
         x = 2.0 * math.pi * inputs.r_wet / inputs.wavelength_m
-        q_norm, ssa, g = ham_rad_fitplus(lut, x, inputs.m_n, inputs.m_k)
+        q_norm, ssa, g = ham_rad_fitplus(
+            lut, x, inputs.m_n, inputs.m_k,
+            interpolated_derivative=self._interpolated_derivative)
 
         tau = inputs.num_per_area * q_norm * inputs.wavelength_m ** 2
         return tau, tau * ssa, tau * ssa * g

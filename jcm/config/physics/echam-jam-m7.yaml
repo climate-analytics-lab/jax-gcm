@@ -89,6 +89,16 @@ jam_nactivpdf: 1
 # from the one the dust and sea-salt scales below were fitted with, so set
 # $HAM_INPUT_DIR for the nucleation tables to a directory holding only those.
 jam_optics_backend: ham_lut
+# The lookup is nearest-neighbour, so its exact derivative with respect to
+# particle size and water uptake is zero and an AOD tangent responds to the
+# aerosol only through its number (2.5x short of the finite difference in
+# the SO2 sensitivity check). true keeps the values and differentiates the
+# table's slope at the node it reads (one-step AOD tangent 1.00-1.05 of the
+# finite difference on CPU). false, the exact derivative, is the setting
+# because the true program fails inside the fixed-meteorology jvp step on an
+# A100 (CUDA_ERROR_ILLEGAL_ADDRESS); AOD tangents of this preset are short by
+# 0.3-0.5 until that is resolved.
+jam_optics_interpolated_derivative: false
 
 # Sea salt: the template's nseasalt=7, Long et al. (2011) with the Sofiev et
 # al. (2011) SST correction.
