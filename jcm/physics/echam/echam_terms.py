@@ -603,7 +603,7 @@ def echam_physics(
             ignored for ``jam_optics_backend="jcm"``.
         jam_optics_interpolated_derivative: for ``jam_optics_backend=
             "ham_lut"``, differentiate HAM's nearest-neighbour Mie lookup
-            through the trilinear interpolant of the same table (static; the
+            through the slope of the table at the node read (static; the
             value is unchanged). ``False`` keeps the lookup's exact
             derivative, zero with respect to particle size and refractive
             index. See ``HamLutOpticsTerm``.

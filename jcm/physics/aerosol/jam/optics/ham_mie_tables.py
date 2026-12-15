@@ -22,7 +22,7 @@ code is oblivious to which source filled it. Its value is piecewise
 constant in the size parameter and both refractive indices, so its exact
 derivative with respect to particle size and water uptake is zero; with
 ``interpolated_derivative=True`` the value is unchanged and the derivative is
-that of the trilinear interpolant of the same table (see
+the slope of the table at the node the value came from (see
 :func:`ham_rad_fitplus`).
 
 Axes (``mo_ham_rad_data.f90::ham_rad_data_initialize``, lines 95-102 and
@@ -222,6 +222,31 @@ class HamRadLUT:
     ni_max: float = struct.field(pytree_node=False)
     log_ni_min: float = struct.field(pytree_node=False)
     inc_ni: float = struct.field(pytree_node=False)
+    # (NX, NMR, NMI, C): the node values and their slopes along each index
+    # axis (:func:`node_slope_table`), read by the derivative of
+    # ``ham_rad_fitplus(interpolated_derivative=True)``. None: no slopes.
+    node_slopes: jnp.ndarray | None = None
+
+
+def node_slope_table(q_ext, ssa=None, g=None) -> np.ndarray:
+    """Node values and slopes of a Mie table, stacked as channels.
+
+    Channels: ``q_ext``, then ``d log q_ext / d c`` along the (dis, nr, ni)
+    index coordinates ``c``, and for an SW table ``ssa``, ``g`` with their
+    three slopes each (12 channels SW, 4 LW). Slopes are central differences
+    between neighbouring nodes, one-sided at the edges, in the lookup's own
+    index units, so a tangent is ``slope * dc/d(input)``. ``q_ext`` (a power
+    of ``x``, ``x**6`` in the Rayleigh limit) is differenced in its logarithm.
+    Built once in NumPy at table construction.
+    """
+    q = np.asarray(q_ext, np.float64)
+    log_q = np.log(np.maximum(q, np.finfo(np.float32).tiny))
+    channels = [q] + list(np.gradient(log_q))
+    if ssa is not None:
+        for field in (ssa, g):
+            f = np.asarray(field, np.float64)
+            channels += [f] + list(np.gradient(f))
+    return np.stack(channels, axis=-1).astype(np.float32)
 
 
 def _resolve_directory(directory: str | os.PathLike | None) -> Path:
@@ -306,7 +331,7 @@ def load_ham_mie_tables(directory: str | os.PathLike | None = None) -> dict[str,
         ssa = _read_table_var(path, ssa_var) if ssa_var else None
         g = _read_table_var(path, g_var) if g_var else None
         out[name] = HamRadLUT(
-            q_ext=q_ext, ssa=ssa, g=g, sw=axes.sw,
+            q_ext=q_ext, ssa=ssa, g=g, sw=axes.sw, node_slopes=node_slope_table(q_ext, ssa, g),
             x_min=axes.x_min, x_max=axes.x_max,
             log_x_min=math.log(axes.x_min), log_x_max=math.log(axes.x_max),
             nr_min=axes.nr_min, nr_max=axes.nr_max,
@@ -426,7 +451,7 @@ def build_ham_mie_tables() -> dict[str, HamRadLUT]:
             q_ext=np.asarray(qe, np.float32),
             ssa=np.asarray(ssa, np.float32) if ssa is not None else None,
             g=np.asarray(g, np.float32) if g is not None else None,
-            sw=axes.sw,
+            sw=axes.sw, node_slopes=node_slope_table(qe, ssa, g),
             x_min=axes.x_min, x_max=axes.x_max,
             log_x_min=math.log(axes.x_min), log_x_max=math.log(axes.x_max),
             nr_min=axes.nr_min, nr_max=axes.nr_max,
@@ -474,15 +499,22 @@ def ham_rad_fitplus(lut: HamRadLUT, x, mr, mi, *, interpolated_derivative: bool 
     any perturbation a sensitivity study makes.
 
     ``interpolated_derivative`` (static) keeps the value bit for bit and
-    takes the derivative from :func:`_ham_rad_fitplus_interpolated`, the
-    trilinear interpolant of the same table on the same continuous index
-    coordinates (``log x``, ``mr``, ``log mi``). It agrees with the lookup
-    at every node, so its slope is the slope the nearest-neighbour values
-    follow across bins. ``False`` gives the exact (zero) derivative.
+    takes the derivative from :func:`_ham_rad_fitplus_node_slope`: the slope
+    of the table at the node the value came from (central differences of
+    neighbouring nodes, :func:`node_slope_table`), times the derivative of
+    the index coordinates (``log x``, ``mr``, ``log mi``) with respect to the
+    inputs. It is piecewise constant, equal to the slope of the table's
+    trilinear interpolant averaged over the two cells around the node, so
+    integrated across bins it follows the change of the nearest-neighbour
+    values. It reads one widened gather at the lookup's own indices. Needs a
+    table with ``node_slopes``; ``False`` gives the exact (zero) derivative.
     """
     if not interpolated_derivative:
         return _ham_rad_fitplus_nearest(lut, x, mr, mi)
-    lookup = with_surrogate_gradient(_ham_rad_fitplus_nearest, _ham_rad_fitplus_interpolated)
+    if lut.node_slopes is None:
+        raise ValueError("interpolated_derivative needs a HamRadLUT built with node_slopes "
+                         "(node_slope_table); build_/load_ham_mie_tables provide them.")
+    lookup = with_surrogate_gradient(_ham_rad_fitplus_nearest, _ham_rad_fitplus_node_slope)
     x, mr, mi = jnp.broadcast_arrays(jnp.asarray(x), jnp.asarray(mr), jnp.asarray(mi))
     return lookup(lut, x, mr, mi)
 
@@ -503,48 +535,37 @@ def _index_coordinates(lut: HamRadLUT, x, mr, mi):
     return in_range, c_dis, c_nr, c_ni
 
 
-def _ham_rad_fitplus_interpolated(lut: HamRadLUT, x, mr, mi):
-    """Trilinear interpolant of the table at the continuous index coordinates.
+def _nearest_indices(c_dis, c_nr, c_ni):
+    """Return the native ``NINT`` of each index coordinate, clamped as HAM clamps it."""
+    ndis = jnp.clip(_nint_nonneg(c_dis), 0, NDISMAX - 1).astype(jnp.int32)
+    nnr = jnp.clip(_nint_nonneg(c_nr), 0, NNRMAX - 1).astype(jnp.int32)
+    nni = jnp.clip(_nint_nonneg(c_ni), 0, NNIMAX - 1).astype(jnp.int32)
+    return ndis, nnr, nni
 
-    The derivative surrogate of :func:`ham_rad_fitplus`. Each coordinate is
-    clipped to the range the native ``NINT`` clamp can select
-    (``[0, N-1]``), so the interpolant reads only nodes the lookup can
-    return and equals the lookup at every node; outside the table it is
-    zero, like the lookup. ``q_ext`` (``Qext x**2/(4 pi)``, positive and
-    growing like a power of ``x`` -- ``x**6`` in the Rayleigh limit) is
-    interpolated in its logarithm, so its logarithmic slope within a bin is
-    the bin's own and a power law is followed exactly; ``ssa`` and ``g``,
-    bounded and slowly varying, linearly.
+
+def _ham_rad_fitplus_node_slope(lut: HamRadLUT, x, mr, mi):
+    """Return the table's value and slope at the node the lookup reads.
+
+    The derivative surrogate of :func:`ham_rad_fitplus`: its value is the
+    nearest-node value (equal to the lookup), its derivative the node's
+    slope (:func:`node_slope_table`) times the derivative of the continuous
+    index coordinates; zero outside the table, like the lookup. The table is
+    a constant of the derivative.
     """
     in_range, c_dis, c_nr, c_ni = _index_coordinates(lut, x, mr, mi)
+    ndis, nnr, nni = _nearest_indices(c_dis, c_nr, c_ni)
+    node = jax.lax.stop_gradient(jnp.asarray(lut.node_slopes))[ndis, nnr, nni]
+    # Zero in value, the index coordinates' tangent in the derivative.
+    dc = [c - jax.lax.stop_gradient(c) for c in (c_dis, c_nr, c_ni)]
 
-    def axis(c, n_max):
-        c = jnp.clip(c, 0.0, n_max - 1)
-        i0 = jnp.clip(jnp.floor(c), 0, n_max - 2)
-        return i0.astype(jnp.int32), c - i0
+    def along(first):
+        return sum(node[..., first + a] * dc[a] for a in range(3))
 
-    i, fi = axis(c_dis, NDISMAX)
-    j, fj = axis(c_nr, NNRMAX)
-    k, fk = axis(c_ni, NNIMAX)
-
-    # One gather per corner of a stacked (log q_ext, ssa, g) table, instead
-    # of one per corner and quantity. The table is a constant of the
-    # derivative (stop_gradient): only the weights carry a tangent, so no
-    # tangent of the table is gathered.
-    q_ext = jnp.asarray(lut.q_ext)
-    planes = [jnp.log(jnp.maximum(q_ext, jnp.finfo(q_ext.dtype).tiny))]
+    dtype = jnp.asarray(lut.q_ext).dtype
+    q = jnp.where(in_range, node[..., 0] * (1.0 + along(1)), 0.0).astype(dtype)
     if lut.sw:
-        planes += [jnp.asarray(lut.ssa), jnp.asarray(lut.g)]
-    table = jax.lax.stop_gradient(jnp.stack(planes, axis=-1))
-    out = 0.0
-    for di, wi in ((0, 1.0 - fi), (1, fi)):
-        for dj, wj in ((0, 1.0 - fj), (1, fj)):
-            for dk, wk in ((0, 1.0 - fk), (1, fk)):
-                out = out + (wi * wj * wk)[..., None] * table[i + di, j + dj, k + dk]
-    q = jnp.where(in_range, jnp.exp(out[..., 0]), 0.0).astype(q_ext.dtype)
-    if lut.sw:
-        ssa = jnp.where(in_range, out[..., 1], 0.0).astype(q_ext.dtype)
-        g = jnp.where(in_range, out[..., 2], 0.0).astype(q_ext.dtype)
+        ssa = jnp.where(in_range, node[..., 4] + along(5), 0.0).astype(dtype)
+        g = jnp.where(in_range, node[..., 8] + along(9), 0.0).astype(dtype)
         return q, ssa, g
     return q, jnp.zeros_like(q), jnp.zeros_like(q)
 

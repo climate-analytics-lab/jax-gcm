@@ -380,24 +380,34 @@ def test_interpolated_derivative_keeps_every_value(tables, name, x64):
         jax.config.update("jax_enable_x64", previous)
 
 
-def test_interpolant_equals_the_lookup_at_the_nodes(tables):
-    """The derivative surrogate passes through every node the lookup returns."""
+def test_node_slope_surrogate_has_the_lookup_value(tables):
+    """The derivative surrogate's value is the lookup's, everywhere (in and out of range)."""
     import jax.numpy as jnp
 
-    from jcm.physics.aerosol.jam.optics.ham_mie_tables import (
-        NDISMAX, _ham_rad_fitplus_interpolated)
+    from jcm.physics.aerosol.jam.optics.ham_mie_tables import _ham_rad_fitplus_node_slope
+    for name in ("sw_fine", "lw_fine"):
+        lut = jax.tree_util.tree_map(jnp.asarray, tables[name])
+        args = tuple(jnp.asarray(a, jnp.float32) for a in _sample_points(lut, 4000, 2))
+        for a, b in zip(_ham_rad_fitplus_node_slope(lut, *args), ham_rad_fitplus(lut, *args)):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-6, atol=0)
+
+
+def test_node_slopes_are_central_differences(tables):
+    """Interior slopes are half the difference of the neighbouring nodes; edges one-sided."""
+    from jcm.physics.aerosol.jam.optics.ham_mie_tables import node_slope_table
     lut = tables["sw_fine"]
-    i = np.arange(2, NDISMAX - 2, 7)
-    x = np.exp(lut.log_x_min + i / NDISMAX * (lut.log_x_max - lut.log_x_min))
-    mr = lut.nr_min + 13 * lut.inc_nr
-    mi = math.exp(lut.log_ni_min + 40 * lut.inc_ni)
-    args = (jnp.asarray(x), jnp.full(x.shape, mr), jnp.full(x.shape, mi))
-    for a, b in zip(_ham_rad_fitplus_interpolated(lut, *args), ham_rad_fitplus(lut, *args)):
-        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4)
+    t = node_slope_table(lut.q_ext, lut.ssa, lut.g)
+    assert t.shape == lut.q_ext.shape + (12,)
+    log_q = np.log(np.asarray(lut.q_ext, np.float64))
+    np.testing.assert_allclose(t[40, 13, 50, 1], 0.5 * (log_q[41, 13, 50] - log_q[39, 13, 50]), rtol=1e-5)
+    np.testing.assert_allclose(t[0, 13, 50, 1], log_q[1, 13, 50] - log_q[0, 13, 50], rtol=1e-5)
+    ssa = np.asarray(lut.ssa, np.float64)
+    np.testing.assert_allclose(t[40, 13, 50, 7], 0.5 * (ssa[40, 13, 51] - ssa[40, 13, 49]), rtol=1e-4, atol=1e-7)
+    assert lut.node_slopes is not None and lut.node_slopes.shape == t.shape
 
 
 def test_interpolated_derivative_follows_the_lookup_across_bins(tables):
-    """The exact derivative of the lookup is zero; the interpolated one,
+    """The exact derivative of the lookup is zero; the node-slope one,
 
     integrated across a span of bins, gives the change of the lookup's own
     values between the span's end nodes -- the change a finite perturbation
@@ -426,4 +436,6 @@ def test_interpolated_derivative_follows_the_lookup_across_bins(tables):
         sel = (np.asarray(x) >= node(a) * (1 - 1e-6)) & (np.asarray(x) <= node(b) * (1 + 1e-6))
         integral = np.trapezoid(np.asarray(slope)[sel], np.log(np.asarray(x)[sel]))
         change = float(q(np.array([node(b)]), False)[0] - q(np.array([node(a)]), False)[0])
-        np.testing.assert_allclose(integral, change, rtol=0.02)
+        # q_node * (log-q slope) per bin matches the per-bin change of q to second
+        # order in the per-bin log change (a few per cent here, where q grows ~15 %/bin).
+        np.testing.assert_allclose(integral, change, rtol=0.05)

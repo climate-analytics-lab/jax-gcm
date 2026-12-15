@@ -81,8 +81,8 @@ class HamLutOpticsTerm(JamOpticsTerm):
             and water uptake is zero: a tangent through this term sees an
             optical depth that responds to the aerosol only through its
             number. ``True`` (default) keeps every value bit for bit and
-            takes the derivative from the trilinear interpolant of the same
-            table (``ham_mie_tables.ham_rad_fitplus``). ``False`` gives the
+            takes the derivative from the table's slope at the node the
+            value came from (``ham_mie_tables.ham_rad_fitplus``). ``False`` gives the
             exact derivative.
 
         ``self.table_source`` records which path was used --

@@ -93,7 +93,9 @@ jam_optics_backend: ham_lut
 # particle size and water uptake is zero and an AOD tangent responds to the
 # aerosol only through its number (2.5x short of the finite difference in
 # the SO2 sensitivity check). true keeps the values and differentiates the
-# trilinear interpolant of the same table; false is the exact derivative.
+# table's slope at the node it reads (one gather; the trilinear interpolant's
+# eight corner gathers made a GPU jvp step ~200x slower); false is the exact
+# derivative.
 jam_optics_interpolated_derivative: true
 
 # Sea salt: the template's nseasalt=7, Long et al. (2011) with the Sofiev et
