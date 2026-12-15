@@ -514,9 +514,14 @@ def ham_rad_fitplus(lut: HamRadLUT, x, mr, mi, *, interpolated_derivative: bool 
     if lut.node_slopes is None:
         raise ValueError("interpolated_derivative needs a HamRadLUT built with node_slopes "
                          "(node_slope_table); build_/load_ham_mie_tables provide them.")
-    lookup = with_surrogate_gradient(_ham_rad_fitplus_nearest, _ham_rad_fitplus_node_slope)
+    # The table is closed over, not an argument: it is never differentiated,
+    # and as an argument of the custom_jvp every leaf would get a dense zero
+    # tangent per call.
+    lookup = with_surrogate_gradient(
+        lambda x, mr, mi: _ham_rad_fitplus_nearest(lut, x, mr, mi),
+        lambda x, mr, mi: _ham_rad_fitplus_node_slope(lut, x, mr, mi))
     x, mr, mi = jnp.broadcast_arrays(jnp.asarray(x), jnp.asarray(mr), jnp.asarray(mi))
-    return lookup(lut, x, mr, mi)
+    return lookup(x, mr, mi)
 
 
 def _index_coordinates(lut: HamRadLUT, x, mr, mi):
