@@ -129,6 +129,7 @@ import math
 import os
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import xarray as xr
@@ -526,23 +527,26 @@ def _ham_rad_fitplus_interpolated(lut: HamRadLUT, x, mr, mi):
     j, fj = axis(c_nr, NNRMAX)
     k, fk = axis(c_ni, NNIMAX)
 
-    def interp(table, log=False):
-        table = jnp.asarray(table)
-        if log:
-            table = jnp.log(jnp.maximum(table, jnp.finfo(table.dtype).tiny))
-        out = 0.0
-        for di, wi in ((0, 1.0 - fi), (1, fi)):
-            for dj, wj in ((0, 1.0 - fj), (1, fj)):
-                for dk, wk in ((0, 1.0 - fk), (1, fk)):
-                    out = out + wi * wj * wk * table[i + di, j + dj, k + dk]
-        if log:
-            out = jnp.exp(out)
-        return jnp.where(in_range, out, 0.0).astype(table.dtype)
-
-    q_ext = interp(lut.q_ext, log=True)
+    # One gather per corner of a stacked (log q_ext, ssa, g) table, instead
+    # of one per corner and quantity. The table is a constant of the
+    # derivative (stop_gradient): only the weights carry a tangent, so no
+    # tangent of the table is gathered.
+    q_ext = jnp.asarray(lut.q_ext)
+    planes = [jnp.log(jnp.maximum(q_ext, jnp.finfo(q_ext.dtype).tiny))]
     if lut.sw:
-        return q_ext, interp(lut.ssa), interp(lut.g)
-    return q_ext, jnp.zeros_like(q_ext), jnp.zeros_like(q_ext)
+        planes += [jnp.asarray(lut.ssa), jnp.asarray(lut.g)]
+    table = jax.lax.stop_gradient(jnp.stack(planes, axis=-1))
+    out = 0.0
+    for di, wi in ((0, 1.0 - fi), (1, fi)):
+        for dj, wj in ((0, 1.0 - fj), (1, fj)):
+            for dk, wk in ((0, 1.0 - fk), (1, fk)):
+                out = out + (wi * wj * wk)[..., None] * table[i + di, j + dj, k + dk]
+    q = jnp.where(in_range, jnp.exp(out[..., 0]), 0.0).astype(q_ext.dtype)
+    if lut.sw:
+        ssa = jnp.where(in_range, out[..., 1], 0.0).astype(q_ext.dtype)
+        g = jnp.where(in_range, out[..., 2], 0.0).astype(q_ext.dtype)
+        return q, ssa, g
+    return q, jnp.zeros_like(q), jnp.zeros_like(q)
 
 
 def _ham_rad_fitplus_nearest(lut: HamRadLUT, x, mr, mi):
