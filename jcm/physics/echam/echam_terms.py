@@ -255,6 +255,7 @@ def echam_physics(
     jam_optics: bool = True,
     jam_optics_backend: str = "jcm",
     jam_optics_tables_dir: str | os.PathLike | None = None,
+    jam_optics_interpolated_derivative: bool = True,
     jam_optics_ni_550: Mapping[str, float] | None = None,
     jam_seasalt_scheme: str = "gong",
     jam_wetdep_scheme: str = "jcm",
@@ -600,6 +601,12 @@ def echam_physics(
             M7.nc`` for ``jam_optics_backend="ham_lut"``. ``None`` (default)
             reads the ``HAM_INPUT_DIR`` environment variable instead;
             ignored for ``jam_optics_backend="jcm"``.
+        jam_optics_interpolated_derivative: for ``jam_optics_backend=
+            "ham_lut"``, differentiate HAM's nearest-neighbour Mie lookup
+            through the trilinear interpolant of the same table (static; the
+            value is unchanged). ``False`` keeps the lookup's exact
+            derivative, zero with respect to particle size and refractive
+            index. See ``HamLutOpticsTerm``.
         jam_optics_ni_550: imaginary refractive index at 550 nm per species,
             e.g. ``{"bc": 0.4, "oc": 0.003}``. The species' whole shortwave
             index is scaled by ``value / k(550 nm)`` (spectral shape kept),
@@ -1377,6 +1384,7 @@ def echam_physics(
             cloud_borne=jam_cloud_borne,
             optics=jam_optics, optics_backend=jam_optics_backend,
             ham_optics_tables_dir=jam_optics_tables_dir,
+            ham_optics_interpolated_derivative=jam_optics_interpolated_derivative,
             optics_ni_550=jam_optics_ni_550,
             seasalt_scheme=jam_seasalt_scheme,
             wetdep_scheme=jam_wetdep_scheme,

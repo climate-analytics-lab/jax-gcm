@@ -18,7 +18,12 @@ reads for the M7 aerosol submodel -- SW fine (lognormal
 :func:`ham_rad_fitplus` is a faithful port of the native nearest-neighbour
 lookup that reads either table (``mo_ham_rad.f90::ham_rad_fitplus``, lines
 1264-1419) -- both expose the identical ``HamRadLUT`` layout, so the lookup
-code is oblivious to which source filled it.
+code is oblivious to which source filled it. Its value is piecewise
+constant in the size parameter and both refractive indices, so its exact
+derivative with respect to particle size and water uptake is zero; with
+``interpolated_derivative=True`` the value is unchanged and the derivative is
+that of the trilinear interpolant of the same table (see
+:func:`ham_rad_fitplus`).
 
 Axes (``mo_ham_rad_data.f90::ham_rad_data_initialize``, lines 95-102 and
 420-431, the ``HAM_M7`` branch -- array index 1=SW fine, 2=SW coarse, 3=LW
@@ -130,6 +135,7 @@ import xarray as xr
 from flax import struct
 
 from jcm.physics.aerosol.jam.optics.mie import mie_efficiencies_grid
+from jcm.physics.surrogate_gradient import with_surrogate_gradient
 
 # mo_ham_rad_data.f90:95-97 (Ndismax, Nnrmax, Nnimax). Arrays are declared
 # 0:Ndismax etc (mo_ham_rad.f90:1304-1306), i.e. NDISMAX+1 points.
@@ -454,7 +460,92 @@ def _nint_nonneg(v):
     return jnp.floor(v + 0.5)
 
 
-def ham_rad_fitplus(lut: HamRadLUT, x, mr, mi):
+def ham_rad_fitplus(lut: HamRadLUT, x, mr, mi, *, interpolated_derivative: bool = False):
+    """Look up ``(q_ext, ssa, g)`` in a HAM Mie table, nearest-neighbour as HAM does.
+
+    The value is always :func:`_ham_rad_fitplus_nearest`, the faithful port
+    of the native routine. That value is a step function of ``x``, ``mr``
+    and ``mi``: between table nodes its derivative is exactly zero, so a
+    tangent or gradient through it sees no response of the optical depth
+    to particle size or to the refractive index (water uptake), while any
+    finite change of the aerosol moves cells across nodes and does change
+    it. The slope that is zero is real only inside one table bin, far below
+    any perturbation a sensitivity study makes.
+
+    ``interpolated_derivative`` (static) keeps the value bit for bit and
+    takes the derivative from :func:`_ham_rad_fitplus_interpolated`, the
+    trilinear interpolant of the same table on the same continuous index
+    coordinates (``log x``, ``mr``, ``log mi``). It agrees with the lookup
+    at every node, so its slope is the slope the nearest-neighbour values
+    follow across bins. ``False`` gives the exact (zero) derivative.
+    """
+    if not interpolated_derivative:
+        return _ham_rad_fitplus_nearest(lut, x, mr, mi)
+    lookup = with_surrogate_gradient(_ham_rad_fitplus_nearest, _ham_rad_fitplus_interpolated)
+    x, mr, mi = jnp.broadcast_arrays(jnp.asarray(x), jnp.asarray(mr), jnp.asarray(mi))
+    return lookup(lut, x, mr, mi)
+
+
+def _index_coordinates(lut: HamRadLUT, x, mr, mi):
+    """In-range mask and the continuous ``(dis, nr, ni)`` index coordinates."""
+    x = jnp.asarray(x)
+    mr = jnp.asarray(mr)
+    mi = jnp.asarray(mi)
+    in_range = ((x >= lut.x_min) & (x <= lut.x_max)
+                & (mr >= lut.nr_min) & (mr <= lut.nr_max)
+                & (mi >= lut.ni_min) & (mi <= lut.ni_max))
+    safe_x = jnp.where(in_range, x, lut.x_min)
+    safe_mi = jnp.where(in_range, mi, lut.ni_min)
+    c_dis = (jnp.log(safe_x) - lut.log_x_min) / (lut.log_x_max - lut.log_x_min) * NDISMAX
+    c_nr = (mr - lut.nr_min) / lut.inc_nr
+    c_ni = (jnp.log(safe_mi) - lut.log_ni_min) / lut.inc_ni
+    return in_range, c_dis, c_nr, c_ni
+
+
+def _ham_rad_fitplus_interpolated(lut: HamRadLUT, x, mr, mi):
+    """Trilinear interpolant of the table at the continuous index coordinates.
+
+    The derivative surrogate of :func:`ham_rad_fitplus`. Each coordinate is
+    clipped to the range the native ``NINT`` clamp can select
+    (``[0, N-1]``), so the interpolant reads only nodes the lookup can
+    return and equals the lookup at every node; outside the table it is
+    zero, like the lookup. ``q_ext`` (``Qext x**2/(4 pi)``, positive and
+    growing like a power of ``x`` -- ``x**6`` in the Rayleigh limit) is
+    interpolated in its logarithm, so its logarithmic slope within a bin is
+    the bin's own and a power law is followed exactly; ``ssa`` and ``g``,
+    bounded and slowly varying, linearly.
+    """
+    in_range, c_dis, c_nr, c_ni = _index_coordinates(lut, x, mr, mi)
+
+    def axis(c, n_max):
+        c = jnp.clip(c, 0.0, n_max - 1)
+        i0 = jnp.clip(jnp.floor(c), 0, n_max - 2)
+        return i0.astype(jnp.int32), c - i0
+
+    i, fi = axis(c_dis, NDISMAX)
+    j, fj = axis(c_nr, NNRMAX)
+    k, fk = axis(c_ni, NNIMAX)
+
+    def interp(table, log=False):
+        table = jnp.asarray(table)
+        if log:
+            table = jnp.log(jnp.maximum(table, jnp.finfo(table.dtype).tiny))
+        out = 0.0
+        for di, wi in ((0, 1.0 - fi), (1, fi)):
+            for dj, wj in ((0, 1.0 - fj), (1, fj)):
+                for dk, wk in ((0, 1.0 - fk), (1, fk)):
+                    out = out + wi * wj * wk * table[i + di, j + dj, k + dk]
+        if log:
+            out = jnp.exp(out)
+        return jnp.where(in_range, out, 0.0).astype(table.dtype)
+
+    q_ext = interp(lut.q_ext, log=True)
+    if lut.sw:
+        return q_ext, interp(lut.ssa), interp(lut.g)
+    return q_ext, jnp.zeros_like(q_ext), jnp.zeros_like(q_ext)
+
+
+def _ham_rad_fitplus_nearest(lut: HamRadLUT, x, mr, mi):
     """Faithful port of ``mo_ham_rad.f90::ham_rad_fitplus``'s nearest-
 
     neighbour branch (``loint=.FALSE.``, lines 1381-1415): returns

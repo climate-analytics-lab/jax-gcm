@@ -346,3 +346,84 @@ def test_built_tables_vs_authentic_measured_tolerance():
             assert p99 <= tol_p99, f"{name}.{field} p99 {p99} > {tol_p99}"
             assert mx <= tol_max, f"{name}.{field} max {mx} > {tol_max}"
     print("\n".join(summary))
+
+
+def _sample_points(lut, n, seed):
+    """Size parameters spread over (and just beyond) the table, indices in range."""
+    rng = np.random.default_rng(seed)
+    logx = rng.uniform(math.log(lut.x_min) - 0.3, math.log(lut.x_max) + 0.3, n)
+    mr = rng.uniform(lut.nr_min, lut.nr_max, n)
+    mi = np.exp(rng.uniform(math.log(lut.ni_min), math.log(lut.ni_max), n))
+    return np.exp(logx), mr, mi
+
+
+@pytest.mark.parametrize("x64", [False, True])
+@pytest.mark.parametrize("name", ["sw_fine", "sw_coarse", "lw_fine"])
+def test_interpolated_derivative_keeps_every_value(tables, name, x64):
+    """The derivative switch changes no value: every output, bit for bit,
+
+    in float32 and float64, inside and outside the table's range.
+    """
+    previous = bool(jax.config.jax_enable_x64)
+    jax.config.update("jax_enable_x64", x64)
+    try:
+        import jax.numpy as jnp
+        dt = jnp.float64 if x64 else jnp.float32
+        lut = jax.tree_util.tree_map(jnp.asarray, tables[name])
+        x, mr, mi = (jnp.asarray(a, dt) for a in _sample_points(lut, 4000, 1))
+        exact = jax.jit(lambda *a: ham_rad_fitplus(lut, *a))(x, mr, mi)
+        smooth = jax.jit(lambda *a: ham_rad_fitplus(lut, *a, interpolated_derivative=True))(x, mr, mi)
+        for e, s in zip(exact, smooth):
+            assert e.dtype == s.dtype
+            np.testing.assert_array_equal(np.asarray(s), np.asarray(e))
+    finally:
+        jax.config.update("jax_enable_x64", previous)
+
+
+def test_interpolant_equals_the_lookup_at_the_nodes(tables):
+    """The derivative surrogate passes through every node the lookup returns."""
+    import jax.numpy as jnp
+
+    from jcm.physics.aerosol.jam.optics.ham_mie_tables import (
+        NDISMAX, _ham_rad_fitplus_interpolated)
+    lut = tables["sw_fine"]
+    i = np.arange(2, NDISMAX - 2, 7)
+    x = np.exp(lut.log_x_min + i / NDISMAX * (lut.log_x_max - lut.log_x_min))
+    mr = lut.nr_min + 13 * lut.inc_nr
+    mi = math.exp(lut.log_ni_min + 40 * lut.inc_ni)
+    args = (jnp.asarray(x), jnp.full(x.shape, mr), jnp.full(x.shape, mi))
+    for a, b in zip(_ham_rad_fitplus_interpolated(lut, *args), ham_rad_fitplus(lut, *args)):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4)
+
+
+def test_interpolated_derivative_follows_the_lookup_across_bins(tables):
+    """The exact derivative of the lookup is zero; the interpolated one,
+
+    integrated across a span of bins, gives the change of the lookup's own
+    values between the span's end nodes -- the change a finite perturbation
+    of the aerosol sees.
+    """
+    import jax.numpy as jnp
+
+    from jcm.physics.aerosol.jam.optics.ham_mie_tables import NDISMAX
+    lut = jax.tree_util.tree_map(jnp.asarray, tables["sw_fine"])
+    span = lut.log_x_max - lut.log_x_min
+
+    def node(i):
+        return math.exp(lut.log_x_min + i / NDISMAX * span)
+
+    def q(x, flag):
+        x = jnp.asarray(x)
+        mr, mi = jnp.full(x.shape, 1.45), jnp.full(x.shape, 1.0e-3)
+        return ham_rad_fitplus(lut, x, mr, mi, interpolated_derivative=flag)[0]
+
+    x = jnp.asarray(np.exp(np.linspace(math.log(node(40)), math.log(node(60)), 4001)))
+    exact = jax.jvp(lambda v: q(v, False), (x,), (x,))[1]
+    np.testing.assert_array_equal(np.asarray(exact), 0.0)
+    value, slope = jax.jvp(lambda v: q(v, True), (x,), (x,))  # dq/dlog x
+    assert np.all(np.asarray(slope) > 0.0)
+    for a, b in ((40, 45), (45, 60), (40, 60)):
+        sel = (np.asarray(x) >= node(a) * (1 - 1e-6)) & (np.asarray(x) <= node(b) * (1 + 1e-6))
+        integral = np.trapezoid(np.asarray(slope)[sel], np.log(np.asarray(x)[sel]))
+        change = float(q(np.array([node(b)]), False)[0] - q(np.array([node(a)]), False)[0])
+        np.testing.assert_allclose(integral, change, rtol=0.02)
