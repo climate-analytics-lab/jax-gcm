@@ -639,7 +639,13 @@ def maybe_add_nudging(physics, cfg: DictConfig, coords):
         lat_top_cfg,
         min_pressure_hpa=float(nudging_cfg.get("min_pressure_hpa", 60.0))))
     config = NudgingConfig(
-        inv_tau_wind=jnp.asarray(inv_tau),
+        # Winds follow the reference unless ``nudge_winds`` is false: a run
+        # whose tendencies are to be learned for a free circulation must not
+        # hold the circulation, or its temperature tendencies are balanced
+        # against nudged winds the free model will not have.
+        inv_tau_wind=(jnp.asarray(inv_tau)
+                      if nudging_cfg.get("nudge_winds", True)
+                      else jnp.zeros(nlev)),
         inv_tau_temperature=(jnp.asarray(inv_tau)
                              if nudging_cfg.get("nudge_temperature", False)
                              else jnp.zeros(nlev)),

@@ -35,6 +35,11 @@ nudge_temperature: false
 # cached target (a separate cache file, ~1/3 larger).
 nudge_humidity: false
 
+# Relax the winds (u, v). True (default) is the ECHAM-style winds nudging;
+# false leaves the circulation free, for runs that record temperature and
+# humidity tendencies a free-running correction should be consistent with.
+nudge_winds: true
+
 # Levels with reference pressure below this are never nudged: the WB2
 # 13-level stores stop at 50 hPa and clamp above it — relaxing the
 # stratosphere toward clamped values would be wrong.

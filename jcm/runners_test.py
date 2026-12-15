@@ -8462,6 +8462,13 @@ class TestMaybeAddNudgingLatTop(unittest.TestCase):
                                       np.asarray(on.inv_tau_temperature))
         self.assertTrue(np.any(np.asarray(on.inv_tau_humidity)))
 
+    def test_winds_can_be_left_free(self):
+        import numpy as np
+        on = self._term({}).config
+        off = self._term({"nudge_winds": False}).config
+        self.assertTrue(np.any(np.asarray(on.inv_tau_wind)))
+        self.assertFalse(np.any(np.asarray(off.inv_tau_wind)))
+
     def test_humidity_target_is_requested_only_when_nudged(self):
         import types
         import jax_datetime as jdt
