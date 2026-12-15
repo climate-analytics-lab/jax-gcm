@@ -781,11 +781,14 @@ def _compose(overrides):
 def _door_cfg(tmp_path, *overrides):
     # SPEEDY T21 with the default aquaplanet; the named configurations target
     # ECHAM/JAM presets, so the objectives are replaced by SPEEDY carry entries
-    # and the horizons by a few 30-minute steps.
+    # and the horizons by a few 30-minute steps. One tangent on two
+    # finite-difference members keeps the door tests short; the named
+    # configuration's own ensemble sizes are for a week on an ECHAM host.
     cfg = _compose([
         "grid.spectral_truncation=21", "run=sensitivity", "run.time_step=30",
         "sensitivity=sst-offset", f"run.output={tmp_path / 'check.nc'}",
         "sensitivity.finite_difference.members=2",
+        "sensitivity.tangent.members=1",
         "sensitivity.finite_difference.step=0.5", *overrides])
     OmegaConf.update(cfg, "sensitivity.objectives", SPEEDY_OBJECTIVES,
                      merge=False)
