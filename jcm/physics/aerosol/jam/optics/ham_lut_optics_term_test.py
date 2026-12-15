@@ -371,7 +371,7 @@ def test_interpolated_derivative_changes_no_optics_value():
 def test_aod_derivative_wrt_wet_radius_follows_the_finite_amplitude_slope():
     """The optical depth's response to particle size: zero under the lookup's
 
-    exact derivative (the default), and with the interpolated derivative the
+    exact derivative, and with the interpolated derivative (the default) the
     slope that a finite change of the wet radius produces across the table's
     bins, here over columns whose radii span many of them.
     """

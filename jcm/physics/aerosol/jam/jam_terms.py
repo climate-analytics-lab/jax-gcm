@@ -315,7 +315,7 @@ def jam_aerosol_physics(
     optics_diagnostics: bool = False,
     split_deposition_fluxes: bool = False,
     ham_optics_tables_dir: str | os.PathLike | None = None,
-    ham_optics_interpolated_derivative: bool = False,
+    ham_optics_interpolated_derivative: bool = True,
     optics_ni_550: Mapping[str, float] | None = None,
     seasalt: SeaSaltParameters | None = None,
     seasalt_scheme: str = "gong",

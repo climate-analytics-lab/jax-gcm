@@ -255,7 +255,7 @@ def echam_physics(
     jam_optics: bool = True,
     jam_optics_backend: str = "jcm",
     jam_optics_tables_dir: str | os.PathLike | None = None,
-    jam_optics_interpolated_derivative: bool = False,
+    jam_optics_interpolated_derivative: bool = True,
     jam_optics_ni_550: Mapping[str, float] | None = None,
     jam_seasalt_scheme: str = "gong",
     jam_wetdep_scheme: str = "jcm",
@@ -604,7 +604,7 @@ def echam_physics(
         jam_optics_interpolated_derivative: for ``jam_optics_backend=
             "ham_lut"``, differentiate HAM's nearest-neighbour Mie lookup
             through the slope of the table at the node read (static; the
-            value is unchanged). ``False`` (default) keeps the lookup's exact
+            value is unchanged; the default). ``False`` keeps the lookup's exact
             derivative, zero with respect to particle size and refractive
             index. See ``HamLutOpticsTerm``.
         jam_optics_ni_550: imaginary refractive index at 550 nm per species,

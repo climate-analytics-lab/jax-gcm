@@ -91,14 +91,11 @@ jam_nactivpdf: 1
 jam_optics_backend: ham_lut
 # The lookup is nearest-neighbour, so its exact derivative with respect to
 # particle size and water uptake is zero and an AOD tangent responds to the
-# aerosol only through its number (2.5x short of the finite difference in
-# the SO2 sensitivity check). true keeps the values and differentiates the
-# table's slope at the node it reads (one-step AOD tangent 1.00-1.05 of the
-# finite difference on CPU). false, the exact derivative, is the setting
-# because the true program fails inside the fixed-meteorology jvp step on an
-# A100 (CUDA_ERROR_ILLEGAL_ADDRESS); AOD tangents of this preset are short by
-# 0.3-0.5 until that is resolved.
-jam_optics_interpolated_derivative: false
+# aerosol only through its number (0.4 of the ensemble finite difference in
+# the SO2 sensitivity check over a week). true keeps the values and
+# differentiates the table's slope at the node it reads (0.89 to 1.29 of the
+# finite difference in the same check); false is the exact derivative.
+jam_optics_interpolated_derivative: true
 
 # Sea salt: the template's nseasalt=7, Long et al. (2011) with the Sofiev et
 # al. (2011) SST correction.
