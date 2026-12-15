@@ -19,31 +19,34 @@
 #   M7 sulfate modes), kg m-2 scaled to mg m-2, and AOD at 550 nm. SO2 is the
 #   direct response, sulfate follows through oxidation, AOD through
 #   the optics.
-# * step 0.01 (1 %): burdens respond linearly to the source at this size.
+# * step 0.5 (a halving and a 50 % increase of the regional source): the
+#   burdens and the optical depth respond linearly to the source up to this
+#   size (the AOD response per unit scale is 0.143 at a step of 0.1 and 0.149
+#   at 0.5), and a week-long response of the box means is then resolved by
+#   four members.
+# * fixed_meteorology: the derivative wanted from an emission control is the
+#   aerosol's response, not the growth of the meteorological perturbation the
+#   aerosol also seeds. The forward run is unchanged; between steps the
+#   derivative is carried only by the kept tracers.
+#   - keep_terms: all. No term is detached whole, so every one-step path is
+#     exact: the optical depth and the fluxes diagnosed in a step respond to
+#     the aerosol of that step.
+#   - keep_tracers: SO2 and the sulfate tracers. The M7 term declares its
+#     whole population and the H2SO4 gas as one coupled group, so with the
+#     default close_coupled_tracers: true the other species and numbers of
+#     every mode and g_h2so4 are kept too (the run log names them). They have
+#     to be: M7's mode transfer moves a fraction of every species of a mode
+#     together, and with the sulfate carried while the rest is held the
+#     nucleation-mode number tangent grows by 10^13 over a week and the
+#     sulfate and AOD tangents leave the finite difference after day 1.
+# * tangent.members 3: the median over three trajectories. Each of the three
+#   is informative for every objective at 1, 3, 5 and 7 days on its own; the
+#   median is kept so that a single-trajectory burst cannot fail the check.
 #
-# The commented `fixed_meteorology` block keeps the derivative inside the
-# aerosol chain (the forward run is unchanged), which separates the aerosol
-# response from the growth of meteorological perturbations; uncomment it when
-# that response is the quantity wanted.
-# * keep_terms: all. No term is detached whole; the meteorology is fixed only
-#   at step boundaries (the dycore state and the meteorological carry slots
-#   are stop-gradiented between steps), so every one-step path is exact.
-#   Detaching terms whole is also what put the GPU tangent of this
-#   composition over a compile/scheduling cliff (~250 s a step against 0.4 s
-#   with every term kept).
-# * keep_tracers: SO2 and the sulfate tracers. The M7 term declares its whole
-#   population and the H2SO4 gas as one coupled group, so with the default
-#   close_coupled_tracers: true the other species and numbers of every mode
-#   and g_h2so4 are kept too (the run log names them). They have to be: M7's
-#   mode transfer moves a fraction of every species of a mode together, and
-#   with the sulfate carried while the rest is held the Aitken/accumulation
-#   number tangent grows by a few per cent a step and turns the AOD
-#   derivative negative within a day, while the forward response stays
-#   finite.
-#
-# fixed_meteorology:
-#   keep_terms: all
-#   keep_tracers: [g_so2, m_so4_ns, m_so4_ks, m_so4_as, m_so4_cs, n_ns, n_ks, n_as, n_cs]
+# With these settings the tangent over the finite-amplitude response at
+# 1 / 3 / 5 / 7 days is 1.00 / 0.99 / 1.01 / 1.01 for the SO2 burden,
+# 0.99 / 1.06 / 1.31 / 1.05 for the sulfate burden and 0.89 / 1.09 / 1.29 /
+# 0.99 for the optical depth (January warm state, A100, float32).
 defaults:
   - default
   - _self_
@@ -65,4 +68,11 @@ objectives:
   - {name: aod550_box, kind: carry_mean, path: _jam_optics.aod_550, box: [20, 45, 100, 130]}
 
 finite_difference:
-  step: 0.01
+  step: 0.5
+
+tangent:
+  members: 3
+
+fixed_meteorology:
+  keep_terms: all
+  keep_tracers: [g_so2, m_so4_ns, m_so4_ks, m_so4_as, m_so4_cs, n_ns, n_ks, n_as, n_cs]

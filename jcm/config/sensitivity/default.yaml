@@ -91,18 +91,18 @@ tangent:
   members: 1
 
 # Fixed-meteorology mode, for aerosol and other tracer-driven controls: the
-# FORWARD run is unchanged, but the derivative flows only through the listed
-# physics terms and the dycore's transport of the listed tracers (every other
-# term is detached whole, and the dycore state and the meteorological physics
-# carry slots are stop-gradiented except those tracers). null `keep_terms` disables it. Example for an aerosol control:
+# FORWARD run is unchanged, but between steps the derivative is carried only
+# by the listed tracers (the rest of the dycore state and the meteorological
+# physics carry slots are cut), and within a step only through the listed
+# physics terms. null `keep_terms` disables it. Example for an aerosol control:
 #   fixed_meteorology:
 #     keep_terms: all              # or a list of term names; others are detached whole
 #     keep_tracers: [<aerosol tracers>]
-# `all` fixes the meteorology at step boundaries only, which keeps every
-# one-step path exact; detaching terms whole changes the tangent program and,
-# for the JAM composition on GPU, made it ~600x slower (sensitivity presets
-# so2-emission-scale/seasalt-emission-scale record the measurement).
-# Derivative cuts of the physics itself go through `physics.detach_terms`.
+# `all` fixes the meteorology between steps only, which keeps every one-step
+# path exact (a kept tracer's effect on the optical depth, the fluxes and the
+# droplet number diagnosed in the same step); a list of names detaches the
+# other terms whole and removes those paths too. Derivative cuts of the
+# physics itself go through `physics.detach_terms`.
 # A kept term that updates a group of tracers jointly (a modal aerosol core:
 # its whole population) keeps the group whole once one member is kept:
 # carrying the derivative of the sulfate tracers while the other species of

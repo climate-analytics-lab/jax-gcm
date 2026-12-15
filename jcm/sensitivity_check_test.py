@@ -970,7 +970,14 @@ def test_named_configuration_composes_and_is_well_formed(name, preset):
     assert s["horizons_days"] == [1, 3, 5, 7]
     assert s["finite_difference"]["step"] > 0
     assert s["acceptance"]["enforce"] is False
-    assert s["fixed_meteorology"]["keep_terms"] is None
+    # The aerosol controls are read at fixed meteorology with every term kept,
+    # as a median over three trajectories; the two-moment ones are the full
+    # derivative, as a median over six.
+    aerosol = preset == "t63-echam-jam"
+    assert s["fixed_meteorology"]["keep_terms"] == ("all" if aerosol else None)
+    assert bool(s["fixed_meteorology"]["keep_tracers"]) is aerosol
+    assert s["fixed_meteorology"]["close_coupled_tracers"] is True
+    assert s["tangent"]["members"] == (3 if aerosol else 6)
     names = [o["name"] for o in s["objectives"]]
     assert names and len(names) == len(set(names))
     for o in s["objectives"]:
@@ -1044,6 +1051,25 @@ def test_parameter_controls_address_real_terms_of_the_preset(name):
     ctl = cfg.sensitivity.control
     base = S.get_parameter(binding.values, ctl.term, ctl.field)
     assert np.ndim(base) == 0 and float(base) > 0
+
+
+@pytest.mark.requires_extra("m7")
+@pytest.mark.parametrize("name", ["seasalt-emission-scale", "so2-emission-scale"])
+def test_aerosol_configurations_keep_tracers_of_the_preset(name):
+    """The kept tracers exist in the preset's composition, and the modal
+
+    microphysics closes them to its whole population.
+    """
+    cfg = _compose(["+configuration=t63-echam-jam", "run=sensitivity",
+                    f"sensitivity={name}"])
+    physics = runners.build_physics(cfg, runners.build_coords(cfg))
+    tracers = {spec.name for spec in physics.required_tracers()}
+    keep = tuple(cfg.sensitivity.fixed_meteorology.keep_tracers)
+    assert keep and set(keep) <= tracers
+    closed = S._close_coupled_tracers(
+        physics.terms, [t.name for t in physics.terms], keep, tracers)
+    assert {"n_ci", "m_du_ci", "g_h2so4", "m_bc_ks"} <= set(closed)
+    assert set(keep) <= set(closed) <= tracers
 
 
 def test_seasalt_scale_is_a_differentiable_parameter_of_the_term():
