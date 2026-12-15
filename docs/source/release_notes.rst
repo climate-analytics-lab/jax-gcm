@@ -412,6 +412,42 @@ New capabilities
   ``sediment_inflow_speed_held=false`` and ``snow_collection_trace_hold=0``
   give the exact derivatives. See :doc:`design/surrogate_gradients` and
   :doc:`design/bounded_multi_step_derivatives`.
+- **Fixed meteorology keeps coupled tracers together, can keep every term,
+  and is cut between steps.** A term declares the tracers it updates jointly
+  (``PhysicsTerm.coupled_tracers()``; the modal aerosol microphysics declares
+  its whole population), and ``fixed_meteorology`` keeps such a group whole
+  once one member is kept (``close_coupled_tracers``, default true; the run
+  log names the tracers added). Keeping part of an M7 mode is not the
+  derivative of any forward model: with only the sulfur tracers kept, the
+  sulfate response to an SO2 source left the finite difference after a day.
+  ``keep_terms: all`` keeps every term, so only the cut between steps fixes
+  the meteorology and the diagnostics of a step respond to that step's
+  aerosol. ``Rollout`` now applies ``detach_state`` and ``detach_carry`` to
+  the tangent (cotangent) in a program of their own between steps; the
+  derivative is the same, and the differentiated step is the same compiled
+  program with and without a cut, which removes a 250 s per step GPU slow
+  path. See :doc:`design/multi_step_differentiation`.
+- **Derivatives of the modal aerosol that follow finite changes.** Values are
+  unchanged. HAM's Mie lookup and M7's kappa growth-factor lookup read the
+  nearest table node, so their exact derivative with respect to particle size,
+  composition and humidity is zero; they are now differentiated through the
+  table's slope at the node read (``physics.jam_optics_interpolated_derivative``
+  and the M7 option ``interpolated_growth_derivative``, both default true).
+  The M7 adapter also holds, in the derivative only, the radius of the
+  nucleation mode's residents where they are a trace beside the step's new
+  particles (``resident_hold_share``, 0.1) and the radius of an insoluble
+  mode emptied of its mass (``insoluble_residue_hold``, 0.1). Over a week at
+  fixed meteorology the optical-depth tangent to an SO2 emission scale goes
+  from 0.4 to 0.89-1.29 of the ensemble finite difference, and the growth of
+  the state tangent from 8600 to 1.6. The M7 settings need an ``m7-jax`` that
+  has them; with an older one the adapter warns and uses the exact
+  derivative. See :doc:`design/surrogate_gradients`.
+- **The named sensitivity configurations state what they enforce.** The three
+  two-moment configurations take the median over six tangent trajectories and
+  the two aerosol ones run at fixed meteorology with every term kept, a
+  finite-difference step of 0.5 and the median over three. Objectives whose
+  tangent is not yet informative carry ``enforce: false`` with the reason.
+  :doc:`design/bounded_multi_step_derivatives` has the week-long scores.
 - **Two opt-in switches for two-moment ice sedimentation.**
   ``CloudParams2M.sediment_inflow_at_own_speed`` relaxes the ice falling into a
   layer at the fall speed of its own mean crystal mass, and

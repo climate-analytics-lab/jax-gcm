@@ -156,7 +156,7 @@ Why a multi-step derivative holds such a factor is in
 The cloud cover and the one-moment microphysics use it as recorded in their
 science pages.
 
-Three sites hold a factor in the derivative (see "Holds" above); each is
+Three sites of the cloud and convection schemes hold a factor in the derivative (see "Holds" above); each is
 static configuration with the exact derivative one override away. On a
 term-list preset the Hydra keys are
 `+physics.terms.tiedtke_convection.params.<field>=...` and
@@ -167,6 +167,30 @@ term-list preset the Hydra keys are
 | Tiedtke organized-detrainment cap `zodmax` (`convection/tiedtke_nordeng/updraft.py::organized_detrainment_cap`) | `max((zhcbase − zmse)/znevn · Δp/ρ · pmfu, 0)` (`mo_cuascent.f90:375-382`) | the moist-static-energy ratio `(zhcbase − zmse)/znevn`, whose numerator is two energies of about 3e5 J/kg and can be one float32 rounding unit; the cap still scales with the mass flux and layer depth | where `\|zhcbase − zmse\| < organized_detrainment_hold_gap · \|zhcbase\|`, gap 1e-5 (3.5 J/kg); `organized_detrainment_cap_derivative=True` by default, `False` differentiates the ratio everywhere |
 | 2M ice sedimentation, speed of the incoming ice (`clouds/lohmann_2m/sedimentation_melt.py::sedimentation_ice`) | ECHAM's single fall speed per layer, from the mean crystal mass of the ice already there (`mo_cloud_micro_2m.f90:2206-2248`), applied to the ice falling in from above | that speed, as applied to the incoming ice: the hold-up of the incoming flux keeps its exact slope in the flux, the resident trace the slope of its own decay | where resident ice is under `sediment_inflow_hold_share` (1 %) of resident plus incoming ice of the step; `sediment_inflow_speed_held=True` by default, `False` is exact; not read when `sediment_inflow_at_own_speed` is on |
 | 2M snow collection (`clouds/lohmann_2m/precip.py::precip_formation_cold`) | riming and accretion rates proportional to `zxsp**0.8125` (`mo_cloud_micro_2m.f90:3253,3292`) | the snow mixing ratio `zxsp` inside those two rates | where `zxsp` is under `snow_collection_trace_hold`, 1e-8 kg/kg; 0 disables the hold |
+
+The modal aerosol (M7) holds two factors and differentiates two table lookups
+through a surrogate. All four are static, change no value, and are set on a
+factory preset with `++physics.jam_microphysics_options.<name>=...` (the
+microphysics) and `++physics.jam_optics_interpolated_derivative=...` (the
+optics). The microphysics ones live in the `m7-jax` core; with a core that
+lacks one the adapter warns and runs that derivative exact.
+
+| Site | Exact value | Held factor | Region, default, exact derivative |
+|---|---|---|---|
+| M7 nucleation-mode coagulation (`m7-jax` `step_all_soa`, `m7_dnum`; adapter `aerosol/jam/microphysics/m7_jax.py`) | residents and new particles coagulate together with kernels at the residents' radius `(mass/number)^(1/3)` | the residents' step-start radius and density | where the residents hold under `resident_hold_share` (0.1) of the mode after the step's nucleation: the survival of the new particles then has a slope of survivors over the trace with respect to the trace (4.4e6 for residents of 4e-6 cm⁻³ beside 500 new cm⁻³), real only for perturbations the size of the trace; 0 is exact |
+| M7 insoluble-mode radius (`m7-jax` `properties.py::_insoluble_geometry_soa`) | count-median radius and density of the Aitken, accumulation and coarse insoluble modes from their mass and number | that radius and density | where the radius is at or below `insoluble_residue_hold` (0.1) of the mode's lower size bound. The insoluble modes are never repartitioned, so settling and ageing can leave number with a residue of mass (a coarse mode of 232 kg⁻¹ at 2.3 nm); the ageing transfer, whose coating threshold goes as radius², then has a slope of 6.9e6 with respect to the residue, against 610 and 122 for perturbations of 10 % and 50 % of the tangent; 0 is exact |
+
+| Site | Exact value | Surrogate | Width |
+|---|---|---|---|
+| M7 water uptake (`m7-jax` `properties.py::_growth_lookup`, `m7_kappa`) | growth factor at the nearest node of the kappa table in temperature, humidity, dry radius and kappa: piecewise constant, exact derivative zero | the table's slope at the node read (central differences of the neighbouring nodes, precomputed with the table) times the derivative of the continuous index positions; equal to the slope of the multilinear interpolant averaged over the two cells around the node | none: `interpolated_growth_derivative=True` by default, `False` is exact |
+| HAM aerosol optics (`aerosol/jam/optics/ham_mie_tables.py::ham_rad_fitplus`, `mo_ham_rad.f90::ham_rad_fitplus`) | extinction, single-scattering albedo and asymmetry at the nearest node of the Mie table in size parameter and refractive index: piecewise constant, exact derivative zero | the same construction (`node_slope_table`; the extinction, a power of the size parameter, is differenced in its logarithm), read with one gather at the lookup's own indices | none: `jam_optics_interpolated_derivative`, `False` is exact |
+
+The two lookups share one argument. A finite change of the aerosol moves cells
+across table nodes and changes the optical depth in proportion (0.143 and
+0.149 per unit SO2 emission scale at steps of 10 % and 50 %), while inside a
+bin nothing changes, so a tangent through the lookups sees the particle number
+and nothing of the size or the water: 0.45 of the one-step optical-depth
+response. With the node slopes it is 1.00 to 1.05.
 
 The slope each hold removes is real only over a perturbation of the factor's
 own size, which no step supplies: the held ratio's slope exists over about

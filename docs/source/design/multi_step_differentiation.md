@@ -131,24 +131,58 @@ the shipped physics:
 For a tracer-driven control such as an emission scale, the response of interest
 is the aerosol's, not the meteorology's. `fixed_meteorology(model, keep_terms,
 keep_tracers)` returns a physics with every term not in `keep_terms` detached,
-a `detach_state` that stop-gradients every dycore-state leaf except the named
+a `detach_state` that stop-gradients every dycore-state leaf except the kept
 tracers, and a `detach_carry` that does the same in the physics carry. The
 carry holds copies of the meteorology: the post-physics anchor (temperature,
 humidity and the tracers, written from the step-start state plus the physics
 tendencies, so a kept radiation or microphysics term puts a derivative into it)
 and the previous-step record. A cloud scheme differences the state against that
 anchor, so cutting only the state would leave one side of the difference
-differentiable. `Rollout` applies both cuts inside the step, so the forward,
-recompute, `jvp` and `vjp` programs all see them. The forward run is unchanged.
-The derivative flows only through the kept terms and the dycore's transport of
-the kept tracers, so the meteorology (winds, temperature, humidity, clouds) is a
-fixed background in the derivative. The tangent in this mode isolates the part
-that is the aerosol response from the part that is the growth of meteorological
-perturbations, which is what an aerosol-source control wants to read. A kept
-term still sees the meteorology through the forward values. Keep the number
-tracer of every mode whose mass is kept: a modal mass differentiated at fixed
-number is the growth of the same particles, and on `t63-echam-jam` the
-droplet-number response to a sea-salt source then has the opposite sign.
+differentiable. The forward run is unchanged. The derivative flows only through
+the kept terms and the dycore's transport of the kept tracers, so the
+meteorology (winds, temperature, humidity, clouds) is a fixed background in the
+derivative. The tangent in this mode isolates the part that is the aerosol
+response from the part that is the growth of meteorological perturbations,
+which is what an aerosol-source control wants to read. A kept term still sees
+the meteorology through the forward values.
+
+**The cut acts between steps.** `Rollout` differentiates the bare step and
+applies the two cuts in a small program of their own to the tangent between
+steps (in reverse mode to the cotangent of a step's output, the loss gradient
+at that step included). That is the derivative of the run whose every step ends
+in the cuts, and the differentiated step is the same compiled program with and
+without them. The alternative, the cuts inside the differentiated step, leaves
+part of the step's output tangent dead, and XLA's GPU compilation of that
+pruned program is not robust. Measured on an A100 at T63L47 with the modal
+aerosol: a tangent step took about 250 s with every aerosol tracer kept and
+twelve terms kept by name, and 80 s with a trilinear table derivative in the
+aerosol optics, against 0.4 s for the free-running tangent step; with the
+optics' node-slope derivative it stopped with `CUDA_ERROR_ILLEGAL_ADDRESS`.
+None of these happen on CPU or in the free-running step.
+
+**`keep_terms: all`.** With every term kept, only the cuts between steps fix
+the meteorology. Every one-step path is then exact: a kept tracer changes the
+optical depth, the radiative fluxes and the droplet number diagnosed in the
+same step, while the heating and the cloud water it changes do not reach the
+next step. This is the setting of the two aerosol configurations. A list of
+term names detaches the others whole and removes those one-step paths too.
+
+**Coupled tracer groups.** A term can declare groups of tracers it updates
+jointly (`PhysicsTerm.coupled_tracers()`), and with `close_coupled_tracers`
+(the default) a group one of whose members is kept is kept whole; the run log
+names the tracers added. A modal aerosol core declares its whole population,
+and M7 adds the sulfuric acid gas. The reason is that keeping part of a mode is
+not the derivative of any forward model. M7's redistribution between modes
+moves a fraction of every species of a mode together, so with the sulfate of a
+mode carried and its other species held, the transfer's tangent map has an
+eigenvalue above one. On `t63-echam-jam` with only the sulfur tracers kept, the
+tangent of the sulfate burden to an SO2 emission scale left the ensemble finite
+difference after day 1 (ratios 0.98 and -20 at days 1 and 3) and the
+nucleation-mode number tangent grew by 10^13 over a week; with the group
+closed the same ratios are 0.99 and 1.05 and the median growth of the state
+tangent over the week is 1.8. Cutting the insoluble modes instead, which the
+sulfur never enters as mass, is also wrong: the accumulation-mode number
+tangent is then three times the finite difference.
 
 ## The growth monitor
 
@@ -281,12 +315,14 @@ run length.
 The control is `forcing_offset`, `forcing_scale` (optionally over a box, and
 over named entries of a dict-valued forcing) or `parameter` (optionally
 `relative`, so the finite difference is per fractional change, and over a box).
-Five named configurations ship: a uniform SST offset; the Tiedtke-Nordeng CAPE
-adjustment time; the Sundqvist critical relative humidity; the sea-salt
-emission scale over a stratocumulus box; and the anthropogenic SO2 emission
-scale over East Asia. The two aerosol files carry a commented
-`fixed_meteorology` block: the mode to enable when the aerosol response, rather
-than the full tangent, is the quantity wanted.
+Five named configurations ship: a uniform SST offset; the Tiedtke-Nordeng
+conversion coefficient of cloud water to precipitation; the Sundqvist critical
+relative humidity; the sea-salt emission scale over a stratocumulus box; and
+the anthropogenic SO2 emission scale over East Asia. The three two-moment
+configurations take the median over six tangent trajectories, and the two
+aerosol ones run at fixed meteorology with every term kept and take the median
+over three (see {doc}`bounded_multi_step_derivatives` for what each gives over
+a week and why).
 
 The mode writes the result dataset into the run directory and the summary to
 the log. With `acceptance.enforce: true` it then raises, after the dataset is

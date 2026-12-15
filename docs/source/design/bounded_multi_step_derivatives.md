@@ -368,18 +368,58 @@ day 7. The field that grows most is the divergence for the SST control
 
 
 **The modal-aerosol host.** `t63-echam-jam` (the M7 aerosol with interactive
-droplet activation) uses the same schemes and needs nothing further. With
-four members, the response to `crt` at 6, 12, 18 and 24 h is 0.68, 0.74, 0.71
-and 0.69 of the finite-amplitude one for cloud cover and 0.86, 0.75, 0.88 and
-0.80 for the liquid water path, and the state tangent doubles over the day. For a sea-salt emission scale
-over a stratocumulus box (eight members, emission ±50 %) the response of the
-sea-salt burden in the box is 1.00 to 1.02 of the finite-amplitude one at the
-same four horizons, in the full derivative and in fixed-meteorology mode
-alike. The responses of droplet number, liquid water path and reflected
-shortwave in the box are not resolved by eight members within a day; at 24 h
-the tangent has their sign and 0.75, 1.04 and 1.4 of their size.
-With the plume surrogates on, the same run meets a column on the `zlo1`
-threshold at 13 h and its tangent grows a hundredfold in five steps.
+droplet activation) uses the same schemes, and the cloud and convection
+settings above need nothing further there: with four members, the response to
+`crt` at 6, 12, 18 and 24 h is 0.68, 0.74, 0.71 and 0.69 of the
+finite-amplitude one for cloud cover and 0.86, 0.75, 0.88 and 0.80 for the
+liquid water path, and the state tangent doubles over the day. With the plume
+surrogates on, the same run meets a column on the `zlo1` threshold at 13 h and
+its tangent grows a hundredfold in five steps.
+
+An aerosol-source control on this host is read at fixed meteorology
+({doc}`multi_step_differentiation`), and four further things decide whether
+its tangent follows the finite-amplitude response over a week. Each was found
+as a failure of the SO2 or sea-salt configuration and is a default now:
+
+- *The whole modal population is kept.* Carrying the derivative of part of a
+  mode is an amplifying tangent map of M7's mode transfer.
+- *Every term is kept* (`keep_terms: all`), so the optical depth and the
+  fluxes of a step respond to that step's aerosol.
+- *Two holds in M7* ({doc}`surrogate_gradients`): the radius of the
+  nucleation mode's residents where they are a trace beside the step's new
+  particles (one-step gain 4.4e6 exact, at most 1 held), and the radius of an
+  insoluble mode emptied of its mass (one-step gain 4e4 exact, 0.74 held).
+  Without the second the coarse-insoluble number tangent grew by 10⁷ over a
+  week from single Arctic cells.
+- *The two nearest-node lookups are differentiated through the table's slope*
+  (HAM's Mie tables and M7's kappa growth factor). Their exact derivative is
+  zero, which leaves the optical-depth tangent at 0.4 of the response.
+
+Tangent over the ensemble finite-amplitude response at 1, 3, 5 and 7 days
+(emission ±50 % in the box, four members, median of three tangents, January):
+
+| Control → objective | 1 d | 3 d | 5 d | 7 d |
+|---|---|---|---|---|
+| SO2 emission → SO2 burden | 1.00 | 0.99 | 1.01 | 1.01 |
+| SO2 emission → sulfate burden | 0.99 | 1.06 | 1.31 | 1.05 |
+| SO2 emission → optical depth | 0.89 | 1.09 | 1.29 | 0.99 |
+| sea-salt emission → sea-salt burden | 1.02 | 1.04 | 1.04 | 1.05 |
+| sea-salt emission → reflected shortwave | unresolved | 1.03 | 0.58 | 0.45 |
+| sea-salt emission → droplet number | unresolved | unresolved | 0.63 | unresolved |
+| sea-salt emission → liquid water path | unresolved | unresolved | unresolved | unresolved |
+
+Every one of the three tangents is informative on its own wherever the median
+is. The median growth of the state tangent over the week is 1.6 for the SO2
+control and 9.6 for the sea-salt one; with the exact M7 derivatives and
+lookups it was 8600 and 4200, and the optical-depth row read 0.42, 0.40, 0.53
+and 0.30. The free-running tangent of the same SO2 control follows the burdens
+for three days (sulfate 1.00 and 1.02 at days 1 and 3) and is lost by day 5 to
+the growth of the meteorological perturbation, which is the reason for fixed
+meteorology. The cloud rows of the sea-salt control are open (#1285): four
+members do not resolve the liquid water path, and the reflected-shortwave
+tangent is half of the response after day 3, where the response through the
+meteorology, which the reference contains and fixed meteorology leaves out,
+has not been separated from a derivative that is too small.
 
 **The alternatives for the cover**, with the closure frozen and the buoyancy
 test and cloud base at their reference derivative, on the SST control and
@@ -448,6 +488,18 @@ to the tangent and not to the reference.
   estimator in an optimisation is the element-wise median of the gradients of
   several initial states, not their mean, which inherits the outliers; no
   optimisation has been run to measure it.
+- **For an aerosol source, fix the meteorology and keep every term.**
+  `sensitivity.fixed_meteorology.keep_terms=all` with the source's tracers in
+  `keep_tracers` is how the two aerosol configurations run, and
+  `jcm.sensitivity.fixed_meteorology(model, keep_terms="all", keep_tracers=...)`
+  gives the same derivative to a `Rollout` in an optimisation. The burdens and
+  the optical depth then follow a source over a week; the free-running
+  tangent follows them for about three days. The M7 derivative settings are
+  on by default and need an `m7-jax` that has them (the adapter warns when it
+  does not); `++physics.jam_optics_interpolated_derivative=false` and
+  `++physics.jam_microphysics_options.interpolated_growth_derivative=false`,
+  `.resident_hold_share=0` and `.insoluble_residue_hold=0` give the exact
+  derivatives.
 - **To recover the exact derivative** of a scheme, for a one-step study or a
   comparison with a finite difference of that scheme alone. On a preset built
   from a term list (`t63-echam-2m`):
@@ -520,10 +572,15 @@ to the tangent and not to the reference.
   small at 6 h; the tangent has the later sign and size throughout, which
   makes it seven (cover) and three (liquid water path) times too large at 6 h
   and its cover response about twice too large at 12 h.
-- **Other hosts.** The settings were chosen on `t63-echam-2m` and apply to
-  every host that uses these schemes; the one-moment host has not been
-  scored. The modal aerosol microphysics has its own growth on a cold start
-  of `t63-echam-jam-mam4` (#1279).
+- **The cloud response to an aerosol source.** On `t63-echam-jam` the
+  tangents of droplet number, liquid water path and, after day 3, reflected
+  shortwave to a sea-salt source are not established against the ensemble
+  (#1285).
+- **Other hosts.** The cloud and convection settings were chosen on
+  `t63-echam-2m` and apply to every host that uses these schemes; the
+  one-moment host has not been scored. The MAM4 aerosol microphysics has its
+  own growth on a cold start of `t63-echam-jam-mam4` (#1279), and its
+  sensitivity to an aerosol source has not been scored.
 
 ## References
 
