@@ -46,7 +46,7 @@ class HamLutOpticsTerm(JamOpticsTerm):
 
     def __init__(self, *, tables_dir: str | os.PathLike | None = None,
                  tables: dict[str, HamRadLUT] | None = None,
-                 interpolated_derivative: bool = True, **kwargs):
+                 interpolated_derivative: bool = False, **kwargs):
         """Pick HAM's authentic tables, or jcm's own built fallback, now --
 
         outside any traced function. Held as module data (pytree leaves
@@ -80,10 +80,13 @@ class HamLutOpticsTerm(JamOpticsTerm):
             index, and its exact derivative with respect to particle size
             and water uptake is zero: a tangent through this term sees an
             optical depth that responds to the aerosol only through its
-            number. ``True`` (default) keeps every value bit for bit and
-            takes the derivative from the table's slope at the node the
-            value came from (``ham_mie_tables.ham_rad_fitplus``). ``False`` gives the
-            exact derivative.
+            number. ``True`` keeps every value bit for bit and takes the
+            derivative from the table's slope at the node the value came
+            from (``ham_mie_tables.ham_rad_fitplus``). ``False`` (default)
+            gives the exact derivative: inside the full fixed-meteorology
+            jvp step of ``t63-echam-jam`` the ``True`` program fails on an
+            A100 with ``CUDA_ERROR_ILLEGAL_ADDRESS`` (it runs on CPU), so it
+            is opt-in until that is resolved.
 
         ``self.table_source`` records which path was used --
         ``"authentic"``, ``"jcm_built"`` or ``"explicit"`` -- logged once

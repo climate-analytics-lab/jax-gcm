@@ -371,7 +371,7 @@ def test_interpolated_derivative_changes_no_optics_value():
 def test_aod_derivative_wrt_wet_radius_follows_the_finite_amplitude_slope():
     """The optical depth's response to particle size: zero under the lookup's
 
-    exact derivative, and with the interpolated derivative (the default) the
+    exact derivative (the default), and with the interpolated derivative the
     slope that a finite change of the wet radius produces across the table's
     bins, here over columns whose radii span many of them.
     """
@@ -380,7 +380,8 @@ def test_aod_derivative_wrt_wet_radius_follows_the_finite_amplitude_slope():
     exact_term = HamLutOpticsTerm(spec=spec, tables=default_ham_mie_tables(), interpolated_derivative=False)
     exact_term.cache_band_config(band)
     assert float(jax.jvp(_aod_of_radius_scale(exact_term, state, diagnostics), (one,), (one,))[1]) == 0.0
-    term = _term(band, spec)
+    term = HamLutOpticsTerm(spec=spec, tables=default_ham_mie_tables(), interpolated_derivative=True)
+    term.cache_band_config(band)
     aod = _aod_of_radius_scale(term, state, diagnostics)
     tangent = float(jax.jvp(aod, (one,), (one,))[1])
     h = 0.05

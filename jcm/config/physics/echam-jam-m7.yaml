@@ -93,10 +93,12 @@ jam_optics_backend: ham_lut
 # particle size and water uptake is zero and an AOD tangent responds to the
 # aerosol only through its number (2.5x short of the finite difference in
 # the SO2 sensitivity check). true keeps the values and differentiates the
-# table's slope at the node it reads (one gather; the trilinear interpolant's
-# eight corner gathers made a GPU jvp step ~200x slower); false is the exact
-# derivative.
-jam_optics_interpolated_derivative: true
+# table's slope at the node it reads (one-step AOD tangent 1.00-1.05 of the
+# finite difference on CPU). false, the exact derivative, is the setting
+# because the true program fails inside the fixed-meteorology jvp step on an
+# A100 (CUDA_ERROR_ILLEGAL_ADDRESS); AOD tangents of this preset are short by
+# 0.3-0.5 until that is resolved.
+jam_optics_interpolated_derivative: false
 
 # Sea salt: the template's nseasalt=7, Long et al. (2011) with the Sofiev et
 # al. (2011) SST correction.
