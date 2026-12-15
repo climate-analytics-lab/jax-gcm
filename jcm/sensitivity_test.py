@@ -440,6 +440,14 @@ def test_close_coupled_tracers_keeps_a_kept_terms_group_whole(caplog):
     # A detached term's group, and a group with no kept member, add nothing.
     assert S._close_coupled_tracers(terms, ("other",), ("m_a",), state) == ("m_a",)
     assert S._close_coupled_tracers(terms, ("micro",), ("q_1",), state) == ("q_1",)
+    # Groups that overlap are kept together whatever their order: c pulls in
+    # b through the second group, and b pulls in a through the first.
+    chained = [Term("one", (("a", "b"),)), Term("two", (("b", "c"),))]
+    assert set(S._close_coupled_tracers(
+        chained, ("one", "two"), ("c",), {"a", "b", "c"})) == {"a", "b", "c"}
+    # Without a state to check against, every member is added ...
+    assert set(S._close_coupled_tracers(terms, ("micro",), ("m_a",), None)) == {
+        "m_a", "m_b", "n_a", "g_x"}
 
 
 def test_fixed_meteorology_close_switch_is_a_no_op_without_groups(setup):

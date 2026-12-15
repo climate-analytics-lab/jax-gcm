@@ -1104,14 +1104,17 @@ class Rollout:
 def _close_coupled_tracers(terms, keep_terms, keep_tracers, tracer_names):
     """Return ``keep_tracers`` closed under the kept terms' coupled groups.
 
-    A group sharing a member with ``keep_tracers`` is added whole; members
-    absent from the state are skipped.
+    A group sharing a member with the kept set is added whole, repeatedly
+    until nothing is added, so groups that overlap (of one term or of several)
+    are kept together; members absent from the state are skipped.
     """
     kept = list(keep_tracers)
-    for term in terms:
-        if term.name not in keep_terms:
-            continue
-        for group in term.coupled_tracers():
+    groups = [(term.name, tuple(group)) for term in terms
+              if term.name in keep_terms for group in term.coupled_tracers()]
+    grew = True
+    while grew:
+        grew = False
+        for name, group in groups:
             if not set(group) & set(kept):
                 continue
             added = [n for n in group if n not in kept
@@ -1121,8 +1124,9 @@ def _close_coupled_tracers(terms, keep_terms, keep_tracers, tracer_names):
                     "fixed_meteorology: term %s updates %s jointly with the "
                     "kept tracers; keeping them differentiable as well "
                     "(close_coupled_tracers=False keeps the list as given).",
-                    term.name, added)
+                    name, added)
                 kept.extend(added)
+                grew = True
     return tuple(kept)
 
 
@@ -1198,6 +1202,7 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers,
         if bad:
             raise ValueError(f"Unknown tracers {bad}; the state has "
                              f"{sorted(tracer_names)}.")
+    given = keep_tracers
     if close_coupled_tracers:
         keep_tracers = _close_coupled_tracers(
             model.physics.terms, keep_terms, keep_tracers, tracer_names)
@@ -1210,7 +1215,10 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers,
         cut = stop(state)
         tracers = dict(cut.tracers)
         for n in keep_tracers:
-            tracers[n] = state.tracers[n]
+            # A name the caller gave must exist; one the closure added
+            # without a state to check it against is kept where present.
+            if n in given or n in state.tracers:
+                tracers[n] = state.tracers[n]
         return cut.replace(tracers=tracers)
 
     def detach_carry(carry):

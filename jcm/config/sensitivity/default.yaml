@@ -115,9 +115,11 @@ fixed_meteorology:
 
 # Acceptance: `factor` and `noise_multiple` define "informative" (see above).
 # With `enforce: true` the run raises (non-zero exit) after writing its dataset
-# if any objective/horizon pair is resolved but not informative, or has a
-# non-finite tangent; unresolved pairs never fail. Off by default: the check
-# reports, and a later change is scored by it.
+# if any objective/horizon pair is resolved but not informative, or its tangent
+# (the median over the tangent members) is not finite; unresolved pairs never
+# fail, and neither does a non-finite tangent on a minority of the members,
+# which the summary reports as the first non-finite step. Off by default: the
+# check reports, and a later change is scored by it.
 acceptance:
   factor: 2.0
   noise_multiple: 3.0

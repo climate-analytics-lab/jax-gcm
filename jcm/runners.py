@@ -2751,7 +2751,7 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
         ValueError: if ``cfg.sensitivity`` is incomplete or names something the
             model does not have, or if ``acceptance.enforce`` is true and any
             objective/horizon pair is resolved but not informative or has a
-            non-finite tangent, or if ``sensitivity.tangent.members`` is not
+            non-finite tangent (the median over the tangent members), or if ``sensitivity.tangent.members`` is not
             between 1 and ``sensitivity.finite_difference.members``.
 
     """

@@ -978,6 +978,12 @@ def test_named_configuration_composes_and_is_well_formed(name, preset):
     assert bool(s["fixed_meteorology"]["keep_tracers"]) is aerosol
     assert s["fixed_meteorology"]["close_coupled_tracers"] is True
     assert s["tangent"]["members"] == (3 if aerosol else 6)
+    assert s["tangent"]["members"] <= s["finite_difference"]["members"]
+    # Every exemption names its reason, and at least one objective is enforced.
+    enforce, gaps = sc.objective_enforcement(s["objectives"])
+    assert any(enforce.values())
+    assert {n for n, gap in gaps.items() if gap} == {
+        n for n, on in enforce.items() if not on}
     names = [o["name"] for o in s["objectives"]]
     assert names and len(names) == len(set(names))
     for o in s["objectives"]:
