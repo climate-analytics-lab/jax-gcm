@@ -810,5 +810,20 @@ def test_resident_hold_share_changes_no_value_and_reaches_the_core():
     t_exact, _ = exact(state, diag, None, None)
     for k in t_exact.tracers:
         np.testing.assert_array_equal(np.asarray(t_held.tracers[k]), np.asarray(t_exact.tracers[k]))
+    # The derivative stays finite with and without the hold.
+    def tend_of(core):
+        def f(tracers):
+            out, _ = core(state.copy(tracers=tracers), diag, None, None)
+            return out.tracers
+        return f
+    ones = {k: jax.numpy.ones_like(v) * v for k, v in state.tracers.items()}
+    jvps = [jax.jvp(tend_of(core), (dict(state.tracers),), (ones,))[1] for core in (held, exact)]
+    for dt in jvps:
+        assert all(np.all(np.isfinite(np.asarray(v))) for v in dt.values())
+    # This column's nucleation-mode residents are ordinary (~1e8 kg-1, far
+    # above a tenth of what nucleates in a step), so the hold does not act
+    # and the derivative is the exact one.
+    for k in jvps[1]:
+        np.testing.assert_array_equal(np.asarray(jvps[0][k]), np.asarray(jvps[1][k]))
     with pytest.raises(ValueError):
         M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1, resident_hold_share=1.0)

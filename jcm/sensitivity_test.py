@@ -421,7 +421,7 @@ def test_fixed_meteorology_validates_names(setup):
         S.fixed_meteorology(m, keep_terms=(), keep_tracers=("nope",))
 
 
-def test_close_coupled_tracers_keeps_a_kept_terms_group_whole():
+def test_close_coupled_tracers_keeps_a_kept_terms_group_whole(caplog):
     class Term:
         def __init__(self, name, groups):
             self.name, self._groups = name, groups
@@ -433,8 +433,10 @@ def test_close_coupled_tracers_keeps_a_kept_terms_group_whole():
              Term("other", (("q_1", "q_2"),))]
     state = {"m_a", "m_b", "n_a", "q_1", "q_2"}
     # A kept member pulls in its group (g_x is not in the state: skipped).
-    assert S._close_coupled_tracers(terms, ("micro",), ("m_a",), state) == (
-        "m_a", "m_b", "n_a")
+    with caplog.at_level("WARNING", logger="jcm.sensitivity"):
+        assert S._close_coupled_tracers(terms, ("micro",), ("m_a",), state) == (
+            "m_a", "m_b", "n_a")
+    assert "['m_b', 'n_a']" in caplog.text and "micro" in caplog.text
     # A detached term's group, and a group with no kept member, add nothing.
     assert S._close_coupled_tracers(terms, ("other",), ("m_a",), state) == ("m_a",)
     assert S._close_coupled_tracers(terms, ("micro",), ("q_1",), state) == ("q_1",)
