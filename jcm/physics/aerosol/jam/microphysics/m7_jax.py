@@ -398,9 +398,13 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         _growth_np, _radius_np, _temp_np, _hum_np, _kap_np = (
             np.asarray(x, dtype=np_cdt) for x in _table64)
         self._kappa_dims = tuple(int(d) for d in _growth_np.shape)
-        self._kappa_growth_flat_np = nnx.data(
-            np.ascontiguousarray(np.transpose(_growth_np, (1, 2, 0, 3)).reshape(-1))
-        )
+        _growth_thrk = np.transpose(_growth_np, (1, 2, 0, 3))
+        self._kappa_growth_flat_np = nnx.data(np.ascontiguousarray(_growth_thrk.reshape(-1)))
+        # The table's slopes along its (T, RH, r, kappa) index axes at every node,
+        # read by m7-jax's interpolated growth derivative (an m7-jax whose
+        # PreparedKappaTable has no growth_slopes_flat does not take them).
+        self._kappa_slopes_flat_np = nnx.data(np.ascontiguousarray(
+            np.stack(np.gradient(_growth_thrk), axis=-1).reshape(-1, 4).astype(np_cdt)))
         _log_r_np = np.log(_radius_np)
         self._kappa_bounds = tuple(
             float(v)
@@ -483,7 +487,10 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         sg = lambda v: jax.lax.stop_gradient(jnp.asarray(v, dtype=cdt))  # noqa: E731
         n_r, n_t, n_rh, n_k = self._kappa_dims
         b = self._kappa_bounds
+        slopes = ({"growth_slopes_flat": sg(self._kappa_slopes_flat_np)}
+                  if "growth_slopes_flat" in PreparedKappaTable._fields else {})
         return PreparedKappaTable(
+            **slopes,
             growth_thrk_flat=sg(self._kappa_growth_flat_np),
             n_r=n_r, n_t=n_t, n_rh=n_rh, n_k=n_k,
             r_log_lo=sg(b[0]), r_log_hi=sg(b[1]),
