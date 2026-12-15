@@ -302,7 +302,7 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         temperature, relative humidity, dry radius and kappa and its exact
         derivative with respect to them is zero: a tangent sees no change of
         particle size from a change of composition or humidity. ``True``
-        (default) differentiates the lookup through the table's interpolant
+        (default) differentiates the lookup through the table's slope at the node read
         (``m7-jax``'s ``step_all_soa(interpolated_growth_derivative=...)``);
         ``False`` gives the exact derivative. An ``m7-jax`` without the
         argument runs with the exact derivative and a warning.
