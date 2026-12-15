@@ -247,6 +247,7 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         kappa_so4: float | None = None,
         n_so4_monolayers: float | None = None,
         resident_hold_share: float = RESIDENT_HOLD_SHARE,
+        interpolated_growth_derivative: bool = True,
     ):
         """Validate the population, switches, precision, and chunking; load lookup tables.
 
@@ -275,6 +276,17 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         default are at :data:`RESIDENT_HOLD_SHARE`). ``0.0`` gives the exact
         derivative. It is static configuration, not a tunable. An ``m7-jax``
         without the argument runs with the exact derivative and a warning.
+
+        ``interpolated_growth_derivative`` also changes the derivative only.
+        M7's water uptake reads the growth factor from the nearest node of the
+        kappa table (``m7_kappa``), so the wet radius is piecewise constant in
+        temperature, relative humidity, dry radius and kappa and its exact
+        derivative with respect to them is zero: a tangent sees no change of
+        particle size from a change of composition or humidity. ``True``
+        (default) differentiates the lookup through the table's interpolant
+        (``m7-jax``'s ``step_all_soa(interpolated_growth_derivative=...)``);
+        ``False`` gives the exact derivative. An ``m7-jax`` without the
+        argument runs with the exact derivative and a warning.
         """
         if spec is not None:
             self.spec = spec
@@ -317,6 +329,15 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
                     "The installed m7-jax's step_all_soa has no resident_hold_share "
                     "argument: M7 runs with the exact derivative of the nucleation "
                     "mode's step-start radius (values are the same either way).")
+        if interpolated_growth_derivative:
+            if "interpolated_growth_derivative" in inspect.signature(step_all_soa).parameters:
+                self._derivative_kwargs["interpolated_growth_derivative"] = True
+            else:
+                logger.warning(
+                    "The installed m7-jax's step_all_soa has no "
+                    "interpolated_growth_derivative argument: the kappa-table water "
+                    "uptake keeps its exact (zero) derivative with respect to size, "
+                    "composition and humidity (values are the same either way).")
 
         self.configure_core_execution(
             enable_x64=enable_x64,

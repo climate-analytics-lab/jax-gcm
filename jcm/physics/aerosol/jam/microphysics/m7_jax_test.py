@@ -802,9 +802,9 @@ def test_resident_hold_share_changes_no_value_and_reaches_the_core():
     held = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1)
     exact = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1, resident_hold_share=0.0)
     held._coriolis = exact._coriolis = coriolis
-    assert exact._derivative_kwargs == {}
+    assert "resident_hold_share" not in exact._derivative_kwargs
     if "resident_hold_share" in inspect.signature(step_all_soa).parameters:
-        assert held._derivative_kwargs == {"resident_hold_share": RESIDENT_HOLD_SHARE}
+        assert held._derivative_kwargs["resident_hold_share"] == RESIDENT_HOLD_SHARE
     state, diag = _column()
     t_held, _ = held(state, diag, None, None)
     t_exact, _ = exact(state, diag, None, None)
@@ -827,3 +827,46 @@ def test_resident_hold_share_changes_no_value_and_reaches_the_core():
         np.testing.assert_array_equal(np.asarray(jvps[0][k]), np.asarray(jvps[1][k]))
     with pytest.raises(ValueError):
         M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1, resident_hold_share=1.0)
+
+
+def test_interpolated_growth_derivative_changes_no_value_and_restores_the_size_response():
+    """M7's kappa-table water uptake is a nearest-node lookup.
+
+    With ``interpolated_growth_derivative`` (default) the tendencies and the
+    published wet radii are bitwise those of the exact-derivative core, and
+    the wet radius of the accumulation mode responds in the derivative to
+    its sulfate (through kappa and dry size) more than the exact derivative,
+    which carries only the dry-size part.
+    """
+    import inspect
+
+    import jax
+    from m7_jax.model import step_all_soa
+
+    from jcm.physics.aerosol.jam.microphysics.m7_jax import M7JaxMicrophysics
+    if "interpolated_growth_derivative" not in inspect.signature(step_all_soa).parameters:
+        pytest.skip("installed m7-jax has no interpolated_growth_derivative")
+    coriolis = jax.numpy.asarray(2 * 7.292e-5 * np.sin([-0.5, 0.0, 0.8]))
+    smooth = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1)
+    exact = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1, interpolated_growth_derivative=False)
+    smooth._coriolis = exact._coriolis = coriolis
+    assert smooth._derivative_kwargs["interpolated_growth_derivative"] is True
+    assert "interpolated_growth_derivative" not in exact._derivative_kwargs
+    state, diag = _column()
+    outs = [core(state, diag, None, None) for core in (smooth, exact)]
+    for k in outs[1][0].tracers:
+        np.testing.assert_array_equal(np.asarray(outs[0][0].tracers[k]), np.asarray(outs[1][0].tracers[k]))
+    np.testing.assert_array_equal(np.asarray(outs[0][1]["_jam_state"].r_wet),
+                                  np.asarray(outs[1][1]["_jam_state"].r_wet))
+
+    def r_wet_acc(core):
+        def f(scale):
+            tr = dict(state.tracers)
+            tr["m_so4_as"] = tr["m_so4_as"] * scale
+            _, d = core(state.copy(tracers=tr), diag, None, None)
+            return jax.numpy.sum(d["_jam_state"].r_wet[2])
+        return f
+    one = jax.numpy.asarray(1.0, state.temperature.dtype)
+    d_smooth = float(jax.jvp(r_wet_acc(smooth), (one,), (one,))[1])
+    d_exact = float(jax.jvp(r_wet_acc(exact), (one,), (one,))[1])
+    assert np.isfinite(d_smooth) and d_smooth > d_exact
