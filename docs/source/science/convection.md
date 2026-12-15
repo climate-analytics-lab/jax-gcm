@@ -166,7 +166,7 @@ humidity changes through the lagged dynamics tendency
 ``(q_now - q_after_physics)/dt``. The default keeps the
 derivative with type held fixed. A positive width blends complete shallow and
 deep column outputs, including their closures, but can still amplify the
-lagged humidity sensitivity (#1223). Forward values are unchanged. The
+lagged humidity sensitivity ({doc}`../design/surrogate_gradients`). Forward values are unchanged. The
 per-level ascent test is one surrogate, used for the continuing flux, the
 overshoot and, at the first interface above a cloud base at ``klevm1``, the
 column's ``ldcum``; the chain of decisions that makes ``ldcum`` weights the

@@ -368,10 +368,17 @@ column outputs. It does not make a narrow width well conditioned. The default
 `deep_convergence_width=0` gives no gradient through a change of type. The
 forward switch is still discontinuous at the boundary.
 
-Set `ConvectionParameters.default(deep_convergence_width=2e-7)` to opt into
-the complete-column logistic derivative, or use the Hydra override
-`+physics.terms.tiedtke_convection.params.deep_convergence_width=2e-7`.
-This is a choice of surrogate, not a validated width for sensitivity analysis.
+A positive width opts into the complete-column logistic derivative
+(`ConvectionParameters.default(deep_convergence_width=w)`, or the Hydra
+override `+physics.terms.tiedtke_convection.params.deep_convergence_width=w`).
+No width is recommended. The tested quantity moves by about 0.07 kg/m²/s for a
+unit relative change of humidity and by 10⁻⁵ to 10⁻⁴ kg/m²/s from step to
+step. At a width of 2×10⁻⁷ kg/m²/s, measured on every column of a T63L47 warm
+state over three steps, the term's humidity derivative is up to 2.7×10⁵ times
+the largest forward value in columns within a few widths of the test, and at
+two of four columns examined it has the opposite sign to the converged finite
+difference; with the width at 0 the derivative at the worst column equals
+the finite difference.
 The other running-scheme widths keep their defaults. To select reference derivatives for
 all Tiedtke decisions in Python, use
 `ConvectionParameters.default(cloud_base_interpolation=False, lfs_interpolation=False, **{name: 0.0 for name in SURROGATE_WIDTH_FIELDS})` (`cloud_base_interpolation` is already off by default),

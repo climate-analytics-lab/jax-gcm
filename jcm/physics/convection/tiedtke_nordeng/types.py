@@ -223,7 +223,7 @@ class ConvectionParameters:
     # A plume on/off gate: default 0 (see the class docstring). A positive
     # width gives the scheme a humidity derivative of order 1e5 through the
     # lagged dynamics tendency, with the sign of the type change rather than
-    # of the humidity response (#1223).
+    # of the humidity response (docs/source/design/surrogate_gradients.md).
     deep_convergence_width: float = struct.field(
         pytree_node=False, default=0.0)
     # Interpolate complete neighboring plumes at the parcel's saturation level
