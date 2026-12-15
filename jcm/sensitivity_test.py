@@ -586,6 +586,70 @@ def test_fixed_meteorology_keeps_the_kept_tracer_derivative(anchor_model):
     assert _kept_tracer_tangent(model, forcing, state, carry, dx, fixed=True) > 0.0
 
 
+def _fixed_rollout(anchor_model, objective=None):
+    model, forcing, state, carry = anchor_model
+    physics, detach, detach_c = S.fixed_meteorology(
+        model, keep_terms=("toy_anchor_reader",), keep_tracers=("toy_kept",))
+    ro = S.Rollout(model, forcing, objective=objective, physics=physics,
+                   detach_state=detach, detach_carry=detach_c)
+    return ro, forcing, state, carry
+
+
+def _kept_plus_temperature(x, c):
+    return (jnp.sum(x.tracers["toy_kept"])
+            + 1e-3 * jnp.sum(x.temperature_variation))
+
+
+def test_cut_between_steps_is_the_derivative_of_the_cut_inside_the_step(anchor_model):
+    """The rollout differentiates the bare step and applies the cut to the
+
+    tangent between steps; that is the derivative of the run whose every step
+    ends in ``detach_state`` / ``detach_carry``, taken here in one ``jax.jvp``.
+    """
+    ro, forcing, state, carry = _fixed_rollout(
+        anchor_model, lambda x, c: {"l": _kept_plus_temperature(x, c)})
+    dx = _seed(state, toy_kept=True, temperature=True, toy_other=True)
+    dc = S._tangent_like(carry, None)
+    theta, start, n = ro._theta(None), ro._start(None), 3
+
+    def run(x, c):
+        for j in range(n):
+            clock, k = ro._clock(start, 0, j)
+            x, c = ro._cut(*ro._step(forcing, theta, x, c, clock, k))
+        return _kept_plus_temperature(x, c)
+
+    value, reference = jax.jvp(run, (state, carry), (dx, dc))
+    res = ro.tangent(state, carry, dstate=dx, n_steps=n)
+    assert abs(float(reference)) > 0.0
+    np.testing.assert_allclose(res.objective["l"][-1], float(value), rtol=1e-6)
+    np.testing.assert_allclose(res.d_objective["l"][-1], float(reference), rtol=1e-5)
+    # The cut leaves carry no tangent out of the last step; the kept one does.
+    assert float(jnp.abs(res.dstate.temperature_variation).max()) == 0.0
+    assert float(jnp.abs(res.dstate.tracers["toy_other"]).max()) == 0.0
+    assert float(jnp.abs(res.dstate.tracers["toy_kept"]).max()) > 0.0
+    # The monitor describes the tangent after the cut.
+    names = res.leaf_names
+    cut_rows = [i for i, nm in enumerate(names) if nm.endswith("temperature_variation")]
+    assert cut_rows and np.all(res.monitor[-1][cut_rows, 0] == 0.0)
+
+
+def test_adjoint_is_the_transpose_of_the_tangent_under_a_cut(anchor_model):
+    """A loss on a cut leaf and on a kept one, at two steps: the adjoint's
+
+    gradient against the tangent's directional derivative. The loss gradient
+    at a step goes through the cut like the cotangent from later steps.
+    """
+    ro, _, state, carry = _fixed_rollout(
+        anchor_model, lambda x, c: {"l": _kept_plus_temperature(x, c)})
+    dx = _seed(state, toy_kept=True, temperature=True, toy_other=True)
+    tan = ro.tangent(state, carry, dstate=dx, n_steps=4, record_steps=(2, 4))
+    directional = float(tan.d_objective["l"].sum())
+    adj = ro.adjoint(state, carry, n_steps=4, loss_steps=(2, 4), segment_steps=3,
+                     step_loss=lambda x, c, k: _kept_plus_temperature(x, c))
+    assert abs(directional) > 0.0
+    np.testing.assert_allclose(_vdot(adj.grad_state, dx), directional, rtol=1e-4)
+
+
 def test_detach_carry_cuts_every_float_leaf_but_the_kept_tracers(anchor_model):
     from jcm.physics_interface import POST_PHYSICS_STATE_KEY
 

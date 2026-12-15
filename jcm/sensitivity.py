@@ -725,7 +725,10 @@ class Rollout:
     instance (on first use): ``theta``, state, carry, forcing and clock are
     traced arguments, so every call with a new ``theta`` reuses the compiled
     programs, and each trace builds its physics afresh from
-    :meth:`ParameterBinding.bind`.
+    :meth:`ParameterBinding.bind`. ``detach_state`` and ``detach_carry`` are
+    differentiated in a program of their own that acts on the tangent
+    (cotangent) between steps, so the differentiated step is the same program
+    with and without them.
 
     Parameters
     ----------
@@ -748,8 +751,8 @@ class Rollout:
         step; must be the identity on values (see :func:`fixed_meteorology`).
     detach_carry : callable, optional
         ``detach_carry(carry) -> carry`` applied to the physics carry after every
-        step, alongside ``detach_state`` (forward, recompute, ``jvp`` and ``vjp``
-        all see it); must be the identity on values. The carry holds copies of
+        step, alongside ``detach_state`` (the tangent, the cotangent and the
+        loss gradient at a step all see it); must be the identity on values. The carry holds copies of
         the meteorology (the post-physics anchor, the previous-step record) that
         a kept term differences against the state, so cutting only the state
         would leave one side of that difference differentiable.
@@ -770,6 +773,7 @@ class Rollout:
         self._objective = objective
         self._detach = detach_state
         self._detach_carry = detach_carry
+        self._has_cut = detach_state is not None or detach_carry is not None
         self._binding = split_parameters(
             physics if physics is not None else model.physics)
         self._dt = int(model.dt_si.m)
@@ -785,20 +789,44 @@ class Rollout:
             values, f = self._controls(theta, values, f)
         physics = self._binding.bind(values)
         step = self.model.step_function(f, physics=physics)
-        xn, cn = step(x, c, DateData(clock, k, self._dt))
+        return step(x, c, DateData(clock, k, self._dt))
+
+    def _cut(self, x, c):
+        """``detach_state`` and ``detach_carry`` applied to a step's output."""
         if self._detach is not None:
-            xn = self._detach(xn)
+            x = self._detach(x)
         if self._detach_carry is not None:
-            cn = self._detach_carry(cn)
-        return xn, cn
+            c = self._detach_carry(c)
+        return x, c
 
     def _program(self, name: str):
         """Return the jitted program ``name``, built on first use."""
         if name in self._programs:
             return self._programs[name]
 
+        # The step-boundary cut is a program of its own, applied to the tangent
+        # (cotangent) between steps, never part of the differentiated step:
+        # the ``jvp`` and ``vjp`` programs are then the same compiled programs
+        # with and without a cut. A step differentiated with the cut inside it
+        # has part of its output tangent dead, and XLA's GPU compilation of
+        # that pruned program is not robust: measured on an A100 at T63L47 it
+        # ran 200 to 700 times slower for some sets of kept tracers, and
+        # faulted (CUDA_ERROR_ILLEGAL_ADDRESS) with a table-lookup derivative
+        # surrogate in the aerosol optics.
         if name == "primal":
-            prog = jax.jit(self._step)
+            def primal_step(forcing, theta, x, c, clock, k):
+                return self._cut(*self._step(forcing, theta, x, c, clock, k))
+            prog = jax.jit(primal_step)
+        elif name == "cut_jvp":
+            def cut_jvp(x, c, dx, dc):
+                (xn, cn), (dxn, dcn) = jax.jvp(self._cut, (x, c), (dx, dc))
+                return xn, cn, dxn, dcn, _monitor((dxn, dcn))
+            prog = jax.jit(cut_jvp)
+        elif name == "cut_vjp":
+            def cut_vjp(x, c, ctx, ctc):
+                _, pull = jax.vjp(self._cut, x, c)
+                return pull((ctx, ctc))
+            prog = jax.jit(cut_vjp)
         elif name == "jvp":
             def jvp_step(forcing, theta, x, c, clock, k, dtheta, dx, dc):
                 f = lambda th, xx, cc: self._step(forcing, th, xx, cc, clock, k)  # noqa: E731
@@ -934,6 +962,7 @@ class Rollout:
         dx, dc = _tangent_like(state, dstate), _tangent_like(carry, dcarry)
         names = _leaf_names(state, "state") + _leaf_names(carry, "carry")
         step = self._program("jvp")
+        cut = self._program("cut_jvp") if self._has_cut else None
         x, c = state, carry
         mon, ran, rec_done = [], [], []
         vals: dict[str, list] = {}
@@ -942,6 +971,8 @@ class Rollout:
             clock, k = self._clock(start, start_step, j)
             x, c, dx, dc, st = step(self.forcing, theta, x, c, clock, k,
                                     dth, dx, dc)
+            if cut is not None:
+                x, c, dx, dc, st = cut(x, c, dx, dc)
             st = np.asarray(st)
             mon.append(st)
             ran.append(j + 1)
@@ -1002,6 +1033,7 @@ class Rollout:
         start = self._start(start_time)
         step = self._program("primal")
         vjp = self._program("vjp")
+        cut = self._program("cut_vjp") if self._has_cut else None
         add = self._program("add")
         loss_grad = self._loss_program(step_loss)
 
@@ -1047,6 +1079,10 @@ class Rollout:
                     val, gx, gc = loss_grad(*states[k - a], jnp.int32(k))
                     loss = loss + val
                     ctx, ctc = add(ctx, gx), add(ctc, gc)
+                if cut is not None:
+                    # The cotangent of step k's output, loss term included,
+                    # goes back through the cut before it enters the step.
+                    ctx, ctc = cut(*states[k - a], ctx, ctc)
                 states[k - a] = None
                 xk, ck = states[k - 1 - a]
                 clock, kk = self._clock(start, start_step, k - 1)
