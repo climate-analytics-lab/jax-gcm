@@ -735,11 +735,17 @@ def dataset_on_model_grid(coords, start: str, end: str, *,
 
 
 def nudging_target(coords, start: str, end: str, *, freq: str = "6h",
-                   cache: bool = True, source: str = "auto"):
-    """Build a time-varying :class:`~jcm.nudging.NudgingTarget` for the window."""
+                   cache: bool = True, source: str = "auto",
+                   variables: tuple[str, ...] = ("u", "v", "T")):
+    """Build a time-varying :class:`~jcm.nudging.NudgingTarget` for the window.
+
+    ``variables`` adds ``"q"`` for a humidity reference (kg/kg, the
+    :class:`~jcm.physics_interface.PhysicsState` unit), needed when the run
+    relaxes humidity (``nudging.nudge_humidity``).
+    """
     from jcm.nudging import NudgingTarget
     ds = dataset_on_model_grid(coords, start, end, freq=freq, cache=cache,
-                               source=source)
+                               source=source, variables=tuple(variables))
     return NudgingTarget.from_dataset(ds)
 
 

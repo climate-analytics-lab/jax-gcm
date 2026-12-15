@@ -6741,7 +6741,7 @@ class TestRunDateEndpoints(unittest.TestCase):
                 mock.patch("jcm.runners.provenance.record_fact"):
             runners._maybe_attach_nudging_target(forcing, cfg, model)
             target.assert_called_once_with(model.coords, "2010-02-02", "2010-02-06",
-                                           freq="6h")
+                                           freq="6h", variables=("u", "v", "T"))
             runners._state_from_era5(model, cfg)
             self.assertEqual(initial.call_args.args[1], "2010-02-03T00:00:00")
 
@@ -8451,6 +8451,33 @@ class TestMaybeAddNudgingLatTop(unittest.TestCase):
     def test_default_has_no_lat_top(self):
         self.assertIsNone(self._term({"lat_top": None}).lat_top)
         self.assertIsNone(self._term({}).lat_top)
+
+    def test_humidity_nudging_is_opt_in_and_shares_the_temperature_profile(self):
+        import numpy as np
+        off = self._term({"nudge_temperature": True}).config
+        on = self._term({"nudge_temperature": True,
+                         "nudge_humidity": True}).config
+        self.assertFalse(np.any(np.asarray(off.inv_tau_humidity)))
+        np.testing.assert_array_equal(np.asarray(on.inv_tau_humidity),
+                                      np.asarray(on.inv_tau_temperature))
+        self.assertTrue(np.any(np.asarray(on.inv_tau_humidity)))
+
+    def test_humidity_target_is_requested_only_when_nudged(self):
+        import types
+        import jax_datetime as jdt
+        from omegaconf import OmegaConf
+        from jcm import runners
+        model = types.SimpleNamespace(start_time=jdt.to_datetime("2010-02-03"),
+                                      coords=object())
+        cfg = OmegaConf.create({
+            "run": {"start_time": None, "total_time": 1, "end_time": None},
+            "init": {"date": None},
+            "nudging": {"enabled": True, "nudge_humidity": True}})
+        with mock.patch("jcm.data.era5.nudging_target") as target, \
+                mock.patch("jcm.runners.provenance.record_fact"):
+            runners._maybe_attach_nudging_target(mock.Mock(), cfg, model)
+        self.assertEqual(target.call_args.kwargs["variables"],
+                         ("u", "v", "T", "q"))
 
     def test_lat_top_is_read(self):
         term = self._term({"min_pressure_hpa": 60.0, "lat_top": {

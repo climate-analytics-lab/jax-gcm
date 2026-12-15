@@ -643,6 +643,12 @@ def maybe_add_nudging(physics, cfg: DictConfig, coords):
         inv_tau_temperature=(jnp.asarray(inv_tau)
                              if nudging_cfg.get("nudge_temperature", False)
                              else jnp.zeros(nlev)),
+        # Humidity shares the profile (same tau, same top and PBL mask) as
+        # temperature: a learned correction fitted to the nudging tendencies
+        # needs both fields constrained by the same rule.
+        inv_tau_humidity=(jnp.asarray(inv_tau)
+                          if nudging_cfg.get("nudge_humidity", False)
+                          else jnp.zeros(nlev)),
     )
     return with_nudging(physics, config, lat_top=lat_top)
 
@@ -677,7 +683,10 @@ def _maybe_attach_nudging_target(forcing, cfg: DictConfig, model):
         on_host = contextlib.nullcontext()
     with on_host:
         target = era5.nudging_target(
-            model.coords, *window, freq=str(nudging_cfg.get("freq", "6h")))
+            model.coords, *window, freq=str(nudging_cfg.get("freq", "6h")),
+            variables=(("u", "v", "T", "q")
+                       if nudging_cfg.get("nudge_humidity", False)
+                       else ("u", "v", "T")))
     target = jax.device_get(target)
     forcing = _ensure_parent_forcing(forcing, model.coords)
     provenance.record_fact(
