@@ -24,34 +24,23 @@
 #   size and far inside the linear range of the activation.
 #
 # The commented `fixed_meteorology` block keeps the forward run unchanged but
-# lets the derivative flow only through the aerosol chain (the kept terms and
-# the transport of the kept tracers; every other term, the dycore state and the
-# meteorological carry slots are cut). Use it when the quantity wanted is the
-# aerosol response itself: it separates that response from the growth of
-# meteorological perturbations, which the full tangent carries as well.
-# Uncomment to enable. The radiation and cloud-microphysics terms are kept because the
-# TOA flux and liquid water path respond to the aerosol only through them;
-# a name that does not exist in the composed physics raises an error listing
-# the composition.
+# fixes the meteorology at step boundaries: the dycore state and the
+# meteorological carry slots are stop-gradiented between steps, and every
+# term stays differentiable within a step (keep_terms: all), so the TOA flux
+# and liquid water path respond to the aerosol through radiation and cloud
+# microphysics. Use it when the quantity wanted is the aerosol response
+# itself: it separates that response from the growth of meteorological
+# perturbations, which the full tangent carries as well.
+# * keep_tracers: the sea-salt masses, the accumulation and coarse numbers
+#   (the emission adds mass AND number), and the cloud liquid and droplet
+#   number. The M7 term declares its population and g_h2so4 as one coupled
+#   group, so with the default close_coupled_tracers: true every other M7
+#   tracer is kept too: holding the sulfate, carbon and dust of the same
+#   modes while the sea salt moves makes M7's mode transfer overstate the
+#   coarse-number response many times over.
 #
 # fixed_meteorology:
-#   keep_terms:
-#     - reset_emission_fluxes
-#     - jam_seasalt_emissions
-#     - tracer_vertical_diffusion
-#     - convective_tracer_transport
-#     - jam_m7_jax_microphysics
-#     - jam_optics
-#     - ham_activation
-#     - jam_sedimentation
-#     - jam_dry_deposition
-#     - jam_wet_deposition
-#     - rrtmgp_radiation
-#     - lohmann_2m_microphysics
-#   # The emission adds mass AND number to the accumulation and coarse modes,
-#   # so both are kept: with the number tracers cut, the derivative is that of
-#   # more salt on the same particles, and the droplet number responds with
-#   # the opposite sign.
+#   keep_terms: all
 #   keep_tracers: [m_ss_as, m_ss_cs, n_as, n_cs, qc, qnc]
 defaults:
   - default

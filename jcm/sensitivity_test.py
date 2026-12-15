@@ -421,6 +421,47 @@ def test_fixed_meteorology_validates_names(setup):
         S.fixed_meteorology(m, keep_terms=(), keep_tracers=("nope",))
 
 
+def test_close_coupled_tracers_keeps_a_kept_terms_group_whole(caplog):
+    class Term:
+        def __init__(self, name, groups):
+            self.name, self._groups = name, groups
+
+        def coupled_tracers(self):
+            return self._groups
+
+    terms = [Term("micro", (("m_a", "m_b", "n_a", "g_x"),)),
+             Term("other", (("q_1", "q_2"),))]
+    state = {"m_a", "m_b", "n_a", "q_1", "q_2"}
+    # A kept member pulls in its group (g_x is not in the state: skipped).
+    with caplog.at_level("WARNING", logger="jcm.sensitivity"):
+        assert S._close_coupled_tracers(terms, ("micro",), ("m_a",), state) == (
+            "m_a", "m_b", "n_a")
+    assert "['m_b', 'n_a']" in caplog.text and "micro" in caplog.text
+    # A detached term's group, and a group with no kept member, add nothing.
+    assert S._close_coupled_tracers(terms, ("other",), ("m_a",), state) == ("m_a",)
+    assert S._close_coupled_tracers(terms, ("micro",), ("q_1",), state) == ("q_1",)
+
+
+def test_fixed_meteorology_close_switch_is_a_no_op_without_groups(setup):
+    m = setup["model"]
+    names = [t.name for t in m.physics.terms]
+    tracer = sorted(m.dycore_state.tracers)[0] if m.dycore_state.tracers else None
+    keep = (tracer,) if tracer else ()
+    detached = [S.fixed_meteorology(m, keep_terms=names[:1], keep_tracers=keep,
+                                    close_coupled_tracers=close)[0].detach_terms
+                for close in (True, False)]
+    assert detached[0] == detached[1]
+    assert set(detached[0]) == set(names[1:])
+
+
+def test_fixed_meteorology_keep_terms_all_detaches_nothing(setup):
+    m = setup["model"]
+    physics, _, _ = S.fixed_meteorology(m, keep_terms="all", keep_tracers=())
+    assert tuple(physics.detach_terms) == ()
+    with pytest.raises(ValueError, match="'all'"):
+        S.fixed_meteorology(m, keep_terms="everything", keep_tracers=())
+
+
 def test_bind_on_an_echam_composition_keeps_structure_and_caches():
     from jcm.physics.echam.echam_terms import echam_physics
     from jcm.physics.echam.echam_levels import get_echam_levels

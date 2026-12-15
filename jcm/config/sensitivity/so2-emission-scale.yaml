@@ -24,32 +24,25 @@
 # The commented `fixed_meteorology` block keeps the derivative inside the
 # aerosol chain (the forward run is unchanged), which separates the aerosol
 # response from the growth of meteorological perturbations; uncomment it when
-# that response is the quantity wanted. The terms are the
-# emission, chemistry, microphysics, deposition, transport and optics terms of
-# the M7 composition; a name that does not exist raises an error listing the
-# composition.
+# that response is the quantity wanted.
+# * keep_terms: all. No term is detached whole; the meteorology is fixed only
+#   at step boundaries (the dycore state and the meteorological carry slots
+#   are stop-gradiented between steps), so every one-step path is exact.
+#   Detaching terms whole is also what put the GPU tangent of this
+#   composition over a compile/scheduling cliff (~250 s a step against 0.4 s
+#   with every term kept).
+# * keep_tracers: SO2 and the sulfate tracers. The M7 term declares its whole
+#   population and the H2SO4 gas as one coupled group, so with the default
+#   close_coupled_tracers: true the other species and numbers of every mode
+#   and g_h2so4 are kept too (the run log names them). They have to be: M7's
+#   mode transfer moves a fraction of every species of a mode together, and
+#   with the sulfate carried while the rest is held the Aitken/accumulation
+#   number tangent grows by a few per cent a step and turns the AOD
+#   derivative negative within a day, while the forward response stays
+#   finite.
 #
 # fixed_meteorology:
-#   keep_terms:
-#     - reset_emission_fluxes
-#     - jam_anthropogenic_emissions
-#     - tracer_vertical_diffusion
-#     - convective_tracer_transport
-#     - jam_prescribed_oxidants
-#     - jam_sulfur_gas_chemistry
-#     - jam_aqueous_sulfur
-#     - jam_m7_jax_microphysics
-#     - jam_optics
-#     - jam_sedimentation
-#     - jam_dry_deposition
-#     - jam_wet_deposition
-#   # Sulfate mass and the number of every soluble mode it nucleates into,
-#   # condenses on and grows through: a mass kept without its mode's number
-#   # is differentiated as growth of the same particles. The insoluble modes
-#   # (their carbon and dust masses and n_ki, n_ai, n_ci) are left out, which
-#   # cuts the response through the ageing of insoluble particles by the
-#   # sulfate that coats them; add those masses and numbers together to keep
-#   # it.
+#   keep_terms: all
 #   keep_tracers: [g_so2, m_so4_ns, m_so4_ks, m_so4_as, m_so4_cs, n_ns, n_ks, n_as, n_cs]
 defaults:
   - default
