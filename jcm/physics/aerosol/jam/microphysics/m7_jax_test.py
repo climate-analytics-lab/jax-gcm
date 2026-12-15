@@ -870,3 +870,58 @@ def test_interpolated_growth_derivative_changes_no_value_and_restores_the_size_r
     d_smooth = float(jax.jvp(r_wet_acc(smooth), (one,), (one,))[1])
     d_exact = float(jax.jvp(r_wet_acc(exact), (one,), (one,))[1])
     assert np.isfinite(d_smooth) and d_smooth > d_exact
+
+
+def test_insoluble_residue_hold_changes_no_value_and_holds_an_emptied_coarse_mode():
+    """A coarse-insoluble mode of number without mass: radius a ratio of residues.
+
+    With ``insoluble_residue_hold`` (default) the tendencies and published
+    radii are bitwise those of the exact-derivative core. Where the CI mode's
+    dust is a residue (tens-of-nanometre mean particles), the n_ci tendency's
+    exact derivative with respect to that mass is large and the held one is
+    of ordinary size; in an ordinary column both agree.
+    """
+    import inspect
+
+    import jax
+    from m7_jax.model import step_all_soa
+
+    from jcm.physics.aerosol.jam.microphysics.m7_jax import INSOLUBLE_RESIDUE_HOLD, M7JaxMicrophysics
+    if "insoluble_residue_hold" not in inspect.signature(step_all_soa).parameters:
+        pytest.skip("installed m7-jax has no insoluble_residue_hold")
+    coriolis = jax.numpy.asarray(2 * 7.292e-5 * np.sin([-0.5, 0.0, 0.8]))
+    held = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1)
+    exact = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1, insoluble_residue_hold=0.0)
+    held._coriolis = exact._coriolis = coriolis
+    assert held._derivative_kwargs["insoluble_residue_hold"] == INSOLUBLE_RESIDUE_HOLD
+    assert "insoluble_residue_hold" not in exact._derivative_kwargs
+    with pytest.raises(ValueError, match="insoluble_residue_hold"):
+        M7JaxMicrophysics(insoluble_residue_hold=1.0)
+
+    state, diag = _column()
+    residue = dict(state.tracers)
+    residue["m_du_ci"] = residue["m_du_ci"] * 1e-5  # ~5e-14 kg/kg beside ~1e4 particles/kg: ~40 nm
+    for tracers in (state.tracers, residue):
+        st = state.copy(tracers=tracers)
+        outs = [core(st, diag, None, None) for core in (held, exact)]
+        for k in outs[1][0].tracers:
+            np.testing.assert_array_equal(np.asarray(outs[0][0].tracers[k]), np.asarray(outs[1][0].tracers[k]))
+        np.testing.assert_array_equal(np.asarray(outs[0][1]["_jam_state"].r_wet),
+                                      np.asarray(outs[1][1]["_jam_state"].r_wet))
+
+    def n_ci_tendency(core, tracers):
+        def f(scale):
+            tr = dict(tracers)
+            tr["m_du_ci"] = tr["m_du_ci"] * scale
+            t, _ = core(state.copy(tracers=tr), diag, None, None)
+            return jax.numpy.sum(jax.numpy.abs(t.tracers["n_ci"]))
+        return f
+    one = jax.numpy.asarray(1.0, state.temperature.dtype)
+    d = {(name, which): float(jax.jvp(n_ci_tendency(core, tr), (one,), (one,))[1])
+         for name, core in (("held", held), ("exact", exact))
+         for which, tr in (("ordinary", state.tracers), ("residue", residue))}
+    assert d[("held", "ordinary")] == d[("exact", "ordinary")]
+    # Exact: about 100x the ordinary column's response to the same relative change;
+    # held: the paths that do not go through the residue's radius (of the ordinary size).
+    assert abs(d[("exact", "residue")]) > 30 * abs(d[("exact", "ordinary")])
+    assert abs(d[("held", "residue")]) < 0.05 * abs(d[("exact", "residue")])

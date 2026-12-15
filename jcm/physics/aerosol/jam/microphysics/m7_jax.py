@@ -188,6 +188,24 @@ logger = logging.getLogger(__name__)
 #: kept.
 RESIDENT_HOLD_SHARE = 0.1
 
+#: Default of ``M7JaxMicrophysics(insoluble_residue_hold=...)``: the fraction of
+#: an insoluble mode's lower size bound (KI 5 nm, AI 50 nm, CI 0.5 um) at or
+#: below which its count-median radius and density are constants in the
+#: derivative. M7 never repartitions the insoluble modes, so removal that
+#: takes the mass faster than the number (settling, ageing) can leave a mode
+#: of nanometre "particles" whose mass is a residue; the radius
+#: ``(mass/number)**(1/3)`` is then a ratio of residues, and the ageing number
+#: transfer (``m7_concoag``, coating threshold ~ radius**2) has an exact
+#: slope with respect to that mass which holds only for perturbations far
+#: below the residue. In ``t63-echam-jam`` under an SO2-emission tangent, an
+#: Arctic CI mode of 232 kg-1 at 2.3 nm with 2.6e-19 kg/kg of dust (tangent 1e5
+#: times the value) gave a one-step n_ci gain of 4e4: the slope was the
+#: finite-difference one only for steps under 1e-6 of the tangent, and 1e4
+#: times the secant at a step of 0.1. A tenth of the bound means the mean
+#: particle carries under a thousandth of the mass of the mode's smallest
+#: proper particle.
+INSOLUBLE_RESIDUE_HOLD = 0.1
+
 
 def _default_kappa_table_path() -> Path:
     """``M7_JAX_KAPPA_TABLE`` if set, else the table ``m7-jax`` ships as package data."""
@@ -248,6 +266,7 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         n_so4_monolayers: float | None = None,
         resident_hold_share: float = RESIDENT_HOLD_SHARE,
         interpolated_growth_derivative: bool = True,
+        insoluble_residue_hold: float = INSOLUBLE_RESIDUE_HOLD,
     ):
         """Validate the population, switches, precision, and chunking; load lookup tables.
 
@@ -287,6 +306,14 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         (``m7-jax``'s ``step_all_soa(interpolated_growth_derivative=...)``);
         ``False`` gives the exact derivative. An ``m7-jax`` without the
         argument runs with the exact derivative and a warning.
+
+        ``insoluble_residue_hold`` also changes the derivative only: an
+        insoluble mode whose count-median radius is at or below this fraction
+        of its lower size bound has a constant radius and density in the
+        derivative (``m7-jax``'s ``step_all_soa(insoluble_residue_hold=...)``;
+        why and the evidence at :data:`INSOLUBLE_RESIDUE_HOLD`). ``0.0`` gives
+        the exact derivative. An ``m7-jax`` without the argument runs with the
+        exact derivative and a warning.
         """
         if spec is not None:
             self.spec = spec
@@ -338,6 +365,17 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
                     "interpolated_growth_derivative argument: the kappa-table water "
                     "uptake keeps its exact (zero) derivative with respect to size, "
                     "composition and humidity (values are the same either way).")
+        if not 0.0 <= float(insoluble_residue_hold) < 1.0:
+            raise ValueError(
+                f"insoluble_residue_hold must be in [0, 1), got {insoluble_residue_hold}.")
+        if float(insoluble_residue_hold) > 0.0:
+            if "insoluble_residue_hold" in inspect.signature(step_all_soa).parameters:
+                self._derivative_kwargs["insoluble_residue_hold"] = float(insoluble_residue_hold)
+            else:
+                logger.warning(
+                    "The installed m7-jax's step_all_soa has no insoluble_residue_hold "
+                    "argument: M7 runs with the exact derivative of an emptied insoluble "
+                    "mode's radius (values are the same either way).")
 
         self.configure_core_execution(
             enable_x64=enable_x64,
