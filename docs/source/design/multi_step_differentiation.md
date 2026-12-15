@@ -73,6 +73,8 @@ it strongly typed, a different `jit` signature, and compile the step a second
 time for the recompute). The default segment length is
   the square root of the number of steps, which balances the recomputation
   against the stored states.
+  One step's reverse tape is the floor: for `t63-echam-jam` at T63L47 it is
+  244 GiB, more than an 80 GiB card holds (#1286).
 
 The clock advances as in `Model._run_from_state` and is not differentiated;
 integer and boolean leaves of the state and carry carry `float0` tangents.

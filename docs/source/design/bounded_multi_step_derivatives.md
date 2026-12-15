@@ -578,6 +578,11 @@ to the tangent and not to the reference.
   tangents of droplet number, liquid water path and, after day 3, reflected
   shortwave to a sea-salt source are not established against the ensemble
   (#1285).
+- **Reverse mode on the modal-aerosol host at T63L47.** One step's reverse
+  tape of `t63-echam-jam` is 244 GiB, with the exact derivatives as with the
+  defaults, so `Rollout.adjoint` does not fit on one 80 GiB card there
+  (#1286). The scores above are forward-mode tangents, which cost 0.39 s per
+  step; a field-valued control such as an emission map needs the adjoint.
 - **Other hosts.** The cloud and convection settings were chosen on
   `t63-echam-2m` and apply to every host that uses these schemes; the
   one-moment host has not been scored. The MAM4 aerosol microphysics has its
