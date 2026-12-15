@@ -1122,8 +1122,10 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers,
     ----------
     model : jcm.model.Model
         Model whose physics is a ``ComposablePhysics``.
-    keep_terms : sequence of str
-        Names of the terms that stay differentiable.
+    keep_terms : sequence of str or ``"all"``
+        Names of the terms that stay differentiable; ``"all"`` keeps every
+        term, so that only the step-boundary cuts of ``detach_state`` and
+        ``detach_carry`` fix the meteorology.
     keep_tracers : sequence of str
         Names of the dycore tracers whose transport stays differentiable.
     close_coupled_tracers : bool
@@ -1142,8 +1144,12 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers,
         If a kept term or tracer does not exist.
 
     """
-    keep_terms, keep_tracers = tuple(keep_terms), tuple(keep_tracers)
     names = [t.name for t in model.physics.terms]
+    if isinstance(keep_terms, str):
+        if keep_terms != "all":
+            raise ValueError(f"keep_terms is a list of term names or 'all', got {keep_terms!r}.")
+        keep_terms = names
+    keep_terms, keep_tracers = tuple(keep_terms), tuple(keep_tracers)
     missing = [n for n in keep_terms if n not in names]
     if missing:
         raise ValueError(f"Unknown terms {missing}; the composition has {names}.")

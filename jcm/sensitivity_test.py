@@ -454,6 +454,14 @@ def test_fixed_meteorology_close_switch_is_a_no_op_without_groups(setup):
     assert set(detached[0]) == set(names[1:])
 
 
+def test_fixed_meteorology_keep_terms_all_detaches_nothing(setup):
+    m = setup["model"]
+    physics, _, _ = S.fixed_meteorology(m, keep_terms="all", keep_tracers=())
+    assert tuple(physics.detach_terms) == ()
+    with pytest.raises(ValueError, match="'all'"):
+        S.fixed_meteorology(m, keep_terms="everything", keep_tracers=())
+
+
 def test_bind_on_an_echam_composition_keeps_structure_and_caches():
     from jcm.physics.echam.echam_terms import echam_physics
     from jcm.physics.echam.echam_levels import get_echam_levels

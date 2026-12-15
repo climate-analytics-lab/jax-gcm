@@ -96,8 +96,12 @@ tangent:
 # term is detached whole, and the dycore state and the meteorological physics
 # carry slots are stop-gradiented except those tracers). null `keep_terms` disables it. Example for an aerosol control:
 #   fixed_meteorology:
-#     keep_terms: [<aerosol emission/microphysics/optics terms>]
+#     keep_terms: all              # or a list of term names; others are detached whole
 #     keep_tracers: [<aerosol tracers>]
+# `all` fixes the meteorology at step boundaries only, which keeps every
+# one-step path exact; detaching terms whole changes the tangent program and,
+# for the JAM composition on GPU, made it ~600x slower (sensitivity presets
+# so2-emission-scale/seasalt-emission-scale record the measurement).
 # Derivative cuts of the physics itself go through `physics.detach_terms`.
 # A kept term that updates a group of tracers jointly (a modal aerosol core:
 # its whole population) keeps the group whole once one member is kept:
