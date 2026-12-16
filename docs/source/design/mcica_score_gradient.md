@@ -50,7 +50,9 @@ derivative; the second is what the option adds.
   depend on the cloud draw, and subtracting it removes the part of the flux
   that carries no information about cloud. Clear-sky outputs themselves get
   no score term. With `compute_cre=False` there is no clear-sky solve and the
-  baseline is zero: the estimator is still unbiased and is noisier.
+  baseline is zero: the estimator is still unbiased and is several times
+  noisier (for the outgoing longwave, a flux of about 240 W m⁻² is weighted
+  in place of a cloud effect of about 30), and the term warns when built.
 - **Values are unchanged.** The term added to a flux is
   `stop_gradient(F - B) * (log p - stop_gradient(log p))`, which is zero in
   value.
@@ -62,12 +64,15 @@ log-probabilities and passes them.
 
 ## The edge of the support
 
-A layer whose cover is exactly 0 or exactly 1 is held constant in the score.
-Its mask is the same in every draw, so the samples say nothing about a change
-of its cover, and the logarithm of the clipped rank interval would return a
-large slope of the wrong sign in its place. Genuinely clear cells pass no
-cover tangent to the radiation in any case; the cells this matters for are
-covered-but-empty and overcast ones.
+A layer whose cover the sampler cannot tell from 0 or 1 is held constant in
+the score. The sampler compares float32 ranks, spaced `2**-23`, with the
+cover cast to float32, so a cover of exactly 0 or 1, one below that spacing,
+or one within it of 1 (on a float64 host, any cover that rounds to 1 in
+float32) has the same mask in every draw. The samples then say nothing about
+a change of that cover, and the logarithm of the clipped rank interval would
+return a large slope in its place whose mean over draws is not zero.
+Genuinely clear cells pass no cover tangent to the radiation in any case; the
+cells this matters for are covered-but-empty and overcast ones.
 
 The consequence is a stated limit: the response of the expected flux to cloud
 *appearing* in a clear layer, or a gap *opening* in an overcast one, is not in
@@ -77,22 +82,28 @@ the gradient. An overcast layer keeps its pathwise (dilution) derivative.
 
 - **Maximum-random overlap only** (jcm's default and ECHAM's rule). The
   log-probability is that rule's; the term raises under another.
-- **The column-minor solve only** (`gpt_chunk > 1`; on CPU, an unsharded
+- **The column-minor solve only** (`gas_optics_mode="all_gpts"`,
+  `use_scan=True` and `gpt_chunk > 1`, the defaults; on CPU, an unsharded
   column axis), because only that solve exposes per-g-point fluxes ahead of
-  the spectral sum. The term raises otherwise.
+  the spectral sum. The term raises otherwise: when it is built for the
+  solver options and the overlap rule, at the first radiation call for a
+  sharded CPU column axis.
 - **First order only.** Differentiating the estimator again does not give the
   second derivative of the expectation.
 - **It is a sampling estimator.** The weights scale like one over the cover,
-  so layers of small cover are the noisy ones. Average over columns, steps or
-  seeds, and compare against finite differences that are themselves averaged
-  over draws. A nonlinear loss of a noisy flux does not in general give an
+  so layers of small cover are the noisy ones. Average over columns, seeds or
+  steps (steps only when each draws fresh masks, `mcica_freeze_step = 0`),
+  and compare against finite differences that are themselves averaged over
+  draws. A nonlinear loss of a noisy flux does not in general give an
   unbiased derivative of the expected loss.
 - **Hours to a day, not a week.** The sampling noise of the score enters the
   heating rates, so in a multi-day rollout it feeds the growth of the state
   tangent (measured below).
 - **Equal covers in adjacent layers** are a kink of the expectation itself
-  (the order of the covers changes which layer truncates the rank); the
-  estimator returns one side's derivative there.
+  (the order of the covers changes which layer truncates the rank). There
+  the derivative along an equal change of both covers is exact; how it is
+  divided between the two layers is the tie convention of `min`/`max`, not
+  either one-sided derivative.
 - **The other half of #1093 is untouched**: the library's cloud-presence gate
   has zero slope at zero path, so a covered-but-empty cell still passes no
   flux derivative with respect to its condensate.
@@ -101,8 +112,8 @@ the gradient. An overcast layer keeps its pathwise (dilution) derivative.
 
 The option needs a `jax-rrtmgp` whose `compute_heating_rate_zc` accepts the
 two log-probability arguments; construction raises with a message saying so
-when the installed library does not. Release 0.8.0 does not. Until a release
-carries it, the library change, with its own tests, is the patch
+when the installed library does not. No release does yet (0.8.0 is the
+latest). Until one carries it, the library change, with its own tests, is the patch
 `tools/patches/jax-rrtmgp-mcica-score-gradient.patch`, which applies to
 `jax-rrtmgp` 0.8.0:
 
@@ -132,13 +143,15 @@ In Python it is `RRTMGPRadiation(mcica_score_gradient=True)` or
 
 ## What has been measured
 
-**The law and the estimator, by enumeration.** Over every mask of three- and
-four-layer columns the probabilities sum to one and match hand-computed
-values, and the estimator's derivative equals that of the enumerated
-expectation, also for the interior layers of a column that has a layer on the
-edge of the support (`mcica_score_gradient_test.py`). In a separate check the
-law matched the sampler's empirical pattern frequencies over 400 000 draws to
-0.001, and for covers `[0.5, 0.3, 0.6, 0.2]` with a flux that dilutes with
+**The law and the estimator, by enumeration and by frequency.** Over every
+mask of three- and four-layer columns the probabilities sum to one and match
+hand-computed values, and the estimator's derivative equals that of the
+enumerated expectation, also for the interior layers of a column that has a
+layer on the edge of the support. Over 200 000 draws of five-layer columns
+(one with a clear and an overcast layer, one with two equal adjacent covers)
+the sampler's pattern frequencies match the law to sampling noise and the
+score averages to zero in every layer (`mcica_score_gradient_test.py`). In a
+separate check, for covers `[0.5, 0.3, 0.6, 0.2]` with a flux that dilutes with
 cover the estimator gave `[0.0816, 0.1250, 0.3333, 0.1600]` against a central
 difference of the enumerated expectation of `[0.0815, 0.1251, 0.3334,
 0.1600]`, where the pathwise derivative alone is `[-0.204, -0.375, -0.667,

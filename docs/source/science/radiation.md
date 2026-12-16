@@ -487,15 +487,19 @@ cover it reports is the adjacent-layer Geleyn-Hollingsworth product
   clear-sky flux times the score of its sampled cloud pattern under the
   maximum-random law (``mcica.py::maximum_random_log_probability``), which
   makes the gradient an estimate of the derivative of the flux expected over
-  cloud draws (Williams 1992; the baseline is the clear-sky flux). Forward
-  values are unchanged; a layer at cover exactly 0 or 1 is held constant in
-  the score; maximum-random overlap and the column-minor solve only. See
+  cloud draws (Williams 1992; the baseline is the clear-sky flux where the
+  term solves it, ``compute_cre=True``, and zero otherwise). Forward values
+  are unchanged; a layer whose cover the float32 sampler cannot tell from 0
+  or 1 is held constant in the score; maximum-random overlap and the
+  column-minor solve only. See
   [](../design/mcica_score_gradient.md).
 
 **Status & known limitations.**
 - **Fluxes have the wrong-signed derivative in cloud cover by default.** The
   sampled masks carry no cover derivative (above), and the opt-in score
-  gradient that supplies it needs a ``jax-rrtmgp`` later than 0.8.0, covers
+  gradient that supplies it needs a ``jax-rrtmgp`` that takes the pattern
+  log-probabilities (no release does; the library change ships as
+  ``tools/patches/jax-rrtmgp-mcica-score-gradient.patch``), covers
   maximum-random overlap only, and is a short-horizon tool: on
   ``t63-echam-2m`` its tangent of the global-mean TOA shortwave to the
   Sundqvist critical humidity is 0.91 of the ensemble response after an hour

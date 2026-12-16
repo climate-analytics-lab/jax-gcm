@@ -32,7 +32,8 @@ New capabilities
   (``physics.terms.rrtmgp_radiation.mcica_score_gradient=true`` on a
   term-list preset, ``physics.radiation_mcica_score_gradient=true`` on a
   factory preset) adds the likelihood-ratio term of the maximum-random
-  sampling, per g-point with the clear-sky flux as baseline, so the gradient
+  sampling, per g-point with the clear-sky flux as baseline (``compute_cre``,
+  the default; without it the term warns of a noisier estimate), so the gradient
   estimates the derivative of the flux expected over cloud draws. Forward
   values are unchanged and the option is off by default. On ``t63-echam-2m``
   the one-hour tangent of the global-mean TOA net shortwave and outgoing
@@ -40,8 +41,11 @@ New capabilities
   ensemble finite difference with it, and −0.60 and −0.41 without; after a
   day the shortwave ratio is 0.53, and beyond a day the estimator's sampling
   noise makes multi-day tangents worse, so it is a short-horizon tool. It needs a
-  ``jax-rrtmgp`` later than 0.8.0 (construction raises otherwise), and
-  maximum-random overlap with the column-minor solve. See
+  ``jax-rrtmgp`` that takes the pattern log-probabilities: no release does
+  yet, the library change ships as
+  ``tools/patches/jax-rrtmgp-mcica-score-gradient.patch``, and construction
+  raises without it, as it does for another overlap rule or a solve that is
+  not column-minor. See
   :doc:`design/mcica_score_gradient`.
 - **SPEEDY can run the SLIM land.** ``physics.land_model=slim`` on a SPEEDY
   preset (``speedy_physics(land_model="slim")``) replaces the slab land with
