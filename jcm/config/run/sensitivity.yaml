@@ -1,0 +1,24 @@
+# The sensitivity check (jcm.sensitivity_check): is the multi-step tangent of an
+# objective with respect to a control informative against the ENSEMBLE-mean
+# finite difference at each horizon? Select what is differentiated with the
+# `sensitivity` config group (see jcm/config/sensitivity/default.yaml):
+#
+#   python -m jcm.main +configuration=t63-echam-2m run=sensitivity \
+#       sensitivity=sst-offset init=from_state init.file=<warm state>
+#
+# Inherits the complete base schema from run/default.yaml. The integration keys
+# (save_interval, total_time, chunk_days) play no part in this mode: the
+# sensitivity horizons set the length, and the result is one small dataset
+# (written to `output` in the Hydra run directory) rather than model fields.
+# The summary table goes to the log, so the level is INFO.
+defaults:
+  - default
+  # The `sensitivity` group is composed only in this mode, at the top level
+  # (not under `run`), so an ordinary run's composed config -- and with it
+  # `jcm_prov_config_sha` -- carries no `sensitivity` block.
+  - /sensitivity@_global_.sensitivity: default
+  - _self_
+
+mode: sensitivity
+output: sensitivity_check.nc
+log_level: INFO

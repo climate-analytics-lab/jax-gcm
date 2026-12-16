@@ -1,0 +1,56 @@
+# Response of OLR, ice water path, column water vapour and precipitation to the
+# Tiedtke-Nordeng precipitation conversion coefficient `cprcon` (term
+# `tiedtke_convection`, an nnx.Param of ConvectionParameters): the rate at
+# which updraft condensate becomes rain rather than detrained cloud. A tunable
+# of the kind users calibrate.
+#
+# Intended host: an ECHAM configuration with Tiedtke-Nordeng convection, e.g.
+#   python -m jcm.main +configuration=t63-echam-2m run=sensitivity \
+#       sensitivity=convection-parameter init=from_state init.file=<warm state> \
+#       run.start_time=2000-12-31
+#
+# WHY these choices:
+# * `cprcon`, not the CAPE adjustment time `tau` or the entrainment rate
+#   `entrpen`: a convection control is only checkable where the forward model
+#   has a response the ensemble resolves. On t63-echam-2m at a 10 % step with
+#   8 members, `cprcon` moves OLR (+9 W m-2 per unit fractional change), the
+#   ice water path (-10 g m-2) and the column water vapour at every horizon
+#   (12 of 20 objective-horizon pairs resolved); `entrpen` resolves 10 of 20,
+#   and `tau` 1 of 12 (its response is inside the ensemble noise; the clip of
+#   the cloud-base mass flux to [cmfcmin, cmfcmax] is one reason, #664).
+#   Override `sensitivity.control.field` to check another tunable.
+# * relative: true. What a calibration varies is a fraction of the
+#   coefficient, so theta is a multiplier of the base value and the derivative
+#   is per unit fractional change.
+# * Global precipitation is kept although the ensemble does not resolve it
+#   (below 0.02 mm/day for a 10 % change: the global mean is energetically
+#   constrained and the conversion rate mostly repartitions it): it is the
+#   quantity a precipitation-trained convection scheme is scored on, and the
+#   check reports it as unresolved rather than leaving it out. Convective
+#   precipitation is reported next to the total to show whether the
+#   large-scale scheme compensates.
+# * step 0.1 (10 %) with 8 members: at 1 % with 4 members weather divergence
+#   swamps every objective.
+defaults:
+  - default
+  - _self_
+
+control:
+  kind: parameter
+  term: tiedtke_convection
+  field: cprcon
+  relative: true
+
+objectives:
+  - {name: precip_global, kind: precipitation}
+  - name: precip_convective
+    kind: carry_mean
+    path: [convection.precip_conv, convection.precip_conv_snow]
+    scale: 86400.0
+  - {name: olr_global, kind: carry_mean, path: radiation.toa_lw_up}
+  - {name: cwv_global, kind: column_water_vapour}
+  - {name: iwp_global, kind: tracer_burden, tracers: [qi], scale: 1000.0}
+
+finite_difference:
+  step: 0.1
+  members: 8
