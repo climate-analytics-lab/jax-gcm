@@ -441,6 +441,38 @@ class HamActivationTermTest(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(np.asarray(out["activated_cdnc"]))))
         self.assertTrue(bool(jnp.all(out["activated_fraction"] <= 1.0 + 1e-6)))
 
+    def test_metal_branch_refuses_a_traced_running_tendency(self):
+        """On ``mps`` a jit over only the running tendencies takes the JAX path.
+
+        The Metal prep reads ``_tendency_run``; a traced array reaching the
+        kernel's host copy would raise instead of tracing. The all-concrete
+        call must still reach the kernel, so the refusal is not vacuous.
+        """
+        from unittest import mock
+
+        from jcm.physics.aerosol.jam.activation import _ham_activation_metal
+
+        class _MetalCalled(Exception):
+            pass
+
+        state, diag = self._state_and_diag()
+        state = state.copy(temperature=state.temperature.astype(jnp.float32))
+        diag = {**diag, "_dt_seconds": 1800.0}
+        run = {"tracers": {"m_so4_acc": jnp.zeros((3, 2), jnp.float32)}}
+        term = HamActivation(self._spec(), scheme="arg")
+        with mock.patch.object(jax, "default_backend", return_value="mps"), \
+                mock.patch.object(_ham_activation_metal, "is_available",
+                                  return_value=True), \
+                mock.patch.object(_ham_activation_metal, "run_ham_arg_metal",
+                                  side_effect=_MetalCalled):
+            with self.assertRaises(_MetalCalled):
+                term(state, {**diag, "_tendency_run": run}, None, None)
+            cdnc = jax.jit(lambda r: term(
+                state, {**diag, "_tendency_run": r}, None, None,
+            )[1]["activated_cdnc"])(run)
+        expected = term(state, {**diag, "_tendency_run": run}, None, None)[1]
+        np.testing.assert_allclose(cdnc, expected["activated_cdnc"], rtol=1e-6)
+
     def test_publishes_activation_potential_as_activated_cdnc(self):
         """HAM's ``cdncact`` is never cloud-fraction-weighted (jax-gcm#1160),
         so ``activation_potential`` must be published and must equal

@@ -36,6 +36,7 @@ from flax import nnx
 
 from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics_interface import PhysicsTendency, working_tracers
+from jcm.utils import has_tracer
 
 #: Physical floor on the layer mass [kg/m²] in divisions (a 1e-3 kg/m²
 #: layer is far thinner than any real grid); keeps the guarded-division
@@ -297,19 +298,12 @@ class TracerVerticalDiffusion(PhysicsTerm):
             and not isinstance(state.temperature, jax.core.Tracer)
             and state.temperature.dtype == jnp.float32
             and state.temperature.ndim == 2
-            and not any(
-                isinstance(x, jax.core.Tracer)
-                for x in jax.tree_util.tree_leaves(
-                    (
-                        state,
-                        params,
-                        vd.kh if vd is not None else None,
-                        diagnostics.get("air_density"),
-                        diagnostics.get("layer_thickness"),
-                        diagnostics.get("_dt_seconds"),
-                    )
-                )
-            )
+            # Every input the Metal path reads (``_tendency_run`` and
+            # ``vertical_diffusion`` included) must be concrete, so the whole
+            # input tree is checked rather than a list of the fields read
+            # today: a traced field the list missed would reach the kernel's
+            # host copy.
+            and not has_tracer(state, params, diagnostics)
         ):
             from jcm.physics.vertical_diffusion import _tracer_vdiff_metal
 

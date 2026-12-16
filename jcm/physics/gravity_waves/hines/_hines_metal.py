@@ -144,14 +144,10 @@ def can_use_hines_metal(
     launch_idx = nlev - int(launch_level) - 1
     if launch_idx <= 0 or launch_idx >= nlev - 1 or nlev > 128:
         return False
-    return not has_tracer(
-        state.u_wind,
-        state.v_wind,
-        diagnostics.get("pressure_full"),
-        diagnostics.get("pressure_half"),
-        diagnostics.get("air_density"),
-        params,
-    )
+    # Every input the Metal path reads must be concrete, so the whole input
+    # tree is checked rather than a list of the fields read today: a
+    # traced field the list missed would reach the kernel's host copy.
+    return not has_tracer(state, diagnostics, params)
 
 
 def _get_hines_kernel(nlev: int, launch_idx: int, smoothing_passes: int):

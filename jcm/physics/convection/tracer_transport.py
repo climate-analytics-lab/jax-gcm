@@ -857,19 +857,10 @@ class ConvectiveTracerTransport(PhysicsTerm):
                 and state.temperature.dtype == jnp.float32
                 and jax.default_backend() == "mps"
                 and _conv_tracer_metal.is_available()
-                and not _conv_tracer_metal.has_tracer(
-                    state,
-                    params,
-                    dt,
-                    diagnostics["air_density"],
-                    diagnostics["layer_thickness"],
-                    diagnostics.get("_tendency_run"),
-                    conv.mass_flux_up,
-                    conv.entrain_up,
-                    conv.mass_flux_down,
-                    conv.entrain_down,
-                    conv_csr_fields,
-                )
+                # Every input the Metal path reads must be concrete, so the whole input
+                # tree is checked rather than a list of the fields read today: a
+                # traced field the list missed would reach the kernel's host copy.
+                and not _conv_tracer_metal.has_tracer(state, params, diagnostics)
             ):
                 state_tr = {
                     k: state.tracers[k]

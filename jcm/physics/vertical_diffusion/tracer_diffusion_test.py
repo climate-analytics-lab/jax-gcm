@@ -112,6 +112,39 @@ class TracerVerticalDiffusionTermTest(unittest.TestCase):
         np.testing.assert_allclose(jnp.sum(advanced, axis=0),
                                    jnp.sum(q_emitted, axis=0), rtol=2e-6)
 
+    def test_metal_branch_refuses_a_traced_running_tendency(self):
+        """On ``mps`` a jit over only the running tendencies takes the JAX path.
+
+        The Metal path reads ``_tendency_run``; a traced array reaching the
+        kernel's host copy would raise instead of tracing. The all-concrete
+        call must still reach the Metal path, so the refusal is not vacuous.
+        """
+        from unittest import mock
+
+        from jcm.physics.vertical_diffusion import _tracer_vdiff_metal
+
+        class _MetalCalled(Exception):
+            pass
+
+        state, diagnostics = self._setup()
+        state = state.copy(temperature=state.temperature.astype(jnp.float32))
+        name = "m_so4_acc"
+        run = {"tracers": {name: jnp.full_like(state.tracers[name], 1.0e-13)}}
+        term = TracerVerticalDiffusion((name,))
+        with mock.patch.object(jax, "default_backend", return_value="mps"), \
+                mock.patch.object(_tracer_vdiff_metal, "is_available",
+                                  return_value=True), \
+                mock.patch.object(TracerVerticalDiffusion, "_call_mps_concrete",
+                                  side_effect=_MetalCalled):
+            with self.assertRaises(_MetalCalled):
+                term(state, {**diagnostics, "_tendency_run": run}, None, None)
+            dq = jax.jit(lambda r: term(
+                state, {**diagnostics, "_tendency_run": r}, None, None,
+            )[0].tracers[name])(run)
+        expected, _ = term(state, {**diagnostics, "_tendency_run": run}, None, None)
+        # jit vs eager float32 round-off only.
+        np.testing.assert_allclose(dq, expected.tracers[name], rtol=1e-4)
+
     def _setup(self, nlev=8, ncols=2, with_vdiff=True):
         shape = (nlev, ncols)
         tracers = {

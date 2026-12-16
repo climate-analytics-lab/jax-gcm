@@ -353,9 +353,10 @@ class HamActivation(PhysicsTerm):
             and jax.default_backend() == "mps"
             and _ham_activation_metal.is_available()
             and state.temperature.dtype == jnp.float32
-            and not _ham_activation_metal.has_tracer(
-                state, aer, air_density, pressure, tke, omega, params
-            )
+            # Every input the Metal path reads must be concrete, so the whole input
+            # tree is checked rather than a list of the fields read today: a
+            # traced field the list missed would reach the kernel's host copy.
+            and not _ham_activation_metal.has_tracer(state, diagnostics, params)
         ):
             state_tr = {
                 k: state.tracers[k]

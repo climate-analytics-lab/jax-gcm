@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -338,6 +340,80 @@ class MpsForcingSelectorTest(unittest.TestCase):
         del first, sel
         gc.collect()
         self.assertIsNone(ref())
+
+
+class MetalGuardTracerTest(unittest.TestCase):
+    """A term's Metal guard refuses a traced value anywhere in its inputs.
+
+    The kernels copy their inputs into host buffers, so a traced array that
+    reaches one raises instead of tracing. Each test traces only a field that
+    a list of "fields the kernel reads" had missed, and checks that the same
+    inputs, all concrete, still pass the guard.
+    """
+
+    _NLEV, _NCOLS = 8, 4
+
+    def _f32(self, value, nlev=None):
+        return jnp.full((nlev or self._NLEV, self._NCOLS), value, jnp.float32)
+
+    def _state(self):
+        return SimpleNamespace(
+            temperature=self._f32(250.0), u_wind=self._f32(5.0),
+            v_wind=self._f32(0.0),
+        )
+
+    @staticmethod
+    def _guard_in_jit(guard, traced):
+        seen: list[bool] = []
+
+        @jax.jit
+        def probe(x):
+            seen.append(bool(guard(x)))
+            return jnp.zeros(())
+
+        probe(traced)
+        return seen[0]
+
+    def test_hines_guard_refuses_traced_interface_heights(self):
+        from jcm.physics.gravity_waves.hines import _hines_metal
+
+        state = self._state()
+        diags = {
+            "pressure_full": self._f32(5.0e4),
+            "pressure_half": self._f32(5.0e4, self._NLEV + 1),
+            "air_density": self._f32(0.7),
+            "height_half": self._f32(1.0e3, self._NLEV + 1),
+        }
+        with mock.patch.object(_hines_metal, "_MLX_AVAILABLE", True), \
+                mock.patch.object(jax, "default_backend", return_value="mps"):
+            self.assertTrue(_hines_metal.can_use_hines_metal(state, diags, None, 3))
+            self.assertFalse(self._guard_in_jit(
+                lambda h: _hines_metal.can_use_hines_metal(
+                    state, {**diags, "height_half": h}, None, 3),
+                diags["height_half"],
+            ))
+
+    def test_tte_tke_guard_checks_every_diagnostic(self):
+        from jcm.physics.vertical_diffusion.tte_tke import _tte_tke_metal
+
+        def value(v):
+            return SimpleNamespace(get_value=lambda: v)
+
+        term = SimpleNamespace(
+            params=value(None), land_params=value(None),
+            ice_params=value(None), slim_params=None,
+        )
+        state = self._state()
+        run = {"tracers": {"m_so4_acc": self._f32(0.0)}}
+        with mock.patch.object(_tte_tke_metal, "_MLX_AVAILABLE", True), \
+                mock.patch.object(jax, "default_backend", return_value="mps"):
+            self.assertTrue(_tte_tke_metal.can_use_tte_tke_metal(
+                term, state, {"_tendency_run": run}, None, None))
+            self.assertFalse(self._guard_in_jit(
+                lambda r: _tte_tke_metal.can_use_tte_tke_metal(
+                    term, state, {"_tendency_run": r}, None, None),
+                run,
+            ))
 
 
 class MpsMetalKernelsParityTest(unittest.TestCase):

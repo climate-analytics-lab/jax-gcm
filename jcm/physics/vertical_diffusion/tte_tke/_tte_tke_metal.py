@@ -144,18 +144,12 @@ def can_use_tte_tke_metal(
     nlev = int(t.shape[0])
     if nlev < 3 or nlev > 128:
         return False
+    # Every input the Metal path reads must be concrete, so the whole input
+    # tree is checked rather than a list of the fields read today: a
+    # traced field the list missed would reach the kernel's host copy.
     return not has_tracer(
         state,
-        diagnostics.get("pressure_full"),
-        diagnostics.get("pressure_half"),
-        diagnostics.get("height_full"),
-        diagnostics.get("height_half"),
-        diagnostics.get("surface"),
-        diagnostics.get("clouds"),
-        diagnostics.get("vertical_diffusion"),
-        diagnostics.get("radiation"),
-        diagnostics.get(SURFACE_OPTICS_KEY),
-        diagnostics.get(SLIM_LAND_KEY),
+        diagnostics,
         forcing,
         terrain,
         term.params.get_value(),
