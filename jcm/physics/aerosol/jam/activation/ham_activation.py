@@ -47,6 +47,7 @@ horizontal shape, so the identical code runs on a single column or a whole
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 
 from jcm.physics.aerosol.jam.population import ModalAerosolSpec
@@ -641,6 +642,14 @@ def ham_arg_fractions(
         zeros_mode = jnp.zeros((n_modes,) + cell_shape, dtype=dtype)
         return zero_cell, zeros_mode, zeros_mode
 
+    # The per-mode slices below are broadcast over the ``n_w`` updraft bins.
+    # Without a barrier XLA fuses each slice's producer -- inside a step, the
+    # whole M7 microphysics that computed the radii and numbers -- into every
+    # ``(n_w, *cell)`` consumer and recomputes it once per bin, which doubled
+    # the CPU cost of a T63 JAM step. The barrier is an identity that makes
+    # these four fields materialise once.
+    r_dry, number_vol, a_coef, b_coef = jax.lax.optimization_barrier(
+        (r_dry, number_vol, a_coef, b_coef))
     t, p, q = temperature, pressure, specific_humidity
     zdif = 0.211e-4 * (t / _TMELT) ** 1.94 * (101325.0 / p)
     zxv = q * (_AMD / _AMW)
