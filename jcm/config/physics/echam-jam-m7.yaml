@@ -54,6 +54,12 @@ radiation_use_scan: true
 # an integer B sets the block, ``null`` forces the single vmap.
 # See docs/source/design/rrtmgp_cpu_performance.md.
 radiation_column_block: auto
+# Derivative of the RRTMGP fluxes with respect to cloud occurrence: ``true``
+# adds the likelihood-ratio (score) term of the maximum-random McICA sampling,
+# which the pathwise derivative through the hard masks cannot supply. Forward
+# values are unchanged. Needs a jax-rrtmgp that accepts the pattern
+# log-probabilities; see docs/source/design/mcica_score_gradient.md.
+radiation_mcica_score_gradient: false
 
 # The microphysics core: m7-jax, the complete native m7 call on HAM's 18
 # components (nwater=1, lscond, lscoag, ageing), with the reference

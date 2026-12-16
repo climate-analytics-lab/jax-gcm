@@ -1719,8 +1719,14 @@ def _radiation_col_minor_rrtmgp(
     )
 
     if mcica_score_gradient:
+        # The log-probability below is the law of the maximum-random rank
+        # chain only; under another rule it would be the score of a
+        # different sampler than the one that drew the masks.
         if overlap_str != "maximum_random":
-            raise ValueError("mcica_score_gradient currently requires maximum_random overlap")
+            raise ValueError(
+                "mcica_score_gradient=True needs overlap='maximum_random' "
+                f"(got {overlap_str!r}): the pattern log-probability is that "
+                "rule's.")
         cloud_lib_kwargs.update(
             cloud_log_probability_lw_per_gpt=maximum_random_log_probability(
                 cloud_fraction_rad, masks_lw),
@@ -2349,13 +2355,24 @@ class RRTMGPRadiation(PhysicsTerm):
 
         Args:
             params: scheme-native ``RadiationParameters``.
-            mcica_score_gradient: Experimental likelihood-ratio contribution
-                for maximum-random cloud sampling in the column-minor solver.
-                Forward fluxes are unchanged; gradients estimate an expectation
-                over cloud draws, with per-gpoint clear-sky control variates.
-                First-order estimator only; automatic higher derivatives are
-                not validated expectation derivatives.
-                False by default. Requires the matching jax-rrtmgp score API.
+            mcica_score_gradient: add the likelihood-ratio (score)
+                derivative of the maximum-random cloud sampling. The sampled
+                masks are constants to automatic differentiation, so by
+                default a flux responds to cloud cover only through the
+                dilution of the in-cloud condensate, with the wrong sign.
+                With this on, each g-point's flux carries its departure from
+                the clear-sky flux times the score of its cloud pattern
+                (:func:`jcm.physics.radiation.mcica.maximum_random_log_probability`),
+                which makes the gradient an estimate of the derivative of
+                the flux *expected over cloud draws*. Forward values are
+                unchanged. It is a first-order estimator with sampling
+                noise: average it over columns, steps or seeds, and do not
+                differentiate it twice. Maximum-random overlap and the
+                column-minor solve (``gpt_chunk > 1``) only; anything else
+                raises. Needs a ``jax-rrtmgp`` whose
+                ``compute_heating_rate_zc`` accepts the pattern
+                log-probabilities (construction raises otherwise). Default
+                ``False``. See ``docs/source/design/mcica_score_gradient.md``.
             base_seed: McICA PRNG base seed. The generator folds this
                 with ``model_step`` and the per-column index, so the
                 same ``base_seed`` always produces the same stochastic
@@ -2540,8 +2557,11 @@ class RRTMGPRadiation(PhysicsTerm):
                         "cloud_log_probability_sw_per_gpt"}
             if not required.issubset(parameters):
                 raise RuntimeError(
-                    "mcica_score_gradient requires the experimental jax-rrtmgp "
-                    "cloud_log_probability API. Apply the companion patch in "
+                    "mcica_score_gradient=True needs a jax-rrtmgp whose "
+                    "RRTMGP.compute_heating_rate_zc accepts "
+                    "cloud_log_probability_lw_per_gpt and "
+                    "cloud_log_probability_sw_per_gpt; the installed one does "
+                    "not. The library change is carried as the companion patch "
                     "tools/patches/jax-rrtmgp-mcica-score-gradient.patch; see "
                     "docs/source/design/mcica_score_gradient.md.")
         self._use_host_effective_radii = bool(use_host_effective_radii)
@@ -2883,7 +2903,11 @@ class RRTMGPRadiation(PhysicsTerm):
             and not (platform == "cpu" and self._column_shards > 1))
 
         if self._mcica_score_gradient and not column_minor:
-            raise ValueError("mcica_score_gradient requires the column-minor RRTMGP solver")
+            raise ValueError(
+                "mcica_score_gradient=True needs the column-minor RRTMGP solve "
+                "(gpt_chunk > 1, and on CPU an unsharded column axis): the "
+                "score is added to each g-point's flux before the spectral "
+                "sum, which only that solve exposes.")
         if column_minor:
             # Everything stays in the term's own ``(nlev, ncols)`` layout; the
             # per-band aerosol optics are already ``(n_bnd, nlev, ncols)``.
