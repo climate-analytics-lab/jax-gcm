@@ -706,6 +706,11 @@ def generate_subcolumns_batch(
     return jnp.concatenate([(u_top < cf[0])[jnp.newaxis], rest], axis=0)
 
 
+# Spacing of the sampler's float32 uniforms (``_uniform_at``: 23 random
+# mantissa bits), the resolution at which a rank is compared with a cover.
+_RANK_SPACING = 2.0 ** -23
+
+
 def maximum_random_log_probability(cloud_fraction, masks):
     """Log-probability of each sampled maximum-random cloud pattern.
 
@@ -725,13 +730,15 @@ def maximum_random_log_probability(cloud_fraction, masks):
     pathwise derivative through the hard masks cannot see
     (``docs/source/design/mcica_score_gradient.md``).
 
-    A layer whose cover is exactly 0 or 1 is held constant in the
-    derivative. There the mask of that layer cannot differ between draws, so
-    the samples carry no information about a change of its cover, and the
-    logarithm of the clipped interval would return a large slope of the
-    wrong sign in its place. The response of the expectation to cloud
-    appearing in a clear layer, or a gap opening in an overcast one, is
-    therefore not represented.
+    A layer whose cover the sampler cannot tell from 0 or 1 is held constant
+    in the derivative. The sampler compares float32 ranks, spaced
+    ``2**-23``, with the cover cast to float32, so a cover below that
+    spacing, or within it of 1 (in float64, any cover that rounds to 1), has
+    the same mask in every draw. The samples then carry no information about
+    a change of that cover, and the logarithm of the clipped interval would
+    return a large slope in its place whose mean over draws is not zero. The
+    response of the expectation to cloud appearing in a clear layer, or a
+    gap opening in an overcast one, is therefore not represented.
 
     Parameters
     ----------
@@ -753,8 +760,11 @@ def maximum_random_log_probability(cloud_fraction, masks):
     if not jnp.issubdtype(cf.dtype, jnp.floating):
         cf = cf.astype(jnp.float32)
     cf = cf[:, jnp.newaxis, :]
-    # Edge of the support: see the docstring. The value is unchanged.
-    cf = jnp.where((cf <= 0.0) | (cf >= 1.0), lax.stop_gradient(cf), cf)
+    # Edge of the support, judged as the sampler sees the cover (float32,
+    # against ranks spaced 2**-23): see the docstring. The value is unchanged.
+    seen = cf.astype(jnp.float32)
+    edge = (seen < _RANK_SPACING) | (seen > 1.0 - _RANK_SPACING)
+    cf = jnp.where(edge, lax.stop_gradient(cf), cf)
     shape = masks.shape[1:]
     zero = jnp.zeros(shape, dtype=cf.dtype)
     one = jnp.ones(shape, dtype=cf.dtype)

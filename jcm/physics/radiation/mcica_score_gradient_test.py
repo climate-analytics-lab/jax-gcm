@@ -2,9 +2,11 @@
 
 The probability law is checked by enumeration on small columns (every mask of
 3 or 4 layers), which also gives the exact derivative of an expectation to
-hold the likelihood-ratio estimator against. The term-level test at the end
-drives the enabled option through ``RRTMGPRadiation`` and needs a
-``jax-rrtmgp`` that accepts the pattern log-probabilities.
+hold the likelihood-ratio estimator against, and by frequency against the
+sampler. Two term-level tests drive the option through ``RRTMGPRadiation``:
+one checks what jcm passes to the library and runs with any ``jax-rrtmgp``,
+the other compares the resulting gradient with a finite difference and needs
+a ``jax-rrtmgp`` that accepts the pattern log-probabilities.
 """
 
 import inspect
@@ -163,6 +165,69 @@ def test_log_probability_keeps_the_dtype_of_the_cover():
         jax.config.update("jax_enable_x64", was)
 
 
+def test_law_is_the_sampler_s():
+    """Pattern frequencies of the sampler against the log-probability.
+
+    The enumeration tests above hold the law against hand-computed values
+    and against itself; this one holds it against what
+    ``generate_subcolumns_batch`` draws, on columns that include a clear
+    layer, an overcast one and two adjacent layers of equal cover.
+    """
+    n_draws = 200_000
+    weights = 2 ** np.arange(5)[::-1, None]
+    for seed, cover in enumerate((
+            [0.31, 0.72, 0.15, 0.55, 0.9],
+            [0.6, 0.0, 0.35, 1.0, 0.2],
+            [0.45, 0.3, 0.3, 0.8, 0.1])):
+        cf = jnp.asarray(cover, jnp.float32)[:, None]
+        masks = generate_subcolumns_batch(
+            cf, jnp.ones_like(cf) * 100.0, n_subcols=n_draws,
+            overlap="maximum_random",
+            keys=jax.random.split(jax.random.PRNGKey(seed), 1))
+        codes = (np.asarray(masks)[:, :, 0] * weights).sum(axis=0)
+        frequency = np.bincount(codes, minlength=32) / n_draws
+        law = np.exp(np.asarray(
+            maximum_random_log_probability(cf, patterns(5))))[:, 0]
+        # Binomial noise of a frequency is at most 0.5 / sqrt(n) = 1.1e-3.
+        np.testing.assert_allclose(frequency, law, atol=5e-3, err_msg=str(cover))
+        # The score has zero mean under the sampler: 1 / c for a cloudy
+        # draw of a layer at cover c has a standard error of about
+        # sqrt((1 - c) / (c n)), under 0.01 here.
+        mean_score = jax.grad(
+            lambda c, m=masks: jnp.mean(maximum_random_log_probability(c, m)))(cf)
+        np.testing.assert_allclose(np.asarray(mean_score), 0.0, atol=0.03,
+                                   err_msg=str(cover))
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_covers_the_sampler_cannot_tell_from_the_edge_are_held(x64):
+    """A cover within the float32 rank spacing of 0 or 1 carries no score.
+
+    The sampler compares float32 ranks with the float32 cover, so a float64
+    cover of ``1 - 1e-12`` is overcast in every draw, as is the float32
+    neighbour of 1; a cover below the rank spacing is cloudy only when the
+    rank is exactly 0. A score for such a layer would not average to zero.
+    """
+    was = jax.config.read("jax_enable_x64")
+    jax.config.update("jax_enable_x64", x64)
+    try:
+        dtype = jnp.float64 if x64 else jnp.float32
+        near_one = 1.0 - 1e-12 if x64 else np.float32(1.0) - np.float32(2.0 ** -24)
+        cf = jnp.asarray([[0.5], [near_one], [0.4], [1e-9], [0.3]], dtype=dtype)
+        assert float(cf[1, 0]) < 1.0 and float(cf[3, 0]) > 0.0
+        masks = generate_subcolumns_batch(
+            cf, jnp.ones_like(cf) * 100.0, n_subcols=4096,
+            overlap="maximum_random",
+            keys=jax.random.split(jax.random.PRNGKey(3), 1))
+        assert bool(np.asarray(masks[1]).all())
+        score = np.asarray(jax.grad(
+            lambda c: jnp.sum(maximum_random_log_probability(c, masks)))(cf))
+        assert score[1, 0] == 0.0 and score[3, 0] == 0.0
+        assert np.all(score[[0, 2, 4], 0] != 0.0)
+    finally:
+        jax.config.update("jax_enable_x64", was)
+
+
 def test_opt_in_requires_both_library_score_arguments(monkeypatch):
     from jcm.physics.radiation import rrtmgp as radiation
 
@@ -197,6 +262,117 @@ def test_opt_in_requires_both_library_score_arguments(monkeypatch):
 
     monkeypatch.setattr(radiation, "RRTMGP", ScoreAPI)
     assert radiation.RRTMGPRadiation(mcica_score_gradient=True)._mcica_score_gradient
+
+
+# The library output the term reads its TOA outgoing longwave flux from.
+_TOA_LW = "toa_lw_flux_outgoing_2d_xy"
+
+
+def _recording_library(record):
+    """Patch the library call to accept, record and drop the score arguments.
+
+    The installed ``jax-rrtmgp`` then solves as it always does, so the jcm
+    side of the option (the probe, the checks, the log-probabilities it
+    passes) runs against any library version. ``record`` receives the static
+    facts of each call; the returned TOA longwave flux gains
+    ``s - stop_gradient(s)`` with ``s`` the sum of the log-probabilities, so
+    a derivative shows that they reach the call as functions of the cover.
+    """
+    from unittest import mock
+
+    from jcm.physics.radiation import rrtmgp as radiation
+
+    radiation._ensure_rrtmgp()
+    solve = radiation.RRTMGP.compute_heating_rate_zc
+
+    def compute_heating_rate_zc(
+            self, *args, cloud_log_probability_lw_per_gpt=None,
+            cloud_log_probability_sw_per_gpt=None, **kwargs):
+        out = dict(solve(self, *args, **kwargs))
+        logp = (cloud_log_probability_lw_per_gpt, cloud_log_probability_sw_per_gpt)
+        record.append(dict(
+            logp_shapes=tuple(None if x is None else x.shape for x in logp),
+            mask_shapes=(kwargs["cloud_mask_lw_per_gpt"].shape,
+                         kwargs["cloud_mask_sw_per_gpt"].shape)))
+        if logp[0] is not None:
+            s = jnp.sum(logp[0]) + jnp.sum(logp[1])
+            out[_TOA_LW] = out[_TOA_LW] + (
+                s - jax.lax.stop_gradient(s)).astype(out[_TOA_LW].dtype)
+        return out
+
+    return mock.patch.object(
+        radiation.RRTMGP, "compute_heating_rate_zc", compute_heating_rate_zc)
+
+
+def test_unsupported_settings_are_rejected_when_the_term_is_built():
+    from jcm.physics.radiation.radiation_types import RadiationParameters
+    from jcm.physics.radiation.rrtmgp import RRTMGPRadiation
+
+    with _recording_library([]):
+        assert RRTMGPRadiation(mcica_score_gradient=True)._mcica_score_gradient
+        for kwargs, named in (
+                (dict(gas_optics_mode="per_gpt"), "gas_optics_mode='all_gpts'"),
+                (dict(use_scan=False, gpt_chunk=1), "use_scan=True"),
+                (dict(gpt_chunk=1), "gpt_chunk > 1")):
+            with pytest.raises(ValueError, match=named):
+                RRTMGPRadiation(mcica_score_gradient=True, **kwargs)
+        for overlap in (0, 2):
+            with pytest.raises(ValueError, match="maximum_random"):
+                RRTMGPRadiation(
+                    mcica_score_gradient=True,
+                    params=RadiationParameters.default(cloud_overlap=overlap))
+        with pytest.warns(UserWarning, match="compute_cre=False"):
+            RRTMGPRadiation(mcica_score_gradient=True, compute_cre=False)
+
+
+@pytest.mark.slow
+def test_term_passes_each_spectrum_its_own_log_probabilities():
+    """The jcm side of the enabled option, against the installed library.
+
+    With the option on, the column-minor call receives one log-probability
+    per g-point and column for each spectrum, shaped like that spectrum's
+    masks, and they depend on the cover; with it off it receives none.
+    Forward values are the same either way.
+    """
+    from jcm.physics.radiation.rrtmgp import RRTMGPRadiation
+    from jcm.physics.radiation.rrtmgp_test import _RRTMGPTermFixture
+
+    class Fixture(_RRTMGPTermFixture):
+        COMPUTE_CRE = True
+
+    fixture = Fixture()
+    base, state, diag, forcing = fixture._term_and_inputs()
+    diag, state = fixture._seed_aerosol_and_cloud(diag, state)
+    cover = jnp.broadcast_to(
+        jnp.linspace(0.25, 0.65, Fixture.NLEV)[:, None],
+        (Fixture.NLEV, Fixture.NCOLS))
+
+    def tangent(score, record):
+        with _recording_library(record):
+            term = RRTMGPRadiation(params=base.params.get_value(),
+                                   compute_cre=True, mcica_score_gradient=score)
+            term._lats, term._lons = base._lats, base._lons
+
+            def fn(scale):
+                clouds = diag["clouds"].copy(cloud_fraction=cover * scale)
+                rad = term(state, {**diag, "clouds": clouds}, forcing, None)[1]
+                return jnp.mean(rad["radiation"].toa_lw_up)
+            return jax.jvp(fn, (jnp.float32(1.0),), (jnp.float32(1.0),))
+
+    calls_on, calls_off = [], []
+    value_on, tangent_on = tangent(True, calls_on)
+    value_off, tangent_off = tangent(False, calls_off)
+    assert calls_on and calls_off
+    for call in calls_on:
+        mask_lw, mask_sw = call["mask_shapes"]
+        # Masks are (nlev, n_gpt, ncols); the two spectra differ in n_gpt,
+        # so a swapped pairing cannot pass.
+        assert mask_lw[1] != mask_sw[1]
+        assert call["logp_shapes"] == (mask_lw[1:], mask_sw[1:])
+    assert all(call["logp_shapes"] == (None, None) for call in calls_off)
+    assert float(value_on) == float(value_off)
+    assert np.isfinite(float(tangent_on))
+    assert abs(float(tangent_on) - float(tangent_off)) > 1.0
 
 
 def _library_has_score_api():

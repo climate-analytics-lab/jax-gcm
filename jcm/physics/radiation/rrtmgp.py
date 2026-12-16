@@ -88,6 +88,19 @@ def _greenhouse_gas_mole_fractions(chemistry, forcing):
     )
 
 
+def _require_maximum_random_for_score(overlap: str) -> None:
+    """Raise unless ``overlap`` is the rule the score gradient describes.
+
+    The pattern log-probability is the law of the maximum-random rank chain;
+    under another rule it would be the score of a different sampler than the
+    one that drew the masks.
+    """
+    if overlap != "maximum_random":
+        raise ValueError(
+            "mcica_score_gradient=True needs cloud_overlap='maximum_random' "
+            f"(got {overlap!r}): the pattern log-probability is that rule's.")
+
+
 def _ensure_rrtmgp():
     """Lazily initialise the global RRTMGP instance on first use."""
     global _GLOBAL_RRTMGP_INSTANCE
@@ -1719,14 +1732,7 @@ def _radiation_col_minor_rrtmgp(
     )
 
     if mcica_score_gradient:
-        # The log-probability below is the law of the maximum-random rank
-        # chain only; under another rule it would be the score of a
-        # different sampler than the one that drew the masks.
-        if overlap_str != "maximum_random":
-            raise ValueError(
-                "mcica_score_gradient=True needs overlap='maximum_random' "
-                f"(got {overlap_str!r}): the pattern log-probability is that "
-                "rule's.")
+        _require_maximum_random_for_score(overlap_str)
         cloud_lib_kwargs.update(
             cloud_log_probability_lw_per_gpt=maximum_random_log_probability(
                 cloud_fraction_rad, masks_lw),
@@ -2364,12 +2370,17 @@ class RRTMGPRadiation(PhysicsTerm):
                 the clear-sky flux times the score of its cloud pattern
                 (:func:`jcm.physics.radiation.mcica.maximum_random_log_probability`),
                 which makes the gradient an estimate of the derivative of
-                the flux *expected over cloud draws*. Forward values are
-                unchanged. It is a first-order estimator with sampling
-                noise: average it over columns, steps or seeds, and do not
+                the flux *expected over cloud draws*. With
+                ``compute_cre=False`` there is no clear-sky flux and the
+                whole flux is weighted: unbiased, several times noisier, and
+                warned about. Forward values are unchanged. It is a
+                first-order estimator with sampling noise: average it over
+                columns, seeds or steps with fresh cloud draws, and do not
                 differentiate it twice. Maximum-random overlap and the
-                column-minor solve (``gpt_chunk > 1``) only; anything else
-                raises. Needs a ``jax-rrtmgp`` whose
+                column-minor solve (``gas_optics_mode="all_gpts"``,
+                ``use_scan=True``, ``gpt_chunk > 1``, and on CPU an
+                unsharded column axis) only; anything else raises, at
+                construction where it is known then. Needs a ``jax-rrtmgp`` whose
                 ``compute_heating_rate_zc`` accepts the pattern
                 log-probabilities (construction raises otherwise). Default
                 ``False``. See ``docs/source/design/mcica_score_gradient.md``.
@@ -2574,6 +2585,36 @@ class RRTMGPRadiation(PhysicsTerm):
         self._gas_optics_mode = gas_optics_mode
         self._gpt_chunk, self._use_scan = _check_library_options(
             gas_optics_mode, gpt_chunk, use_scan)
+        if self._mcica_score_gradient:
+            # Everything the option needs that is known here is checked
+            # here, so an unsupported combination fails when the physics is
+            # built rather than at the first radiation call. What is known
+            # only at trace time (a column axis sharded over CPU devices, an
+            # overlap rule bound later) is checked there.
+            unmet = [
+                requirement for requirement, met in (
+                    (f"gas_optics_mode='all_gpts' (got {gas_optics_mode!r})",
+                     gas_optics_mode == "all_gpts"),
+                    ("use_scan=True", self._use_scan),
+                    (f"gpt_chunk > 1 (got {self._gpt_chunk})",
+                     self._gpt_chunk > 1),
+                ) if not met]
+            if unmet:
+                raise ValueError(
+                    "mcica_score_gradient=True needs the column-minor RRTMGP "
+                    "solve, which adds the score to each g-point's flux before "
+                    "the spectral sum; that solve needs "
+                    + ", ".join(unmet) + ".")
+            _require_maximum_random_for_score(cloud_overlap_name(int(
+                self.params.get_value().cloud_overlap)))
+            if not self._compute_cre:
+                warnings.warn(
+                    "mcica_score_gradient=True with compute_cre=False: there "
+                    "is no clear-sky solve to take the score's baseline from, "
+                    "so each g-point's whole flux is weighted instead of its "
+                    "departure from the clear-sky flux. The gradient is still "
+                    "unbiased but several times noisier; set compute_cre=True.",
+                    stacklevel=2)
         # Static at trace time: it selects the column-loop program. The mesh
         # facts are filled by ``cache_coords`` (no mesh: one shard, and the
         # platform is read from the default backend when the solve is traced).
@@ -2903,11 +2944,15 @@ class RRTMGPRadiation(PhysicsTerm):
             and not (platform == "cpu" and self._column_shards > 1))
 
         if self._mcica_score_gradient and not column_minor:
+            # The solver options were checked at construction, so what is
+            # left is the layout: a column axis sharded over CPU devices is
+            # solved per column.
             raise ValueError(
-                "mcica_score_gradient=True needs the column-minor RRTMGP solve "
-                "(gpt_chunk > 1, and on CPU an unsharded column axis): the "
-                "score is added to each g-point's flux before the spectral "
-                "sum, which only that solve exposes.")
+                "mcica_score_gradient=True needs the column-minor RRTMGP "
+                "solve, which adds the score to each g-point's flux before the "
+                f"spectral sum. This model's columns are sharded over "
+                f"{self._column_shards} {platform} devices, where the term "
+                "uses the per-column solve; run unsharded or on a GPU.")
         if column_minor:
             # Everything stays in the term's own ``(nlev, ncols)`` layout; the
             # per-band aerosol optics are already ``(n_bnd, nlev, ncols)``.
