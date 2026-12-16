@@ -1,114 +1,214 @@
-# Experimental McICA cloud-sampling gradients
+# The McICA score gradient: fluxes that respond to cloud cover
 
-`RRTMGPRadiation(mcica_score_gradient=True)` adds the missing cloud-occurrence
-sensitivity of maximum-random McICA to the ordinary pathwise radiation
-derivative. The option is **off by default** and changes derivatives, not the
-hard cloud masks or the forward cloud-physics equations.
+`RRTMGPRadiation(mcica_score_gradient=True)` makes the derivative of the
+radiative fluxes with respect to cloud cover an estimate of the derivative of
+the flux *expected over cloud draws*. It adds a likelihood-ratio (score) term
+to the pathwise derivative, changes no forward value, and is off by default.
+This page says what the estimator is, what it covers, how to switch it on and
+what has been measured.
 
-## Why a sampling derivative is needed
+## What the pathwise derivative leaves out
 
-McICA uses binary subcolumns to sample partially cloudy layers. The ordinary
-pathwise derivative treats the sampled cloudy/clear decisions as constants,
-while still differentiating in-cloud condensate dilution. This can produce a
-radiation sensitivity with the opposite sign to the cloud-draw-averaged finite
-difference: more cloud area dilutes condensate in the realized cloudy area,
-but the derivative misses the increased probability of a cloudy draw.
+McICA represents a partly cloudy layer by binary subcolumns: each g-point sees
+the layer either cloudy, with the in-cloud condensate, or clear
+(`jcm/physics/radiation/mcica.py`). The cloudy-or-clear decision is a
+comparison of a random rank with the cover, and a comparison has no
+derivative. What automatic differentiation does see is the in-cloud
+condensate, the grid-mean condensate divided by the cover. So the pathwise
+derivative of a flux with respect to cover contains the dilution of the
+cloud and nothing of its becoming more likely: more cover gives *less*
+reflected shortwave and *more* outgoing longwave, the opposite of the
+response of the model. A calibration or a sensitivity study that reaches a
+flux through cloud cover follows a gradient of the wrong sign.
 
-For a cloud pattern `m` with probability `p_theta(m)` and spectral flux
-`F_theta(m)`, the first derivative of the expected flux is
+## The estimator
+
+For a cloud pattern `m` drawn with probability `p(m; c)` from the layer covers
+`c`, and a spectral flux `F(m; c)`,
 
 ```text
-d E[F] / d theta = E[d F / d theta + (F - B) d log p_theta(m) / d theta].
+d E[F] / dc  =  E[ dF/dc  +  (F - B) d log p(m; c) / dc ]
 ```
 
-`B` is the corresponding clear-sky spectral flux, independent of the cloud
-draw. JCM computes the joint probability of each maximum-random subcolumn
-using the conditional interval of its retained uniform rank, scanning from
-the surface upward. Clear layers reset the conditional rank. Using only
-independent layer Bernoulli probabilities would give the wrong overlap law.
+for any `B` that does not depend on the draw. The first term is the pathwise
+derivative; the second is what the option adds.
 
-The companion library patch adds the score term **before the spectral sum**,
-using a clear-sky control variate separately at each g-point. Multiplying a
-broadband flux by the sum of all g-point scores would have much higher noise.
-No additional radiative-transfer solves are performed; the extra probability
-scan, intermediate arrays and AD work have not been independently benchmarked.
+- **The log-probability is the sampler's own law.**
+  `mcica.py::maximum_random_log_probability` scans the masks the way the
+  maximum-random sampler draws them (`generate_subcolumns_batch`, ECHAM's
+  `mo_cld_sampling.f90::sample_cld_state` rule): the rank of a subcolumn is
+  uniform on an interval fixed by the decisions below it, a cloudy layer keeps
+  the part under its cover, and a clear layer keeps the rest and redraws for
+  the next layer. The pattern's probability is the product of the kept
+  fractions. Independent per-layer probabilities would be the law of a
+  different overlap.
+- **The score is applied to each g-point before the spectral sum.** Every
+  g-point has its own subcolumn, so each g-point's flux is multiplied by its
+  own pattern's score. A broadband flux times the sum of all scores would have
+  the same expectation and far more noise.
+- **The clear-sky flux of the same g-point is the baseline `B`.** It does not
+  depend on the cloud draw, and subtracting it removes the part of the flux
+  that carries no information about cloud. Clear-sky outputs themselves get
+  no score term. With `compute_cre=False` there is no clear-sky solve and the
+  baseline is zero: the estimator is still unbiased and is noisier.
+- **Values are unchanged.** The term added to a flux is
+  `stop_gradient(F - B) * (log p - stop_gradient(log p))`, which is zero in
+  value.
 
-## Dependency and activation
+The library half lives in `jax-rrtmgp` (`rrtmgp/rte/two_stream.py::
+_cloud_score_fluxes`, reached through the `cloud_log_probability_{lw,sw}_per_gpt`
+arguments of `RRTMGP.compute_heating_rate_zc`); jcm computes the
+log-probabilities and passes them.
 
-The released `jax-rrtmgp==0.8.0` does not implement the score API. The complete
-companion change, including library unit tests, is temporarily distributed as
-`tools/patches/jax-rrtmgp-mcica-score-gradient.patch`. It is based on library
-commit `ac5f2dd4837ce0dbcc74bd496fb7e3d91ee6b651` (v0.8.0).
+## The edge of the support
 
-Apply it to a separate checkout before enabling the option:
+A layer whose cover is exactly 0 or exactly 1 is held constant in the score.
+Its mask is the same in every draw, so the samples say nothing about a change
+of its cover, and the logarithm of the clipped rank interval would return a
+large slope of the wrong sign in its place. Genuinely clear cells pass no
+cover tangent to the radiation in any case; the cells this matters for are
+covered-but-empty and overcast ones.
+
+The consequence is a stated limit: the response of the expected flux to cloud
+*appearing* in a clear layer, or a gap *opening* in an overcast one, is not in
+the gradient. An overcast layer keeps its pathwise (dilution) derivative.
+
+## Scope
+
+- **Maximum-random overlap only** (jcm's default and ECHAM's rule). The
+  log-probability is that rule's; the term raises under another.
+- **The column-minor solve only** (`gpt_chunk > 1`; on CPU, an unsharded
+  column axis), because only that solve exposes per-g-point fluxes ahead of
+  the spectral sum. The term raises otherwise.
+- **First order only.** Differentiating the estimator again does not give the
+  second derivative of the expectation.
+- **It is a sampling estimator.** The weights scale like one over the cover,
+  so layers of small cover are the noisy ones. Average over columns, steps or
+  seeds, and compare against finite differences that are themselves averaged
+  over draws. A nonlinear loss of a noisy flux does not in general give an
+  unbiased derivative of the expected loss.
+- **Hours to a day, not a week.** The sampling noise of the score enters the
+  heating rates, so in a multi-day rollout it feeds the growth of the state
+  tangent (measured below).
+- **Equal covers in adjacent layers** are a kink of the expectation itself
+  (the order of the covers changes which layer truncates the rank); the
+  estimator returns one side's derivative there.
+- **The other half of #1093 is untouched**: the library's cloud-presence gate
+  has zero slope at zero path, so a covered-but-empty cell still passes no
+  flux derivative with respect to its condensate.
+
+## Switching it on
+
+The option needs a `jax-rrtmgp` whose `compute_heating_rate_zc` accepts the
+two log-probability arguments; construction raises with a message saying so
+when the installed library does not. Release 0.8.0 does not. Until a release
+carries it, the library change, with its own tests, is the patch
+`tools/patches/jax-rrtmgp-mcica-score-gradient.patch`, which applies to
+`jax-rrtmgp` 0.8.0:
 
 ```bash
-git clone https://github.com/climate-analytics-lab/jax-rrtmgp.git /tmp/jax-rrtmgp-score
-git -C /tmp/jax-rrtmgp-score checkout ac5f2dd4837ce0dbcc74bd496fb7e3d91ee6b651
-# Run from the root of this JCM checkout:
-git -C /tmp/jax-rrtmgp-score apply "$PWD/tools/patches/jax-rrtmgp-mcica-score-gradient.patch"
-python -m pip install -e /tmp/jax-rrtmgp-score
-JAX_PLATFORMS=cpu python -m pytest /tmp/jax-rrtmgp-score/rrtmgp/rte/cloud_score_test.py
+git clone https://github.com/climate-analytics-lab/jax-rrtmgp.git
+git -C jax-rrtmgp checkout v0.8.0
+git -C jax-rrtmgp apply "$PWD/tools/patches/jax-rrtmgp-mcica-score-gradient.patch"
+pip install -e jax-rrtmgp
 ```
 
-Then append this override to an existing ECHAM-2M/T63/RRTMGP configuration:
+On a preset built from a term list (`t63-echam-2m`, `t63-echam-rrtmgp`):
 
-```text
-++physics.terms.rrtmgp_radiation.mcica_score_gradient=true
+```bash
+python -m jcm.main +configuration=t63-echam-2m \
+    physics.terms.rrtmgp_radiation.mcica_score_gradient=true
 ```
 
-The constructor fails with application instructions when this is enabled with
-a library lacking either the LW or SW argument. The default option remains
-compatible with released dependencies. Only **maximum-random overlap and the
-column-minor solver** are supported; incompatible solve paths fail explicitly.
-The companion patch needs its own upstream review and release before this
-feature can be considered ready for general use.
+On a preset built by the `echam_physics` factory (`t63-echam-jam`):
 
-## Validation and limits
+```bash
+python -m jcm.main +configuration=t63-echam-jam \
+    physics.radiation_mcica_score_gradient=true
+```
 
-Analytical checks enumerate small columns to verify the overlap probabilities,
-normalization, expected first derivatives and boundary finiteness. Library
-checks cover a single-layer sign reversal, unchanged forward flux values,
-clear-sky/aerosol-free control variates, and spectral padding.
+In Python it is `RRTMGPRadiation(mcica_score_gradient=True)` or
+`echam_physics(radiation_mcica_score_gradient=True)`.
 
-At the original experimental JCM base `a43a1a5de950648a7e1d7ec4d0b1b671ce4f81b5`,
-isolated RRTMGP tests used 128 cloud draws, 128 actual cloudy T63/L47 columns,
-and six cloud-equation coefficients. Cosines between mean AD sensitivity
-vectors and 10% finite differences were:
+## What has been measured
 
-| TOA field | Ordinary pathwise AD | With score contribution |
-| --- | ---: | ---: |
-| Reflected shortwave (`rsut`) | -0.9946 | 0.9995 |
-| Outgoing longwave (`rlut`) | -0.9777 | 0.9986 |
+**The law and the estimator, by enumeration.** Over every mask of three- and
+four-layer columns the probabilities sum to one and match hand-computed
+values, and the estimator's derivative equals that of the enumerated
+expectation, also for the interior layers of a column that has a layer on the
+edge of the support (`mcica_score_gradient_test.py`). In a separate check the
+law matched the sampler's empirical pattern frequencies over 400 000 draws to
+0.001, and for covers `[0.5, 0.3, 0.6, 0.2]` with a flux that dilutes with
+cover the estimator gave `[0.0816, 0.1250, 0.3333, 0.1600]` against a central
+difference of the enumerated expectation of `[0.0815, 0.1251, 0.3334,
+0.1600]`, where the pathwise derivative alone is `[-0.204, -0.375, -0.667,
+-0.640]`.
 
-The isolated forward fluxes were bit identical. A full one-hour test used
-ECHAM-2M, T63/L47, 12-minute timesteps, RRTMGP, and **five uninterrupted model
-steps**. A broader seasonal-start pilot gave mean radiation sensitivity
-cosines of approximately 0.925 (SW) and 0.863 (LW), versus -0.958 and -0.901
-without the correction. A three-update four-field proxy fit reduced its
-held-out squared loss by 6.23%; the LW component nevertheless worsened 35.4%.
-That proxy is **not the monthly AtmosphereBench headline score**, and its
-midnight-only initial times do not resolve the daily solar cycle. These
-historical integration measurements are not a rerun on every newer `dev`
-commit; the source-level unit checks accompany the rebased PR.
+**Through the radiation term.** 32 identical sunlit columns of eight layers,
+covers from 0.25 to 0.65, cover scaled with the grid-mean condensate fixed
+(`mcica_score_gradient_test.py::
+test_enabled_term_recovers_the_response_to_cloud_cover`):
 
-Important boundaries of the result:
+| mean TOA flux | finite difference | pathwise | with the score |
+|---|---|---|---|
+| reflected shortwave (W m⁻²) | +457 | −40 | +432 |
+| outgoing longwave (W m⁻²) | −62 | +1.0 | −60 |
 
-- This estimates an **expectation over cloud draws**, not the exact local
-  derivative of a fixed hard-mask realization. Compare seed-averaged
-  sensitivities against finite differences at resolvable perturbation sizes.
-- Finite gradients do not imply a useful climate-calibration direction.
-  Precipitation and column-water sensitivities were not repaired by this fix.
-- Six-hour trajectories remained finite but had badly amplified tangents and
-  failed to yield held-out improvement. Long-horizon calibration is unresolved.
-- The construction is **first order only**. Automatically differentiating it
-  again does not provide an unbiased Hessian of the expected flux.
-- A nonlinear loss applied to noisy fluxes and gradients need not yield an
-  unbiased derivative of the expected loss. Validate the actual update with
-  ordinary simulations.
-- Conditional probabilities are clipped only to keep impossible-pattern
-  arithmetic finite. Boundary finiteness is tested; this is not a claim of
-  unbiased derivatives for support-changing perturbations at exactly zero or
-  one cloud fraction, or at equal-fraction ordering kinks.
-- The isolated solver preserves forward values exactly; a differently compiled
-  full model can still exhibit floating-point trajectory differences.
+**An isolated solve on model columns.** 128 cloud draws over 128 cloudy
+T63L47 columns and six coefficients of the cloud scheme: the cosine between
+the mean derivative and a 10 % finite difference is −0.995 (reflected
+shortwave) and −0.978 (outgoing longwave) for the pathwise derivative and
+0.9995 and 0.9986 with the score, at bit-identical fluxes.
+
+**In the model, over the first hours.** `t63-echam-2m` from a January state,
+the sensitivity check of [](multi_step_differentiation.md): response of global
+means to a fractional change of the Sundqvist critical relative humidity
+`crt`, tangent against an eight-member finite-difference ensemble.
+
+| after 1 h | finite difference | pathwise | with the score |
+|---|---|---|---|
+| TOA net shortwave (W m⁻²) | +9.99 | −6.02 | +9.13 |
+| outgoing longwave (W m⁻²) | +3.36 | −1.39 | +3.19 |
+
+The ratios after two hours are 0.92 and 0.95. Without the hold at the edge of
+the support the same tangents are 0.57 and 0.55 of the finite difference.
+
+**In the model, over days.** The same check over a week (median of six
+tangents, six-member finite-difference ensemble; the TOA net shortwave
+response is +16.7, +18.0, +18.5 and +19.8 W m⁻² at days 1, 3, 5 and 7):
+
+| tangent / finite difference | day 1 | day 3 | day 5 | day 7 |
+|---|---|---|---|---|
+| TOA net shortwave, pathwise | −0.25 | −0.58 | −1.73 | 0.00 |
+| TOA net shortwave, with the score | 0.53 | −0.40 | −2.63 | −1.42 |
+| cloud cover, pathwise | 0.74 | 0.72 | 0.77 | 1.30 |
+| cloud cover, with the score | 0.78 | 0.67 | 0.27 | 1.85 |
+| liquid water path, pathwise | 1.13 | 1.37 | 0.63 | 1.10 |
+| liquid water path, with the score | 1.12 | 0.82 | 0.21 | 3.14 |
+
+After one day the shortwave tangent has the right sign and about half the
+size of the response (five of the six members between 8.3 and 13.0 W m⁻²).
+Beyond a day it does not: single members reach hundreds of W m⁻² with either
+setting, which is the growth of the state tangent rather than the radiation.
+The score term adds to that growth, because its per-column sampling noise
+enters the heating rates and from there the state: the state tangent has
+grown 24, 216 and 472 times by days 3, 5 and 7 with the score, against 5, 27
+and 40 without, and the cloud-cover and liquid-water-path tangents, which the
+pathwise derivative tracks over the week, lose their agreement after day 3.
+
+So the option is for horizons of hours to a day: a flux objective of a single
+radiation call or a short rollout, averaged over many columns. For a
+multi-day objective that does not need the flux response to cover, leave it
+off.
+
+## References
+
+- Pincus, R., Barker, H. W., and Morcrette, J.-J. (2003): A fast, flexible,
+  approximate technique for computing radiative transfer in inhomogeneous
+  cloud fields. *J. Geophys. Res.*, 108, 4376.
+- Räisänen, P., Barker, H. W., Khairoutdinov, M., Li, J., and Randall, D. A.
+  (2004): Stochastic generation of subgrid-scale cloudy columns for
+  large-scale models. *Q. J. R. Meteorol. Soc.*, 130, 2047–2067.
+- Williams, R. J. (1992): Simple statistical gradient-following algorithms for
+  connectionist reinforcement learning. *Machine Learning*, 8, 229–256 (the
+  likelihood-ratio estimator and its baseline).

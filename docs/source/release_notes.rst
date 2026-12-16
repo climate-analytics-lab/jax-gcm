@@ -24,6 +24,25 @@ New capabilities
   non-finite; named controls cover an SST offset, a convection and a cloud
   parameter, and sea-salt and SO2 emission scales. See
   :doc:`design/multi_step_differentiation`.
+- **RRTMGP fluxes can respond to cloud cover in a gradient.** The McICA cloud
+  masks are constants to automatic differentiation, so the derivative of a
+  flux with respect to cloud cover was the dilution of the in-cloud
+  condensate alone, with the sign opposite to the model's response.
+  ``RRTMGPRadiation(mcica_score_gradient=True)``
+  (``physics.terms.rrtmgp_radiation.mcica_score_gradient=true`` on a
+  term-list preset, ``physics.radiation_mcica_score_gradient=true`` on a
+  factory preset) adds the likelihood-ratio term of the maximum-random
+  sampling, per g-point with the clear-sky flux as baseline, so the gradient
+  estimates the derivative of the flux expected over cloud draws. Forward
+  values are unchanged and the option is off by default. On ``t63-echam-2m``
+  the one-hour tangent of the global-mean TOA net shortwave and outgoing
+  longwave to the Sundqvist critical humidity is 0.91 and 0.95 of the
+  ensemble finite difference with it, and −0.60 and −0.41 without; after a
+  day the shortwave ratio is 0.53, and beyond a day the estimator's sampling
+  noise makes multi-day tangents worse, so it is a short-horizon tool. It needs a
+  ``jax-rrtmgp`` later than 0.8.0 (construction raises otherwise), and
+  maximum-random overlap with the column-minor solve. See
+  :doc:`design/mcica_score_gradient`.
 - **SPEEDY can run the SLIM land.** ``physics.land_model=slim`` on a SPEEDY
   preset (``speedy_physics(land_model="slim")``) replaces the slab land with
   SLIM's soil-water and snow buckets and ten-layer soil column, under
