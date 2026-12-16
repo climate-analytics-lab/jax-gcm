@@ -7,6 +7,16 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
+- **``t63-echam-jam`` runs on an Apple Silicon GPU at ~106 simulated days an
+  hour** (34 s per simulated day on a 10-core M4, against 1,594 s through
+  ``jax-mps`` alone). With ``jax-mps`` and ``mlx`` installed and
+  ``JAX_PLATFORMS=mps``, a concrete float32 run loop keeps the tracers in
+  unified memory and runs the column physics, the JAM-M7 aerosol and the
+  semi-Lagrangian transport as Metal kernels; anything traced (``jit``,
+  ``grad``) and every other backend runs the JAX graph as before. The JAM
+  microphysics cores default to float32 on ``mps``. ``tools/benchmark.py``
+  and ``tools/gpu_util.py`` read Apple GPU telemetry. See the design page
+  *Apple Silicon Metal performance* for the scope and what is validated.
 - **SPEEDY can run the SLIM land.** ``physics.land_model=slim`` on a SPEEDY
   preset (``speedy_physics(land_model="slim")``) replaces the slab land with
   SLIM's soil-water and snow buckets and ten-layer soil column, under

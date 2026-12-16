@@ -637,6 +637,21 @@ different optics configuration from the one the preset's dust and sea-salt
 scales were fitted with, so point ``HAM_INPUT_DIR`` at a directory holding only
 the nucleation tables to change nothing else.
 
+Running on an Apple Silicon GPU
+-------------------------------
+
+On a Mac with Apple Silicon, ``t63-echam-jam`` runs on the GPU through
+``jax-mps`` and ``mlx`` Metal kernels, in float32:
+
+.. code-block:: bash
+
+   pip install jcm[m7] jax-mps mlx
+   JAX_PLATFORMS=mps JAX_MPS_ASYNC_DISPATCH=1 python -m jcm.main +configuration=t63-echam-jam
+
+Gradients and anything else run under ``jax.jit`` take the ordinary JAX path.
+:doc:`design/apple_metal_performance` lists what the Metal path covers, how it
+was validated and what it measured.
+
 Where to next
 -------------
 
