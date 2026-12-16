@@ -1005,6 +1005,12 @@ class Rollout:
         gradient is accumulated over all steps. The cotangent of the carry is
         propagated like that of the state.
 
+        Device memory is one step's reverse tape plus one segment of states.
+        With RRTMGP radiation at T63L47 that tape is about 240 GiB unless the
+        environment sets ``JCM_RRTMGP_COL_CHUNKS`` (8 gives a 42 GiB peak on
+        ``t63-echam-jam``); see ``_maybe_chunked_vmap`` in
+        ``jcm/physics/radiation/rrtmgp.py``.
+
         Parameters
         ----------
         state, carry, theta, n_steps, start_time, start_step

@@ -502,6 +502,11 @@ to the tangent and not to the reference.
   `++physics.jam_microphysics_options.interpolated_growth_derivative=false`,
   `.resident_hold_share=0` and `.insoluble_residue_hold=0` give the exact
   derivatives.
+- **For reverse mode at T63L47, chunk the radiation.** The reverse pass of
+  the RRTMGP term alone needs 237 GiB on the full grid; with
+  `JCM_RRTMGP_COL_CHUNKS=8` set in the environment `Rollout.adjoint` peaks at
+  42 GiB on `t63-echam-jam` (2.2 s a step) and 32 GiB on `t63-echam-2m`
+  (1.4 s a step) ([](multi_step_differentiation.md)).
 - **To recover the exact derivative** of a scheme, for a one-step study or a
   comparison with a finite difference of that scheme alone. On a preset built
   from a term list (`t63-echam-2m`):
@@ -578,11 +583,11 @@ to the tangent and not to the reference.
   tangents of droplet number, liquid water path and, after day 3, reflected
   shortwave to a sea-salt source are not established against the ensemble
   (#1285).
-- **Reverse mode on the modal-aerosol host at T63L47.** One step's reverse
-  tape of `t63-echam-jam` is 244 GiB, with the exact derivatives as with the
-  defaults, so `Rollout.adjoint` does not fit on one 80 GiB card there
-  (#1286). The scores above are forward-mode tangents, which cost 0.39 s per
-  step; a field-valued control such as an emission map needs the adjoint.
+- **Reverse mode over a week.** The scores above are forward-mode tangents.
+  `Rollout.adjoint` is the transpose of the same linearisation (tested on
+  small grids, and at T63L47 over six steps of both hosts), so a
+  field-valued control such as an emission map has the same derivative, but
+  no week-long adjoint has been scored against an ensemble.
 - **Other hosts.** The cloud and convection settings were chosen on
   `t63-echam-2m` and apply to every host that uses these schemes; the
   one-moment host has not been scored. The MAM4 aerosol microphysics has its

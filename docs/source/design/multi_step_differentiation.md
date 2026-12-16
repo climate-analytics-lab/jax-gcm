@@ -73,8 +73,17 @@ it strongly typed, a different `jit` signature, and compile the step a second
 time for the recompute). The default segment length is
   the square root of the number of steps, which balances the recomputation
   against the stored states.
-  One step's reverse tape is the floor: for `t63-echam-jam` at T63L47 it is
-  244 GiB, more than an 80 GiB card holds (#1286).
+  One step's reverse tape is the floor, and at T63L47 the radiation sets it:
+  of the 244 GiB that one step of `t63-echam-jam` asks for, 237 GiB is the
+  RRTMGP term's (per-g-point profiles of every column held at once) and every
+  other term together takes 18 GiB. `JCM_RRTMGP_COL_CHUNKS=8` in the
+  environment checkpoints the radiation in eight column blocks
+  ({doc}`rrtmgp_gpu_performance`); the adjoint then peaks at 42 GiB on an
+  80 GiB card and costs 2.2 s a step, against 0.39 s for the tangent, and
+  `grad · dθ` over six steps agrees with the tangent (optical depth to six
+  digits, sulfate burden to 0.2 %). On `t63-echam-2m` the same setting gives
+  a 32 GiB peak and 1.4 s a step, with `grad · dθ` of the cloud cover with
+  respect to `crt` within 0.2 % of the tangent.
 
 The clock advances as in `Model._run_from_state` and is not differentiated;
 integer and boolean leaves of the state and carry carry `float0` tangents.
