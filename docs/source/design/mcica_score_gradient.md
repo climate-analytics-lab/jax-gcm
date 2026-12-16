@@ -113,15 +113,12 @@ the gradient. An overcast layer keeps its pathwise (dilution) derivative.
 The option needs a `jax-rrtmgp` whose `compute_heating_rate_zc` accepts the
 two log-probability arguments; construction raises with a message saying so
 when the installed library does not. No release does yet (0.8.0 is the
-latest). Until one carries it, the library change, with its own tests, is the patch
-`tools/patches/jax-rrtmgp-mcica-score-gradient.patch`, which applies to
-`jax-rrtmgp` 0.8.0:
+latest). The library change is
+[jax-rrtmgp pull request 50](https://github.com/climate-analytics-lab/jax-rrtmgp/pull/50);
+until a release carries it, install the library from that branch:
 
 ```bash
-git clone https://github.com/climate-analytics-lab/jax-rrtmgp.git
-git -C jax-rrtmgp checkout v0.8.0
-git -C jax-rrtmgp apply "$PWD/tools/patches/jax-rrtmgp-mcica-score-gradient.patch"
-pip install -e jax-rrtmgp
+pip install "jax-rrtmgp @ git+https://github.com/climate-analytics-lab/jax-rrtmgp@feat/mcica-score-gradient"
 ```
 
 On a preset built from a term list (`t63-echam-2m`, `t63-echam-rrtmgp`):

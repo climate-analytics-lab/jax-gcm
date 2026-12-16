@@ -240,7 +240,7 @@ def test_opt_in_requires_both_library_score_arguments(monkeypatch):
     monkeypatch.setattr(radiation, "RRTMGP", MissingScoreAPI)
     # Released dependencies must continue to construct the default term.
     assert not radiation.RRTMGPRadiation()._mcica_score_gradient
-    with pytest.raises(RuntimeError, match="companion patch"):
+    with pytest.raises(RuntimeError, match="pull request 50"):
         radiation.RRTMGPRadiation(mcica_score_gradient=True)
 
     class PartialScoreAPI:
@@ -248,7 +248,7 @@ def test_opt_in_requires_both_library_score_arguments(monkeypatch):
             return cloud_log_probability_lw_per_gpt
 
     monkeypatch.setattr(radiation, "RRTMGP", PartialScoreAPI)
-    with pytest.raises(RuntimeError, match="companion patch"):
+    with pytest.raises(RuntimeError, match="pull request 50"):
         radiation.RRTMGPRadiation(mcica_score_gradient=True)
 
     class ScoreAPI:

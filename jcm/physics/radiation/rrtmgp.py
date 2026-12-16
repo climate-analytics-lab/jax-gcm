@@ -2572,9 +2572,10 @@ class RRTMGPRadiation(PhysicsTerm):
                     "RRTMGP.compute_heating_rate_zc accepts "
                     "cloud_log_probability_lw_per_gpt and "
                     "cloud_log_probability_sw_per_gpt; the installed one does "
-                    "not. The library change is carried as the companion patch "
-                    "tools/patches/jax-rrtmgp-mcica-score-gradient.patch; see "
-                    "docs/source/design/mcica_score_gradient.md.")
+                    "not. No jax-rrtmgp release carries them yet: install the "
+                    "library from its pull request 50 (branch "
+                    "feat/mcica-score-gradient), as "
+                    "docs/source/design/mcica_score_gradient.md describes.")
         self._use_host_effective_radii = bool(use_host_effective_radii)
         if lw_solver not in LW_SOLVERS:
             raise ValueError(

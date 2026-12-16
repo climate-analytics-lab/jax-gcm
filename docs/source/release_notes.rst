@@ -42,8 +42,7 @@ New capabilities
   day the shortwave ratio is 0.53, and beyond a day the estimator's sampling
   noise makes multi-day tangents worse, so it is a short-horizon tool. It needs a
   ``jax-rrtmgp`` that takes the pattern log-probabilities: no release does
-  yet, the library change ships as
-  ``tools/patches/jax-rrtmgp-mcica-score-gradient.patch``, and construction
+  yet (the library change is jax-rrtmgp pull request 50), and construction
   raises without it, as it does for another overlap rule or a solve that is
   not column-minor. See
   :doc:`design/mcica_score_gradient`.
