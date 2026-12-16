@@ -1,0 +1,747 @@
+"""Tests for :mod:`jcm.sensitivity_check` and the ``run=sensitivity`` Hydra mode.
+
+The engine is exercised on a SPEEDY T21 model over a handful of steps, the
+verdict arithmetic and the result container on hand-made numbers, and the
+Hydra door on a SPEEDY T21 composition. The named configurations in
+``jcm/config/sensitivity`` target ECHAM and JAM presets, so the door test
+substitutes objectives valid for SPEEDY and the configuration tests compose
+them against their intended presets without building a model.
+"""
+import dataclasses
+from pathlib import Path
+from types import SimpleNamespace
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import xarray as xr
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
+
+from jcm import runners
+from jcm import sensitivity as S
+from jcm import sensitivity_check as sc
+from jcm.forcing import default_forcing
+from jcm.model import Model
+from jcm.physics.speedy.speedy_coords import get_speedy_coords
+
+CONFIG_DIR = str(Path(__file__).parent / "config")
+SST = "sea_surface_temperature"
+HORIZONS = (2, 4, 6)
+# SPEEDY carry entries: the latent heat flux responds to the SST at once, so
+# the response is far above float32 noise at every horizon.
+SPEEDY_OBJECTIVES = [
+    {"name": "lhf_global", "kind": "carry_mean",
+     "path": "surface_exchange.latent_heat_flux"},
+    {"name": "lhf_tropics", "kind": "carry_mean",
+     "path": "surface_exchange.latent_heat_flux", "box": [-20, 20, 0, 360]},
+    {"name": "cwv_global", "kind": "column_water_vapour"},
+]
+
+
+# ---------------------------------------------------------------------------
+# Verdict arithmetic on hand-made numbers
+# ---------------------------------------------------------------------------
+
+
+def _fd(mean, spread, members=4):
+    """Member finite differences with exact mean ``mean`` and spread ``spread``."""
+    offs = np.linspace(-1.0, 1.0, members)
+    offs = offs - offs.mean()
+    return mean + spread * offs
+
+
+def _verdict(tangent, fd, **kw):
+    v = sc.verdict(np.array([tangent]), np.asarray(fd)[:, None], **kw)
+    return {k: x[0] for k, x in v._asdict().items()}
+
+
+def test_verdict_informative_when_resolved_same_sign_and_within_factor():
+    v = _verdict(1.2, _fd(1.0, 0.1))
+    assert v["resolved"] and v["informative"]
+    assert v["ratio"] == pytest.approx(1.2)
+
+
+def test_verdict_sign_flip_is_not_informative():
+    v = _verdict(-1.0, _fd(1.0, 0.1))
+    assert v["resolved"] and not v["informative"]
+
+
+@pytest.mark.parametrize("tangent, ok", [(2.0, True), (2.0001, False),
+                                         (0.5, True), (0.4999, False)])
+def test_verdict_ratio_band_edges_are_inclusive(tangent, ok):
+    assert _verdict(tangent, _fd(1.0, 0.01))["informative"] is np.bool_(ok)
+
+
+def test_verdict_unresolved_when_noise_is_comparable_to_the_mean():
+    # stderr = std / sqrt(4); mean 0.1 against spread 1 is far below 3 stderr.
+    v = _verdict(0.1, _fd(0.1, 1.0))
+    assert not v["resolved"] and not v["informative"]
+
+
+def test_verdict_resolution_threshold_uses_noise_multiple():
+    fd = _fd(1.0, 0.5)
+    se = fd.std(ddof=1) / 2.0
+    assert _verdict(1.0, fd, noise_multiple=1.0 / se * 0.99)["resolved"]
+    assert not _verdict(1.0, fd, noise_multiple=1.0 / se * 1.01)["resolved"]
+
+
+def test_verdict_nonfinite_tangent_and_nonfinite_member():
+    assert not _verdict(np.nan, _fd(1.0, 0.1))["informative"]
+    assert _verdict(np.nan, _fd(1.0, 0.1))["resolved"]
+    bad = _fd(1.0, 0.1)
+    bad[1] = np.nan
+    v = _verdict(1.0, bad)
+    assert not v["resolved"] and not v["informative"]
+
+
+def test_verdict_zero_mean_is_unresolved():
+    v = _verdict(0.0, np.zeros(4))
+    assert not v["resolved"] and not v["informative"]
+
+
+def test_verdict_single_member_needs_a_twin():
+    fd = np.array([1.0])
+    assert not _verdict(1.0, fd)["resolved"]
+    assert _verdict(1.0, fd, twin_diff=np.array([0.1]))["informative"]
+    assert not _verdict(1.0, fd, twin_diff=np.array([0.5]))["resolved"]
+
+
+def test_verdict_broadcasts_over_objectives_and_horizons():
+    t = np.array([[1.0, -1.0], [1.0, 5.0]])
+    fd = np.stack([_fd(1.0, 0.01)[:, None, None] * np.ones((1, 2, 2))][0])
+    v = sc.verdict(t, fd)
+    assert v.informative.tolist() == [[True, False], [True, False]]
+
+
+# ---------------------------------------------------------------------------
+# Result container
+# ---------------------------------------------------------------------------
+
+
+def _result(*, tangent_scale=1.0, nan_at=None):
+    names = ("a", "b")
+    steps = np.array([2, 4, 6])
+    fd = np.stack([_fd(m, 0.01) for m in (1.0, -2.0, 3.0, 0.0, 0.0, 0.0)]
+                  ).reshape(2, 3, 4)
+    tangent = np.array([[1.0, -2.0, 3.0], [0.0, 0.0, 0.0]]) * tangent_scale
+    if nan_at is not None:
+        tangent[nan_at] = np.nan
+    v = sc.verdict(tangent, np.moveaxis(fd, 2, 0))
+    return sc.SensitivityCheckResult(
+        objectives=names, horizons_steps=steps, dt_seconds=1800.0,
+        value=np.ones((2, 3)), tangent=tangent, fd=fd, twin=np.ones((2, 3, 4)),
+        fd_mean=v.fd_mean, fd_stderr=v.noise, twin_spread=np.zeros((2, 3)),
+        ratio=v.ratio, resolved=v.resolved, informative=v.informative,
+        first_nonfinite_step=-1 if nan_at is None else 3,
+        tangent_growth=np.array([1.0, 2.0, 4.0]), members=4, fd_step=0.1,
+        factor=2.0, noise_multiple=3.0)
+
+
+def test_result_dataset_has_the_documented_dims_and_values():
+    res = _result()
+    ds = res.to_dataset()
+    assert ds.tangent.dims == ("objective", "horizon")
+    assert ds.fd.dims == ("objective", "horizon", "member")
+    assert ds.sizes == {"objective": 2, "horizon": 3, "member": 4}
+    assert list(ds.objective.values) == ["a", "b"]
+    np.testing.assert_allclose(ds.horizon_days.values, [2 / 48, 4 / 48, 6 / 48])
+    np.testing.assert_allclose(ds.fd_mean.values[0], [1.0, -2.0, 3.0])
+    assert ds.informative.values[0].tolist() == [1, 1, 1]
+    assert ds.informative.values[1].tolist() == [0, 0, 0]
+    assert ds.attrs["first_nonfinite_step"] == -1
+    # Round-trips through netCDF (no boolean or object dtypes).
+    assert isinstance(ds, xr.Dataset)
+
+
+def test_result_failures_and_summary():
+    ok = _result()
+    assert ok.failures() == []  # objective b is unresolved (all zero): no failure
+    bad = _result(tangent_scale=5.0)
+    assert [f[0] for f in bad.failures()] == ["a", "a", "a"]
+    nan = _result(nan_at=(0, 2))
+    assert ("a", pytest.approx(6 / 48)) in nan.failures()
+    text = nan.summary()
+    assert "TANGENT NON-FINITE" in text and "unresolved" in text
+    assert "first non-finite tangent step: 3" in text
+    assert "NOT INFORMATIVE" in bad.summary()
+
+
+# ---------------------------------------------------------------------------
+# Geometry, objectives, controls, perturbation
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def setup():
+    model = Model(coords=get_speedy_coords(layers=8, spectral_truncation=21))
+    forcing = default_forcing(model.coords.horizontal)
+    state, carry = model.bootstrap_state()
+    grid = sc.grid_geometry(model.coords)
+    binding = S.split_parameters(model.physics)
+    objective = sc.objectives_from_specs(model, grid, SPEEDY_OBJECTIVES)
+    control = sc.build_control({"kind": "forcing_offset", "field": SST}, grid,
+                               binding.values)
+    rollout = S.Rollout(model, forcing, controls=control.fn, objective=objective)
+    return SimpleNamespace(model=model, forcing=forcing, state=state,
+                           carry=carry, grid=grid, binding=binding,
+                           objective=objective, control=control,
+                           rollout=rollout)
+
+
+def test_grid_weights_and_boxes(setup):
+    g = setup.grid
+    assert g.ncols == g.nlon * g.nlat
+    assert g.area_weights.sum() == pytest.approx(1.0)
+    # Gaussian weights: the polar rows weigh less than the equatorial ones.
+    w = g.area_weights.reshape(g.nlon, g.nlat)[0]
+    assert w[0] < w[g.nlat // 2]
+    glob = g.box_mask([-90, 90, 0, 360])
+    assert glob.sum() == g.ncols
+    south = g.box_mask([-90, 0, 0, 360])
+    assert south.sum() == g.ncols // 2
+    # Longitudes east, negative accepted, and a box across the prime meridian.
+    west = g.box_mask([-90, 90, -100, -75])
+    east = g.box_mask([-90, 90, 260, 285])
+    np.testing.assert_array_equal(west, east)
+    wrap = g.box_mask([-90, 90, -10, 10])
+    lon = np.tile(g.lon_deg[:, None], (1, g.nlat)).ravel()
+    assert np.all((np.minimum(lon, 360 - lon) <= 10)[wrap > 0])
+    assert wrap.sum() > 0
+    assert g.nodal_mask([-90, 90, 0, 360]).shape == (g.nlon, g.nlat)
+    with pytest.raises(ValueError, match="no model column"):
+        g.box_mask([0.01, 0.02, 0.0, 0.1])
+    with pytest.raises(ValueError, match="lat_min"):
+        g.box_mask([10, -10, 0, 10])
+    with pytest.raises(ValueError, match="lat_min, lat_max"):
+        g.box_mask([1, 2, 3])
+
+
+def test_carry_objectives_have_the_right_units_and_means(setup):
+    state, carry = setup.state, setup.carry
+    out = setup.objective(state, carry)
+    lhf = np.asarray(carry["surface_exchange"].latent_heat_flux).ravel()
+    w = setup.grid.area_weights
+    assert float(out["lhf_global"]) == pytest.approx(float((w * lhf).sum()),
+                                                     rel=1e-5)
+    m = setup.grid.box_mask([-20, 20, 0, 360])
+    assert float(out["lhf_tropics"]) == pytest.approx(
+        float((w * m * lhf).sum() / (w * m).sum()), rel=1e-5)
+    # A signed path subtracts, a list sums.
+    fn = sc.carry_mean(setup.grid, ["surface_exchange.latent_heat_flux",
+                                    "-surface_exchange.latent_heat_flux"])
+    assert float(fn(state, carry)) == pytest.approx(0.0, abs=1e-6)
+    fn2 = sc.carry_mean(setup.grid, ["surface_exchange.latent_heat_flux"] * 2,
+                        scale=0.5)
+    assert float(fn2(state, carry)) == pytest.approx(float(out["lhf_global"]),
+                                                     rel=1e-5)
+
+
+def test_tracer_burden_of_humidity_matches_column_water_vapour(setup):
+    # SPEEDY keeps humidity as the one dycore tracer; its column integral uses
+    # the carry's pressure thickness, as the water-vapour objective does.
+    fn = sc.tracer_burden(setup.model, setup.grid, ["specific_humidity"])
+    cwv = sc.column_water_vapour(setup.model, setup.grid)
+    assert float(fn(setup.state, setup.carry)) == pytest.approx(
+        float(cwv(setup.state, setup.carry)), rel=1e-6)
+
+
+def test_missing_carry_path_and_tracer_fail_clearly(setup):
+    state, carry, g = setup.state, setup.carry, setup.grid
+    with pytest.raises(ValueError, match="no entry 'radiation_bogus'.*available"):
+        sc.resolve_path(carry, "radiation_bogus.x")
+    with pytest.raises(ValueError, match="no entry 'nope'.*available"):
+        sc.resolve_path(carry, "surface_exchange.nope")
+    # What a JAM objective does on a preset without the aerosol chain: the
+    # failure names the missing key at validation, not inside a trace.
+    aod = sc.objectives_from_specs(setup.model, g, [
+        {"name": "aod", "kind": "carry_mean", "path": "_jam_optics.aod_550"}])
+    with pytest.raises(ValueError, match="_jam_optics.*available"):
+        sc.validate_objective(aod, state, carry)
+    burden = sc.objectives_from_specs(setup.model, g, [
+        {"name": "b", "kind": "tracer_burden", "tracers": ["m_ss_as"]}])
+    with pytest.raises(ValueError, match="m_ss_as.*not carried.*available"):
+        sc.validate_objective(burden, state, carry)
+    perlev = sc.objectives_from_specs(setup.model, g, [
+        {"name": "p", "kind": "carry_mean", "path": "pressure_full"}])
+    with pytest.raises(ValueError, match="not a per-column field"):
+        sc.validate_objective(perlev, state, carry)
+
+
+def test_objective_spec_errors(setup):
+    g, m = setup.grid, setup.model
+    for specs, msg in [
+        ([], "No objectives"),
+        ([{"kind": "carry_mean", "path": "a"}], "needs a name"),
+        ([{"name": "x", "kind": "bogus"}], "unknown kind.*valid kinds"),
+        ([{"name": "x", "kind": "carry_mean"}], "needs the key 'path'"),
+        ([{"name": "x", "kind": "tracer_burden"}], "needs the key 'tracers'"),
+        ([{"name": "x", "kind": "column_water_vapour"},
+          {"name": "x", "kind": "column_water_vapour"}], "duplicate"),
+    ]:
+        with pytest.raises(ValueError, match=msg):
+            sc.objectives_from_specs(m, g, specs)
+    with pytest.raises(ValueError, match="at least one tracer"):
+        sc.tracer_burden(m, g, [])
+    # validate_objective names the objectives and rejects non-scalars.
+    # (jax orders a dict output by key, so the names come back sorted.)
+    assert sc.validate_objective(setup.objective, setup.state, setup.carry) == [
+        "cwv_global", "lhf_global", "lhf_tropics"]
+    with pytest.raises(ValueError, match="must be scalars"):
+        sc.validate_objective(lambda x, c: {"v": jnp.ones(3)}, setup.state,
+                              setup.carry)
+
+
+def test_precipitation_default_components_are_echam_carry_paths(setup):
+    # SPEEDY has none of ECHAM's paths: the error names what the carry has.
+    fn = sc.objectives_from_specs(setup.model, setup.grid, [
+        {"name": "p", "kind": "precipitation"}])
+    with pytest.raises(ValueError, match="clouds.*available"):
+        sc.validate_objective(fn, setup.state, setup.carry)
+    ok = sc.objectives_from_specs(setup.model, setup.grid, [
+        {"name": "p", "kind": "precipitation",
+         "components": ["surface_exchange.precipitation"]}])
+    assert sc.validate_objective(ok, setup.state, setup.carry) == ["p"]
+
+
+def test_perturb_initial_state(setup):
+    m, x = setup.model, setup.state
+    a = sc.perturb_initial_state(m, x, 1)
+    b = sc.perturb_initial_state(m, x, 1)
+    c = sc.perturb_initial_state(m, x, 2)
+    np.testing.assert_array_equal(a.temperature_variation, b.temperature_variation)
+    assert not np.array_equal(a.temperature_variation, c.temperature_variation)
+    nodal = m.coords.horizontal.to_nodal(
+        a.temperature_variation - x.temperature_variation)
+    # 1e-6 * 250 K white noise: the nodal standard deviation is about 2.5e-4 K
+    # (the spectral truncation removes the noise above the resolved waves).
+    assert 1e-5 < float(jnp.std(nodal)) < 1e-3
+    big = sc.perturb_initial_state(m, x, 1, amplitude=1e-5)
+    assert float(jnp.std(m.coords.horizontal.to_nodal(
+        big.temperature_variation - x.temperature_variation))) > 5 * float(
+            jnp.std(nodal))
+    # Unperturbed fields stay identical.
+    np.testing.assert_array_equal(a.log_surface_pressure, x.log_surface_pressure)
+    with pytest.raises(NotImplementedError, match="temperature_variation"):
+        sc.perturb_initial_state(m, SimpleNamespace(), 0)
+
+
+def test_build_control_kinds_and_errors(setup):
+    g, vals = setup.grid, setup.binding.values
+    c = sc.build_control({"kind": "forcing_offset", "field": SST}, g, vals)
+    assert float(c.theta) == 0.0 and float(c.direction) == 1.0
+    c = sc.build_control({"kind": "forcing_scale", "field": SST,
+                          "box": [-20, 20, 0, 360]}, g, vals)
+    assert float(c.theta) == 1.0 and "box" in c.description
+    term = "speedy_shortwave_radiation"
+    c = sc.build_control({"kind": "parameter", "term": term, "field": "absdry"},
+                         g, vals)
+    base = S.get_parameter(vals, term, "absdry")
+    np.testing.assert_allclose(c.theta, base)
+    c = sc.build_control({"kind": "parameter", "term": term, "field": "absdry",
+                          "relative": True}, g, vals)
+    assert float(c.theta) == 1.0
+    for spec, msg in [
+        ({"kind": "bogus", "field": "x"}, "control.kind must be one of"),
+        ({"kind": None}, "control.kind must be one of"),
+        ({"kind": "forcing_offset"}, "needs control.field"),
+        ({"kind": "parameter", "field": "x"}, "needs control.term"),
+        ({"kind": "parameter", "term": "nope", "field": "x"}, "Unknown term"),
+        ({"kind": "parameter", "term": term, "field": "nope"}, "no parameter field"),
+        ({"kind": "parameter", "term": term, "field": "absdry",
+          "box": [-10, 10, 0, 10]}, "needs relative"),
+        ({"kind": "forcing_offset", "field": SST, "keys": ["a"]}, "forcing_scale only"),
+    ]:
+        with pytest.raises(ValueError, match=msg):
+            sc.build_control(spec, g, vals)
+
+
+def test_parameter_scale_and_dict_forcing_scale():
+    @dataclasses.dataclass
+    class Params:
+        scale: object = 2.0
+        flag: int = 3
+
+    values = {"t": {"params": Params(scale=jnp.asarray(2.0))}}
+    mask = jnp.array([0.0, 1.0, 1.0])
+    out, _ = S.parameter_scale("t", "scale", mask=mask)(1.5, values, None)
+    np.testing.assert_allclose(S.get_parameter(out, "t", "scale"),
+                               [2.0, 3.0, 3.0])
+    out, _ = S.parameter_scale("t", "scale")(1.0, values, None)
+    assert float(S.get_parameter(out, "t", "scale")) == 2.0
+    with pytest.raises(ValueError, match="not a floating-point"):
+        S.parameter_scale("t", "flag")(1.0, values, None)
+
+    @dataclasses.dataclass
+    class Forcing:
+        emis: dict
+
+    f = Forcing({"a": jnp.ones((2, 3)), "b": jnp.ones((2, 3))})
+    ctl = S.forcing_scale_entries("emis", ["a"], mask=jnp.array([0.0, 1.0, 1.0]))
+    _, f2 = ctl(3.0, {}, f)
+    np.testing.assert_allclose(f2.emis["a"], [[1, 3, 3], [1, 3, 3]])
+    np.testing.assert_allclose(f2.emis["b"], 1.0)
+    with pytest.raises(ValueError, match="no entries \\['c'\\].*available"):
+        S.forcing_scale_entries("emis", ["c"])(1.0, {}, f)
+    with pytest.raises(ValueError, match="not a non-empty mapping"):
+        S.forcing_scale_entries("missing", ["a"])(1.0, {}, f)
+
+
+# ---------------------------------------------------------------------------
+# run_check on SPEEDY T21
+# ---------------------------------------------------------------------------
+
+
+def _check(setup, rollout=None, **kw):
+    args = dict(horizons_steps=HORIZONS, fd_step=0.5, members=3)
+    args.update(kw)
+    return sc.run_check(rollout or setup.rollout, setup.state, setup.carry,
+                        setup.control.theta, setup.control.direction, **args)
+
+
+@pytest.fixture(scope="module")
+def checked(setup):
+    return _check(setup)
+
+
+def test_tangent_agrees_with_ensemble_finite_difference(checked):
+    res = checked
+    assert res.informative.all(), res.summary()
+    assert res.resolved.all()
+    assert res.first_nonfinite_step == -1
+    assert res.failures() == []
+    assert res.fd.shape == (3, 3, 3)
+    np.testing.assert_allclose(res.ratio, 1.0, atol=0.2)
+    # Member 0 is unperturbed: its twin (the midpoint of the +- runs) is the
+    # control value up to the curvature term of order fd_step ** 2.
+    np.testing.assert_allclose(res.twin[:, :, 0], res.value, rtol=1e-2)
+    # The members differ by the initial-condition noise, so the twin spreads.
+    assert np.all(res.twin_spread >= 0)
+    assert res.tangent_growth[0] == pytest.approx(1.0)
+    assert np.all(np.isfinite(res.tangent_growth))
+    ds = res.to_dataset()
+    assert ds.sizes["member"] == 3 and ds.sizes["horizon"] == 3
+    assert "informative" in res.summary()
+
+
+class _Proxy:
+    """A Rollout whose ``tangent`` result is rewritten by ``edit``."""
+
+    def __init__(self, rollout, edit):
+        self._ro, self._edit = rollout, edit
+
+    def __getattr__(self, name):
+        return getattr(self._ro, name)
+
+    def tangent(self, *a, **k):
+        return self._edit(self._ro.tangent(*a, **k))
+
+
+def test_a_wrong_tangent_is_flagged_not_informative(setup):
+    def wrong(t):
+        return dataclasses.replace(
+            t, d_objective={n: 5.0 * v for n, v in t.d_objective.items()})
+
+    res = _check(setup, rollout=_Proxy(setup.rollout, wrong))
+    assert res.resolved.all() and not res.informative.any()
+    assert len(res.failures()) == 9
+    np.testing.assert_allclose(res.ratio, 5.0, rtol=0.2)
+    assert "NOT INFORMATIVE" in res.summary()
+
+
+def test_nonfinite_tangent_is_recorded_and_finite_differences_continue(setup):
+    def blow_up(t):
+        # What Rollout.tangent returns when it stops on a non-finite step 3:
+        # the recorded horizon 2, then the stopping step 3 with a NaN tangent.
+        mon = np.array(t.monitor[:3])
+        mon[2, :, 2] = 1.0
+        keep = [list(t.steps).index(2)]
+        d = {n: np.array([v[keep[0]], np.nan]) for n, v in t.d_objective.items()}
+        o = {n: np.array([v[keep[0]], v[keep[0]]])
+             for n, v in t.objective.items()}
+        return dataclasses.replace(
+            t, steps=np.array([2, 3]), objective=o, d_objective=d, monitor=mon,
+            steps_run=np.array([1, 2, 3]))
+
+    res = _check(setup, rollout=_Proxy(setup.rollout, blow_up))
+    assert res.first_nonfinite_step == 3
+    assert np.isfinite(res.tangent[:, 0]).all()
+    assert np.isnan(res.tangent[:, 1:]).all()
+    # The finite differences were still taken at every horizon.
+    assert np.isfinite(res.fd).all() and np.isfinite(res.fd_mean).all()
+    assert np.isfinite(res.value).all()
+    assert np.isnan(res.tangent_growth[1:]).all()
+    assert len(res.failures()) == 6  # horizons 4 and 6, three objectives
+    assert not res.informative[:, 1:].any()
+    assert "TANGENT NON-FINITE" in res.summary()
+
+
+def test_single_member_uses_a_twin_run(setup):
+    res = _check(setup, members=1)
+    assert res.fd.shape[2] == 1
+    assert np.isfinite(res.fd_stderr).all()  # the twin estimate
+    assert res.resolved.all() and res.informative.all()
+    assert (res.twin_spread == 0).all()
+
+
+def test_run_check_argument_errors(setup):
+    for kw, msg in [({"members": 0}, "members"), ({"fd_step": 0.0}, "fd_step"),
+                    ({"horizons_steps": []}, "positive"),
+                    ({"horizons_steps": [0, 2]}, "positive")]:
+        with pytest.raises(ValueError, match=msg):
+            _check(setup, **kw)
+
+
+def test_perturb_hook_replaces_the_default_ensemble(setup):
+    calls = []
+
+    def perturb(x, seed):
+        calls.append(seed)
+        return sc.perturb_initial_state(setup.model, x, seed, amplitude=1e-7)
+
+    res = _check(setup, members=2, perturb=perturb, seed=10)
+    assert calls == [11]
+    assert res.fd.shape[2] == 2
+
+
+# ---------------------------------------------------------------------------
+# The Hydra door
+# ---------------------------------------------------------------------------
+
+
+def _compose(overrides):
+    with initialize_config_dir(version_base=None, config_dir=CONFIG_DIR):
+        return compose(config_name="config", overrides=overrides)
+
+
+def _door_cfg(tmp_path, *overrides):
+    # SPEEDY T21 with the default aquaplanet; the named configurations target
+    # ECHAM/JAM presets, so the objectives are replaced by SPEEDY carry entries
+    # and the horizons by a few 30-minute steps.
+    cfg = _compose([
+        "grid.spectral_truncation=21", "run=sensitivity", "run.time_step=30",
+        "sensitivity=sst-offset", f"run.output={tmp_path / 'check.nc'}",
+        "sensitivity.finite_difference.members=2",
+        "sensitivity.finite_difference.step=0.5", *overrides])
+    OmegaConf.update(cfg, "sensitivity.objectives", SPEEDY_OBJECTIVES,
+                     merge=False)
+    OmegaConf.update(cfg, "sensitivity.horizons_days",
+                     [2 * 1800 / 86400, 4 * 1800 / 86400])
+    return cfg
+
+
+@pytest.fixture(scope="module")
+def door_model():
+    cfg = _compose(["grid.spectral_truncation=21", "run=sensitivity",
+                    "run.time_step=30"])
+    return runners.build_model(cfg)
+
+
+def test_door_runs_the_check_and_writes_the_dataset(door_model, tmp_path, caplog):
+    cfg = _door_cfg(tmp_path)
+    with caplog.at_level("INFO", logger="jcm.runners"):
+        res = runners.run(cfg, door_model)
+    assert isinstance(res, sc.SensitivityCheckResult)
+    assert res.informative.all(), res.summary()
+    ds = xr.open_dataset(tmp_path / "check.nc")
+    assert set(ds.dims) >= {"objective", "horizon", "member"}
+    assert list(ds.objective.values) == sorted(s["name"] for s in SPEEDY_OBJECTIVES)
+    np.testing.assert_allclose(ds.tangent.values, res.tangent)
+    assert ds.informative.values.all()
+    assert "informative" in caplog.text  # the summary table reached the log
+    ds.close()
+
+
+def test_door_enforce_raises_on_a_failing_check(door_model, tmp_path, monkeypatch):
+    bad = _result(tangent_scale=5.0)
+    monkeypatch.setattr(sc, "run_check", lambda *a, **k: bad)
+    cfg = _door_cfg(tmp_path, "sensitivity.acceptance.enforce=true")
+    with pytest.raises(ValueError, match="acceptance.enforce.*a at day"):
+        runners.run(cfg, door_model)
+    # The data is written before the acceptance test, so a failing run keeps it.
+    assert (tmp_path / "check.nc").exists()
+    # Without enforce the same result is returned, not raised.
+    cfg = _door_cfg(tmp_path)
+    assert runners.run(cfg, door_model) is bad
+
+
+def test_door_enforce_raises_on_a_nonfinite_tangent(door_model, tmp_path,
+                                                    monkeypatch):
+    monkeypatch.setattr(sc, "run_check",
+                        lambda *a, **k: _result(nan_at=(1, 0)))
+    cfg = _door_cfg(tmp_path, "sensitivity.acceptance.enforce=true")
+    with pytest.raises(ValueError, match="b at day"):
+        runners.run(cfg, door_model)
+
+
+def test_door_rejects_incomplete_or_unusable_configs(door_model, tmp_path):
+    cfg = _compose(["run=sensitivity"])
+    with pytest.raises(ValueError, match="needs the sensitivity config group"):
+        runners.run(cfg, door_model)
+    cfg = _door_cfg(tmp_path)
+    OmegaConf.update(cfg, "sensitivity.horizons_days", [0.0123])
+    with pytest.raises(ValueError, match="whole number"):
+        runners.run(cfg, door_model)
+    cfg = _door_cfg(tmp_path)
+    OmegaConf.update(cfg, "sensitivity.horizons_days", [])
+    with pytest.raises(ValueError, match="horizons_days is empty"):
+        runners.run(cfg, door_model)
+    cfg = _door_cfg(tmp_path)
+    OmegaConf.update(cfg, "sensitivity.objectives", [], merge=False)
+    with pytest.raises(ValueError, match="No objectives"):
+        runners.run(cfg, door_model)
+    cfg = _door_cfg(tmp_path)
+    OmegaConf.update(cfg, "sensitivity.control.kind", "bogus")
+    with pytest.raises(ValueError, match="control.kind must be one of"):
+        runners.run(cfg, door_model)
+    cfg = _door_cfg(tmp_path)
+    OmegaConf.update(cfg, "sensitivity.control.field", None)
+    with pytest.raises(ValueError, match="needs control.field"):
+        runners.run(cfg, door_model)
+    cfg = _door_cfg(tmp_path)
+    OmegaConf.update(cfg, "sensitivity.fixed_meteorology.keep_terms", ["nope"])
+    with pytest.raises(ValueError, match="Unknown terms"):
+        runners.run(cfg, door_model)
+    cfg = _compose(["run.mode=nope"])
+    with pytest.raises(ValueError, match="'sensitivity'"):
+        runners.run(cfg, door_model)
+
+
+def test_door_ignores_run_integration_knobs_and_resolves_the_output_path(
+        door_model, tmp_path, monkeypatch):
+    # A host preset's run.chunk_days / total_time play no part in this mode.
+    monkeypatch.setattr(sc, "run_check", lambda *a, **k: _result())
+    cfg = _door_cfg(tmp_path, "run.chunk_days=1", "run.total_time=30")
+    assert isinstance(runners.run(cfg, door_model), sc.SensitivityCheckResult)
+    # save_predictions treats the result as already persisted.
+    runners.save_predictions(_result(), tmp_path / "unused.nc")
+    assert not (tmp_path / "unused.nc").exists()
+
+
+# ---------------------------------------------------------------------------
+# The named configurations
+# ---------------------------------------------------------------------------
+
+NAMED = {
+    # file -> intended preset
+    "sst-offset": "t63-echam-2m",
+    "convection-parameter": "t63-echam-2m",
+    "cloud-parameter": "t63-echam-2m",
+    "seasalt-emission-scale": "t63-echam-jam",
+    "so2-emission-scale": "t63-echam-jam",
+}
+
+
+def test_every_named_configuration_is_tested():
+    files = {p.stem for p in (Path(CONFIG_DIR) / "sensitivity").glob("*.yaml")}
+    assert files == set(NAMED) | {"default"}
+
+
+@pytest.mark.parametrize("name, preset", sorted(NAMED.items()))
+def test_named_configuration_composes_and_is_well_formed(name, preset):
+    cfg = _compose([f"+configuration={preset}", "run=sensitivity",
+                    f"sensitivity={name}"])
+    assert cfg.run.mode == "sensitivity"
+    s = OmegaConf.to_container(cfg.sensitivity, resolve=True)
+    assert s["control"]["kind"] in sc.CONTROL_KINDS
+    assert s["control"]["field"]
+    assert s["horizons_days"] == [1, 3, 5, 7]
+    assert s["finite_difference"]["step"] > 0
+    assert s["acceptance"]["enforce"] is False
+    assert s["fixed_meteorology"]["keep_terms"] is None
+    names = [o["name"] for o in s["objectives"]]
+    assert names and len(names) == len(set(names))
+    for o in s["objectives"]:
+        assert o["kind"] in sc.OBJECTIVE_KINDS
+        assert {"carry_mean": "path", "tracer_burden": "tracers"}.get(
+            o["kind"], "name") in o
+    if s["control"]["kind"] == "parameter":
+        assert s["control"]["term"] and s["control"]["relative"] is True
+    for key in ("box",):
+        for spec in [s["control"], *s["objectives"]]:
+            if spec.get(key) is not None:
+                assert len(spec[key]) == 4
+
+
+def test_sensitivity_run_mode_composes_the_group_without_a_control():
+    cfg = _compose(["run=sensitivity"])
+    assert cfg.sensitivity.control.kind is None
+    assert cfg.sensitivity.objectives == []
+    assert "sensitivity" not in cfg.run
+
+
+@pytest.mark.parametrize("overrides", [
+    [], ["+configuration=t63-echam-2m"], ["run=longrun"]])
+def test_ordinary_composed_configs_carry_no_sensitivity_key(overrides):
+    assert "sensitivity" not in _compose(overrides)
+
+
+def test_forcing_window_comes_from_the_longest_horizon_not_total_time():
+    dt = 1800
+    steps = runners._sensitivity_steps([1.0, 30.0, 3.0], dt)
+    assert steps == [48, 1440, 144]
+    start = 946684800.0
+    model = SimpleNamespace(
+        start_time=SimpleNamespace(delta=SimpleNamespace(
+            days=int(start // 86400), seconds=int(start % 86400))),
+        dt_si=SimpleNamespace(m=dt))
+    assert runners._sensitivity_run_window(model, steps) == (
+        start, start + 30 * 86400.0)
+    cfg = _compose(["run=sensitivity", "run.total_time=10 days"])
+    before = OmegaConf.to_container(cfg, resolve=True)
+    runners._sensitivity_run_window(model, steps)
+    assert OmegaConf.to_container(cfg, resolve=True) == before
+
+
+def test_build_run_forcing_checks_the_window_it_is_given(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(runners, "build_forcing", lambda *a, **k: object())
+    monkeypatch.setattr(runners, "_maybe_attach_nudging_target",
+                        lambda forcing, cfg, model: forcing)
+    monkeypatch.setattr(runners, "guard_emulator_ghg_forcing", lambda *a: None)
+    monkeypatch.setattr(runners, "warn_on_config_traps", lambda *a, **k: None)
+    monkeypatch.setattr(
+        runners, "validate_run_forcing",
+        lambda physics, forcing, run_window: seen.setdefault("w", run_window))
+    monkeypatch.setattr(runners, "configured_run_window",
+                        lambda cfg, model: "configured")
+    model = SimpleNamespace(coords=None, physics=None)
+    runners.build_run_forcing(None, model, run_window=(1.0, 2.0))
+    assert seen["w"] == (1.0, 2.0)
+    seen.clear()
+    runners.build_run_forcing(None, model)
+    assert seen["w"] == "configured"
+
+
+@pytest.mark.parametrize("name", ["convection-parameter", "cloud-parameter"])
+def test_parameter_controls_address_real_terms_of_the_preset(name):
+    cfg = _compose(["+configuration=t63-echam-2m", "run=sensitivity",
+                    f"sensitivity={name}"])
+    physics = runners.build_physics(cfg, runners.build_coords(cfg))
+    binding = S.split_parameters(physics)
+    ctl = cfg.sensitivity.control
+    base = S.get_parameter(binding.values, ctl.term, ctl.field)
+    assert np.ndim(base) == 0 and float(base) > 0
+
+
+def test_seasalt_scale_is_a_differentiable_parameter_of_the_term():
+    from jcm.physics.aerosol.jam.emissions.seasalt import SeaSaltEmissions
+
+    cfg = _compose(["+configuration=t63-echam-jam", "run=sensitivity",
+                    "sensitivity=seasalt-emission-scale"])
+    ctl = cfg.sensitivity.control
+    term = SeaSaltEmissions()
+    assert term.name == ctl.term
+    values = {term.name: {"params": term.params.get_value()}}
+    assert float(S.get_parameter(values, ctl.term, ctl.field)) > 0
+    out, _ = S.parameter_scale(ctl.term, ctl.field,
+                               mask=np.ones(8, np.float32))(1.01, values, None)
+    assert np.shape(S.get_parameter(out, ctl.term, ctl.field)) == (8,)
+
+
+def test_parameter_control_on_a_detached_term_is_refused():
+    spec = {"kind": "parameter", "term": "toy_a", "field": "k"}
+    sc.require_live_control(spec, ("toy_b",))
+    sc.require_live_control({"kind": "forcing_offset", "field": "sst"}, ("toy_a",))
+    with pytest.raises(ValueError, match="identically zero"):
+        sc.require_live_control(spec, ("toy_a", "toy_b"))

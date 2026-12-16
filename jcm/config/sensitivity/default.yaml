@@ -1,0 +1,97 @@
+# Base schema of the `sensitivity` group, read by run=sensitivity
+# (jcm.runners._run_sensitivity -> jcm.sensitivity_check). The named files in
+# this directory override the keys they change; every key is documented here.
+#
+# What is computed. One tangent (forward-mode derivative of the objectives
+# along the control, carried step by step) and, for each ensemble member, a
+# central finite difference (J(theta + h) - J(theta - h)) / 2h. Members differ
+# only by a tiny initial-condition perturbation; the ensemble MEAN of the
+# finite difference is the reference, because a single-trajectory finite
+# difference measures weather noise beyond a few hours. At each horizon the
+# tangent is "informative" if the ensemble mean is resolved (|mean| >= 3
+# standard errors) and the tangent has the same sign and lies within a factor
+# 2 of it. See docs/source/design/multi_step_differentiation.md.
+
+# What is differentiated with respect to. `kind` is one of
+#   forcing_offset  theta is added to forcing field `field`; theta = 0 is the
+#                   unperturbed run (e.g. a uniform SST offset in K).
+#   forcing_scale   forcing field `field` is multiplied by
+#                   1 + (theta - 1) * mask; theta = 1 is the unperturbed run.
+#                   `keys` lists the entries to scale when the field is a
+#                   mapping (forcing.anthropogenic_emissions).
+#   parameter       numeric field `field` of the parameter struct of physics
+#                   term `term` (`attribute` only if the term holds several
+#                   structs with that field). With `relative: true` theta is a
+#                   multiplier of the base value (theta = 1 is unperturbed and
+#                   the finite-difference step is a fraction); otherwise theta
+#                   is the value itself. The parameter must live in an
+#                   nnx.Param of the term.
+# `box` restricts the control to [lat_min, lat_max, lon_min, lon_max] (degrees;
+# longitudes east, negative = west). Null: everywhere.
+control:
+  kind: null
+  field: null
+  term: null
+  attribute: null
+  keys: null
+  relative: false
+  box: null
+
+# What is measured, as scalars at each horizon. Each entry has `name`, `kind`
+# and optional `box` (area-weighted box mean; no box = global mean) and `scale`
+# (unit conversion). Kinds:
+#   carry_mean           `path`: dotted path into the physics carry (a dict key
+#                        or attribute per segment, e.g. radiation.toa_lw_up); a
+#                        list of paths is summed.
+#   tracer_burden        `tracers`: column burden [kg m-2] of dycore tracers
+#                        (mixing ratio x air density x layer thickness).
+#   column_water_vapour  column water vapour [kg m-2].
+#   precipitation        total precipitation rate [mm/day] from ECHAM's
+#                        large-scale and convective fluxes (`components`
+#                        overrides the carry paths; `scale` the conversion).
+# Radiation-derived diagnostics are those of the last radiation solve (a
+# staircase in time). An objective that names a carry entry or tracer the
+# selected preset does not have fails at start-up with the available names.
+objectives: []
+
+# Horizons at which tangent and finite differences are compared. Days 1, 3, 5, 7
+# span the regime where the response is still well above weather noise (day 1)
+# to where it is lost in it (a week), which is what the check is meant to show.
+# Each must be a whole number of model steps.
+horizons_days: [1, 3, 5, 7]
+
+# The reference. `step` is h in theta units (a fraction for a relative control,
+# K for an SST offset): large enough that float32 does not swamp the
+# difference, small enough to stay in the linear range. `members` is the
+# ensemble size (>= 2 gives a standard error; 1 falls back to a single twin
+# run). `amplitude` is the initial-condition noise relative to 250 K
+# (1e-6 -> 2.5e-4 K white noise on the temperature), a pure weather-noise
+# seed. `seed` is the base seed; member m uses seed + m.
+finite_difference:
+  step: 0.01
+  members: 4
+  amplitude: 1.0e-6
+  seed: 0
+
+# Fixed-meteorology mode, for aerosol and other tracer-driven controls: the
+# FORWARD run is unchanged, but the derivative flows only through the listed
+# physics terms and the dycore's transport of the listed tracers (every other
+# term is detached whole, and the dycore state and the meteorological physics
+# carry slots are stop-gradiented except those tracers). null `keep_terms` disables it. Example for an aerosol control:
+#   fixed_meteorology:
+#     keep_terms: [<aerosol emission/microphysics/optics terms>]
+#     keep_tracers: [<aerosol tracers>]
+# Derivative cuts of the physics itself go through `physics.detach_terms`.
+fixed_meteorology:
+  keep_terms: null
+  keep_tracers: []
+
+# Acceptance: `factor` and `noise_multiple` define "informative" (see above).
+# With `enforce: true` the run raises (non-zero exit) after writing its dataset
+# if any objective/horizon pair is resolved but not informative, or has a
+# non-finite tangent; unresolved pairs never fail. Off by default: the check
+# reports, and a later change is scored by it.
+acceptance:
+  factor: 2.0
+  noise_multiple: 3.0
+  enforce: false

@@ -7,6 +7,23 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
+- **Multi-step derivatives have a supported API, and a run mode that checks
+  them.** ``jcm.sensitivity.Rollout`` steps one compiled single-step program
+  from Python, so a tangent or an adjoint over days costs one compile and
+  bounded memory: ``.tangent`` carries a ``jax.jvp`` with a per-step record of
+  the tangent's size and its first non-finite step, ``.adjoint`` reverses a
+  stored trajectory one ``jax.vjp`` at a time. Physics parameters, forcing
+  fields and the initial state are all traced arguments, so one program
+  serves every control. ``ComposablePhysics(detach_terms=...)``
+  (``physics.detach_terms``) removes whole terms from the derivative while
+  their values are unchanged, and ``fixed_meteorology`` uses it to hold the
+  meteorology fixed for a tracer-driven control. ``run=sensitivity
+  sensitivity=<name>`` compares the tangent of area-mean objectives with the
+  finite difference averaged over an initial-condition ensemble at each
+  horizon and says whether it is informative, unresolved by the ensemble or
+  non-finite; named controls cover an SST offset, a convection and a cloud
+  parameter, and sea-salt and SO2 emission scales. See
+  :doc:`design/multi_step_differentiation`.
 - **SPEEDY can run the SLIM land.** ``physics.land_model=slim`` on a SPEEDY
   preset (``speedy_physics(land_model="slim")``) replaces the slab land with
   SLIM's soil-water and snow buckets and ten-layer soil column, under

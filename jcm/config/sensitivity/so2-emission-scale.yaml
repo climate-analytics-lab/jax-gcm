@@ -1,0 +1,68 @@
+# Response of the sulfur burdens and aerosol optical depth over East Asia
+# (20N-45N, 100E-130E) to the anthropogenic SO2 emission scale. The emissions
+# are prescribed forcing, so the control is a scale of the SO2 entries of
+# forcing.anthropogenic_emissions inside the box (the five non-biomass
+# sectors; biomass-burning SO2 is not anthropogenic and is left alone).
+#
+# Needs a JAM preset with the anthropogenic emissions bundle (the aerosol
+# tracers, the optics carry entry and the emission entries exist only there);
+# with another preset the check stops at start-up naming what is missing:
+#   python -m jcm.main +configuration=t63-echam-jam run=sensitivity \
+#       sensitivity=so2-emission-scale init=from_state init.file=<warm state> \
+#       run.start_time=2000-12-31
+#
+# WHY these choices:
+# * forcing_scale with `keys` and `box`: emissions are multiplied by
+#   1 + (theta - 1) * mask, so theta = 1 is the unperturbed run and the
+#   derivative is per unit fractional change of the regional source.
+# * Objectives are box means: SO2 burden and sulfate burden (all four soluble
+#   M7 sulfate modes), kg m-2 scaled to mg m-2, and AOD at 550 nm. SO2 is the
+#   direct response, sulfate follows through oxidation, AOD through
+#   the optics.
+# * step 0.01 (1 %): burdens respond linearly to the source at this size.
+#
+# The commented `fixed_meteorology` block keeps the derivative inside the
+# aerosol chain (the forward run is unchanged), which separates the aerosol
+# response from the growth of meteorological perturbations; uncomment it when
+# that response is the quantity wanted. The terms are the
+# emission, chemistry, microphysics, deposition, transport and optics terms of
+# the M7 composition; a name that does not exist raises an error listing the
+# composition.
+#
+# fixed_meteorology:
+#   keep_terms:
+#     - reset_emission_fluxes
+#     - jam_anthropogenic_emissions
+#     - tracer_vertical_diffusion
+#     - convective_tracer_transport
+#     - jam_prescribed_oxidants
+#     - jam_sulfur_gas_chemistry
+#     - jam_aqueous_sulfur
+#     - jam_m7_jax_microphysics
+#     - jam_optics
+#     - jam_sedimentation
+#     - jam_dry_deposition
+#     - jam_wet_deposition
+#   keep_tracers: [g_so2, m_so4_ns, m_so4_ks, m_so4_as, m_so4_cs]
+defaults:
+  - default
+  - _self_
+
+control:
+  kind: forcing_scale
+  field: anthropogenic_emissions
+  keys:
+    - emis_surface_combustion_so2
+    - emis_elevated_industrial_so2
+    - emis_shipping_so2
+    - emis_residential_so2
+    - emis_energy_so2
+  box: [20, 45, 100, 130]
+
+objectives:
+  - {name: so2_burden_box, kind: tracer_burden, tracers: [g_so2], box: [20, 45, 100, 130], scale: 1.0e6}
+  - {name: sulfate_burden_box, kind: tracer_burden, tracers: [m_so4_ns, m_so4_ks, m_so4_as, m_so4_cs], box: [20, 45, 100, 130], scale: 1.0e6}
+  - {name: aod550_box, kind: carry_mean, path: _jam_optics.aod_550, box: [20, 45, 100, 130]}
+
+finite_difference:
+  step: 0.01
