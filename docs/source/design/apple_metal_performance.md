@@ -206,8 +206,8 @@ CPU step takes 23.7 s.
 - **On a Mac.** `MpsMetalKernelsParityTest` compares the McICA Metal masks with
   the JAX ones; it skips elsewhere. The other Metal kernels have no automated
   parity test against their JAX terms yet; their evidence is the benchmark run
-  below (healthy prognostic bounds, no NaN). Per-kernel parity tests are
-  tracked as a follow-up.
+  below (healthy prognostic bounds, no NaN). Per-kernel parity tests and a
+  Metal-vs-CPU A/B are tracked in #1288.
 
 ## Known differences from the JAX terms
 
