@@ -306,6 +306,7 @@ def steady_insolation(
 def rce_physics(
     radiation: PhysicsTerm | None = None,
     convection: PhysicsTerm | None = None,
+    detach_terms: tuple[str, ...] = (),
 ) -> ComposablePhysics:
     """Compose the minimal radiative-convective stack with ``ComposablePhysics``.
 
@@ -321,6 +322,8 @@ def rce_physics(
         radiation: Radiation ``PhysicsTerm``; defaults to RRTMGP. Pass a
             ``GreyTwoStreamRadiation`` for a cheap test, or any custom term.
         convection: Convection ``PhysicsTerm``; defaults to Betts-Miller.
+        detach_terms: Names of terms to detach from the derivative (see
+            :class:`~jcm.physics.composable_physics.ComposablePhysics`).
 
     Returns:
         A ``ComposablePhysics`` (column-vectorised) ready for the SCM.
@@ -349,6 +352,7 @@ def rce_physics(
             convection,
         ],
         vectorize_columns=True,
+        detach_terms=tuple(detach_terms),
     )
 
 

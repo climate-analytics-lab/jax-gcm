@@ -153,7 +153,8 @@ class HeldSuarez(PhysicsTerm):
         return tendencies, diagnostics
 
 
-def held_suarez_physics(vectorize_columns: bool = False, **kwargs) -> ComposablePhysics:
+def held_suarez_physics(vectorize_columns: bool = False,
+                        detach_terms: tuple[str, ...] = (), **kwargs) -> ComposablePhysics:
     """Return a ComposablePhysics with the single Held-Suarez forcing term.
 
     Args:
@@ -162,6 +163,8 @@ def held_suarez_physics(vectorize_columns: bool = False, **kwargs) -> Composable
             is layout-agnostic, so both give the same tendencies; the column
             layout is the one to choose when composing with column-only terms
             (gravity-wave drag, tracer terms) via ``+``.
+        detach_terms: Names of terms to detach from the derivative (see
+            :class:`~jcm.physics.composable_physics.ComposablePhysics`).
         **kwargs: Forwarded to `HeldSuarez.__init__`.
 
     """
@@ -169,4 +172,5 @@ def held_suarez_physics(vectorize_columns: bool = False, **kwargs) -> Composable
         terms=[HeldSuarez(**kwargs)],
         checkpoint_terms=False,
         vectorize_columns=vectorize_columns,
+        detach_terms=tuple(detach_terms),
     )
