@@ -1191,3 +1191,40 @@ class TestExpm1CancellationIdiom(unittest.TestCase):
         np.testing.assert_allclose(
             np.asarray(tau2_32, dtype=np.float64), np.asarray(tau2_64),
             rtol=2e-5, atol=1e-6)
+
+
+class TestStabilityGradientHold(unittest.TestCase):
+    """The static-stability gradient ``gse`` of the cloud scheme over a thin interval."""
+
+    setUp = TestShortWaveRadiation.setUp
+    _build_realistic_state_and_data = TestShortWaveRadiation._build_realistic_state_and_data
+
+    def test_gse_derivatives_finite_and_held_over_a_vanishing_interval(self):
+        state, physics_data, forcing_now, terrain_new = (
+            self._build_realistic_state_and_data())
+        from jcm.physics.radiation.speedy_shortwave import clouds
+        geopotential = state.geopotential.astype(jnp.float32)
+        se = physics_data.convection.se.astype(jnp.float32)
+
+        def gse(scale, geop, se_field):
+            s = state.copy(geopotential=geop * scale)
+            data = physics_data.copy(
+                convection=physics_data.convection.copy(se=se_field))
+            out = clouds((s, data, parameters, forcing_now, terrain_new,
+                          PhysicsTendency.zeros(state.temperature.shape)))
+            return out[1].shortwave_rad.gse
+
+        for scale in (0.0, 1e-30, 1e-12, 1e-7, 1.0):
+            scale = jnp.float32(scale)
+            ones = (jnp.ones_like(geopotential), jnp.ones_like(se))
+            _, tangent = jax.jit(
+                lambda g, e: jax.jvp(lambda a, b: gse(scale, a, b),
+                                     (g, e), ones))(geopotential, se)
+            self.assertTrue(bool(jnp.isfinite(tangent).all()), float(scale))
+            _, vjp = jax.vjp(lambda a, b: gse(scale, a, b), geopotential, se)
+            for leaf in vjp(jnp.ones_like(tangent)):
+                self.assertTrue(bool(jnp.isfinite(leaf).all()), float(scale))
+            if float(scale) <= 1e-7:
+                # The interval spans far less than the hold: the gradient is a
+                # constant in the derivative.
+                self.assertEqual(float(jnp.abs(tangent).max()), 0.0, float(scale))

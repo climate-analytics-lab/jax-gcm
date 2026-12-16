@@ -5,6 +5,13 @@ from jcm._xla_cpu_ynn import disable_faulty_ynn_fusion
 
 disable_faulty_ynn_fusion()
 
+# Second, before anything is traced: jax older than 0.12.1 differentiates a
+# quotient through ``y**-2``, which is ``inf`` in float32 for ordinary small
+# and large denominators (jcm/_jax_division_rule.py).
+from jcm._jax_division_rule import install_division_rule  # noqa: E402
+
+install_division_rule()
+
 from jcm.model import Model, ModelPredictions, RunState  # noqa: E402
 from jcm.prescribed_state_model import (  # noqa: E402
     PrescribedStateModel,

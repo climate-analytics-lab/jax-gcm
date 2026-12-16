@@ -482,6 +482,25 @@ class TestSurfaceFluxesUnit(unittest.TestCase):
         self.assertFalse(df_dparams.isnan().any_true())
         self.assertFalse(df_dforcing.isnan().any_true())
 
+    def test_calm_column_without_gusts_has_a_finite_gradient(self):
+        """The wind speed ``sqrt(u**2 + v**2 + vgust**2)`` is a cone at a calm, gust-free column."""
+        args = build_inputs(ua=0.0, va=0.0)
+        params = args["parameters"]
+        params = params.replace(surface_flux=params.surface_flux.replace(
+            vgust=jnp.array(0.0)))
+        _, f_vjp = jax.vjp(
+            get_surface_fluxes, args["state"], args["physics_data"],
+            params, args["forcing"], args["terrain"])
+        cotangent = (
+            PhysicsTendency.ones(ZXY),
+            PhysicsData.ones(XY, KX,
+                             speedy_coords=args["physics_data"].speedy_coords))
+        df_dstate, df_ddatas, df_dparams, df_dforcing, _ = f_vjp(cotangent)
+        self.assertFalse(df_dstate.isnan().any_true())
+        self.assertFalse(df_ddatas.isnan().any_true())
+        self.assertFalse(df_dparams.isnan().any_true())
+        self.assertFalse(df_dforcing.isnan().any_true())
+
     def test_surface_fluxes_drag_test(self):
         phi0 = 500. * jnp.ones(XY)
         forog = get_orog_land_sfc_drag(

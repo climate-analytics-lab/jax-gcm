@@ -49,11 +49,31 @@ from __future__ import annotations
 
 import jax.numpy as jnp
 
+from jcm.guarded_math import held_below, masked_divide
 from jcm.physics.aerosol.jam.population import ModalAerosolSpec
 
 # EPSILON(1.0_dp) -- the empty-class / "no activation" threshold throughout
 # the reference routines (e.g. mo_ham_activ.f90:193).
 ZEPS = 2.220446049250313e-16
+
+# Number concentration [m-3] (or mixing ratio [kg-1]) below which an
+# activating population is empty for the purposes of every ratio taken against
+# it (activated fraction, activated-to-available number, in-cloud hydrometeor
+# number to population): one particle per 1e3 m3 of air. The ratio is held
+# constant in the derivative there; its value is unchanged.
+POPULATION_HOLD = 1.0e-3
+
+# Activating number concentration [m-3] below which the ARG supersaturation
+# balance holds the population's number constant in the derivative: one
+# particle per m3 of air exerts no competition for vapour (typical numbers are
+# 1e6..1e9 m-3), and the balance's ``zeta`` carries 1/N.
+ARG_NUMBER_HOLD = 1.0
+
+# Total Gaussian weight [s m-1] of the updraft-PDF bins below which the PDF
+# has no weight on the bin range (every bin >= 7 sigma from the large-scale
+# updraft; the peak weight is 1/(sqrt(2 pi) sigma) ~ 4 for sigma = 0.1 m/s).
+# The weighted-mean fractions are held constant in the derivative there.
+PDF_WEIGHT_HOLD = 1.0e-12
 
 # ---------------------------------------------------------------------------
 # HAM's own physical constants (mo_physical_constants.f90), kept local and
@@ -372,9 +392,10 @@ def ham_updraft_mean(tke, omega, air_density, w_min, fact_tke, n_pdf_bins=None,
                            w_scale=jnp.where(scale_ok, w_scale, 1.0))
     weight = jnp.where(w > ZEPS, pwpdf, 0.0)
     total = jnp.sum(weight, axis=0)
-    ok = scale_ok & (total > 0.0)
     return jnp.where(
-        ok, jnp.sum(w * weight, axis=0) / jnp.where(ok, total, 1.0), 0.0)
+        scale_ok,
+        masked_divide(jnp.sum(w * weight, axis=0), total, hold=PDF_WEIGHT_HOLD),
+        0.0)
 
 
 def ham_updraft(tke, omega, air_density, w_min, fact_tke, n_pdf_bins=None,
@@ -558,7 +579,11 @@ def ham_arg(r_dry, number_vol, a_coef, b_coef, can_activate, sigma_g,
     aw_pos = aw_bcast > 0.0
     sqrt_aw = jnp.where(aw_pos, jnp.sqrt(jnp.where(aw_pos, aw_bcast, 1.0)), 0.0)
     zxi = (2.0 / 3.0) * a_coef[:, jnp.newaxis, ...] * sqrt_aw
-    safe_n = jnp.where(mask1, number_vol, 1.0)
+    # A population below ``ARG_NUMBER_HOLD`` is empty: its number is a constant
+    # in the derivative (the competition for vapour it exerts is nil, and
+    # ``zeta`` carries 1/N).
+    held_n = held_below(number_vol, ARG_NUMBER_HOLD)
+    safe_n = jnp.where(mask1, held_n, 1.0)
     zeta = aw_over_g[jnp.newaxis, ...] ** 1.5 / (
         2.0 * jnp.pi * _RHOH2O * zgamma[jnp.newaxis, ...] * safe_n[:, jnp.newaxis, ...]
     )
@@ -601,9 +626,10 @@ def ham_arg(r_dry, number_vol, a_coef, b_coef, can_activate, sigma_g,
     )   # (n_modes, n_w, *cell)
     top = jnp.sum(fracn * pwpdf[jnp.newaxis, ...], axis=1)
     bot = jnp.sum(pwpdf, axis=0)
-    bot_ok = bot > ZEPS
     number_frac = jnp.where(
-        can_activate, jnp.where(bot_ok, top / jnp.where(bot_ok, bot, 1.0), 0.0), 0.0,
+        can_activate,
+        masked_divide(top, bot, floor=ZEPS, hold=PDF_WEIGHT_HOLD),
+        0.0,
     )
     activated_number = number_frac * number_vol
     cdncact = jnp.sum(activated_number, axis=0)

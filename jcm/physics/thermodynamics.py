@@ -70,6 +70,7 @@ arguments are static Python strings resolved at trace time.
 import jax.numpy as jnp
 
 import jcm.constants as c
+from jcm.guarded_math import masked_divide
 
 #: Sonntag (1990) over liquid water: ``cavl1..cavl5``,
 #: ``mo_echam_convect_tables.f90`` l.42-46.
@@ -433,6 +434,13 @@ def mixed_phase_weight(temperature: jnp.ndarray,
     return jnp.clip((temperature - t_min) / (t_max - t_min), 0.0, 1.0)
 
 
+# Cloud cover [1] at and below which the in-cloud value is a constant in the
+# derivative. The in-cloud value divides a grid-mean by the cover, so its
+# derivative carries ``1 / cover`` and ``x / cover**2``; a cover under one
+# part in a million of the grid cell has no radiative or microphysical weight.
+_IN_CLOUD_COVER_HOLD = 1.0e-6
+
+
 def grid_mean_to_in_cloud(x: jnp.ndarray,
                           cloud_fraction: jnp.ndarray,
                           eps: float = 1e-12,
@@ -475,14 +483,20 @@ def grid_mean_to_in_cloud(x: jnp.ndarray,
     Returns
     -------
     jnp.ndarray
-        In-cloud value, 0 where ``cloud_fraction <= zero_threshold``.
+        In-cloud value, 0 where ``cloud_fraction <= zero_threshold``. Its
+        derivative is held (zero) where ``cloud_fraction`` is at or below
+        ``max(zero_threshold, 1e-6)``.
 
     """
     if zero_threshold is None:
         zero_threshold = eps
-    active = cloud_fraction > zero_threshold
-    cf_safe = jnp.where(active, cloud_fraction, 1.0)
-    return jnp.where(active, x / cf_safe, 0.0)
+    # ``zero_threshold`` may be a traced leaf (``cld_frac_min``), so the hold is
+    # formed with the array maximum unless both are Python floats.
+    if isinstance(zero_threshold, (int, float)):
+        hold = max(float(zero_threshold), _IN_CLOUD_COVER_HOLD)
+    else:
+        hold = jnp.maximum(zero_threshold, _IN_CLOUD_COVER_HOLD)
+    return masked_divide(x, cloud_fraction, floor=zero_threshold, hold=hold)
 
 
 def moist_isobaric_heat_capacity(specific_humidity: jnp.ndarray) -> jnp.ndarray:

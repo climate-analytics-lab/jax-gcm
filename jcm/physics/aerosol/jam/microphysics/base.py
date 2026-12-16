@@ -24,12 +24,35 @@ from typing import ClassVar, Sequence
 import jax
 import jax.numpy as jnp
 
+from jcm.guarded_math import held_where, masked_divide
 from jcm.physics.aerosol.jam.jam_state import JamAerosolState
 from jcm.physics.aerosol.jam.population import ModalAerosolSpec
 from jcm.physics.aerosol.jam.tracer_layout import tracer_specs
 from jcm.physics.physics_term import PhysicsTerm, TracerSpec
 
 _TINY_VOL_DEFAULT = 1.0e-35
+# m^3 kg^-1 -- mode volume below which the volume-weighted kappa is held
+# constant in the derivative: 1e-18 m^3/kg is ~1.5e-15 kg/kg of material
+# (density ~1.5e3 kg/m^3), six orders below a clean-air accumulation-mode
+# loading, so the mode carries no optical or activation weight and the
+# 1/volume factor of the quotient derivative (1e18 and above) would only
+# overflow downstream.
+_HOLD_VOL = 1.0e-18
+# m^3 kg^-1 -- mode volume below which the radius, diameter and density a core
+# diagnoses are held constant in the derivative: about thirty 1.5 nm particles
+# per kg of air (about 3e-5 cm^-3), below any nucleation-mode population that
+# takes part in growth or deposition, and 1.5e-21 kg/kg of material for the
+# larger modes. The radius derivative r / (3 V) stays below about 2e15 there,
+# inside float32. ``_HOLD_VOL`` is a statement about optical and activation
+# weight; a radius is a property of the particles that exist, and a 1.5 nm
+# nucleation mode at 27 cm^-3 already holds 1e-18 m^3/kg yet has a real radius
+# response.
+_HOLD_SIZE_VOL = 1.0e-24
+# kg^-1 -- mode number below which the radii and density a core diagnoses are
+# held constant in the derivative: ~1e3 times M7's own existence threshold
+# (``CMIN_AERNL`` = 1e-10 cm^-3, about 1e-4 kg^-1 of air), so the mode is
+# empty for every downstream consumer.
+_HOLD_NUM = 1.0e-3
 
 
 def _parse_chunk_size_env(*var_names: str) -> int | None:
@@ -246,10 +269,34 @@ class ModalMicrophysicsTerm(PhysicsTerm):
                     tot_mass = tot_mass + m
                     tot_vol = tot_vol + v
                     vol_kappa = vol_kappa + vk
-            safe_vol = jnp.maximum(tot_vol, tiny_vol)
-            kappas.append(jnp.where(tot_vol > tiny_vol, vol_kappa / safe_vol, 0.0))
+            kappas.append(masked_divide(
+                vol_kappa, tot_vol, floor=tiny_vol,
+                hold=max(tiny_vol, _HOLD_VOL), fill=0.0))
             masses.append(tot_mass)
         return tuple(kappas), tuple(masses)
+
+    @staticmethod
+    def hold_near_empty_modes(
+        per_mode: Sequence[jnp.ndarray],
+        volumes: Sequence[jnp.ndarray],
+        numbers: Sequence[jnp.ndarray],
+    ) -> tuple[jnp.ndarray, ...]:
+        """Treat a core's per-mode radius/density as a constant for an empty mode.
+
+        A core derives each mode's radius from the cube root of its dry volume
+        over its number, so for a mode holding next to nothing the derivative
+        with respect to the mode's own mass and number is of order radius over
+        volume (1e12 and above) and has no bearing on anything downstream
+        (every consumer weights it by the mode's mass or number). The value is
+        returned unchanged; where the dry volume [m^3 kg^-1] is at or below
+        ``_HOLD_SIZE_VOL`` or the number [kg^-1] at or below ``_HOLD_NUM`` the
+        cotangent into the core is zero.
+        """
+        out = []
+        for x, vol, num in zip(per_mode, volumes, numbers):
+            empty = ~((vol > _HOLD_SIZE_VOL) & (num > _HOLD_NUM))
+            out.append(held_where(x, empty))
+        return tuple(out)
 
     @staticmethod
     def build_jam_state(

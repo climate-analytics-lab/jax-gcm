@@ -55,6 +55,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx, struct
 
+from jcm.guarded_math import guarded_power, masked_divide
 from jcm.forcing import land_snow_cover
 from jcm.physics.surface.slim.slim_term import SLIM_LAND_KEY
 from jcm.physics.aerosol.jam.emissions.distributors import distribute_surface_flux
@@ -1071,9 +1072,24 @@ def _saltation(ratio, u_star):
     return jnp.where(ratio < 1.0, factor, 0.0) * CD * u_star ** 3
 
 
+#: Number integral ``sum(F / D**3)`` [kg m^-2 s^-1 cm^-3] (``F`` the emitted
+#: mass flux, ``D`` the diameter in cm) and mean particle volume [cm^3] below
+#: which the number-conserving diameter is held in the derivative. 1e-5 is the
+#: integral of 1e-17 kg m^-2 s^-1 of 1 um dust (``F / D**3`` with ``D`` = 1e-4
+#: cm), some six orders below an emitting source's flux; 1e-15 cm^3 is a 0.1 um
+#: particle, below the emitted windows.
+_HOLD_NUMBER_INTEGRAL = 1.0e-5
+_HOLD_MEAN_VOLUME = 1.0e-15
+
+
 def _effective_diameter(mass, number_integral, window_um):
     """``(Σ F / Σ F/D³)^(1/3)`` [m], falling back to the window's centre when idle."""
     fallback = math.sqrt(window_um[0] * window_um[1]) * 1.0e-6
     ok = number_integral > 0.0
-    ratio = jnp.where(ok, mass, 1.0) / jnp.where(ok, number_integral, 1.0)
-    return jnp.where(ok, ratio ** (1.0 / 3.0) * 1.0e-2, fallback)
+    # Below the holds the diameter is a constant in the derivative: a window
+    # with a vanishing emitted number has no particles to size, and the
+    # quotient and cube-root derivatives (1/number, ratio**(-2/3)) overflow.
+    ratio = masked_divide(mass, number_integral, floor=0.0,
+                          hold=_HOLD_NUMBER_INTEGRAL, fill=1.0)
+    cube_root = guarded_power(ratio, 1.0 / 3.0, hold=_HOLD_MEAN_VOLUME)
+    return jnp.where(ok, cube_root * 1.0e-2, fallback)

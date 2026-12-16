@@ -715,6 +715,32 @@ class TestSublimationSnowIceEvapRain_2M:
         assert jnp.all(rain_evap >= 0.0)
 
 
+class TestSublimationDerivativesOfVanishingFlux:
+    """``jvp``/``vjp`` (all-ones, float32, jit) of the falling-ice sublimation are finite
+    for an ice flux that is empty or a trace, where ``ice_sublim * ice_flux_n / ice_flux``
+    divides by the flux (held below ``FALLING_FLUX_HOLD``).
+    """
+
+    @pytest.mark.parametrize("flux", [0.0, 1e-38, 1e-30, 1e-25, 1e-12, 1e-9, 1e-6, 2e-4])
+    def test_finite(self, flux):
+        n = 4
+        x = TestSublimationSnowIceEvapRain_2M()._common_inputs(n)
+        flux_in = _full(n, flux)
+        mask = jnp.array([True] * n)
+
+        def f(ice_flux, ice_flux_n):
+            out = sublimation_snow_and_ice_evaporation_rain(
+                precip_mask=jnp.zeros(n, bool), falling_ice_mask=mask,
+                **dict(x, ice_flux=ice_flux, ice_flux_n=ice_flux_n))
+            return sum(jnp.sum(o) for o in out)
+
+        args = (flux_in, x["ice_flux_n"])
+        _, tan = jax.jit(lambda *a: jax.jvp(f, a, tuple(jnp.ones_like(v) for v in a)))(*args)
+        grads = jax.jit(jax.grad(f, argnums=(0, 1)))(*args)
+        assert bool(jnp.isfinite(tan))
+        assert all(bool(jnp.all(jnp.isfinite(g))) for g in grads)
+
+
 class TestSedimentationIce_2M:
     def _realistic_inputs(self, n: int):
         air_density = jnp.full((n,), 0.45, dtype=jnp.float32)

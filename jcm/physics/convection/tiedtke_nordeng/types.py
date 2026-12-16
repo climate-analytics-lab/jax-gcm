@@ -21,6 +21,15 @@ import tree_math
 #: ``cevapcu_coefficient``, so the two cannot drift apart.
 ECHAM_CEVAPCU_COEFFICIENT = 1.93e-6
 
+#: Mass flux [kg m-2 s-1] at or below which a plume (or downdraft) is empty for
+#: the derivative of its intensive properties (static energy, humidity,
+#: condensate, wind), which are the plume's fluxes over its mass flux: 1e-8 is
+#: 1e-5 of the smallest cloud-base flux the closure sets (``cu_mfub1_min`` =
+#: 1e-3) and 1e-3 of the 1 % of the base flux below which the ascent test ends
+#: the plume (``switches.ASCENT_MIN_FLUX_FRACTION``). The values keep ECHAM's
+#: floor ``cmfcmin`` (1e-10); only their derivative is held.
+PLUME_FLUX_HOLD = 1.0e-8
+
 
 #: Fields of :class:`ConvectionParameters` that are static
 #: (``pytree_node=False``): the widths of the surrogates that define the

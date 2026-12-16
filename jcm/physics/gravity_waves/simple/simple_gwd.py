@@ -21,6 +21,7 @@ from typing import NamedTuple, Tuple, Optional
 import tree_math
 
 import jcm.constants as c
+from jcm.guarded_math import clamped_divide
 
 
 @tree_math.struct
@@ -106,6 +107,24 @@ def _safe_hypot(x: jnp.ndarray, y: jnp.ndarray) -> jnp.ndarray:
     square = x**2 + y**2
     positive = square > 0.0
     return jnp.where(positive, jnp.sqrt(jnp.where(positive, square, 1.0)), 0.0)
+
+
+#: Surface wind speed [m/s] at or below which the launch direction is a constant
+#: in the derivative: a surface wind of a millimetre per second has no
+#: meaningful direction (the Hines port floors its wind components at the same
+#: speed), and the direction's derivative ``1 / |U|`` is not carried further.
+_LAUNCH_DIRECTION_HOLD = 1.0e-3
+
+
+def _launch_direction(u_sfc: jnp.ndarray, v_sfc: jnp.ndarray):
+    """Return the unit vector along the surface wind, zero for a calm column.
+
+    ``(u, v) / max(|U|, 1e-10)``; its derivative is held at and below
+    ``_LAUNCH_DIRECTION_HOLD``.
+    """
+    speed = _safe_hypot(u_sfc, v_sfc)
+    return (clamped_divide(u_sfc, speed, floor=1e-10, hold=_LAUNCH_DIRECTION_HOLD),
+            clamped_divide(v_sfc, speed, floor=1e-10, hold=_LAUNCH_DIRECTION_HOLD))
 
 
 @jax.jit
@@ -287,9 +306,7 @@ def simple_gwd(
     # Unit launch direction = the low-level *wind* direction (τ points opposite
     # it). ``_safe_hypot`` + floor keep the calm cone-tip finite; on a calm
     # column ``launch_mag`` is zero, so the direction it multiplies is moot.
-    launch_speed = jnp.maximum(_safe_hypot(u_sfc, v_sfc), 1e-10)
-    dir_x = u_sfc / launch_speed
-    dir_y = v_sfc / launch_speed
+    dir_x, dir_y = _launch_direction(u_sfc, v_sfc)
 
     # Wind projected onto the launch direction. A non-positive projection is a
     # critical level: the saturation stress there is zero, so the running

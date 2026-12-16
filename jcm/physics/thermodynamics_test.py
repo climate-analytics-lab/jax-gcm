@@ -638,3 +638,74 @@ class SonntagExtremeColdTest(unittest.TestCase):
         qsat = thermo.qsat_from_es(thermo.es_ice(jnp.asarray(48.6, jnp.float32)),
                                    jnp.asarray(4.0, jnp.float32))
         self.assertTrue(np.isfinite(float(jnp.asarray(1e-6, jnp.float32) / qsat)))
+
+
+class TestInCloudDerivativeHold(unittest.TestCase):
+    """The in-cloud value of a near-empty cover has a held derivative."""
+
+    COVERS = (0.0, 1e-38, 1e-30, 1e-25, 1e-12, 1e-6, 1e-3, 0.5)
+
+    def test_derivatives_finite_and_value_the_plain_quotient(self):
+        def f(x, cf):
+            return thermo.grid_mean_to_in_cloud(x, cf, zero_threshold=0.0)
+
+        def plain(x, cf):
+            active = cf > 0.0
+            return jnp.where(active, x / jnp.where(active, cf, 1.0), 0.0)
+
+        for cover in self.COVERS:
+            x = jnp.full((5,), 1e-4, jnp.float32)
+            cf = jnp.full((5,), cover, jnp.float32)
+            ones = (jnp.ones_like(x), jnp.ones_like(cf))
+            np.testing.assert_array_equal(
+                np.asarray(jax.jit(f)(x, cf)), np.asarray(jax.jit(plain)(x, cf)))
+            _, tangent = jax.jit(lambda a, b: jax.jvp(f, (a, b), ones))(x, cf)
+            out, vjp = jax.vjp(f, x, cf)
+            cotangent = jax.jit(vjp)(jnp.ones_like(out))
+            for leaf in (tangent, *cotangent):
+                self.assertTrue(bool(jnp.isfinite(leaf).all()), cover)
+            if 0.0 < cover <= 1e-6:
+                # Held: the in-cloud value of an empty cover is a constant.
+                self.assertEqual(float(jnp.abs(tangent).max()), 0.0, cover)
+                self.assertEqual(float(jnp.abs(cotangent[1]).max()), 0.0, cover)
+        # The plain quotient carries 1 / cover there.
+        plain_tangent = jax.jvp(
+            plain, (jnp.float32(1e-4), jnp.float32(1e-30)),
+            (jnp.float32(1.0), jnp.float32(0.0)))[1]
+        self.assertGreater(float(plain_tangent), 1e29)
+
+    def test_traced_threshold(self):
+        """``zero_threshold`` may be a traced parameter leaf."""
+        def f(x, cf, thr):
+            return thermo.grid_mean_to_in_cloud(x, cf, zero_threshold=thr)
+
+        out = jax.jit(f)(jnp.float32(1e-4), jnp.float32(0.5), jnp.float32(2e-3))
+        self.assertAlmostEqual(float(out), 2e-4, places=8)
+        g = jax.jit(jax.grad(f, argnums=(0, 1)))(
+            jnp.float32(1e-4), jnp.float32(1e-9), jnp.float32(0.0))
+        self.assertTrue(all(bool(jnp.isfinite(v)) for v in g))
+
+        # The hold is ``max(zero_threshold, 1e-6)`` for a traced threshold too.
+        # A cover between the threshold and the hold keeps its value (the plain
+        # quotient) and has a zero derivative in both AD modes; a cover above
+        # both has the quotient's own derivative, ``(1/cf, -x/cf**2)``.
+        x = jnp.float32(1e-4)
+        thr = jnp.float32(1e-9)
+        for cover, held in ((5e-7, True), (1e-6, True), (3e-3, False)):
+            cf = jnp.float32(cover)
+            np.testing.assert_allclose(float(jax.jit(f)(x, cf, thr)), 1e-4 / cover,
+                                       rtol=1e-6)
+            tangent = jax.jit(lambda a, b, t: jax.jvp(
+                f, (a, b, t), (jnp.float32(1.0), jnp.float32(1.0), jnp.float32(0.0))
+            ))(x, cf, thr)[1]
+            grads = jax.jit(jax.grad(f, argnums=(0, 1)))(x, cf, thr)
+            if held:
+                self.assertEqual(float(tangent), 0.0, cover)
+                self.assertEqual((float(grads[0]), float(grads[1])), (0.0, 0.0), cover)
+            else:
+                np.testing.assert_allclose(float(grads[0]), 1.0 / cover, rtol=1e-5)
+                np.testing.assert_allclose(float(grads[1]), -1e-4 / cover ** 2, rtol=1e-5)
+        # A threshold above the floor of 1e-6 is itself the hold.
+        thr = jnp.float32(2e-3)
+        g = jax.jit(jax.grad(f, argnums=(0, 1)))(x, jnp.float32(3e-3), thr)
+        np.testing.assert_allclose(float(g[0]), 1.0 / 3e-3, rtol=1e-5)

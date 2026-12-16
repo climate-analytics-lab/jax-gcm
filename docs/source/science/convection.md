@@ -250,6 +250,23 @@ is Betts & Miller (1986) as simplified by Frierson, D.M.W. (2007), *J. Atmos. Sc
   published exactly as ``tiedtke_nordeng_convection`` produces it, with no
   rescale between the scheme and the published tendencies.
 
+- `differentiability` — the intensive properties of a plume (static energy,
+  humidity, condensate, wind: its fluxes divided by its mass flux), the
+  fractions of rain evaporated and the flux per unit shaft area, the sub-cloud
+  taper's mass ratio and the Betts-Miller ratios are constants in the
+  derivative while their reservoir is below a named threshold
+  ({doc}`../design/finite_derivatives`). The values keep ECHAM's floors
+  (``cmfcmin`` = 1e-10 kg m⁻² s⁻¹ for the plume flux). The plume (and downdraft
+  and in-plume tracer) mass flux is held below 1e-8 kg m⁻² s⁻¹, 1e-5 of the
+  smallest cloud-base flux the closure sets and 1e-3 of the 1 % of the base flux
+  below which the ascent test ends a plume; rain flux below 1e-12 kg m⁻² s⁻¹; the
+  sub-cloud mass below 1e-3 Pa, far under the thinnest layer. Betts-Miller holds
+  CAPE below 1e-3 J/kg (its ``taucape`` scaling divides by the root), column
+  precipitation below 1e-12 kg m⁻² per step, the CHANGEQREF humidity integral
+  below 1e-9 kg/kg Pa and the boundary-layer moistening below 1e-9 kg m⁻² per
+  step. The water the precipitation-flux floor creates is differentiated only
+  where it exceeds 1e-12 kg m⁻² s⁻¹, its value being the floor's.
+
 **Status & known limitations.**
 - A ``cubase`` column whose sub-cloud layer loses moisture (vertical
   diffusion carrying more out through the cloud base than the surface and

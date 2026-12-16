@@ -94,6 +94,7 @@ import jax
 import jax.numpy as jnp
 from jax import jit
 
+from jcm.guarded_math import guarded_sqrt
 from jcm.terrain import TerrainData
 from jcm.forcing import ForcingData, land_wetness
 from jcm.physics.speedy.params import (
@@ -670,7 +671,9 @@ def _extrapolate_to_surface(
 
     t0 = t1_sea + terrain.fmask * (t1_land - t1_sea)
     rho = c.p0 * psa / (c.rd * t0)
-    rho_wind = rho * jnp.sqrt(u_wind ** 2 + v_wind ** 2 + sfp.vgust ** 2)
+    # The gust term keeps the speed off the cone tip; a configuration that sets
+    # it to zero still has a calm column, whose speed has no slope.
+    rho_wind = rho * guarded_sqrt(u_wind ** 2 + v_wind ** 2 + sfp.vgust ** 2)
 
     rh_bottom = physics_data.humidity.rh[-1]
     q_bottom = state.specific_humidity[-1]

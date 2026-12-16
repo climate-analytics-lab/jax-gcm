@@ -26,11 +26,34 @@ every rung of the ladder and no step is ever usable — the failure would be a
 property of the grid, not of the term. One column at a chosen sounding makes
 every branch the term takes one this file picked.
 
-**Two operating points.** ``stable`` is a subtropical column with no convection
-and no orography; ``convecting`` is a moist tropical column over a hill, where
-convection, precipitation and the orographic drag are all active. Several terms
-are differentiable at one and sit on an activation boundary at the other, and
-that difference is itself the result.
+**Two regular operating points.** ``stable`` is a subtropical column with no
+convection and no orography; ``convecting`` is a moist tropical column over a
+hill, where convection, precipitation and the orographic drag are all active.
+Several terms are differentiable at one and sit on an activation boundary at
+the other, and that difference is itself the result.
+
+**A fade sweep at the ``convecting`` point, checked for finiteness only.** A
+real column holds reservoirs that are exactly zero (a clear cell's cloud water,
+the rain flux below a dry layer, an aerosol mode nothing has been emitted
+into, the wind of a calm night) and others many decades above underflow but far
+below anything a scheme treats as present, and a derivative can be non-finite
+only there: a denominator just above a mask threshold, an exact zero under a
+root while its neighbours are live, a mode that has number but no mass. The
+regular points reach none of that, and setting every reservoir to one tiny
+value at once gates most paths off (no rain, no wet deposition). So the
+finiteness case of each term at ``convecting`` also differentiates the column
+with *one family* of reservoirs (``_FADE_FAMILIES``: aerosol mode mass, mode
+number, gases, cloud condensate, cloud number, precipitation and convective
+fluxes, cover, wind, TKE, sub-grid orography, optical depth, and ``all`` of
+them) multiplied by each factor of ``_FADE_FACTORS`` (1e-8, 1e-20, 1e-32 and
+exactly 0; fewer for the radiation terms) while everything else stays live.
+Families are matched by leaf name, so a new tracer falls into one by pattern,
+and a family with no non-zero leaf in a term's inputs is skipped. The
+aerosol-cloud composition's own terms are swept the same way. The derivatives
+are taken along all-ones directions through the one compiled program of the
+term (``_shared_jit``). Only finiteness is asserted: a derivative a scheme
+deliberately holds at zero below a threshold has no two-sided difference
+quotient to be compared with.
 
 **The column's geometry is held fixed.** ``MoistAirColumnState`` publishes
 pressure, density, layer thickness and heights as deterministic functions of
@@ -68,6 +91,7 @@ That is where a masked fractional power of a parameter times a vanishing field
 from __future__ import annotations
 
 import dataclasses
+import re
 
 import jax
 import jax.numpy as jnp
@@ -928,6 +952,122 @@ def _replay(point_name: str, idealized: bool = False,
     return _REPLAY_CACHE[key]
 
 
+# The reservoir families of the fade sweep, each a pattern fully matched
+# against a float leaf's own name (the field of a diagnostics struct, the key
+# of a dict, the name of a tracer), in every state, carry, diagnostic and
+# terrain structure a term is handed. Leaves that no family names (temperature,
+# humidity, pressure, and intensive properties such as effective radius or
+# single-scattering albedo) are never faded.
+_FADE_FAMILIES = {
+    "mode_mass": r"m_\w+",
+    "mode_number": r"n_\w+",
+    "gases": r"g_\w+",
+    # Grid-mean and in-cloud condensate, liquid and ice together; the
+    # sub-families below are the same leaves split by phase.
+    "condensate": (
+        r"q[cirs]|q[ci]_conv|conv_detrainment_q[ci]"
+        r"|incloud_(liquid|ice|rain_formation|snow_formation|riming)"),
+    "cloud_number": r"q(nc|ni)(_prev)?|droplet_number",
+    # Precipitation, convective mass flux and the rates of the processes that
+    # make them.
+    "fluxes": (
+        r"(rain|snow|precip)_flux|precip_(rain|snow|conv|conv_snow|formation"
+        r"|formation_rate|evaporation_rate|floor_source)|precipitation"
+        r"|condensate_evaporation_rate|rain_formation_warm|rain_from_melt"
+        r"|mass_flux_(up|down)"),
+    "cover": (
+        r"cloud_fraction(_prev)?|process_cloud_fraction"
+        r"|total_cloud_cover(_tau)?|(deep|shallow|midlevel)_frequency"
+        r"|precip_evap_fraction|precip_efficiency"),
+    # The wind, the speeds and friction velocity derived from it, and the
+    # surface stresses.
+    "wind": (
+        r"[uv]_wind|wind_(10m(_[uv])?(_tile|_current_relative)?"
+        r"|speed(_tile|_relative_to_current)?|[uv](_tile)?)"
+        r"|surface_friction_velocity(_tile)?"
+        r"|(surface_|bulk_)?(stress|momentum_flux)_[uv]"),
+    "tke": r"tke|thv_variance",
+    "orography": r"oro(std|sig|gam|the|pic|val)",
+    "optical_depth": r"aod_\w+|natural_od550_\w+",
+    # The same leaves as ``condensate``, by phase.
+    "condensate_liquid": r"qc|qc_conv|conv_detrainment_qc|incloud_liquid",
+    "condensate_ice": r"qi|qi_conv|conv_detrainment_qi|incloud_ice",
+}
+# Families that are a part of another, and so are not repeated in ``all``.
+_FADE_SUBFAMILIES = ("condensate_liquid", "condensate_ice")
+_FADE_FAMILIES["all"] = "|".join(
+    f"(?:{pattern})" for name, pattern in _FADE_FAMILIES.items()
+    if name not in _FADE_SUBFAMILIES)
+_FADE_MATCHERS = {name: re.compile(pattern)
+                  for name, pattern in _FADE_FAMILIES.items()}
+
+# Multipliers: three decades spread over the range a reservoir can sit at
+# above underflow (1e-8, 1e-20, 1e-32) and exactly 0. A faded leaf of a
+# near-empty mixed state fails over a band of several decades, not at a single
+# magnitude (the cover and mode-mass bands of a failing scheme span 7 to 35
+# decades), so this spacing reaches them; the spacing is also what keeps the
+# sweep within its run-time budget in a serial CI shard.
+_FADE_FACTORS = (1e-8, 1e-20, 1e-32, 0.0)
+
+# The base point the sweep runs at. ``convecting`` has rain, cloud, convection
+# and orography descriptors live, so it reaches the most families, and every
+# scheme found failing under the sweep fails at both bases; a sweep at the
+# second base would double the run time (every variant is a jvp and a vjp
+# through a term) for the same mixed states. The regular finiteness checks run
+# at both.
+_FADE_POINT = "convecting"
+
+# Host plumbing that carries no reservoir and is not part of the state.
+_FADE_SKIP_KEYS = ("_dt_seconds", "_band_config", "_tendency_run")
+
+
+def _map_named(node, fn, name: str = ""):
+    """``node`` with ``fn(name, leaf)`` applied to every float array leaf.
+
+    Walks tuples, dicts and dataclasses, naming a leaf by its own field or
+    key. Everything else is returned as it is.
+    """
+    if isinstance(node, (tuple, list)):
+        return type(node)(_map_named(x, fn, name) for x in node)
+    if isinstance(node, dict):
+        return {k: node[k] if k in _FADE_SKIP_KEYS
+                else _map_named(node[k], fn, str(k)) for k in node}
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        return dataclasses.replace(node, **{
+            f.name: _map_named(getattr(node, f.name), fn, f.name)
+            for f in dataclasses.fields(node)})
+    if (isinstance(node, (jax.Array, np.ndarray)) and name
+            and jnp.issubdtype(node.dtype, jnp.floating)):
+        return fn(name, node)
+    return node
+
+
+def _fade(tree, family: str, factor: float):
+    """``tree`` with every leaf of ``family`` multiplied by ``factor``.
+
+    A Python scalar factor keeps each leaf's dtype and weak-type, so a faded
+    argument has the aval of the base one and reuses its compiled program.
+    """
+    matcher = _FADE_MATCHERS[family]
+    return _map_named(
+        tree, lambda name, leaf: (leaf * factor if matcher.fullmatch(name)
+                                  else leaf))
+
+
+def _live_families(tree) -> list[str]:
+    """Return the families with at least one non-zero leaf in ``tree``."""
+    live = set()
+
+    def note(name, leaf):
+        if np.any(np.asarray(leaf) != 0.0):
+            live.update(fam for fam, m in _FADE_MATCHERS.items()
+                        if m.fullmatch(name))
+        return leaf
+
+    _map_named(tree, note)
+    return [fam for fam in _FADE_FAMILIES if fam in live]
+
+
 def _convergent_carry(physics, coords, vertical, state, point):
     """Return the cold-start carry, under ``point.convergence`` if it has one.
 
@@ -1022,12 +1162,15 @@ def _drop_outputs(out: dict, skip_outputs: tuple[str, ...]) -> dict:
 
 
 def _term_function(replay: _Replay, term_name: str,
-                   outputs: str = "all", skip_outputs: tuple[str, ...] = ()):
+                   outputs: str = "all", skip_outputs: tuple[str, ...] = (),
+                   jitted: bool = False):
     """``(state, diagnostics, forcing, terrain) -> (tendency, provided)``.
 
     ``diagnostics`` here is only the part that is an independent input: the
     plumbing keys and the state-derived column geometry are closed over (see
-    the module docstring).
+    the module docstring). ``jitted`` compiles every term, not only RRTMGP,
+    through ``_shared_jit``: the fade sweep calls the term hundreds of times
+    and each eager call dispatches every operation of it.
     """
     term = next(t for t in replay.physics.terms if t.name == term_name)
     snapshot = replay.snapshots[term_name]
@@ -1037,7 +1180,7 @@ def _term_function(replay: _Replay, term_name: str,
             if not k.startswith("_") and k not in _FIXED_GEOMETRY}
     provides = tuple(term.provides)
 
-    def call(state, free_diagnostics, forcing, terrain):
+    def call(state, free_diagnostics, forcing, terrain, fixed=fixed):
         tendency, updated = term(
             state, {**fixed, **free_diagnostics}, forcing, terrain)
         out = {
@@ -1052,14 +1195,51 @@ def _term_function(replay: _Replay, term_name: str,
             out.update({k: updated[k] for k in provides if k in updated})
         return _drop_outputs(out, skip_outputs)
 
-    if term_name == "rrtmgp_radiation":
+    if jitted or term_name == "rrtmgp_radiation":
         # Compiled once rather than dispatched op by op: RRTMGP is thousands
         # of primitives, and eagerly each one gets its own CPU executable,
         # which takes the process past the kernel's memory-map limit
         # (vm.max_map_count) partway through the step ladder and aborts it.
-        call = jax.jit(call)
+        # The program is cached per term and takes the array leaves of the
+        # closed-over inputs as arguments, so every operating point of a
+        # composition (they share shapes) reuses one compilation: tracing
+        # the vjp and jvp of this term is the largest single cost of the
+        # module.
+        call = _shared_jit(term, call, fixed, (outputs, skip_outputs))
     return call, (replay.state, free, _term_forcing(replay, term_name),
                   _term_terrain(replay, term_name))
+
+
+_SHARED_JIT: dict[int, object] = {}
+
+
+def _shared_jit(term, call, fixed, variant):
+    """Return ``call`` as one cached jitted program with ``fixed`` as arguments.
+
+    The array leaves of ``fixed`` are traced arguments; its other leaves
+    (the step length, the band configuration) are the same at every
+    operating point and stay closed over, as does ``term``. The cache is keyed
+    by the term object, which a replay's physics holds for every point, and
+    by which outputs ``call`` returns (``variant``).
+    """
+    leaves, treedef = jax.tree.flatten(fixed)
+    is_array = [isinstance(x, (jax.Array, np.ndarray)) for x in leaves]
+    static = [None if a else x for a, x in zip(is_array, leaves)]
+
+    def rebuild(dynamic):
+        it = iter(dynamic)
+        return jax.tree.unflatten(
+            treedef, [next(it) if a else x for a, x in zip(is_array, static)])
+
+    key = (id(term), variant, treedef, tuple(is_array))
+    if key not in _SHARED_JIT:
+        _SHARED_JIT[key] = jax.jit(
+            lambda state, free, forcing, terrain, dynamic: call(
+                state, free, forcing, terrain, rebuild(dynamic)))
+    shared = _SHARED_JIT[key]
+    dynamic = [x for a, x in zip(is_array, leaves) if a]
+    return lambda state, free, forcing, terrain: shared(
+        state, free, forcing, terrain, dynamic)
 
 
 def _assert_derivatives_are_finite(f, args, label):
@@ -1081,6 +1261,69 @@ def _assert_derivatives_are_finite(f, args, label):
             if is_float(leaf):
                 assert np.all(np.isfinite(np.asarray(leaf))), (
                     f"{label}: a {mode}-mode derivative is not finite")
+
+
+def _unit_direction(tree):
+    """All-ones tangent (or cotangent) for ``tree``, ``float0`` on integer leaves."""
+    return jax.tree.map(
+        lambda x: (jnp.ones_like(x)
+                   if jnp.issubdtype(jnp.result_type(x), jnp.floating)
+                   else np.zeros(jnp.shape(x), jax.dtypes.float0)), tree)
+
+
+def _assert_unit_derivatives_are_finite(f, args, label):
+    """One jvp and one vjp along all-ones directions, both finite everywhere.
+
+    The all-ones direction touches every input, so the Jacobian's partial
+    derivatives are what is probed whatever the leaf's magnitude (a direction
+    scaled to a faded leaf's RMS would shrink with it). A failure names the
+    first non-finite leaf.
+    """
+    primal, vjp_fun = jax.vjp(f, *args)
+    _, forward = jax.jvp(f, args, _unit_direction(args))
+    reverse = vjp_fun(_unit_direction(primal))
+    for mode, tree in (("forward", forward), ("reverse", reverse)):
+        names = _leaf_names(tree)
+        for name, leaf in zip(names, jax.tree.leaves(tree)):
+            if jnp.issubdtype(jnp.result_type(leaf), jnp.floating):
+                assert np.all(np.isfinite(np.asarray(leaf))), (
+                    f"{label}: the {mode}-mode derivative leaf {name!r} is "
+                    f"not finite")
+
+
+# One RRTMGP derivative run takes ~8 s on the CPU backend (milliseconds to
+# seconds for every other term), which makes it most of the sweep's run time.
+# The radiation terms are therefore swept with two factors and with the
+# families that set what a radiation scheme integrates (condensate, cover,
+# aerosol optical depth, and all of them together); the others (fluxes, wind,
+# TKE, orography, number, gases) reach it only as unused inputs.
+_RADIATION_FADE_FACTORS = (1e-20, 0.0)
+_RADIATION_FADE_FAMILIES = ("condensate", "cover", "optical_depth", "all")
+_RADIATION_TERMS = ("rrtmgp_radiation", "grey_two_stream_radiation")
+
+
+def _fade_factors(term_name: str) -> tuple[float, ...]:
+    return (_RADIATION_FADE_FACTORS if term_name in _RADIATION_TERMS
+            else _FADE_FACTORS)
+
+
+def _fade_families(term_name: str) -> tuple[str, ...]:
+    return (_RADIATION_FADE_FAMILIES if term_name in _RADIATION_TERMS
+            else tuple(_FADE_FAMILIES))
+
+
+def _assert_derivatives_survive_fading(f, args, label, subtests, term_name):
+    """Every family of ``_FADE_FAMILIES`` at every factor, one subtest each."""
+    factors = _fade_factors(term_name)
+    families = _fade_families(term_name)
+    for family in _live_families(args):
+        if family not in families:
+            continue
+        for factor in factors:
+            with subtests.test(family=family, factor=factor):
+                _assert_unit_derivatives_are_finite(
+                    f, _fade(args, family, factor),
+                    f"{label} with {family} x {factor:g}")
 
 
 def _cases(attribute):
@@ -1136,7 +1379,7 @@ def test_drop_outputs_drops_keys_and_struct_fields():
 
 
 @pytest.mark.parametrize("point_name", sorted(_POINTS))
-def test_grey_radiation_term_derivatives_are_finite(point_name):
+def test_grey_radiation_term_derivatives_are_finite(point_name, subtests):
     """The idealized grey radiation term, checked as a scheme of its own.
 
     It is not part of the ECHAM composition, so it is replayed inside the
@@ -1144,9 +1387,13 @@ def test_grey_radiation_term_derivatives_are_finite(point_name):
     finiteness check as every ECHAM term.
     """
     f, args = _term_function(
-        _replay(point_name, idealized=True), "grey_two_stream_radiation")
-    _assert_derivatives_are_finite(
-        f, args, f"grey_two_stream_radiation/{point_name}")
+        _replay(point_name, idealized=True), "grey_two_stream_radiation",
+        jitted=True)
+    label = f"grey_two_stream_radiation/{point_name}"
+    _assert_derivatives_are_finite(f, args, label)
+    if point_name == _FADE_POINT:
+        _assert_derivatives_survive_fading(
+            f, args, label, subtests, "grey_two_stream_radiation")
 
 
 @pytest.mark.parametrize("point_name", sorted(_POINTS))
@@ -1166,10 +1413,128 @@ def test_grey_radiation_term_against_a_reference(point_name):
 
 
 @pytest.mark.parametrize("term_name,point_name", _cases("xfail_finiteness"))
-def test_term_derivatives_are_finite(term_name, point_name):
-    """No term turns a finite forward pass into a non-finite derivative."""
-    f, args = _term_function(_replay(point_name), term_name)
-    _assert_derivatives_are_finite(f, args, f"{term_name}/{point_name}")
+def test_term_derivatives_are_finite(term_name, point_name, subtests):
+    """No term turns a finite forward pass into a non-finite derivative.
+
+    Also with each reservoir family faded in turn (``_FADE_FAMILIES``).
+    """
+    f, args = _term_function(_replay(point_name), term_name, jitted=True)
+    label = f"{term_name}/{point_name}"
+    _assert_derivatives_are_finite(f, args, label)
+    if point_name == _FADE_POINT:
+        _assert_derivatives_survive_fading(f, args, label, subtests, term_name)
+
+
+# The terms of the aerosol-cloud composition that the ``echam`` composition
+# does not have, swept at ``_FADE_POINT``. A term that is in both compositions
+# is the same program and is swept there (it does not read the JAM tracers).
+# ``lohmann_2m_microphysics`` is swept here, in the aerosol-cloud composition
+# that feeds it droplet and ice number; a 2M composition of its own would be a
+# further forward pass of the whole package for the same term.
+_FADE_TERMS = {
+    "echam_jam_2m": (
+        "aerosol_carry_seeder", "jam_cloud_borne_store",
+        "reset_emission_fluxes", "jam_seasalt_emissions",
+        "jam_dms_emissions", "jam_dust_emissions",
+        "tracer_vertical_diffusion", "convective_tracer_transport",
+        "jam_prescribed_oxidants", "jam_sulfur_gas_chemistry",
+        "jam_placeholder_microphysics", "jam_optics", "arg_activation",
+        "jam_ice_nucleation", "jam_sedimentation", "jam_dry_deposition",
+        "lohmann_2m_microphysics", "jam_cloud_borne_exchange",
+        "jam_aqueous_sulfur", "jam_wet_deposition"),
+}
+# (composition, term, point) cells whose derivative is not finite under some
+# fade, each with the site and the reason; strict, like
+# ``_Check.xfail_finiteness``.
+_FADE_XFAILS: dict[tuple[str, str, str], str] = {}
+
+
+def _fade_cases():
+    cases = []
+    for composition, terms in _FADE_TERMS.items():
+        for term_name in terms:
+            reason = _FADE_XFAILS.get((composition, term_name, _FADE_POINT))
+            cases.append(pytest.param(
+                composition, term_name, _FADE_POINT,
+                id=f"{composition}-{term_name}-{_FADE_POINT}",
+                marks=([pytest.mark.xfail(
+                    strict=True, reason=reason, raises=AssertionError)]
+                    if reason else [])))
+    return cases
+
+
+@pytest.mark.parametrize("composition,term_name,point_name", _fade_cases())
+def test_term_derivatives_are_finite_under_fading(
+        composition, term_name, point_name, subtests):
+    """The fade sweep of the aerosol-cloud and 2M compositions' terms."""
+    f, args = _term_function(
+        _replay(point_name, composition=composition), term_name, jitted=True)
+    label = f"{composition}/{term_name}/{point_name}"
+    _assert_derivatives_are_finite(f, args, label)
+    _assert_derivatives_survive_fading(f, args, label, subtests, term_name)
+
+
+def test_every_faded_term_is_covered():
+    """``_FADE_TERMS`` is the aerosol-cloud composition's terms the ``echam`` one lacks."""
+    echam = {t.name for t in _FACTORIES["echam"]().terms}
+    names = tuple(t.name for t in _FACTORIES["echam_jam_2m"]().terms
+                  if t.name not in echam)
+    swept = set(_FADE_TERMS["echam_jam_2m"])
+    assert swept == set(names), (names, swept)
+
+
+def test_fade_scales_the_leaves_of_a_family_by_name():
+    """A family's leaves are multiplied, by the leaf's own name, and no others.
+
+    Integer leaves, and names in no family, are untouched; the sub-families
+    are parts of ``condensate``, and ``all`` is every other family together.
+    """
+    ones = lambda: jnp.full((3,), 2.0, jnp.float32)
+    tree = ({
+        "tracers": {"qc": ones(), "qi": ones(), "qnc": ones(),
+                    "m_so4_acc": ones(), "n_acc": ones(), "g_so2": ones()},
+        "u_wind": ones(), "temperature": ones(),
+        "clouds": {"rain_flux": ones(), "cloud_fraction": ones(),
+                   "r_eff_liq": ones(), "aod_total": ones()},
+        "vd": {"tke": ones(), "km": ones(), "wind_10m_reduction": ones(),
+               "wind_10m_u": ones()},
+        "ktype": jnp.ones((3,), jnp.int32), "orostd": ones(),
+    },)
+
+    def leaves(node, out):
+        for key, value in node.items():
+            if isinstance(value, dict):
+                leaves(value, out)
+            else:
+                out[key] = value
+        return out
+
+    by_family = {
+        "mode_mass": {"m_so4_acc"}, "mode_number": {"n_acc"},
+        "gases": {"g_so2"}, "condensate": {"qc", "qi"},
+        "condensate_liquid": {"qc"}, "condensate_ice": {"qi"},
+        "cloud_number": {"qnc"}, "fluxes": {"rain_flux"},
+        "cover": {"cloud_fraction"}, "wind": {"u_wind", "wind_10m_u"},
+        "tke": {"tke"}, "orography": {"orostd"},
+        "optical_depth": {"aod_total"},
+    }
+    by_family["all"] = set().union(*(
+        v for k, v in by_family.items() if k not in _FADE_SUBFAMILIES))
+    assert set(by_family) == set(_FADE_FAMILIES)
+    for family, faded_names in by_family.items():
+        got = leaves(_fade(tree, family, 0.5)[0], {})
+        for name, value in got.items():
+            if name == "ktype":
+                assert value.dtype == jnp.int32
+                np.testing.assert_array_equal(np.asarray(value), 1)
+                continue
+            expected = 1.0 if name in faded_names else 2.0
+            np.testing.assert_array_equal(
+                np.asarray(value), np.float32(expected),
+                err_msg=f"{family}/{name}")
+            assert value.dtype == jnp.float32
+    assert _live_families(tree) == list(_FADE_FAMILIES)
+    assert _live_families(({"qc": jnp.zeros(3), "tke": ones()},)) == ["tke", "all"]
 
 
 @pytest.mark.parametrize("term_name,point_name", _cases("xfail_reference"))

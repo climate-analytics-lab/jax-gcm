@@ -161,10 +161,14 @@ def test_default_type_gradient_matches_lagged_humidity_response():
             np.testing.assert_allclose(forward, difference, rtol=1e-5, atol=1e-10)
             np.testing.assert_allclose(reverse, difference, rtol=1e-5, atol=1e-10)
 
-        # Opting into a surrogate changes derivatives only.
+        # Opting into a surrogate changes derivatives only: the two forward
+        # programs are compared like for like. The primal a tangent program
+        # returns is the same arithmetic compiled together with the tangent,
+        # which XLA may contract differently in the last bits.
         opt_in = jax.jit(lambda s: output(s, params.replace(
             deep_convergence_width=2e-7)))(one)
-        np.testing.assert_array_equal(value, opt_in)
+        np.testing.assert_array_equal(evaluate(one), opt_in)
+        np.testing.assert_allclose(value, opt_in, rtol=1e-12)
 
 
 def _grad_wrt(field, base=None):

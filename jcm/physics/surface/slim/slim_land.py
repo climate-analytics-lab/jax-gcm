@@ -38,6 +38,7 @@ import jax.numpy as jnp
 from flax import struct
 
 import jcm.constants as c
+from jcm.guarded_math import masked_divide
 from jcm.physics.surrogate_gradient import with_surrogate_gradient
 
 __all__ = [
@@ -378,6 +379,13 @@ def evaporation_factor(beta, snow_on, exchange_velocity, evaporative_resistance,
     return beta_eff / (chu * resistance)
 
 
+#: Evaporative demand ``factor·rate·Δt`` [kg m-2] below which the limiter's
+#: scale ``available/demand`` has a held (zero) derivative: 1e-9 kg m-2 is
+#: 1e-3 µm of water, so a demand that small cannot exhaust a bucket and the
+#: ratio's 1/demand slope has no downstream weight.
+_EVAPORATION_DEMAND_HOLD = 1.0e-9
+
+
 def cap_evaporation_factor(factor, potential_rate, available_water, dt):
     """Scale the factor so one step cannot evaporate more than the land holds.
 
@@ -391,7 +399,12 @@ def cap_evaporation_factor(factor, potential_rate, available_water, dt):
     demand = factor * potential_rate * dt
     avail = jnp.maximum(available_water, 0.0)
     over = demand > avail
-    scale = jnp.where(over, avail / jnp.where(over, demand, 1.0), 1.0)
+    # An unlimited supply (``inf`` over glacier) is never ``over``; it is kept
+    # out of the quotient so the discarded branch holds no infinity for AD.
+    scale = jnp.where(
+        over,
+        masked_divide(jnp.where(over, avail, 0.0), demand, hold=_EVAPORATION_DEMAND_HOLD),
+        1.0)
     return factor * scale
 
 

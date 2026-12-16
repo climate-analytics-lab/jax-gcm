@@ -48,6 +48,7 @@ from typing import NamedTuple
 import jax.numpy as jnp
 
 import jcm.constants as c
+from jcm.guarded_math import guarded_sqrt
 
 #: ECHAM's security floor under ``|f|`` in the dynamic PBL height,
 #: ``zepcor = 5e-5`` s⁻¹ (``vdiff.f90`` l.574).
@@ -60,6 +61,14 @@ PBL_GEOPOTENTIAL_CAP = 50000.0
 #: The surface layer's floor on the convective scale ``zwst``,
 #: ``zepsr = 1e-10`` (``mo_surface_ocean.f90`` l.302).
 CONVECTIVE_SCALE_FLOOR = 1.0e-10
+
+#: Argument ``|Ri|·shape`` [-] of the Louis unstable-branch root, below which
+#: its slope is held at zero. ``shape`` is ~1e-14..1e-22 at the model's
+#: heights, so an exactly neutral interface drives the argument into the
+#: float32 subnormals, where the root's slope overflows; the root multiplies
+#: ``3·b·c·g²·l²`` <= ~1e8, so below 1e-30 the correction ``ucf`` differs
+#: from 1 by < 1e-7.
+_LOUIS_ROOT_HOLD = 1.0e-30
 
 #: ECHAM's initial TKE [m²/s²], θ_v variance [K²] and its standard deviation
 #: ``thvsig`` [K] (``ioinitial.f90`` l.418-421): what a cold start begins from.
@@ -356,7 +365,7 @@ def louis_stability(ri, zmix, pgeom1, params):
     upper, lower = pgeom1[:-1], pgeom1[1:]
     shape = (((upper / lower) ** (1.0 / 3.0) - 1.0) / (upper - lower)) ** 3 / lower
     ucf = 1.0 / (1.0 + 3.0 * cb * cc * g * g * zmix * zmix
-                 * jnp.sqrt(jnp.abs(ri_u) * shape))
+                 * guarded_sqrt(jnp.abs(ri_u) * shape, hold=_LOUIS_ROOT_HOLD))
     sh_unstable = k_.shn * (1.0 - 3.0 * cb * ri_u * ucf) * zmix
     sm_unstable = k_.smn * (1.0 - 2.0 * cb * ri_u * ucf) * zmix
     root = jnp.sqrt(1.0 + ri_s)
@@ -364,18 +373,6 @@ def louis_stability(ri, zmix, pgeom1, params):
     sm_stable = k_.smn / (1.0 + 2.0 * cb * ri_s / root) * zmix
     return (jnp.where(unstable, sm_unstable, sm_stable),
             jnp.where(unstable, sh_unstable, sh_stable))
-
-
-def _sqrt_nonnegative(x):
-    """``√x`` for ``x >= 0`` whose derivative at ``x = 0`` is 0, not ``inf``.
-
-    The double-``where`` keeps a cold-started or decayed TKE of exactly zero
-    (the carry's zero seed, a companion scheme's zero placeholder) from
-    poisoning the reverse pass, which ``sqrt(maximum(x, 0))`` does not
-    (its tie at 0 still multiplies ``sqrt'(0) = inf``).
-    """
-    positive = x > 0.0
-    return jnp.where(positive, jnp.sqrt(jnp.where(positive, x, 1.0)), 0.0)
 
 
 def tke_source_update(prev_tke, shear, buoyancy, zsm, zsh, zmix, dt, params):
@@ -409,7 +406,7 @@ def tke_source_update(prev_tke, shear, buoyancy, zsm, zsh, zmix, dt, params):
     da1 = closure_constants(params).da1
     zzb = shear * zsm - buoyancy * zsh
     zdisl = da1 * zmix / dt
-    zktest = 1.0 + (zzb * dt + 2.0 * _sqrt_nonnegative(prev_tke)) / zdisl
+    zktest = 1.0 + (zzb * dt + 2.0 * guarded_sqrt(prev_tke)) / zdisl
     growing = zktest > 1.0
     root = jnp.sqrt(jnp.where(growing, zktest, 1.0))
     return jnp.where(growing,
@@ -632,12 +629,24 @@ def surface_tke_boundary(*, momentum_exchange, heat_exchange, wind_speed,
     active = wst > CONVECTIVE_SCALE_FLOOR
     wst_a = jnp.where(active, wst, 1.0)
     flux = wst_a * ch
-    convs2 = jnp.where(active, (flux * pbl_geopotential[..., None]) ** (2.0 / 3.0), 0.0)
-    ustar3 = ustar2 * jnp.sqrt(ustar2)
-    monin_obukhov = ustar3 / (c.karman_const * c.grav * flux)
-    stabf = jnp.minimum(
+    # Every singular operation below is evaluated on a benign argument where
+    # its result is not used: a zero exchange coefficient (a flux-less
+    # placeholder tile) would otherwise put 1/0 and 0**(2/3) on the branch
+    # ``where`` discards, whose derivative AD still forms.
+    flux_positive = flux > 0.0
+    flux_safe = jnp.where(flux_positive, flux, 1.0)
+    convs2 = jnp.where(active & flux_positive,
+                       (flux_safe * pbl_geopotential[..., None]) ** (2.0 / 3.0), 0.0)
+    ustar3 = ustar2 * guarded_sqrt(ustar2)
+    monin_obukhov = ustar3 / (c.karman_const * c.grav * flux_safe)
+    obukhov_positive = monin_obukhov > 0.0
+    stabf_core = jnp.minimum(
         3.0 * ustf,
-        (lowest_geopotential[..., None] / (c.grav * monin_obukhov)) ** (2.0 / 3.0))
-    stabf = jnp.where(active, stabf, 0.0)
+        (lowest_geopotential[..., None]
+         / (c.grav * jnp.where(obukhov_positive, monin_obukhov, 1.0))) ** (2.0 / 3.0))
+    # ``L = 0`` (no friction) is fully stable, ``3·zustf``; ``C_h = 0`` is no
+    # buoyancy flux, 0.
+    stabf = jnp.where(active & flux_positive,
+                      jnp.where(obukhov_positive, stabf_core, 3.0 * ustf), 0.0)
     tke = (ustf + stabf) * ustar2 + wstf * convs2
     return jnp.sum(fraction * tke, axis=-1)

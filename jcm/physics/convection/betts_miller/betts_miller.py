@@ -32,6 +32,7 @@ import jax.numpy as jnp
 from jax import lax
 
 import jcm.constants as c
+from jcm.guarded_math import guarded_sqrt, masked_divide
 from jcm.physics.convection import saturation as _saturation
 from jcm.physics.convection.betts_miller.params import (
     BettsMillerParameters,
@@ -52,6 +53,23 @@ def saturation_specific_humidity(temperature: jnp.ndarray,
     """Saturation specific humidity [kg/kg] over liquid water."""
     return _saturation.saturation_specific_humidity(
         temperature, pressure, phase="water")
+
+
+#: CAPE [J/kg] at or below which the CAPE-scaled relaxation time is a constant
+#: in the derivative: a milli-joule per kilogram is no buoyant energy to scale
+#: a relaxation by (``do_taucape`` divides by its root).
+_CAPE_HOLD = 1.0e-3
+#: Column precipitation [kg/m^2 per step] at or below which the deep
+#: energy-matching ratio of the moistening and heating precipitation is a
+#: constant in the derivative: 1e-12 of a millimetre.
+_PRECIP_HOLD = 1.0e-12
+#: Column integral of the reference humidity over the cloud [kg/kg Pa] at or
+#: below which the CHANGEQREF scaling ``deltaq / qrefint`` is a constant in
+#: the derivative: a cloud of 1 Pa at 1e-9 kg/kg.
+_QREFINT_HOLD = 1.0e-9
+#: Moistening of the boundary layer [kg/m^2 per step] at or below which the
+#: SHALLOWER trim fraction is a constant in the derivative.
+_BOUNDARY_MOISTENING_HOLD = 1.0e-9
 
 
 def _moist_dtdlnp(temperature, q):
@@ -188,6 +206,18 @@ def _reference_profiles(tin, qin, tp, pfull, cloud, rhbm, do_envsat):
     return t_ref, q_ref
 
 
+def _cape_relaxation_time(cape, params: BettsMillerParameters):
+    """CAPE-scaled relaxation time (``do_taucape``), floored at ``tau_min``.
+
+    ``tau = sqrt(capetaubm) * tau_bm / sqrt(cape)``; the CAPE is floored at
+    1e-10 J/kg in the value and held in the derivative at and below
+    ``_CAPE_HOLD``, where ``1/sqrt(cape)`` is a constant.
+    """
+    tau = jnp.sqrt(params.capetaubm) * params.tau_bm / guarded_sqrt(
+        jnp.maximum(cape, 1e-10), hold=_CAPE_HOLD)
+    return jnp.maximum(tau, params.tau_min)
+
+
 def betts_miller_column(tin, qin, pfull, phalf, dt,
                         params: BettsMillerParameters):
     """Betts-Miller temperature/humidity increments for a column field.
@@ -223,9 +253,7 @@ def betts_miller_column(tin, qin, pfull, phalf, dt,
     # do_taucape; either broadcasts against the (kx, *horiz) increments below.
     tau = params.tau_bm
     if params.do_taucape:
-        tau = jnp.sqrt(params.capetaubm) * params.tau_bm / jnp.sqrt(
-            jnp.maximum(cape, 1e-10))
-        tau = jnp.maximum(tau, params.tau_min)
+        tau = _cape_relaxation_time(cape, params)
 
     # Deep relaxation increments and column precip integrals (sum over levels).
     tdel = jnp.where(cloud, -(tin - t_ref) / tau * dt, 0.0)
@@ -254,11 +282,16 @@ def _energy_correction(tdel, qdel, precip, precip_t, t_ref, q_ref, tin, qin,
     # ---- Deep, energy-consistent case: precip > 0 and precip_t > 0 ----------
     # If the moistening implies more precip than the heating, shorten the q
     # timescale; otherwise shorten the t timescale (do_simp / Frierson 2007).
-    safe_precip = jnp.where(precip != 0.0, precip, 1.0)
-    safe_precip_t = jnp.where(precip_t != 0.0, precip_t, 1.0)
+    # Both ratios are used only where both precipitations are positive (the
+    # ``deep_ok`` lanes below); they are held constant in the derivative
+    # where the denominator is empty.
     q_over = precip > precip_t
-    qdel_deep = jnp.where(q_over, qdel * (precip_t / safe_precip), qdel)
-    tdel_deep = jnp.where(q_over, tdel, tdel * (precip / safe_precip_t))
+    qdel_deep = jnp.where(
+        q_over,
+        qdel * masked_divide(precip_t, precip, hold=_PRECIP_HOLD), qdel)
+    tdel_deep = jnp.where(
+        q_over, tdel,
+        tdel * masked_divide(precip, precip_t, hold=_PRECIP_HOLD))
     precip_deep = jnp.where(q_over, precip_t, precip)
 
     # ---- Shallow / negative-precip case: precip <= 0 < precip_t -------------
@@ -290,8 +323,8 @@ def _shallow_branch(tdel, qdel, t_ref, q_ref, tin, qin, cloud, dp, tau, dt,
         cloud_dp = jnp.where(cloud, dp, 0.0)
         deltaq = jnp.sum(jnp.where(cloud, qdel, 0.0) * tau / dt * cloud_dp, axis=0)
         qrefint = jnp.sum(jnp.where(cloud, q_ref, 0.0) * cloud_dp, axis=0)
-        safe_qrefint = jnp.where(qrefint != 0.0, qrefint, 1.0)
-        deltaqfrac2 = -deltaq / safe_qrefint * dt / tau
+        deltaqfrac2 = masked_divide(
+            -deltaq, qrefint, hold=_QREFINT_HOLD, fill=-deltaq) * dt / tau
         new_qdel = jnp.where(cloud, qdel + deltaqfrac2 * q_ref, 0.0)
         # deltak = -mean_dp(tdel): added uniformly it zeroes the net heating.
         deltak = -jnp.sum(jnp.where(cloud, tdel, 0.0) * cloud_dp, axis=0) / jnp.maximum(
@@ -346,9 +379,10 @@ def _do_shallower(tdel, qdel, cloud, dp):
     # kept precip = below + frac*lp_b == 0  ->  frac = -below/lp_b  (in [0, 1]).
     # Guard the denominator BEFORE dividing: a raw 0/0 in the masked branch
     # poisons reverse-mode gradients through the where (#558 pattern).
-    has_boundary = jnp.abs(lp_b) > 1e-12
-    frac = jnp.where(has_boundary,
-                     -below / jnp.where(has_boundary, lp_b, 1.0), 0.0)
+    # ``lp_b`` is the moistening of the boundary layer, so it is not positive:
+    # the denominator is its magnitude.
+    frac = masked_divide(below, -lp_b, floor=1e-12,
+                         hold=_BOUNDARY_MOISTENING_HOLD)
     scale = jnp.where(keep_full, 1.0, jnp.where(at_boundary, frac, 0.0))
 
     new_tdel = tdel * scale

@@ -19,6 +19,7 @@ from flax import nnx
 
 import jcm.constants as c
 from jcm.forcing import ForcingData
+from jcm.guarded_math import masked_divide
 from jcm.physics import thermodynamics
 from jcm.physics.aerosol.spa import spa_activated_cdnc, spa_activation_potential
 from jcm.physics.clouds.cloud_data import CLOUD_OUTPUT_ATTRS
@@ -32,6 +33,7 @@ from jcm.terrain import TerrainData
 
 from ..lohmann_2m_params import AerosolFreeFreezing, CloudParams2M
 from ..cloud_utils import (
+    NUMBER_PRESENT_HOLD,
     air_dynamic_viscosity,
     convective_detrainment_droplet_number,
     detrained_ice_crystal_number,
@@ -1188,11 +1190,11 @@ def cloud_microphysics_2m(
                 0.0,
             )
             icnc_het = icnc_f + new_crystals
-            mean_droplet_mass = jnp.where(
-                cdnc_f > params.epsec,
-                zxlb * rho_k / jnp.maximum(cdnc_f, params.epsec),
-                0.0,
-            )
+            # A droplet population below ``NUMBER_PRESENT_HOLD`` per m3 has
+            # no mean droplet mass to differentiate.
+            mean_droplet_mass = masked_divide(
+                zxlb * rho_k, cdnc_f, floor=params.epsec,
+                hold=NUMBER_PRESENT_HOLD)
             frozen_mass = jnp.minimum(
                 new_crystals * mean_droplet_mass * inv_rho_k, zxlb)
             zxib = zxib + frozen_mass

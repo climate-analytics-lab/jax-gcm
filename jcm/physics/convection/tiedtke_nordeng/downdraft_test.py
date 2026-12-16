@@ -28,8 +28,10 @@ through ``calculate_downdraft`` and checking that:
 
 import unittest
 
+import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from jcm.physics.convection.tiedtke_nordeng.tiedtke_nordeng import (
     ConvectionParameters, find_cloud_base, calculate_cape_cin,
@@ -305,6 +307,79 @@ class TestDowndraftEntrainmentLedger(unittest.TestCase):
         ))
         for c in range(3):
             np.testing.assert_allclose(block[:, c], col)
+
+
+@pytest.mark.slow
+class TestDowndraftDerivativesAtWeakPlumes(unittest.TestCase):
+    """Held, finite float32 derivatives through ``cuddraf``'s flux divisions.
+
+    The downdraft's properties divide by ``|mfd|`` floored at ``cmfcmin``;
+    where the descent carries less flux than ``PLUME_FLUX_HOLD`` the quotient
+    is a constant for the derivative. The plume that feeds it is scaled over
+    every strength down to zero, and the cloud-base flux ``mfb`` is the
+    tangent direction.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        T, q, p, dz, rho = _rce_column(47)
+        T, q, p, dz, rho = (x.astype(jnp.float32) for x in (T, q, p, dz, rho))
+        config = _default_config()
+        cb, _ = find_cloud_base(T, q, p, config)
+        ktop_ceil = jnp.maximum(cb - 35, jnp.array(2))
+
+        def run(mfb):
+            upd = calculate_updraft(T, q, p, dz, rho, cb, ktop_ceil, 1, mfb,
+                                    config)
+            kctop = jnp.argmax(upd.mfu > 0.0)
+            dwn = calculate_downdraft(T, q, p, dz, rho, upd,
+                                      jnp.sum(upd.pdmfup), cb, kctop, config)
+            return dwn.td, dwn.qd, dwn.mfd, dwn.pdmfdp, dwn.ud, dwn.vd
+
+        # One compiled forward and one compiled reverse program serve every
+        # flux scale: the flux is an argument, not a constant.
+        cls.forward = staticmethod(jax.jit(lambda m: jax.jvp(
+            run, (m,), (jnp.ones_like(m),))))
+
+        # ``seed`` weights each output's cotangent (1 selects it), so the
+        # one compiled reverse program also answers "the td and qd
+        # response alone".
+        def pull(m, seed):
+            out, vjp = jax.vjp(run, m)
+            cot = tuple(w * jnp.ones_like(o) for w, o in zip(seed, out))
+            return out, vjp(cot)[0]
+        cls.reverse = staticmethod(jax.jit(pull))
+
+    def test_downdraft_jvp_and_vjp_are_finite_at_every_flux_scale(self):
+        from jcm.physics.convection.tiedtke_nordeng.types import PLUME_FLUX_HOLD
+        for mfb in (0.0, 1e-38, 1e-30, 1e-25, 1e-15, 1e-10, PLUME_FLUX_HOLD,
+                    1e-6, 0.05):
+            m = jnp.float32(mfb)
+            _, tangent = self.forward(m)
+            _, cot = self.reverse(m, (1.0,) * 6)
+            for leaf in jax.tree.leaves((tangent, cot)):
+                self.assertTrue(np.all(np.isfinite(np.asarray(leaf))), mfb)
+
+    def test_downdraft_properties_are_held_below_the_flux_threshold(self):
+        # A downdraft whose flux lies between the forward floor ``cmfcmin``
+        # (1e-10) and ``PLUME_FLUX_HOLD`` (1e-8) still has its plain value
+        # but a held derivative: the temperature and humidity it carries are
+        # constants for both AD modes, where the plain quotient would pass
+        # their (1e11-sized) response to the weak flux.
+        from jcm.physics.convection.tiedtke_nordeng.types import PLUME_FLUX_HOLD
+        for mfb in (1e-9, 3e-9):
+            m = jnp.float32(mfb)
+            out, tangent = self.forward(m)
+            self.assertLess(abs(float(jnp.min(out[2]))), PLUME_FLUX_HOLD)
+            self.assertGreater(abs(float(jnp.min(out[2]))), 1e-10)
+            for name, leaf in zip(("td", "qd"), tangent[:2]):
+                self.assertTrue(np.all(np.asarray(leaf) == 0.0), (mfb, name))
+            _, cot = self.reverse(m, (1.0, 1.0, 0.0, 0.0, 0.0, 0.0))
+            self.assertEqual(float(cot), 0.0, mfb)
+
+        # Above the threshold the response is the true, non-zero one.
+        _, tangent = self.forward(jnp.float32(1e-6))
+        self.assertGreater(float(jnp.max(jnp.abs(tangent[0]))), 0.0)
 
 
 if __name__ == "__main__":

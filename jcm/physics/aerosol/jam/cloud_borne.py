@@ -72,6 +72,8 @@ import jax.numpy as jnp
 import tree_math
 from flax import nnx
 
+from jcm.guarded_math import clamped_divide, masked_divide
+
 from jcm.physics.aerosol.jam.cloud_borne_store import (
     CARRY_KEY,
     LIQUID_SHARE_KEY,
@@ -106,6 +108,16 @@ _SHARE_FLOOR = 1.0e-12
 #: floor, not an epsilon, for the same f32 VJP reason as wetdep's
 #: ``_CONDENSATE_FLOOR``.
 _PROCESS_FLOOR = 1.0e-12
+
+#: Partition below which a pair's liquid share is held constant in the
+#: derivative: a pair that has less than a billionth of its aerosol in
+#: hydrometeors.
+_SHARE_HOLD = 1.0e-9
+
+#: Grid-mean condensate [kg/kg] below which the evaporated fraction of the
+#: condensate is held constant in the derivative (the HAMMOZ ``zmin`` pool
+#: floor, the scale at which wetdep treats a pool as empty).
+_PROCESS_HOLD = 1.0e-10
 
 
 @tree_math.struct
@@ -249,7 +261,8 @@ class CloudBorneExchange(PhysicsTerm):
                 # current ``pice`` every step.
                 has = frac > _SHARE_FLOOR
                 liquid_share.append(jnp.where(
-                    has, in_liquid / jnp.where(has, frac, 1.0), 1.0 - pice))
+                    has, masked_divide(in_liquid, frac, hold=_SHARE_HOLD),
+                    1.0 - pice))
 
         q_int_arr = jnp.stack(q_int)
         q_cb_arr = jnp.stack(q_cb)
@@ -340,7 +353,8 @@ class CloudBorneExchange(PhysicsTerm):
         live = (e_gm + pool_gm + formed_gm) > _PROCESS_FLOOR
         f_evap = jnp.where(
             live,
-            e_gm / jnp.maximum(e_gm + pool_gm, _PROCESS_FLOOR),
+            clamped_divide(e_gm, e_gm + pool_gm, floor=_PROCESS_FLOOR,
+                           hold=_PROCESS_HOLD),
             0.0,
         )
         # The ledger keying applies ONLY where the sky has cleared

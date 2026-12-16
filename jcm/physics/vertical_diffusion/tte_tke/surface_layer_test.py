@@ -1166,3 +1166,58 @@ class TestOpenWaterFreeConvection:
             return ch[0, 0]
         g = jax.grad(water_ch)(jnp.asarray(1.0e-3))
         assert np.isfinite(float(g)) and float(g) > 0.0
+
+
+class TestDerivativesAtDegenerateInputs:
+    """Float32 ``jvp``/``vjp`` through the surface layer's branches stay finite."""
+
+    @staticmethod
+    def _finite_both(f, args):
+        jf = jax.jit(f)
+        _, tan = jax.jvp(jf, args, tuple(jnp.ones_like(a) for a in args))
+        out, vjp = jax.vjp(jf, *args)
+        cot = vjp(jnp.ones_like(out))
+        assert np.all(np.isfinite(np.asarray(tan)))
+        assert all(np.all(np.isfinite(np.asarray(x))) for x in cot)
+
+    @staticmethod
+    def _plain_wind_10m(cm, cn, bn, z_ref, reference_height=10.0):
+        """Evaluate the reduction with ``log1p`` of the unstable branch left unmasked."""
+        f_m = jnp.maximum(cm, 1e-12) / jnp.maximum(cn, 1e-12)
+        bm = bn / jnp.sqrt(f_m)
+        zrat = reference_height / jnp.maximum(z_ref, reference_height)[:, None]
+        cbn = jnp.log1p(jnp.expm1(jnp.clip(bn, 0.0, 30.0)) * zrat)
+        cbs = -(bn - bm) * zrat
+        cbu = -jnp.log1p(jnp.expm1(jnp.clip(bn - bm, -30.0, 30.0)) * zrat)
+        return jnp.clip((cbn + jnp.where(f_m < 1.0, cbs, cbu)) / bm, 0.0, 1.0)
+
+    def test_wind_10m_reduction_of_a_strongly_stable_low_level(self):
+        """A lowest level at or below 10 m, with the drag far below neutral."""
+        from .surface_layer import wind_10m_reduction
+        bn = jnp.full((2, 3), np.log(8.0 / 1.0e-4), jnp.float32)
+        cn = jnp.full((2, 3), 0.01, jnp.float32)
+        for f_m in (1.0, 0.999, 0.3, 1e-2, 1e-3, 1e-6):
+            cm = cn * f_m
+            for z_ref in (8.0, 10.0, 30.0):
+                zr = jnp.full(2, z_ref, jnp.float32)
+                self._finite_both(lambda a, b, d: wind_10m_reduction(a, b, d, zr),
+                                  (cm, cn, bn))
+
+    def test_wind_10m_reduction_value_is_the_plain_expression(self):
+        from .surface_layer import wind_10m_reduction
+        bn = jnp.full((2, 3), np.log(30.0 / 1.0e-4), jnp.float32)
+        cn = jnp.full((2, 3), 0.01, jnp.float32)
+        zr = jnp.asarray([8.0, 30.0], jnp.float32)
+        for f_m in (1.0, 1.4, 0.7, 1e-3):
+            cm = cn * f_m
+            np.testing.assert_array_equal(
+                np.asarray(jax.jit(wind_10m_reduction)(cm, cn, bn, zr)),
+                np.asarray(jax.jit(self._plain_wind_10m)(cm, cn, bn, zr)))
+
+    def test_the_unmasked_reduction_has_a_nonfinite_gradient(self):
+        """Negative control: the discarded branch's ``log1p(-1)``."""
+        bn = jnp.full((1, 1), np.log(8.0 / 1.0e-4), jnp.float32)
+        cn = jnp.full((1, 1), 0.01, jnp.float32)
+        g = jax.grad(lambda cm: jnp.sum(self._plain_wind_10m(
+            cm, cn, bn, jnp.asarray([8.0], jnp.float32))))(cn * 1e-3)
+        assert not np.all(np.isfinite(np.asarray(g)))

@@ -10,9 +10,13 @@ import jax.numpy as jnp
 from math import pi
 
 import jcm.constants as c
+from jcm.guarded_math import clamped_divide
 
 from ..lohmann_2m_params import CloudParams2M
 from ..cloud_utils import (
+    FALLING_FLUX_HOLD,
+    LIQUID_PRESENT_HOLD,
+    NUMBER_PRESENT_HOLD,
     consistency_number_to_mass,
     ice_volume_mean_radius,
     gridbox_frac_falling_hydrometeor,
@@ -206,7 +210,12 @@ def sublimation_snow_and_ice_evaporation_rain(
     ice_sublim = jnp.where(ll_ice, ztmp3_i, 0.0)
 
     # number flux reduction due to sublimated mass
-    zsubin = ice_sublim * ice_flux_n / jnp.maximum(ice_flux, params.cqtmin)
+    # The number per unit mass of the falling ice is an intensive ratio: it is
+    # a constant in the derivative below ``FALLING_FLUX_HOLD``, where the
+    # quotient's slope (``n/m**2``) reaches 1e24.
+    zsubin = clamped_divide(
+        ice_sublim * ice_flux_n, ice_flux, floor=params.cqtmin,
+        hold=FALLING_FLUX_HOLD)
     zsubin = zcons2 * zsubin * pressure_thickness
     zsubin = jnp.where(ll_ice, zsubin, 0.0)
 
@@ -522,7 +531,13 @@ def riming_collection_efficiency(
     # a real (wrong) value, not a discarded one, since this cell IS in the
     # riming mask. Selecting on ``valid`` sends it to 0.0, which the
     # following floor then reads as "no discernible droplet", correctly.
-    zdw = jnp.where(valid, safe_cbrt_quotient(raw_numerator, denominator, valid), 0.0)
+    zdw = jnp.where(
+        valid,
+        safe_cbrt_quotient(
+            raw_numerator, denominator, valid,
+            numerator_hold=6.0 * params.pirho_rcp * air_density * LIQUID_PRESENT_HOLD,
+            denominator_hold=NUMBER_PRESENT_HOLD),
+        0.0)
     zdw = jnp.maximum(zdw, 1.0e-6)
 
     zudrop = 1.19e4 * 2500.0 * zdw**2 * (1.3 * inverse_air_density_rcp) ** 0.35

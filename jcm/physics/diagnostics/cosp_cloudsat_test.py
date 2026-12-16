@@ -607,3 +607,90 @@ class HistogramCmorTest(unittest.TestCase):
         np.testing.assert_allclose(got["cltisccp"].values, 50.0)
         self.assertEqual(got["cltisccp"].attrs["standard_name"],
                          "cloud_area_fraction")
+
+
+class SimulatorInputDerivativeTest(unittest.TestCase):
+    """The adapter hands jcosp inputs whose derivatives are finite."""
+
+    def test_layer_optical_depth_value_and_derivatives(self):
+        from jcm.physics.diagnostics import cosp_cloudsat as cc
+
+        p_half = jnp.asarray(
+            np.linspace(0.0, 1e5, 4)[:, None] * np.ones((1, 3)), jnp.float32)
+
+        def plain(r_liq, r_ice, qc, qi):
+            dm = jnp.diff(p_half, axis=0) / cc.c.grav
+            rl = jnp.maximum(r_liq * 1e-6, 1e-9)
+            ri = jnp.maximum(r_ice * 1e-6, 1e-9)
+            return 1.5 * qc * dm / (1000.0 * rl) + 1.5 * qi * dm / (917.0 * ri)
+
+        def tau(r_liq, r_ice, qc, qi):
+            return cc._layer_optical_depth(r_liq, r_ice, p_half, qc, qi)
+
+        for radius in (0.0, 1e-30, 1e-12, 0.5, 2.5, 11.0):
+            for water in (0.0, 1e-30, 1e-12, 1e-4):
+                args = tuple(jnp.full((3, 3), v, jnp.float32)
+                             for v in (radius, radius, water, water))
+                np.testing.assert_allclose(
+                    np.asarray(jax.jit(tau)(*args)),
+                    np.asarray(jax.jit(plain)(*args)), rtol=2e-6, atol=0.0)
+                ones = tuple(jnp.ones_like(a) for a in args)
+                _, tangent = jax.jit(
+                    lambda *a: jax.jvp(tau, a, ones))(*args)
+                out, vjp = jax.vjp(tau, *args)
+                for leaf in (tangent, *vjp(jnp.ones_like(out))):
+                    self.assertTrue(bool(jnp.isfinite(leaf).all()),
+                                    (radius, water))
+        # An empty layer's radius (0) is no particle's: held, where the plain
+        # quotient carries qc / r**2.
+        args = (jnp.full((3, 3), 0.0), jnp.full((3, 3), 0.0),
+                jnp.full((3, 3), 1e-4), jnp.full((3, 3), 1e-4))
+        tangent = jax.jvp(tau, args, tuple(jnp.ones_like(a) for a in args))[1]
+        self.assertEqual(float(jnp.abs(tangent).max()), 0.0)
+        plain_tangent = jax.jvp(
+            plain, args, tuple(jnp.ones_like(a) for a in args))[1]
+        self.assertTrue(float(jnp.abs(plain_tangent).max()) > 1e6)
+
+    def test_term_derivatives_are_finite_with_vanishing_fluxes(self):
+        """The term's tangent and cotangent are finite at fluxes of 0, 1e-28, 1e-20 and 4e-4.
+
+        The adapter hands the model's fluxes and condensate to jcosp as they
+        are, so a layer with a vanishing (but nonzero) flux reaches the
+        simulators' particle-size and frozen-fraction expressions. Their
+        derivatives are held there (``jcosp.guarded``); a jcosp without that
+        gives non-finite entries.
+        """
+        from jcm.physics.diagnostics.cosp_cloudsat import CloudsatCosp
+
+        state, diagnostics, forcing, terrain = _setup()
+        term = CloudsatCosp(ncolumns=20, seed=1)
+        clouds = diagnostics["clouds"]
+        # The four flux sizes are spread over the raining columns, and the
+        # cloud condensate takes the same sizes.
+        sizes = jnp.asarray([0.0, 1e-28, 1e-20, 4e-4], jnp.float32)
+        pick = sizes[(jnp.arange(NCOLS) // 2) % 4][None, :]
+        rain = jnp.where(clouds.rain_flux > 0.0, pick, 0.0)
+        snow = 0.5 * rain
+        qc = jnp.where(clouds.qc > 0.0, pick, 0.0)
+
+        def run(rain, snow, qc):
+            thermo_run = diagnostics.get("thermo_run")
+            diag_in = {**diagnostics,
+                       "clouds": clouds.copy(rain_flux=rain, snow_flux=snow, qc=qc)}
+            if thermo_run is not None:
+                diag_in["thermo_run"] = {**thermo_run, "qc": qc}
+            _, diag = term(state, diag_in, forcing, terrain)
+            return tuple(v for v in jax.tree.leaves(diag)
+                         if jnp.issubdtype(jnp.asarray(v).dtype, jnp.floating))
+
+        args = (rain, snow, qc)
+        ones = tuple(jnp.ones_like(a) for a in args)
+        out, tangent = jax.jit(lambda a, t: jax.jvp(run, a, t))(args, ones)
+        _, vjp = jax.vjp(run, *args)
+        cotangent = jax.jit(vjp)(tuple(jnp.ones_like(o) for o in out))
+        for leaf in out:
+            self.assertTrue(bool(jnp.isfinite(leaf).all()))
+        for leaf in tangent:
+            self.assertTrue(bool(jnp.isfinite(leaf).all()))
+        for leaf in cotangent:
+            self.assertTrue(bool(jnp.isfinite(leaf).all()))
