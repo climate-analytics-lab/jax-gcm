@@ -3036,7 +3036,7 @@ def _mps_boundary_health_state(dycore_m: Any, dyn_state: Any) -> Any:
         return jax.device_get(dycore_m.to_physics_state(dyn_state))
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True)
 class _ChunkJob:
     """What one integrated chunk's host work needs, captured at its end.
 
@@ -3286,6 +3286,8 @@ def run_chunked(
     n_chunks_remaining = math.ceil(
         (total_seconds - elapsed_seconds) / chunk_seconds)
 
+    # One provenance code probe per run, not per chunk: the loaded code cannot
+    # change mid-run, and each probe is several git subprocesses per library.
     chunk_code_cache: dict[str, Any] = {}
 
     def process_chunk(job: _ChunkJob) -> bool:
@@ -3513,10 +3515,6 @@ def run_chunked(
             )
             if bail:
                 print(msg + "\nSTOPPING.")
-                job.preds = None
-                job.ds_full = None
-                job.boundary_state = None
-                job.run_state = None
                 return True
             print(msg + "\nContinuing (bail_on_unhealthy=False).")
 
@@ -3532,10 +3530,6 @@ def run_chunked(
             )
         print(f"  Host: {time.perf_counter() - host_t0:.1f}s output and "
               "checkpoint work for this chunk")
-        job.preds = None
-        job.ds_full = None
-        job.boundary_state = None
-        job.run_state = None
         return False
 
     # One worker: chunks' host work must stay in order (the monthly stream
@@ -3684,7 +3678,14 @@ def run_chunked(
                 # This chunk's host work (output conversion, health check, netCDF and
                 # checkpoint writes) runs on the I/O thread while the next chunk
                 # integrates; the previous chunk's job was waited for above, so it
-                # finished, in order, before this one is queued.
+                # finished, in order, before this one is queued. An unhealthy
+                # previous chunk with ``bail_on_unhealthy`` therefore stops the run
+                # one chunk later than a serial loop would, and the chunk
+                # integrated meanwhile is discarded unwritten — its checkpoint and
+                # outputs never exist. Dropping ``job`` here leaves the I/O thread
+                # the only holder of the chunk's fields, so they are freed as soon
+                # as its host work ends rather than when the next chunk replaces
+                # them.
                 pending = io_pool.submit(process_chunk, job)
                 del job
                 chunk_idx += 1

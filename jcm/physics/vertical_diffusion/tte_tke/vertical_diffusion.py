@@ -1526,42 +1526,6 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
 
         return tendency, {**out, "surface": surface_out}
 
-    def _call_mps_stacked(
-        self,
-        vec_state,
-        state_tr_tup,
-        acc_u,
-        acc_v,
-        acc_t,
-        acc_q,
-        acc_tr_list,
-        tracer_keys,
-        tr_idx_map,
-        dyn_diag,
-        dt_seconds,
-        band_config,
-        forcing,
-        terrain,
-    ):
-        del tracer_keys, band_config
-        from . import _tte_tke_metal
-
-        return _tte_tke_metal.run_tte_tke_mps_stacked(
-            self,
-            vec_state,
-            state_tr_tup,
-            acc_u,
-            acc_v,
-            acc_t,
-            acc_q,
-            acc_tr_list,
-            tr_idx_map,
-            dyn_diag,
-            dt_seconds,
-            forcing,
-            terrain,
-        )
-
     def _call_mps_mlx(
         self,
         *,

@@ -28,6 +28,7 @@ import numpy as np
 from dinosaur import primitive_equations, semi_lagrangian, spherical_harmonic
 from jcm.dycore.dinosaur import _sl_metal
 from jcm.filters import stable_quotient
+from jcm.utils import has_tracer
 
 
 def _searchsorted_right_static(
@@ -409,10 +410,17 @@ def bermejo_conde_correction_batch(
     q_low: jnp.ndarray,
     target_mass: jnp.ndarray,
     cell_mass: jnp.ndarray,
-    beta: float = 1.0,
-    tiny_weight: float = 1.0e-30,
 ) -> jnp.ndarray:
-    """Vectorized Bermejo-Conde local mass fixer across `(K, nlev, nlon, nlat)`."""
+    """``tracer_mass_fixer.bermejo_conde_correction`` for K tracers at once.
+
+    Row ``k`` of ``q_high``/``q_low`` (``(K, nlev, nlon, nlat)``) is corrected
+    towards ``target_mass[k]`` exactly as the per-tracer reference does, with
+    its weight exponent and capacity floor.
+    """
+    # Imported here: tracer_mass_fixer imports this module at load time.
+    from jcm.dycore.dinosaur.tracer_mass_fixer import BC_BETA, _TINY_WEIGHT
+
+    beta, tiny_weight = BC_BETA, _TINY_WEIGHT
     cm = cell_mass[jnp.newaxis]
     excess = jnp.sum(q_high * cm, axis=(1, 2, 3)) - target_mass
     sign = jnp.where(excess >= 0.0, 1.0, -1.0)
@@ -482,7 +490,7 @@ def fast_semi_lagrangian_transport(
         and h_order == "cubic"
         and v_order == "cubic"
         and (bool(equation.monotone_tracers) or not (nodal_active or modal_names))
-        and not _sl_metal.has_tracer(state, departure)
+        and not has_tracer(state, departure)
     )
     if use_metal_cubic:
         u, v = spherical_harmonic.vor_div_to_uv_nodal(
@@ -770,95 +778,6 @@ def fast_semi_lagrangian_transport(
     return transported.replace(tracers={**transported.tracers, **nodal_out})
 
 
-def _prep_metal_transport(
-    equation,
-    modal_state,
-    nodal_tracers_dict: dict[str, jnp.ndarray],
-    departure,
-    active_nodal_tracers: frozenset[str] | None,
-):
-    """Fused JAX prep before `interp_3d_cubic_metal` (runs inside `@jax.jit`)."""
-    from jcm.dycore.dinosaur.tracer_mass_fixer import cell_air_mass
-
-    grid = equation.coords.horizontal
-    dep, _ = equation._tracer_interpolation_geometry(departure)
-    h_order = equation.interpolation_order
-    mono_dyn = bool(equation.monotone_dynamics)
-
-    do_local_fixer = bool(getattr(equation, "local_mass_fixer", False))
-    fixed_names_cfg = getattr(equation, "mass_fixed_tracers", None)
-    fixed_set = (
-        set(equation.nodal_tracers)
-        if fixed_names_cfg is None
-        else set(fixed_names_cfg)
-    )
-    nodal_all = [n for n in equation.nodal_tracers if n in nodal_tracers_dict]
-    if active_nodal_tracers is not None:
-        nodal_active = [n for n in nodal_all if n in active_nodal_tracers]
-    else:
-        nodal_active = nodal_all
-    conserved_active = (
-        [n for n in nodal_active if n in fixed_set] if do_local_fixer else []
-    )
-    conserved_set = set(conserved_active)
-    unconserved_active = [n for n in nodal_active if n not in conserved_set]
-    modal_names = list(modal_state.tracers.keys())
-
-    u, v = spherical_harmonic.vor_div_to_uv_nodal(
-        grid, modal_state.vorticity, modal_state.divergence, clip=False
-    )
-    lon_mesh, sin_lat_mesh = grid.nodal_mesh
-    wind_cart = semi_lagrangian.cartesian_wind(u, v, lon_mesh, sin_lat_mesh)
-    t_var_nodal = grid.to_nodal(modal_state.temperature_variation)
-    parts = [wind_cart, t_var_nodal[jnp.newaxis]]
-    if modal_names:
-        parts.append(
-            jnp.stack([grid.to_nodal(modal_state.tracers[n]) for n in modal_names])
-        )
-    if unconserved_active:
-        parts.append(
-            jnp.stack([nodal_tracers_dict[n] for n in unconserved_active])
-        )
-    if conserved_active:
-        parts.append(
-            jnp.stack([nodal_tracers_dict[n] for n in conserved_active])
-        )
-    fields_all = jnp.concatenate(parts, axis=0)
-
-    log_sp_nodal_in = grid.to_nodal(modal_state.log_surface_pressure)
-    log_sp_nodal = log_sp_nodal_in
-    if equation.terrain_smoothed_log_sp:
-        correction = grid.to_nodal(
-            primitive_equations._log_sp_terrain_correction_modal(equation)
-        )
-        log_sp_nodal = log_sp_nodal + correction
-    dep2_lon, dep2_slat = semi_lagrangian.cartesian_to_lon_sin_lat(
-        dep.horizontal.cartesian
-    )
-    log_sp_out = _interp_2d_single(
-        log_sp_nodal, grid, dep2_lon, dep2_slat, h_order, mono_dyn
-    )
-    if equation.terrain_smoothed_log_sp:
-        log_sp_out = log_sp_out - correction
-    log_sp_modal = grid.clip_wavenumbers(grid.to_modal(log_sp_out))
-
-    if conserved_active:
-        m_in = cell_air_mass(equation.coords, log_sp_nodal_in)
-        m_out = cell_air_mass(equation.coords, grid.to_nodal(log_sp_modal))
-    else:
-        m_in = None
-        m_out = None
-
-    return (
-        fields_all,
-        dep.full.cartesian,
-        dep.full.sigma,
-        log_sp_modal,
-        m_in,
-        m_out,
-    )
-
-
 def _finish_metal_transport(
     equation,
     modal_state_template,
@@ -1107,11 +1026,15 @@ def build_mps_concrete_step_fn(dycore):
     )
 
     eq = dycore._primitive
+    # The fused Metal pass applies the quasi-monotone limiter to every tracer
+    # channel it transports, nodal or modal, so it reproduces the JAX step only
+    # when the dycore limits tracers too; ``monotone_tracers=False`` keeps the
+    # standard step.
     if not (
         _sl_metal.is_available()
         and eq.interpolation_order == "cubic"
         and eq.vertical_interpolation_order == "cubic"
-        and (bool(eq.monotone_tracers) or not eq.nodal_tracers)
+        and bool(eq.monotone_tracers)
     ):
         return None
 

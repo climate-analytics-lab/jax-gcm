@@ -3353,9 +3353,3 @@ def _get_2m_mlx_defer_post_jit():
     return _post_defer
 
 
-@jax.jit
-def _pack_2m_acc_tq_jit(acc_t, acc_q):
-    return jnp.stack(
-        [jnp.asarray(acc_t, jnp.float32), jnp.asarray(acc_q, jnp.float32)],
-        axis=0,
-    )

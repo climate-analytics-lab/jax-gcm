@@ -337,6 +337,14 @@ def calculate_downdraft(
         active = has_lfs & (j > lfs) & (j >= 2) & (mfd_a < 0.0)
 
         def compute():
+            # Entrainment into the descent through layer j-1 (line 199):
+            # entrdd*pmfd*(R_d*T/p at the layer's top interface)*dp/g -- the
+            # fractional rate over the layer's geometric thickness. In the
+            # bulk it is matched by an equal detrainment. The floor on
+            # ``paph_a`` is for the model-top interface (zero pressure), which
+            # is never a descent origin: the lane is traced under ``vmap``
+            # (``lax.cond`` becomes a ``select``) but its value is discarded,
+            # so the floor only keeps it finite.
             zentr = (entrdd_ * mfd_a * c.rd * tenh_a
                      / (c.grav * jnp.maximum(paph_a, 1.0)) * dp_a)
             in_taper = j > itopde
@@ -344,7 +352,9 @@ def calculate_downdraft(
             zdmfde = jnp.where(
                 in_taper, mfd_itopde * dp_a / taper_depth, zentr)
             mfd_new = mfd_a + zdmfen - zdmfde
-            # Flux-form mixing (lines 222-233).
+            # Flux-form mixing (lines 222-233): static energy and moisture of
+            # the arriving flux plus the entrained environment of the layer's
+            # top interface minus the detrained downdraft air.
             s_a = cpcu_a * td_a + geoh_a
             s_e = cpcu_a * tenh_a + geoh_a
             div = jnp.minimum(-cmfcmin_, mfd_new)
@@ -353,8 +363,15 @@ def calculate_downdraft(
             td_new = jnp.clip((s_new - geoh_j) / cpcu_j, 100.0, 400.0)
             # Evaporate rain into the descending air toward saturation
             # (cuadjtq kcall = 2 at the interface pressure, line 272).
+            # ``paph_j`` is zero only at the model-top interface, which is
+            # never an active level: the floor changes no value, but under
+            # ``vmap`` the ``cond`` becomes a ``select`` that evaluates both
+            # branches, and the discarded branch's division by zero pressure
+            # would otherwise put NaN into reverse-mode gradients.
             paph_safe = jnp.maximum(paph_j, 1.0)
             td_adj, qd_adj, zcond = cuadjtq(td_new, q_new, paph_safe, kcall=2)
+            # ``zcond`` <= 0 is the vapour taken up; the rain it consumes is
+            # ``zdmfdp = -pmfd*zcond`` <= 0.
             zbuo = (td_adj * (1.0 + c.vtmpc1 * qd_adj)
                     - tenh_j * (1.0 + c.vtmpc1 * qenh_j))
             keep = (zbuo < 0.0) & (rain_flux - mfd_new * zcond > 0.0)
@@ -368,6 +385,8 @@ def calculate_downdraft(
                 keep,
                 (mfd_a * vd_a + zdmfen * v_a - zdmfde * vd_a) / div,
                 vd_ij)
+            # Layer j-1 entrains only while the descent continues through it;
+            # where it died the arriving flux detrains there entirely.
             dmfen_a = jnp.where(keep, -zdmfen, 0.0)
             return (td_adj, qd_adj, mfd_fin, ud_new, vd_new,
                     zdmfdp, dmfen_a, rain_flux + zdmfdp)

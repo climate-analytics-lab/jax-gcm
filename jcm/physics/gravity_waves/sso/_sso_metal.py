@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from jcm import constants as _c
+from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
 
 try:
     import mlx.core as mx
@@ -28,7 +29,6 @@ except Exception:  # noqa: BLE001
     _MLX_AVAILABLE = False
 
 _SSO_KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
-_SSO_PREP_CACHE: dict[int, Any] = {}
 _SSO_POST_CACHE: dict[int, Any] = {}
 
 _SSO_HEADER = r"""
@@ -47,17 +47,6 @@ inline float safe_denom_f32(float x, float floor_val) {
 def is_available() -> bool:
     """Return True when the MLX Metal runtime is available."""
     return _MLX_AVAILABLE
-
-
-def has_tracer(*trees: Any) -> bool:
-    """Return True if any leaf in `trees` is a JAX Tracer."""
-    for tree in trees:
-        if tree is None:
-            continue
-        for leaf in jax.tree_util.tree_leaves(tree):
-            if isinstance(leaf, jax.core.Tracer):
-                return True
-    return False
 
 
 def can_use_sso_metal(
@@ -518,67 +507,6 @@ def _get_sso_kernel(
     )
     _SSO_KERNEL_CACHE[key] = kern
     return kern
-
-
-def _get_sso_prep_jit():
-    fn = _SSO_PREP_CACHE.get(0)
-    if fn is not None:
-        return fn
-
-    @jax.jit
-    def _prep(
-        dt,
-        params,
-        orog,
-        orostd,
-        orosig,
-        orogam,
-        orothe,
-        oropic,
-        oroval,
-    ):
-        params_f = jnp.stack(
-            [
-                jnp.asarray(dt, dtype=jnp.float32),
-                jnp.asarray(params.min_peak_minus_mean_elevation, dtype=jnp.float32),
-                jnp.asarray(params.min_orog_std, dtype=jnp.float32),
-                jnp.asarray(params.wave_drag_coeff, dtype=jnp.float32),
-                jnp.asarray(params.blocked_flow_drag_coeff, dtype=jnp.float32),
-                jnp.asarray(_c.rd, dtype=jnp.float32),
-                jnp.asarray(_c.cpd, dtype=jnp.float32),
-                jnp.asarray(_c.grav, dtype=jnp.float32),
-            ],
-            axis=0,
-        )
-        orog_stack = jnp.stack(
-            [
-                orog.reshape(-1),
-                orostd.reshape(-1),
-                orosig.reshape(-1),
-                orogam.reshape(-1),
-                orothe.reshape(-1),
-                oropic.reshape(-1),
-                oroval.reshape(-1),
-            ],
-            axis=0,
-        ).astype(jnp.float32)
-        return params_f, orog_stack
-
-    _SSO_PREP_CACHE[0] = _prep
-    return _prep
-
-
-def _get_sso_add_jit():
-    fn = _SSO_POST_CACHE.get(0)
-    if fn is not None:
-        return fn
-
-    @jax.jit
-    def _add(acc_u, acc_v, acc_t, du, dv, dt_temp):
-        return acc_u + du, acc_v + dv, acc_t + dt_temp
-
-    _SSO_POST_CACHE[0] = _add
-    return _add
 
 
 def _get_sso_add3_jit():

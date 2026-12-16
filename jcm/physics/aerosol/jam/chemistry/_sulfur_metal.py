@@ -110,19 +110,6 @@ def _pack_tp_jit(temperature, pressure):
     )
 
 
-@jax.jit
-def _pack_vmr4_jit(oh, no3, o3, h2o2, nlev: int, ncols: int):
-    return jnp.stack(
-        [
-            jnp.reshape(jnp.asarray(oh, dtype=jnp.float32), (nlev, ncols)),
-            jnp.reshape(jnp.asarray(no3, dtype=jnp.float32), (nlev, ncols)),
-            jnp.reshape(jnp.asarray(o3, dtype=jnp.float32), (nlev, ncols)),
-            jnp.reshape(jnp.asarray(h2o2, dtype=jnp.float32), (nlev, ncols)),
-        ],
-        axis=0,
-    )
-
-
 _PACK_VM4_CACHE: dict[tuple[int, int], Any] = {}
 
 

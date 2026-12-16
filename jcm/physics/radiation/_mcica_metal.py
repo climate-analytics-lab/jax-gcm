@@ -7,8 +7,12 @@ vertical overlap rank-chain recurrence (``maximum_random``, ``exponential``, and
 kernel (``32`` contiguous columns per SIMD-group, ``zero`` global intermediate
 buffers).
 
-Matches ``mcica.generate_subcolumns_batch`` bit-for-bit on default partitionable
-``threefry2x32`` keys while keeping the ``(nlev, n_gpt, ncols)`` ``uint8`` masks
+The masks match ``mcica.generate_subcolumns_batch`` bit-for-bit on default
+partitionable ``threefry2x32`` keys. The cover diagnostics are counts over
+the same masks divided by the sub-column total, as the JAX path does; the
+column optical-depth sum for ``total_cloud_cover_tau`` is accumulated level by
+level here, so a column within a few ulps of the threshold may round the other
+way. The kernel keeps the ``(nlev, n_gpt, ncols)`` ``uint8`` masks
 directly in MLX GPU memory for ``rrtmgp.rte.metal_kernels``. Used only for
 concrete (non-traced) forward calls on ``mps``; traced or non-Metal calls use
 ``mcica.generate_subcolumns_batch`` unchanged.
@@ -133,7 +137,6 @@ def _get_mcica_kernel(
         uint ty = thread_position_in_threadgroup.y;
         uint ncols = uint(meta_i[0]);
         float tau_thresh = params_f[0];
-        float inv_ntot = 1.0f / float(N_TOT);
 
         threadgroup uchar tg_has_cld[32];
         if (ty == 0u) {{
@@ -150,7 +153,12 @@ def _get_mcica_kernel(
         }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (c < ncols && tg_has_cld[tx] == 0u) {{
+        // A clear column writes all-zero masks and draws nothing. It must not
+        // ``return`` here: every thread of the threadgroup has to reach the
+        // ``threadgroup_barrier`` below (MSL makes a barrier some threads skip
+        // undefined), so it falls through with zero counts instead.
+        bool clear_col = (c < ncols) && (tg_has_cld[tx] == 0u);
+        if (clear_col) {{
             for (int s = int(ty); s < N_TOT; s += S_BLOCK) {{
                 if (s < N_LW) {{
                     for (int k = 0; k < NLEV; ++k) {{
@@ -163,16 +171,11 @@ def _get_mcica_kernel(
                     }}
                 }}
             }}
-            if (ty == 0u) {{
-                tcc_out[c] = 0.0f;
-                tcc_tau_out[c] = 0.0f;
-            }}
-            return;
         }}
 
         uint cld_cnt = 0u;
         uint tau_cnt = 0u;
-        if (c < ncols) {{
+        if (c < ncols && !clear_col) {{
             bool rev = (needs_rev[c] != 0u);
             uint k0_l = keys_u32[0u * ncols + c];
             uint k1_l = keys_u32[1u * ncols + c];
@@ -286,8 +289,10 @@ def _get_mcica_kernel(
                 sum_c += sh_cnt[j][0][tx];
                 sum_t += sh_cnt[j][1][tx];
             }}
-            tcc_out[c] = float(sum_c) * inv_ntot;
-            tcc_tau_out[c] = float(sum_t) * inv_ntot;
+            // ``count / N`` like the JAX path's ``mean``; ``count * (1/N)``
+            // differs from it by an ulp for most counts.
+            tcc_out[c] = float(sum_c) / float(N_TOT);
+            tcc_tau_out[c] = float(sum_t) / float(N_TOT);
         }}
     """
     kern = mx.fast.metal_kernel(

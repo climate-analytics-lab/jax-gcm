@@ -1444,22 +1444,17 @@ class DinosaurDycore(DynamicalCore):
         :attr:`mass_fixed_tracers`): their physics imposes a value, so the
         pre-transport mass is not a target for them.
         """
-        names = [n for n in self.mass_fixed_tracers if n in state_new.tracers]
-        if not names:
-            return state_new
         w = jnp.asarray(self.coords.horizontal.quadrature_weights)
-        w_ref = self._nodal_tracer_column_weight(state_ref) * w
-        w_new = self._nodal_tracer_column_weight(state_new) * w
-        q_ref_s = jnp.stack([state_ref.tracers[n] for n in names])
-        q_new_s = jnp.stack([state_new.tracers[n] for n in names])
-        targets = jnp.sum(q_ref_s * w_ref[jnp.newaxis], axis=(1, 2, 3))
-        currents = jnp.sum(q_new_s * w_new[jnp.newaxis], axis=(1, 2, 3))
-        scales = _proportional_mass_scale(targets, currents, q_new_s.dtype)
-        q_scaled = q_new_s * scales[:, None, None, None]
-        tracers = {
-            **state_new.tracers,
-            **{n: q_scaled[i] for i, n in enumerate(names)},
-        }
+        dp_ref = self._nodal_tracer_column_weight(state_ref)
+        dp_new = self._nodal_tracer_column_weight(state_new)
+        tracers = dict(state_new.tracers)
+        for name in self.mass_fixed_tracers:
+            q_ref = state_ref.tracers[name]
+            q_new = tracers[name]
+            target = jnp.sum(q_ref * dp_ref * w)
+            current = jnp.sum(q_new * dp_new * w)
+            tracers[name] = q_new * _proportional_mass_scale(
+                target, current, q_new.dtype)
         return state_new.replace(tracers=tracers)
 
     def _fix_humidity_mass(self, state_ref, state_new):

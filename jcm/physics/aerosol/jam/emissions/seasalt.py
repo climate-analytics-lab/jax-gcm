@@ -406,6 +406,12 @@ class SeaSaltEmissions(PhysicsTerm):
             # flattening treats it as data, not a static attribute (unlike
             # Gong's self._fac, which holds only plain Python floats).
             self._long = nnx.data(long_bin_geometry(density))
+            # The bin sums that do not depend on SST are reduced once here:
+            # the SST correction is linear in the per-bin band coefficients,
+            # so ``sum_bin size_factor·coef·{1, particle_mass}`` over each
+            # mode's bins (``as_mask`` / ``cs_mask``) is a (4, 3, 2) table
+            # [number_as, number_cs, mass_as, mass_cs] x band x anchor, and
+            # the per-column work is three band evaluations on that table.
             g0 = self._long
             sf = np.asarray(g0.size_factor, dtype=np.float64)
             pm = np.asarray(g0.particle_mass, dtype=np.float64)
@@ -457,6 +463,11 @@ class SeaSaltEmissions(PhysicsTerm):
         wind_factor = _LONG_P0 * u10 ** p.wind_exponent_long          # (ncols,)
         bs = jnp.asarray(self._long_band_sums, dtype=sst.dtype)       # (4, 3, 2)
         t1, t2, t3, t4 = _LONG_SST_ANCHORS
+        # The native divisors are the independent literals 7./1.e1/1.e1 (both
+        # exact in float32, mo_ham_m7_emi_seasalt.f90:1009/1025/1042), NOT
+        # (t2-t1) etc. computed from the float32-rounded anchors above --
+        # those two differ by ~1e-8 relative, since e.g. float32(278.15) -
+        # float32(271.15) is not exactly 7.0.
         b1 = (
             bs[:, 0, 0:1] * (t2 - sst[None, :])
             + bs[:, 0, 1:2] * (sst[None, :] - t1)
@@ -469,9 +480,17 @@ class SeaSaltEmissions(PhysicsTerm):
             bs[:, 2, 0:1] * (t4 - sst[None, :])
             + bs[:, 2, 1:2] * (sst[None, :] - t3)
         ) / 10.0
+        # Exactly one band applies per column (its own MERGE in the Fortran);
+        # summing the three masked terms reproduces that selection.
         m1 = (sst <= t2)[None, :]
         m2 = ((sst > t2) & (sst <= t3))[None, :]
         m3 = (sst > t3)[None, :]
+        # The native routine multiplies each bin's `fi` by `zseafrac` inside
+        # the per-bin accumulation (mo_ham_m7_emi_seasalt.f90:1062-1075);
+        # since zseafrac does not vary across bins, applying it once after
+        # the bin sum (here folded into the column factor with the wind
+        # term) is the same sum in exact arithmetic and differs only by
+        # floating-point reassociation (operation order).
         tot = (
             jnp.where(m1, b1, 0.0)
             + jnp.where(m2, b2, 0.0)

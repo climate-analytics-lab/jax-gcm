@@ -69,6 +69,7 @@ from jcm.physics.vertical_diffusion.tte_tke.vertical_diffusion_types import (
     VerticalDiffusionData,
 )
 from jcm.physics_interface import PhysicsTendency
+from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
 
 try:
     import mlx.core as mx
@@ -121,17 +122,6 @@ inline float qsat_ua_f32(
 def is_available() -> bool:
     """Return True when the MLX Metal runtime is available."""
     return _MLX_AVAILABLE
-
-
-def has_tracer(*trees: Any) -> bool:
-    """Return True if any leaf in `trees` is a JAX Tracer."""
-    for tree in trees:
-        if tree is None:
-            continue
-        for leaf in jax.tree_util.tree_leaves(tree):
-            if isinstance(leaf, jax.core.Tracer):
-                return True
-    return False
 
 
 def can_use_tte_tke_metal(
@@ -370,11 +360,15 @@ def _get_bwd_kernel(nlev: int):
         float v_s = sfc_mom_in[2 * ncols + col];
         float rho_cmom = sfc_mom_in[3 * ncols + col];
 
+        // This eager path packs 4 surface rows into ``sfc_mom_in``; the
+        // surface-coupled bottom T and q come separately in ``bot_tq_in``
+        // (2, ncols). The MLX path's 9-row pack carries them as rows 7/8
+        // instead (``_get_bwd_mlx_kernel``).
         uint c_bot = uint(NLEVM1) * ncols + col;
         float bb0 = dp_in[0 * ncell + c_bot];
         float bb1 = dp_in[1 * ncell + c_bot];
-        float bb2 = (couple_flag != 0) ? sfc_mom_in[7 * ncols + col] : dp_in[2 * ncell + c_bot];
-        float bb3 = (couple_flag != 0) ? sfc_mom_in[8 * ncols + col] : dp_in[3 * ncell + c_bot];
+        float bb2 = (couple_flag != 0) ? bot_tq_in[0 * ncols + col] : dp_in[2 * ncell + c_bot];
+        float bb3 = (couple_flag != 0) ? bot_tq_in[1 * ncols + col] : dp_in[3 * ncell + c_bot];
         float bb4 = dp_in[4 * ncell + c_bot];
         float bb5 = dp_in[5 * ncell + c_bot];
         float bb6 = dp_in[6 * ncell + c_bot];
@@ -2323,120 +2317,6 @@ def run_tte_tke_term_metal(
     if use_slim and slim_new is not None:
         out_diag[SLIM_LAND_KEY] = slim_new
     return tendency, out_diag
-
-
-def run_tte_tke_mps_stacked(
-    term: Any,
-    vec_state: Any,
-    state_tr_tup: tuple,
-    acc_u: jax.Array,
-    acc_v: jax.Array,
-    acc_t: jax.Array,
-    acc_q: jax.Array,
-    acc_tr_list: list,
-    tr_idx_map: dict[str, int],
-    dyn_diag: dict,
-    dt_seconds: float,
-    forcing: ForcingData,
-    terrain: Any,
-):
-    """Execute `TteTkeVerticalDiffusion._call_mps_stacked` on Metal."""
-    if "qc" not in tr_idx_map or "qi" not in tr_idx_map:
-        return None
-    if not can_use_tte_tke_metal(term, vec_state, dyn_diag, forcing, terrain):
-        return None
-
-    qc_idx = tr_idx_map["qc"]
-    qi_idx = tr_idx_map["qi"]
-    qc = state_tr_tup[qc_idx]
-    qi = state_tr_tup[qi_idx]
-
-    (
-        tend_jax,
-        tke_thv_jax,
-        stress_jax,
-        fluxes_dict,
-        land_out,
-        prev_vdiff,
-        surface_in,
-        aux,
-        northern,
-        ice_p,
-        dt_f32,
-        prescribed_land,
-        use_slim,
-        has_radiation,
-    ) = _execute_core(
-        term,
-        vec_state.u_wind,
-        vec_state.v_wind,
-        vec_state.temperature,
-        vec_state.specific_humidity,
-        vec_state.geopotential,
-        qc,
-        qi,
-        dyn_diag,
-        forcing,
-        terrain,
-        dt_seconds,
-    )
-
-    thermo_sub = (
-        {"thermo_run": dyn_diag["thermo_run"]}
-        if "thermo_run" in dyn_diag
-        else {}
-    )
-    post_fn = _get_post_jit(
-        couple_surface=bool(term.couple_surface),
-        has_radiation=has_radiation,
-        prescribed_land=prescribed_land,
-        use_slim=use_slim,
-        has_northern=northern is not None,
-        stacked_mode=True,
-    )
-    (
-        new_u,
-        new_v,
-        new_t,
-        new_q,
-        new_qc,
-        new_qi,
-        vdiff_out,
-        surface_out,
-        slim_new,
-        thermo_run_out,
-    ) = post_fn(
-        tend_jax,
-        tke_thv_jax,
-        stress_jax,
-        fluxes_dict,
-        land_out,
-        prev_vdiff,
-        surface_in,
-        *aux[2:],
-        northern,
-        ice_p,
-        dt_f32,
-        thermo_sub,
-        acc_u,
-        acc_v,
-        acc_t,
-        acc_q,
-        acc_tr_list[qc_idx],
-        acc_tr_list[qi_idx],
-    )
-    acc_tr_list[qc_idx] = new_qc
-    acc_tr_list[qi_idx] = new_qi
-    out_diag = {
-        **dyn_diag,
-        "vertical_diffusion": vdiff_out,
-        "surface": surface_out,
-    }
-    if thermo_run_out is not None:
-        out_diag["thermo_run"] = thermo_run_out
-    if use_slim and slim_new is not None:
-        out_diag[SLIM_LAND_KEY] = slim_new
-    return new_u, new_v, new_t, new_q, acc_tr_list, out_diag
 
 
 _CORIOLIS_MX_CACHE: dict[tuple[int, int], tuple[Any, Any]] = {}

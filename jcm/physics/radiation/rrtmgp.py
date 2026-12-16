@@ -63,6 +63,7 @@ from jcm.physics.radiation.cloud_optics import (
     radiation_effective_radii,
 )
 import jcm.constants as c
+from jcm.utils import has_tracer
 
 import rrtmgp
 from rrtmgp.config import radiative_transfer
@@ -1600,6 +1601,13 @@ def _col_minor_prep_impl(
         jnp.maximum(cloud_ice_in_cloud, 0.0) * air_density * layer_thickness
     )
 
+    # McICA seed contract: the scalar radiation step counter and the per-column
+    # index drive the draw through ``mcica.column_key``, so every column gets its
+    # own stream and a new one each radiation call. The counter lives on the
+    # radiation carry slot and is advanced in ``__call__`` after the
+    # compute-vs-cache cond. With ``mcica_freeze_step != 0`` (a calibration
+    # option, see ``RadiationParameters.mcica_freeze_step``) the mask key stops
+    # depending on the model step.
     model_step_eff = jnp.where(
         parameters.mcica_freeze_step != 0.0,
         jnp.zeros_like(model_step),
@@ -1653,6 +1661,12 @@ def _col_minor_prep_impl(
         )[jnp.newaxis, :]
         return jnp.concatenate([bot, p_2d, top], axis=0)
 
+    # Boolean masks, ``(nlev, n_gpt, nc)`` and TOA-first: the library applies
+    # them to the band-level cloud optics itself (``cloud_mask_*_per_gpt``), so
+    # no per-g-point float condensate tensor is ever formed here. With
+    # ``skip_mcica`` the masks are not drawn in this function: the Metal McICA
+    # kernel draws them from the same keys, overlap and cloud fraction (handed
+    # over in ``mcica_defer``) and returns the same cloud covers.
     if skip_mcica:
         w_lw = _default_key_words(keys_lw)
         w_sw = _default_key_words(keys_sw)
@@ -1745,6 +1759,7 @@ def _col_minor_prep_impl(
         "p_ref_zc": _zc_pressure_halo(pres_lib, dp_bottom, dp_top),
     }
 
+    # The term always supplies all four gases as ``(nlev, nc)`` profiles.
     vmr_fields = {
         gas: _zc_fill_halo(_orient_zc(vmr))
         for gas, vmr in (("o3", ozone_vmr), ("co2", co2_vmr),
@@ -1785,6 +1800,10 @@ def _col_minor_prep_impl(
             jnp.asarray(longitude, jnp.float32)[jnp.newaxis, :],
             jnp.asarray(latitude, jnp.float32)[jnp.newaxis, :],
         )
+        # A column whose sun stays below the horizon at every replay step of the
+        # window has zero shortwave at each of them, so its solve is skipped by
+        # presenting it as night (zenith = pi/2). Columns that see the sun at
+        # any step keep their solve-time zenith.
         all_dark = jnp.max(mu_w, axis=0) <= jnp.float32(-1.0e-3)
         zenith_1d = jnp.where(all_dark, jnp.float32(0.5 * np.pi), zenith_1d)
     sfc_alb_broadband = 0.46 * surface_albedo_vis + 0.54 * surface_albedo_nir
@@ -2158,12 +2177,26 @@ def _term_col_minor_prep_jit(
     n_bnd_sw: int,
     n_bnd_lw: int,
 ):
+    # The solve is made at the middle of the radiation interval, as ECHAM does
+    # (``solve_solar_geometry``); every step's own sun is re-applied to the
+    # transmissivities it yields (``apply_insolation``).
     solar = solve_solar_geometry(forcing.solar, sub_diag["_dt_seconds"], params)
     column_indices = jnp.arange(ncols, dtype=jnp.int32)
     cloud_water, cloud_ice, cloud_fraction = radiation_cloud_fields(
         state, sub_diag,
     )
+    # The cover BEFORE ``radiation_cloud_fields``'s condensate mask, for the
+    # mask's derivative only (#973) -- the SAME diagnosed cover
+    # ``radiation_cloud_fields`` itself reads to build the masked
+    # ``cloud_fraction`` above.
     cloud_fraction_raw = sub_diag["clouds"].cloud_fraction
+    # Droplet and crystal effective radii from THIS step's state, formed the way
+    # ECHAM's radiation forms them inside its own call
+    # (mo_cloud_optics.f90::cloud_optics); see ``radiation_effective_radii`` for
+    # the inputs and their time levels. ``use_host_radii`` is a static argument,
+    # so this ``if`` is a genuine trace-time branch: a host (jax-les,
+    # jax-gcm#1135) supplies its own radii on ``diagnostics["clouds"]`` instead
+    # of letting jcm form them from qnc/qni or the prescribed profile.
     if use_host_radii:
         r_eff_liq_um, r_eff_ice_um = host_effective_radii(
             sub_diag["clouds"],
@@ -2176,6 +2209,12 @@ def _term_col_minor_prep_jit(
             cloud_water, cloud_ice, cloud_fraction, params.cld_frac_min,
             cloud_fraction_raw=cloud_fraction_raw,
         )
+    # Greenhouse-gas sourcing (all converted ppmv -> mole fraction here):
+    #   O3, CH4  <- the chemistry diagnostic (O3 analytic/climatology; CH4
+    #               forcing-seeded then evolved by the methane-loss scheme)
+    #   CO2, N2O <- prescribed forcings read straight from ForcingData
+    # Radiation never reads a GHG concentration from its own parameters, and
+    # never lets a value be silently redeclared.
     ozone_vmr, ch4_vmr, co2_vmr, n2o_vmr = _greenhouse_gas_mole_fractions(
         sub_diag["chemistry"], forcing,
     )
@@ -2185,12 +2224,17 @@ def _term_col_minor_prep_jit(
         surface_albedo_nir_col,
         surface_emissivity_col,
     ) = surface_optics_for_solve(sub_diag, ncols)
+    # Per-band direct/diffuse quartet (jax-gcm#959): falls back to the broadband
+    # pair in both slots when the boundary-condition term published no quartet
+    # (see ``surface_optics_bands_for_solve``).
     (
         surface_albedo_vis_dir_col,
         surface_albedo_vis_dif_col,
         surface_albedo_nir_dir_col,
         surface_albedo_nir_dif_col,
     ) = surface_optics_bands_for_solve(sub_diag, ncols)
+    # The per-band aerosol optics are already ``(n_bnd, nlev, ncols)``; the
+    # column-minor solve keeps the term's own ``(nlev, ncols)`` layout.
     aerosol_in = sub_diag["aerosol"]
     aerosol_sw = dict(
         optical_depth=aerosol_in.aod_sw_per_band.reshape(n_bnd_sw, nlev, ncols),
@@ -2206,6 +2250,8 @@ def _term_col_minor_prep_jit(
         if n_bnd_lw > 0
         else None
     )
+    # Previous step's convective type: selects the liquid inhomogeneity factor
+    # (ECHAM radiation reads the lagged rtype).
     conv_type = lagged_convection_type(sub_diag, ncols)
     return (
         solar,
@@ -2314,14 +2360,18 @@ def _radiation_col_minor_rrtmgp(
     nlev, nc = temperature.shape
     rrtmgp_instance = _ensure_rrtmgp()
     overlap_str = cloud_overlap_name(int(parameters.cloud_overlap))
-    use_mps_jit = (
-        jax.default_backend() == "mps"
-        and not isinstance(temperature, jax.core.Tracer)
-        and not isinstance(model_step, jax.core.Tracer)
-        and not any(
-            isinstance(x, jax.core.Tracer)
-            for x in jax.tree_util.tree_leaves(parameters)
-        )
+    # The Metal McICA kernel reads its inputs as host buffers, so it (and the
+    # jitted prep/post that feed it) runs only when no input is traced.
+    use_mps_jit = jax.default_backend() == "mps" and not has_tracer(
+        temperature, specific_humidity, pressure_levels, pressure_interfaces,
+        layer_thickness, air_density, cloud_water, cloud_ice, cloud_fraction,
+        surface_temperature, surface_albedo_vis, surface_albedo_nir,
+        surface_emissivity, solar, latitude, longitude, parameters,
+        aerosol_sw, aerosol_lw, column_index, model_step, ozone_vmr,
+        r_eff_liq_um, r_eff_ice_um, convection_type, cloud_fraction_raw,
+        surface_albedo_vis_dir, surface_albedo_vis_dif,
+        surface_albedo_nir_dir, surface_albedo_nir_dif, sw_window_solar,
+        sw_window_dt,
     )
     use_metal_mcica = (
         use_mps_jit
@@ -3192,10 +3242,8 @@ class RRTMGPRadiation(PhysicsTerm):
             return radiation, radii_at_last_solve
 
         solved = radiation_should_compute(diagnostics, params)
-        if (
-            jax.default_backend() == "mps"
-            and not isinstance(solved, jax.core.Tracer)
-            and not isinstance(state.temperature, jax.core.Tracer)
+        if jax.default_backend() == "mps" and not has_tracer(
+            solved, state, diagnostics, forcing, params,
         ):
             if self._use_host_effective_radii and (
                 not hasattr(clouds_in, "r_eff_liq")
@@ -3282,26 +3330,44 @@ class RRTMGPRadiation(PhysicsTerm):
 
         latitudes = self._lats.get_value()
         longitudes = self._lons.get_value()
+        # Scalar radiation step counter + per-column index drive the McICA seed
+        # via ``mcica.column_key`` inside the solve (see
+        # ``_col_minor_prep_impl`` / ``radiation_scheme_rrtmgp``). The counter
+        # lives on the radiation carry slot, advanced in ``__call__`` after the
+        # compute-vs-cache cond.
         model_step = diagnostics["radiation"].step
         aerosol_in = diagnostics["aerosol"]
         n_bnd_sw = aerosol_in.aod_sw_per_band.shape[0]
         n_bnd_lw = aerosol_in.aod_lw_per_band.shape[0]
         base_seed = self._base_seed
         compute_cre = self._compute_cre
+        # Where the columns live decides the layout defaults below: the mesh's
+        # platform when the model is sharded, else the default backend.
         platform = self._column_platform or jax.default_backend()
         gpt_chunk = self._gpt_chunk
         if platform == "tpu" and gpt_chunk == DEFAULT_GPT_CHUNK:
             gpt_chunk = DEFAULT_TPU_GPT_CHUNK
+        # The library's column-minor entry point places the gas optics ahead of
+        # a scanned, chunked spectral loop; any other placement the user selects
+        # is solved by the per-column scheme. So is a column axis sharded over
+        # several CPU devices: there the per-column blocks of ``column_block``
+        # are the measured optimum
+        # (``docs/source/design/rrtmgp_cpu_performance.md``) and the
+        # column-minor solve has not been measured.
         column_minor = (
             self._gas_optics_mode == "all_gpts" and self._use_scan
             and gpt_chunk > 1
             and not (platform == "cpu" and self._column_shards > 1))
 
+        # On Metal the host-side prep (cloud fields, radii, gases, surface
+        # optics) is one jitted function, ``_term_col_minor_prep_jit``, and the
+        # solve is the column-minor one, ``sw_window_steps`` letting it skip
+        # columns that stay dark for the whole radiation window. Traced inputs
+        # (gradients, an outer jit) take the general path below.
         use_mps_prep = (
             column_minor
             and jax.default_backend() == "mps"
-            and not isinstance(state.temperature, jax.core.Tracer)
-            and not isinstance(model_step, jax.core.Tracer)
+            and not has_tracer(state, diagnostics, forcing, params)
         )
         if use_mps_prep:
             if self._use_host_effective_radii and (
@@ -3337,6 +3403,8 @@ class RRTMGPRadiation(PhysicsTerm):
                 use_host_radii=self._use_host_effective_radii,
                 n_bnd_sw=n_bnd_sw, n_bnd_lw=n_bnd_lw,
             )
+            # ``lw_solver`` and ``gpt_chunk`` are static configuration bound by
+            # keyword, not mapped operands, so they stay out of ``_in_axes``.
             scheme = functools.partial(
                 _radiation_col_minor_rrtmgp,
                 lw_solver=self._lw_solver,
@@ -3346,18 +3414,19 @@ class RRTMGPRadiation(PhysicsTerm):
                 sw_window_dt=diagnostics["_dt_seconds"],
                 sw_window_steps=sw_window_steps,
             )
+            # Mapped over the trailing column axis, or passed whole (None).
             _in_axes = (
                 -1, -1, -1, -1, -1,
                 -1, -1, -1, -1,
                 -1, -1, -1, -1,
-                None, -1, -1,
-                None, -1, -1,
-                -1, None, None, None,
-                -1, -1, -1, -1,
-                -1, -1,
-                -1,
-                -1,
-                -1, -1, -1, -1,
+                None, -1, -1,          # solar, latitude, longitude
+                None, -1, -1,          # params, aerosol_sw, aerosol_lw
+                -1, None, None, None,  # col_index, model_step, base_seed, cre
+                -1, -1, -1, -1,        # ozone_vmr, co2_vmr, ch4_vmr, n2o_vmr
+                -1, -1,                # r_eff_liq_um, r_eff_ice_um
+                -1,                    # convection_type
+                -1,                    # cloud_fraction_raw
+                -1, -1, -1, -1,        # per-band albedo dir/dif quartet (#959)
             )
             solve_args = (
                 state.temperature, state.specific_humidity,
@@ -3378,12 +3447,14 @@ class RRTMGPRadiation(PhysicsTerm):
             )
 
             def _solve(aerosol_free: bool):
+                """Run the column solve, with or without the aerosol-free twins."""
                 return _maybe_blocked_col_minor(
                     functools.partial(scheme, aerosol_free=aerosol_free),
                     _in_axes, column_block=self._column_block,
                     n_shards=self._column_shards, platform=platform,
                 )(*solve_args)
 
+            # Profiles come back ``(nlev, ncols)`` already.
             _prof = lambda a: a  # noqa: E731
         else:
             # The solve is made at the middle of the radiation interval, as ECHAM
@@ -3396,7 +3467,21 @@ class RRTMGPRadiation(PhysicsTerm):
             cloud_water, cloud_ice, cloud_fraction = radiation_cloud_fields(
                 state, diagnostics,
             )
+            # The cover BEFORE ``radiation_cloud_fields``'s condensate mask, for
+            # the mask's derivative only (#973) -- the SAME diagnosed cover
+            # ``radiation_cloud_fields`` itself reads to build the masked
+            # ``cloud_fraction`` above.
             cloud_fraction_raw = diagnostics["clouds"].cloud_fraction
+            # Droplet and crystal effective radii from THIS step's state, formed
+            # the way ECHAM's radiation forms them inside its own call
+            # (mo_cloud_optics.f90::cloud_optics); see radiation_effective_radii
+            # for the inputs and their time levels.
+            # ``self._use_host_effective_radii`` is a plain constructor
+            # attribute (never a pytree leaf, see its docstring), so this ``if``
+            # is a genuine trace-time branch, not a per-call dispatch: a host
+            # (jax-les, jax-gcm#1135) supplies its own radii on
+            # ``diagnostics["clouds"]`` instead of letting jcm form them from
+            # qnc/qni or the prescribed profile.
             if self._use_host_effective_radii:
                 r_eff_liq_um, r_eff_ice_um = host_effective_radii(
                     diagnostics["clouds"],
@@ -3410,6 +3495,12 @@ class RRTMGPRadiation(PhysicsTerm):
                     cloud_fraction_raw=cloud_fraction_raw,
                 )
 
+            # Greenhouse-gas sourcing (all converted ppmv -> mole fraction here):
+            #   O3, CH4  <- the chemistry diagnostic (O3 analytic/climatology; CH4
+            #               forcing-seeded then evolved by the methane-loss scheme)
+            #   CO2, N2O <- prescribed forcings read straight from ForcingData
+            # Radiation never reads a GHG concentration from its own parameters,
+            # and never lets a value be silently redeclared.
             chemistry = diagnostics["chemistry"]
             ozone_vmr, ch4_vmr, co2_vmr, n2o_vmr = (
                 _greenhouse_gas_mole_fractions(chemistry, forcing)
@@ -3420,12 +3511,18 @@ class RRTMGPRadiation(PhysicsTerm):
             )
             (surface_albedo_vis_col, surface_albedo_nir_col,
              surface_emissivity_col) = surface_optics_for_solve(diagnostics, ncols)
+            # Per-band direct/diffuse quartet (jax-gcm#959): falls back to the
+            # broadband pair in both slots when the boundary-condition term
+            # published no quartet (see ``surface_optics_bands_for_solve``).
             (surface_albedo_vis_dir_col, surface_albedo_vis_dif_col,
              surface_albedo_nir_dir_col,
              surface_albedo_nir_dif_col) = surface_optics_bands_for_solve(
                 diagnostics, ncols)
 
             if column_minor:
+                # Everything stays in the term's own ``(nlev, ncols)`` layout;
+                # the per-band aerosol optics are already
+                # ``(n_bnd, nlev, ncols)``.
                 def _per_band(arr, n_bnd):
                     return arr.reshape(n_bnd, nlev, ncols)
 
@@ -3444,6 +3541,7 @@ class RRTMGPRadiation(PhysicsTerm):
                 scheme = functools.partial(
                     _radiation_col_minor_rrtmgp, lw_solver=self._lw_solver,
                     gpt_chunk=gpt_chunk, solve_geometry=True)
+                # Mapped over the trailing column axis, or passed whole (None).
                 _in_axes = (
                     -1, -1, -1, -1, -1,
                     -1, -1, -1, -1,
@@ -3472,6 +3570,9 @@ class RRTMGPRadiation(PhysicsTerm):
                     jnp.broadcast_to(ch4_vmr, (nlev, ncols)),
                     jnp.broadcast_to(n2o_vmr, (nlev, ncols)),
                     r_eff_liq_um, r_eff_ice_um,
+                    # Previous step's convective type: selects the liquid
+                    # inhomogeneity factor (ECHAM radiation reads the lagged
+                    # rtype).
                     lagged_convection_type(diagnostics, ncols),
                     cloud_fraction_raw,
                     surface_albedo_vis_dir_col, surface_albedo_vis_dif_col,
@@ -3486,8 +3587,12 @@ class RRTMGPRadiation(PhysicsTerm):
                         n_shards=self._column_shards, platform=platform,
                     )(*solve_args)
 
+                # Profiles come back ``(nlev, ncols)`` already.
                 _prof = lambda a: a  # noqa: E731
             else:
+                # Per-SW-band fields are ``(n_bnd_sw, nlev, ncols)`` from
+                # MACv2-SP; transpose to ``(ncols, n_bnd_sw, nlev)`` so the
+                # column axis is leading (vmap-friendly).
                 def _per_band_to_col(arr, n_bnd):
                     """(n_bnd, nlev, ncols) → (ncols, n_bnd, nlev) for the column vmap."""
                     return arr.reshape(n_bnd, nlev, ncols).transpose(2, 0, 1)
@@ -3509,6 +3614,12 @@ class RRTMGPRadiation(PhysicsTerm):
                     asy_lw_per_band=_per_band_to_col(aerosol_in.asy_lw_per_band, n_bnd_lw),
                 )
 
+                # Column-leading inputs for the vmap. The jax-rrtmgp #8 fix
+                # keeps the gas-optics tables shared operands under the column
+                # vmap, so the per-column working set is tiny (~1.5 GB at
+                # T63L47) and no chunking is needed: radiation vmaps over
+                # columns like the rest of the physics. ``aerosol_for_vmap`` is
+                # already column-leading; add Nccn.
                 def lev_to_col(a):
                     """(nlev, ncols) → (ncols, nlev) for the leading column vmap."""
                     return a.T
@@ -3544,9 +3655,25 @@ class RRTMGPRadiation(PhysicsTerm):
                     n2o_vmr=lev_to_col(jnp.broadcast_to(n2o_vmr, (nlev, ncols))),
                     r_eff_liq_um=lev_to_col(r_eff_liq_um),
                     r_eff_ice_um=lev_to_col(r_eff_ice_um),
+                    # Previous step's convective type: selects the liquid
+                    # inhomogeneity factor (ECHAM radiation reads the lagged
+                    # rtype).
                     convection_type=lagged_convection_type(diagnostics, ncols),
                 )
 
+                # A day/night split (solve the dark ~half LW-only, skip its
+                # shortwave) is bit-identical but ~25 % slower at T63L47 on
+                # CUDA/CPU: with the gas-optics gather fixed the SW solve is no
+                # longer the bottleneck, so the gather/scatter outweighs the
+                # skipped work. All columns are therefore solved together, as one
+                # vmap or in column blocks (``column_block``). The Metal path
+                # (``sw_window_steps``, mps only) does skip columns that stay
+                # dark for the whole radiation window; that is exact, because
+                # their shortwave is zero at every replay step.
+                # ``lw_solver``, ``gas_optics_mode``, ``gpt_chunk`` and
+                # ``use_scan`` are bound by keyword rather than threaded through
+                # ``_in_axes``: they are static configuration, not mapped
+                # operands.
                 scheme = functools.partial(
                     radiation_scheme_rrtmgp, lw_solver=self._lw_solver,
                     gas_optics_mode=self._gas_optics_mode,
@@ -3558,12 +3685,12 @@ class RRTMGPRadiation(PhysicsTerm):
                     0, 0, 0, 0,
                     None, 0, 0,
                     None, 0,
-                    0, None, None, None,
-                    0, 0, 0, 0,
-                    0, 0,
-                    0,
-                    0,
-                    0, 0, 0, 0,
+                    0, None, None, None,  # col_index, model_step, base_seed, cre
+                    0, 0, 0, 0,          # ozone_vmr, co2_vmr, ch4_vmr, n2o_vmr
+                    0, 0,                # r_eff_liq_um, r_eff_ice_um
+                    0,                   # convection_type
+                    0,                   # cloud_fraction_raw
+                    0, 0, 0, 0,          # per-band albedo dir/dif quartet (#959)
                 )
                 solve_args = (
                     cols["temperature"], cols["specific_humidity"],
@@ -3591,6 +3718,7 @@ class RRTMGPRadiation(PhysicsTerm):
                         on_cpu=platform == "cpu",
                     )(*solve_args)
 
+                # The vmapped profiles are column-leading ``(ncols, nlev)``.
                 _prof = lambda a: a.T  # noqa: E731
 
         # AeroCom *noa fluxes (jax-gcm#583) come out of the same solve as the

@@ -104,8 +104,13 @@ class SlinnDryDeposition(PhysicsTerm):
     # step's TTE-TKE friction velocity -- this term runs in the pre-cloud
     # aerosol block, upstream of ``TteTkeVerticalDiffusion`` in the default
     # ``echam_physics`` order; falls back to a neutral-drag estimate when
-    # absent (``_u_star``'s ``else`` branch).
-    optional_requires: ClassVar[tuple[str, ...]] = ("vertical_diffusion",)
+    # absent (``_u_star``'s ``else`` branch). The cloud-borne carry
+    # (``CARRY_KEY``) is read only when the population carries a cloud-borne
+    # phase; ``__init__`` then adds it to the instance's ``requires``, which
+    # ``_validate_ordering`` enforces.
+    optional_requires: ClassVar[tuple[str, ...]] = (
+        "vertical_diffusion", CARRY_KEY,
+    )
 
     def __init__(
         self,
@@ -171,8 +176,19 @@ class SlinnDryDeposition(PhysicsTerm):
         run = diagnostics.get("_tendency_run")
         run_tr = (run.get("tracers") or {}) if isinstance(run, dict) else {}
 
-        # Operator splitting at the bottom layer only: evaluate ``q[-1]`` in 1-D
-        # rather than materialising 3-D ``split_view`` and 3-D flux integrals.
+        # Operator splitting: deposit what sedimentation left, not the
+        # step-start state (see ``removal_split``). Deposition acts on the
+        # bottom layer only, so the working value of ``q[-1]`` is evaluated in
+        # 1-D (the same value ``split_view`` would give for that layer) rather
+        # than materialising the 3-D view and 3-D flux integrals.
+        #  * Interstitial tracers: the step-start value plus ``dt`` times the
+        #    running tendency of the terms already run this step
+        #    (``_tendency_run``).
+        #  * Cloud-borne tracers (``CARRY_KEY``): the removal terms integrate
+        #    them sequentially in the carry, so the carry already holds what the
+        #    earlier terms left and no tendency is added.
+        # Both are floored at 0: removal on a negative (ringing) value would
+        # inject mass (see the wetdep note).
         def _q_sfc_and_dtype(nm: str):
             if is_carry and nm in cb_set:
                 base = cb_carry.get(nm)
@@ -216,11 +232,23 @@ class SlinnDryDeposition(PhysicsTerm):
                 if mode.name.startswith("accum"):
                     v_dep = v_dep * params.acc_scale.astype(v_dep.dtype)
                 loss_rate = v_dep / dz_sfc  # [1/s] applied to bottom layer
+                # Implicit (exponential) removal over the step, bounded to
+                # <=100% of the layer's mass: q(t+dt) = q*exp(-loss_rate*dt).
+                # An explicit ``-loss_rate*q`` step overshoots into a
+                # sign-flipped runaway when ``loss_rate*dt > 1`` (large
+                # deposition velocity for the coarse mode over a thin surface
+                # layer) -- the same instability that NaNs wet deposition.
+                # ``1 - exp(-x)`` is unconditionally stable for any x >= 0.
                 removed_frac_by_moment[moment] = -jnp.expm1(-loss_rate * dt)
 
             named_moments = [(0, number_name(mode.short))] + [
                 (3, mass_name(sp, mode.short)) for sp in mode.species
             ]
+            # A prognostic cloud-borne phase (#602) deposits too -- CAM's
+            # ``aero_model_drydep`` treatment, using the mode's interstitial
+            # deposition velocity (CAM's droplet-resolved ``jvlc=3,4``
+            # velocities are a refinement). Small next to wet removal, but it
+            # keeps a surface-layer cloud from becoming a sink-less corner.
             if self._spec.cloud_borne:
                 named_moments += [
                     (0, number_name(mode.short, cloud_borne=True))
@@ -230,16 +258,32 @@ class SlinnDryDeposition(PhysicsTerm):
                 ]
             for moment, nm in named_moments:
                 q_sfc, q_dtype = _q_sfc_and_dtype(nm)
+                # The removed fraction carries the float64 parameters under
+                # x64 (pySES runs float32 physics there), so the tendency is
+                # pinned to the tracer's dtype before the scatter (#770).
                 tend_sfc = (-(removed_frac_by_moment[moment] * q_sfc) / dt).astype(q_dtype)
+                # AeroCom deposition fluxes (jax-gcm#581): turbulent/Brownian
+                # dry removal belongs in ``dry_*`` alongside gravitational
+                # settling. The flux is the column integral of the removal
+                # tendency, which for a bottom-layer-only sink is
+                # ``-tend * rho * dz`` of that layer. Cloud-borne removals go
+                # into the carry rather than the tendency, so they are
+                # accumulated here explicitly.
                 flx_sfc = -(tend_sfc * dm_sfc)
                 sp = _species_of(nm)
                 if sp is not None and sp in DEPOSITED_SPECIES:
                     sp_totals[sp] = (
                         sp_totals[sp] + flx_sfc if sp in sp_totals else flx_sfc
                     )
+                # Separate the dust dry sinks so lifetime changes can be
+                # attributed to settling versus surface collection rather than
+                # to their sum.
                 if nm.startswith(("m_du_", "mc_du_")):
                     turb_dry_du = turb_dry_du + flx_sfc
 
+                # Cloud-borne removals are integrated into the carry (rate *
+                # dt, as ``cloud_borne_store.apply_updates`` does); only
+                # interstitial removals leave as a tendency.
                 if is_carry and nm in cb_set:
                     prev_cb = cb_carry.get(nm)
                     if prev_cb is None:
@@ -475,7 +519,9 @@ class SlinnDryDeposition(PhysicsTerm):
         )
 
 
-_DRYDEP_SFC_CACHE: dict[tuple, object] = {}
+# Keyed by ``id(spec)`` among the kernel's other inputs; each entry holds the
+# spec it was built from, since a freed spec's id can be reused by another.
+_DRYDEP_SFC_CACHE: dict[tuple, tuple[object, object]] = {}
 
 
 def _run_drydep_sfc_kern_mlx(
@@ -530,7 +576,8 @@ def _run_drydep_sfc_kern_mlx(
         grav_f,
         ak_6pi,
     )
-    kern = _DRYDEP_SFC_CACHE.get(key)
+    cached = _DRYDEP_SFC_CACHE.get(key)
+    kern = cached[1] if cached is not None and cached[0] is spec else None
     if kern is None:
         key_pos = {k: idx for idx, k in enumerate(DRY_DEFER_KEYS)}
         acc_exprs: dict[int, list[str]] = {}
@@ -697,7 +744,7 @@ def _run_drydep_sfc_kern_mlx(
             header="#include <metal_stdlib>\nusing namespace metal;\n" + cam_helper,
             source=src,
         )
-        _DRYDEP_SFC_CACHE[key] = kern
+        _DRYDEP_SFC_CACHE[key] = (spec, kern)
 
     inputs = [
         mx.array([ncols], dtype=mx.int32),
@@ -722,162 +769,6 @@ def _run_drydep_sfc_kern_mlx(
         output_shapes=[(k_dry, ncols), (len(DRY_DEFER_KEYS), ncols)],
         output_dtypes=[mx.float32, mx.float32],
     )
-
-
-def _get_drydep_sfc_jit(
-    *,
-    spec: ModalAerosolSpec,
-    is_cam: bool,
-    split_fluxes: bool,
-    has_vdiff: bool,
-    has_fmask: bool,
-    dry_idx: tuple[int, ...],
-    dry_names: tuple[str, ...],
-):
-    key = (
-        id(spec),
-        is_cam,
-        split_fluxes,
-        has_vdiff,
-        has_fmask,
-        dry_idx,
-        dry_names,
-    )
-    fn = _DRYDEP_SFC_CACHE.get(key)
-    if fn is not None:
-        return fn
-
-    from jcm.physics.aerosol.jam.drydep.resistances import (
-        cam_collection_velocity,
-    )
-    from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
-        DEPOSITED_SPECIES,
-        SPLIT_SPECIES,
-        _species_of,
-    )
-
-    @jax.jit
-    def _run_sfc(
-        params,
-        fractions_in,
-        fmask_in,
-        q_sfc_all,
-        jam_sfc_2x7,
-        temperature,
-        pressure_full,
-        air_density,
-        dz,
-        u_star_in,
-        dt,
-        prev_fluxes,
-    ):
-        rho_sfc = air_density[-1]
-        dz_sfc = dz[-1]
-        dm_sfc = rho_sfc * dz_sfc
-        t_sfc = temperature[-1]
-        p_sfc = pressure_full[-1]
-        u_star = (
-            u_star_in
-            if has_vdiff
-            else jnp.full((rho_sfc.shape[0],), params.u_star_default)
-        )
-
-        if is_cam:
-            fractions = (
-                jnp.where(
-                    jnp.all(fmask_in == 0),
-                    jnp.eye(11, dtype=fractions_in.dtype)[6, :, None],
-                    fractions_in,
-                )
-                if has_fmask
-                else fractions_in
-            )
-        else:
-            fractions = None
-
-        r_wet_sfc = jam_sfc_2x7[0]
-        rho_p_sfc = jam_sfc_2x7[1]
-        tend_rows = []
-        sp_totals = {}
-        turb_dry_du = jnp.zeros_like(rho_sfc)
-        pos = 0
-        for i, mode in enumerate(spec.modes):
-            r_sfc = r_wet_sfc[i]
-            rho_p = rho_p_sfc[i]
-            rem_by_mom = {}
-            for moment in (0, 3):
-                v_grav = stokes_velocity(
-                    r_sfc,
-                    rho_p,
-                    t_sfc,
-                    p_sfc,
-                    geom_std_dev=mode.geom_std_dev,
-                    moment=moment,
-                    aspherical=mode.short == "cor",
-                )
-                if is_cam:
-                    v_dep = cam_collection_velocity(
-                        r_sfc,
-                        v_grav,
-                        u_star,
-                        t_sfc,
-                        p_sfc,
-                        rho_sfc,
-                        fractions,
-                        geom_std_dev=mode.geom_std_dev,
-                        moment=moment,
-                        z_ref=params.z_ref,
-                        z0=params.z0,
-                    )
-                else:
-                    v_dep = deposition_velocity(
-                        r_sfc,
-                        v_grav,
-                        u_star,
-                        t_sfc,
-                        p_sfc,
-                        rho_sfc,
-                        geom_std_dev=mode.geom_std_dev,
-                        moment=moment,
-                        z_ref=params.z_ref,
-                        z0=params.z0,
-                    )
-                if mode.name.startswith("accum"):
-                    v_dep = v_dep * params.acc_scale.astype(v_dep.dtype)
-                rem_by_mom[moment] = -jnp.expm1(-(v_dep / dz_sfc) * dt)
-
-            entries = [(0, number_name(mode.short))] + [
-                (3, mass_name(sp, mode.short)) for sp in mode.species
-            ]
-            for moment, nm in entries:
-                q_sfc = q_sfc_all[dry_idx[pos]]
-                pos += 1
-                tend_sfc = -(rem_by_mom[moment] * q_sfc) / dt
-                tend_rows.append(tend_sfc)
-                flx_sfc = -(tend_sfc * dm_sfc)
-                sp = _species_of(nm)
-                if sp is not None and sp in DEPOSITED_SPECIES:
-                    sp_totals[sp] = (
-                        sp_totals[sp] + flx_sfc if sp in sp_totals else flx_sfc
-                    )
-                if nm.startswith(("m_du_", "mc_du_")):
-                    turb_dry_du = turb_dry_du + flx_sfc
-
-        tend_stack = jnp.stack(tend_rows, axis=0)
-        zero_2d = jnp.zeros_like(rho_sfc)
-        out = dict(prev_fluxes)
-        for sp in DEPOSITED_SPECIES:
-            dkey = f"dry_{sp}"
-            out[dkey] = out.get(dkey, zero_2d) + sp_totals.get(sp, zero_2d)
-        if split_fluxes:
-            for sp in SPLIT_SPECIES:
-                tkey = f"turb_dry_{sp}"
-                out[tkey] = out.get(tkey, zero_2d) + sp_totals.get(sp, zero_2d)
-        out["turb_dry_du"] = turb_dry_du
-        return tend_stack, out
-
-    _DRYDEP_SFC_CACHE[key] = _run_sfc
-    return _run_sfc
 
 
 class CAMDryDeposition(SlinnDryDeposition):

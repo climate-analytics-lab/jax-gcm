@@ -109,7 +109,9 @@ _ONE_FIELD_MX_CACHE: dict[str, tuple[Any, int, Any]] = {}
 _DUST_PARAM_CACHE: dict[tuple, tuple[Any, Any, Any, Any]] = {}
 _DUST_STATIC_CACHE: dict[int, tuple] = {}
 _VOLC_GROUP_CACHE: dict[int, tuple] = {}
-_SEASALT_BS_CACHE: dict[int, Any] = {}
+# Each entry holds the band-sum array it was built from: a freed array's id
+# can be reused by another term's.
+_SEASALT_BS_CACHE: dict[int, tuple[Any, Any]] = {}
 
 
 def _get_zero_1d_jax(ncols: int, mps_dev: Any) -> jax.Array:
@@ -377,11 +379,13 @@ def run_seasalt_emissions_mlx(
             ncols,
             288.0,
         )
-        bs_id = id(term._long_band_sums)
-        bs_mx = _SEASALT_BS_CACHE.get(bs_id)
-        if bs_mx is None:
-            bs_mx = mx.array(np.asarray(term._long_band_sums, dtype=np.float32))
-            _SEASALT_BS_CACHE[bs_id] = bs_mx
+        band_sums = term._long_band_sums
+        bs_cached = _SEASALT_BS_CACHE.get(id(band_sums))
+        if bs_cached is not None and bs_cached[0] is band_sums:
+            bs_mx = bs_cached[1]
+        else:
+            bs_mx = mx.array(np.asarray(band_sums, dtype=np.float32))
+            _SEASALT_BS_CACHE[id(band_sums)] = (band_sums, bs_mx)
         t1, t2, t3, t4 = _LONG_SST_ANCHORS
         sst_row = sst_mx[None, :]
         b1 = (bs_mx[:, 0, 0:1] * (t2 - sst_row) + bs_mx[:, 0, 1:2] * (sst_row - t1)) * (1.0 / 7.0)

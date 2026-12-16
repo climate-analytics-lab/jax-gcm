@@ -550,9 +550,17 @@ _THREEFRY_ROTATIONS = (
 )
 
 
+# On ``mps`` the rounds below are bound as JAX's own ``threefry2x32_p``
+# primitive instead, which jax-mps lowers to one fused Metal kernel (the
+# unrolled rounds become ~100 separate MPSGraph ops per level of the McICA
+# scan). The primitive returns the same words bit for bit. Everywhere else the
+# hand-written rounds stay: jax 0.10 lowers the primitive on CPU as a rolled
+# ``fori_loop`` that cannot fuse into the scan step, which made the McICA draw
+# ~14x and the whole radiation solve ~65% slower there, and on CUDA/TPU it
+# buys nothing over the inline rounds XLA already fuses.
 try:
     from jax.extend.random import threefry2x32_p as _THREEFRY2X32_P
-except Exception:  # pragma: no cover - fallback for older JAX
+except ImportError:  # pragma: no cover - older JAX without jax.extend.random
     _THREEFRY2X32_P = None
 
 
@@ -571,7 +579,7 @@ def _threefry2x32(
     c1: jnp.ndarray,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Threefry-2x32 (20 rounds; Salmon et al. 2011) of counter ``(c0, c1)``."""
-    if _THREEFRY2X32_P is not None:
+    if _THREEFRY2X32_P is not None and jax.default_backend() == "mps":
         shape = jnp.broadcast_shapes(k0.shape, k1.shape, c0.shape, c1.shape)
         if not (k0.shape == k1.shape == c0.shape == c1.shape == shape):
             k0 = jnp.broadcast_to(k0, shape)

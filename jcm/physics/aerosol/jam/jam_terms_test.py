@@ -523,7 +523,7 @@ def test_m7_jam_package_traces_under_x64_without_mixed_dtype_scatters():
 
     core_f32 = M7JaxMicrophysics(core_dtype="float32")
     with jax.enable_x64(False):
-        assert jnp.asarray(core_f32._kappa_growth_flat_np).dtype == jnp.float32
+        assert jnp.asarray(core_f32._kappa_growth_flat).dtype == jnp.float32
 
 
 if __name__ == "__main__":

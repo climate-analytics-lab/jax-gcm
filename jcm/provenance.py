@@ -204,15 +204,16 @@ def _probe_library(name: str, mod) -> dict:
     return entry
 
 
-_ORIG_GIT_BYTES = _git_bytes
-_ORIG_PROBE_LIBRARY = _probe_library
-
-
 def probe_code() -> dict:
     """Path + version + git SHA/branch/dirty for every imported key library.
 
     Never raises for an environmental failure: a library whose probe fails
     is recorded as ``{"probe_error": "<probe failed: ...>"}``.
+
+    Inside :func:`set_code_probe_cache` the result is reused for as long as
+    the same libraries are imported from the same files, since the code a
+    process has loaded cannot change under it; a library imported later
+    changes the key and triggers a fresh probe.
     """
     cache = _state.get("code_cache")
     present_key = tuple(
@@ -221,12 +222,7 @@ def probe_code() -> dict:
         if sys.modules.get(name) is not None
         and getattr(sys.modules.get(name), "__file__", None)
     )
-    if (
-        cache is not None
-        and _git_bytes is _ORIG_GIT_BYTES
-        and _probe_library is _ORIG_PROBE_LIBRARY
-        and cache.get("key") == present_key
-    ):
+    if cache is not None and cache.get("key") == present_key:
         return dict(cache["value"])
 
     code: dict = {}
@@ -242,11 +238,7 @@ def probe_code() -> dict:
         version = _dist_version(name)
         if version is not None:
             code[name] = {"version": version}
-    if (
-        cache is not None
-        and _git_bytes is _ORIG_GIT_BYTES
-        and _probe_library is _ORIG_PROBE_LIBRARY
-    ):
+    if cache is not None:
         cache["key"] = present_key
         cache["value"] = dict(code)
     return code
@@ -556,7 +548,16 @@ def start_run(cfg=None) -> None:
 
 
 def set_code_probe_cache(cache: dict | None):
-    """Enable or clear a per-chunked-run ``probe_code`` result cache."""
+    """Install *cache* as :func:`probe_code`'s result cache; return the previous one.
+
+    ``None`` turns caching off. :func:`jcm.runners.run_chunked` installs one
+    dict for the whole run around each chunk's writes, so a run probes git
+    once rather than once per chunk and output file. Every chunk of a run
+    therefore records the code state found at its first write, including the
+    dirty flag and diff hash: an edit to the checkout while the run is going
+    does not show in later chunks, whose code is the code that was loaded
+    when the run started anyway.
+    """
     prev = _state.get("code_cache")
     _state["code_cache"] = cache
     return prev
@@ -651,9 +652,10 @@ def record_fact(key: str, value) -> None:
 def collect(params: dict | None = None) -> dict:
     """Return the full provenance record.
 
-    Code and environment are probed fresh each call (a handful of git
-    subprocesses — negligible next to a netCDF write), so libraries the
-    model build imported lazily and any post-start x64 flip are captured.
+    The environment is probed fresh each call, so a post-start x64 flip is
+    captured. The code is probed fresh too, except inside a chunked run,
+    whose :func:`set_code_probe_cache` reuses the first probe until another
+    library is imported (see :func:`probe_code`).
 
     *params* is the record from :func:`describe_params`, carried by the
     predictions object rather than by this module's registry.

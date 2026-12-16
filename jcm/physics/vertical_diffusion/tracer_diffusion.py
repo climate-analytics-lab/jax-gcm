@@ -74,29 +74,6 @@ def _get_vdiff_unpack_jit(tracer_names: tuple[str, ...]):
     return _unpack
 
 
-@functools.lru_cache(maxsize=8)
-def _get_vdiff_stacked_prep_jit(k_len: int):
-    @jax.jit
-    def _prep(state_sub_tup, acc_sub_tup, kh, rho, dz, dt):
-        q = jnp.stack(
-            [state_sub_tup[k] + dt * acc_sub_tup[k] for k in range(k_len)],
-            axis=0,
-        )
-        env = jnp.stack([kh, rho, dz], axis=0)
-        return q, env
-
-    return _prep
-
-
-@functools.lru_cache(maxsize=8)
-def _get_vdiff_stacked_add_jit(k_len: int):
-    @jax.jit
-    def _add(acc_sub_tup, dq):
-        return tuple(acc_sub_tup[k] + dq[k] for k in range(k_len))
-
-    return _add
-
-
 @jax.jit
 def _vdiff_env_only_jit(kh, rho, dz):
     return jnp.stack([kh, rho, dz], axis=0)
@@ -260,54 +237,6 @@ class TracerVerticalDiffusion(PhysicsTerm):
             tracers=tracer_tends,
         )
         return tendency, diagnostics
-
-    def _call_mps_stacked(
-        self,
-        vec_state,
-        state_tr_tup,
-        acc_u,
-        acc_v,
-        acc_t,
-        acc_q,
-        acc_tr_list,
-        tracer_keys: tuple[str, ...],
-        tr_idx_map: dict[str, int],
-        dyn_diag: dict,
-        dt_seconds: float,
-        band_config: Any,
-        forcing,
-        terrain,
-    ):
-        del vec_state, tracer_keys, band_config, forcing, terrain
-        vd = dyn_diag.get("vertical_diffusion")
-        if vd is None or not all(nm in tr_idx_map for nm in self._tracer_names):
-            return None
-        from jcm.physics.vertical_diffusion import _tracer_vdiff_metal
-
-        if not _tracer_vdiff_metal.is_available():
-            return None
-
-        params = self.params.get_value()
-        idx_tuple = tuple(tr_idx_map[nm] for nm in self._tracer_names)
-        k_len = len(idx_tuple)
-        state_sub = tuple(state_tr_tup[i] for i in idx_tuple)
-        acc_sub = tuple(acc_tr_list[i] for i in idx_tuple)
-        dt_f = float(dt_seconds)
-        diff_scale = float(np.asarray(params.diffusion_scale))
-        q_in, env_in = _get_vdiff_stacked_prep_jit(k_len)(
-            state_sub,
-            acc_sub,
-            vd.kh,
-            dyn_diag["air_density"],
-            dyn_diag["layer_thickness"],
-            jnp.float32(dt_f),
-        )
-        params_f = np.array([dt_f, diff_scale], dtype=np.float32)
-        dq = _tracer_vdiff_metal.run_tracer_vdiff_metal(q_in, env_in, params_f)
-        new_sub = _get_vdiff_stacked_add_jit(k_len)(acc_sub, dq)
-        for pos, i in enumerate(idx_tuple):
-            acc_tr_list[i] = new_sub[pos]
-        return acc_u, acc_v, acc_t, acc_q, acc_tr_list, dyn_diag
 
     def _call_mps_mlx(
         self,

@@ -575,15 +575,21 @@ def _hines_extro_column(
         sigma_t_below, sigma_a_below, m_alpha_min_running, do_alpha = carry
         mol_visc_l, bv_freq_l, az_wind_l, density_l = xs
 
+        # n_over_m: with the orographic-wave coupling switched off, the
+        # ECHAM ``f2mfac`` correction vanishes and this reduces to
+        # f_width * sigma_t at the level below.
         n_over_m_turb = f_width * sigma_t_below
+        # Molecular-viscosity-limited cutoff:
         visc = jnp.maximum(mol_visc_l, visc_min)
         n_over_m_mol = jnp.cbrt(bv_freq_l * k_horiz / visc) / f_mol
+        # Take the smaller cutoff (turbulence-limited or molecular-limited).
         n_over_m = jnp.where(
             bv_freq_l / n_over_m_turb >= n_over_m_mol,
             bv_freq_l / n_over_m_mol,
             n_over_m_turb,
         )
 
+        # Trial cutoff wavenumber at this level:
         m_trial = _trial_cutoff_wavenumber(
             bv_freq_launch,
             f_amp * sigma_a_below + n_over_m + az_wind_l,
@@ -592,6 +598,7 @@ def _hines_extro_column(
         m_alpha_l = jnp.where(do_alpha, m_trial, m_min)
         m_alpha_min_running_new = jnp.minimum(m_alpha_min_running, m_alpha_l)
 
+        # Hines integral, then update per-azimuth amplitude and RMS winds.
         integral = _hines_integral_slope1(
             az_wind_l, m_alpha_l, bv_freq_launch, m_min)
         do_alpha_new = do_alpha & (m_alpha_l > m_min)
@@ -606,6 +613,11 @@ def _hines_extro_column(
         level_out = (m_alpha_l, sigma_t_new, sigma_a_new)
         return new_carry, level_out
 
+    # The launch level is written into full column buffers (indexed
+    # top..bottom). The fill dtype follows the computed launch values (not
+    # ``m_min``'s) so the buffers are float-structure agnostic and the
+    # scatter / concatenation does not down- or up-cast. Levels below the
+    # launch level keep the ``m_min`` / zero fill.
     if launch_idx < 0:
         m_alpha = jnp.full(
             (nlev, num_azimuths), m_min, dtype=m_alpha_launch.dtype,
@@ -626,6 +638,8 @@ def _hines_extro_column(
             azimuth_wind[:launch_idx],
             density[:launch_idx],
         )
+        # Scan from the level just above launch up to index 0 (reverse=True
+        # walks the xs bottom-to-top); fully unrolled on Metal.
         _unroll = max(launch_idx, 1) if jax.default_backend() == "mps" else 1
         _, (top_m_alpha, top_sigma_t, top_sigma_a) = lax.scan(
             step, init, level_xs, reverse=True, unroll=_unroll,
@@ -1044,57 +1058,6 @@ class HinesGwd(PhysicsTerm):
             specific_humidity=jnp.zeros_like(state.specific_humidity),
             tracers={},
         ), diagnostics
-
-    def _call_mps_stacked(
-        self,
-        vec_state,
-        state_tr_tup,
-        acc_u,
-        acc_v,
-        acc_t,
-        acc_q,
-        acc_tr_list,
-        tracer_keys,
-        tr_idx_map,
-        dyn_diag,
-        dt_seconds,
-        band_config,
-        forcing,
-        terrain,
-    ):
-        del (
-            state_tr_tup,
-            tracer_keys,
-            tr_idx_map,
-            dt_seconds,
-            band_config,
-            forcing,
-            terrain,
-        )
-        if self.launch_level is None:
-            return None
-        launch_level = int(self.launch_level)
-        params = self.params.get_value()
-        from jcm.physics.gravity_waves.hines import _hines_metal
-
-        if not _hines_metal.can_use_hines_metal(
-            vec_state, dyn_diag, params, launch_level
-        ):
-            return None
-        du, dv, dt_temp = _hines_metal.run_hines_metal_arrays(
-            pressure_full=dyn_diag["pressure_full"],
-            pressure_half=dyn_diag["pressure_half"],
-            air_density=dyn_diag["air_density"],
-            temperature=vec_state.temperature,
-            u_wind=vec_state.u_wind,
-            v_wind=vec_state.v_wind,
-            params=params,
-            launch_level=launch_level,
-        )
-        new_u, new_v, new_t = _hines_metal._get_hines_add_jit()(
-            acc_u, acc_v, acc_t, du, dv, dt_temp
-        )
-        return new_u, new_v, new_t, acc_q, acc_tr_list, dyn_diag
 
     def _call_mps_mlx(
         self,

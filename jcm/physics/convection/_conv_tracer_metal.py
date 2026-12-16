@@ -16,6 +16,7 @@ from typing import Any
 
 import jax
 import numpy as np
+from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
 
 try:
     import mlx.core as mx
@@ -32,17 +33,6 @@ MAX_NLEV = 128
 def is_available() -> bool:
     """Return True when the MLX Metal runtime is available."""
     return _MLX_AVAILABLE
-
-
-def has_tracer(*trees: Any) -> bool:
-    """Return True if any leaf in `trees` is a JAX Tracer."""
-    for tree in trees:
-        if tree is None:
-            continue
-        for leaf in jax.tree_util.tree_leaves(tree):
-            if isinstance(leaf, jax.core.Tracer):
-                return True
-    return False
 
 
 def _get_conv_tracer_kernel(nlev: int):

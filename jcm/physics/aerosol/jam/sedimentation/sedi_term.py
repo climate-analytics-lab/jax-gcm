@@ -489,11 +489,6 @@ _SEDI_MLX_CACHE: dict[tuple, object] = {}
 _SEDI_POST_CACHE: dict[tuple, object] = {}
 
 
-@jax.jit
-def _sedi_env_prep_jit(temperature, pressure, air_density, dz):
-    return jnp.stack([temperature, pressure, air_density, dz], axis=0)
-
-
 def _run_stokes_sedi_mlx(
     *,
     state_tr_mx,

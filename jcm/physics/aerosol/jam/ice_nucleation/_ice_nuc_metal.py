@@ -207,8 +207,12 @@ def run_ice_nucleation_mlx(
     _, nlev, ncols = state_tr_mx.shape
     ncell = nlev * ncols
     tr_sig = tuple(sorted(tr_idx_map.items()))
+    # Each entry holds the spec it was built from: a freed spec's id can be
+    # reused by another population, whose kernel source differs.
     key = (id(spec), classes, tr_sig)
     cached = _KERNEL_CACHE.get(key)
+    if cached is not None and cached[0] is not spec:
+        cached = None
     if cached is None:
         src, n_out = _build_kernel_source(spec, classes, tr_idx_map)
         kern = mx.fast.metal_kernel(
@@ -227,10 +231,9 @@ def run_ice_nucleation_mlx(
             header=_HEADER,
             source=src,
         )
-        cached = (kern, n_out)
+        cached = (spec, kern, n_out)
         _KERNEL_CACHE[key] = cached
-    else:
-        kern, n_out = cached
+    _, kern, n_out = cached
 
     meta_i = mx.array([ncell], dtype=mx.int32)
     params_f = mx.array([float(dt_f), float(num_scale_f)], dtype=mx.float32)

@@ -210,7 +210,13 @@ def _block_from_offdiag(sub, sup):
 
 
 def _full_level_block(scaled_conductance, dp):
-    """Rows of a full-level variable from interior-interface coefficients."""
+    """Rows of a full-level variable from interior-interface coefficients.
+
+    ``scaled_conductance`` is ``α·Δt·G`` (ncol, nlev − 1), ECHAM's ``zcf``;
+    row ``k`` couples upward with ``zcf(k−1)/Δp_k`` and downward with
+    ``zcf(k)/Δp_k`` (``vdiff.f90`` l.913-923 and 1373-1379). Returns the
+    (ncol, nlev, 3) block.
+    """
     zero = jnp.zeros_like(dp[:, :1])
     sub = -jnp.concatenate([zero, scaled_conductance], axis=1) / dp
     sup = -jnp.concatenate([scaled_conductance, zero], axis=1) / dp
@@ -218,9 +224,17 @@ def _full_level_block(scaled_conductance, dp):
 
 
 def _interface_block(scaled_coefficient, dp_mid):
-    """Rows of an interface variable (TKE, θ_v variance), l.1242-1293."""
-    mean = 0.5 * (scaled_coefficient[:, :-1] + scaled_coefficient[:, 1:])
+    """Rows of an interface variable (TKE, θ_v variance), l.1242-1293.
+
+    ``scaled_coefficient`` is ``α·Δt`` times the transport coefficient of
+    every interface row (ncol, nlev), ECHAM's ``zcdum``/``zcthv``, the last
+    the surface layer's. Interior row ``k`` has the thickness ``Δp`` between
+    full levels ``k`` and ``k + 1`` and couples to row ``k ∓ 1`` with the mean
+    coefficient of the two rows; the last row is the surface value, held fixed.
+    """
+    mean = 0.5 * (scaled_coefficient[:, :-1] + scaled_coefficient[:, 1:])  # (ncol, nlev-1)
     zero = jnp.zeros_like(dp_mid[:, :1])
+    # Interior rows 0 .. nlev-2: up to row k-1 with mean[k-1], down with mean[k].
     sub_int = -jnp.concatenate([zero, mean[:, :-1]], axis=1) / dp_mid
     sup_int = -mean / dp_mid
     sub = jnp.concatenate([sub_int, zero], axis=1)
@@ -242,6 +256,8 @@ def setup_rhs_vectors(
     The tpfac2 factor scales the RHS to achieve the semi-implicit scheme.
     Heat is the dry static energy over ``c_pd`` (:func:`heat_variable`).
     """
+    # Variable order: u, v, s/cp, qv, qc, qi, TKE, thv_var. The tpfac2 factor
+    # scales the RHS as in ICON's semi-implicit scheme.
     return params.tpfac2 * jnp.stack([
         state.u,
         state.v,
@@ -259,7 +275,20 @@ def solve_tridiagonal_system(
     rhs_vectors: jnp.ndarray,
     variable_to_matrix: jnp.ndarray
 ) -> jnp.ndarray:
-    """Solve the tridiagonal matrix system using batched Thomas algorithm."""
+    """Solve the tridiagonal matrix system using batched Thomas algorithm.
+
+    All variables are eliminated in one sweep, each reading the matrix its
+    ``variable_to_matrix`` entry selects.
+
+    Args:
+        matrix_coeffs: Coefficient matrices [ncol, nlev, 3, nmatrix]
+        rhs_vectors: Right-hand side vectors [ncol, nlev, nvar]
+        variable_to_matrix: Mapping from variables to matrix types
+
+    Returns:
+        Solution vectors [ncol, nlev, nvar]
+
+    """
     mc_vars = jnp.stack(
         [matrix_coeffs[:, :, :, variable_to_matrix[i]]
          for i in range(rhs_vectors.shape[2])],

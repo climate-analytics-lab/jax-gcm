@@ -227,6 +227,23 @@ def validate_ds(ds, expected_structure):
                 f"Variable '{var}' has dims {actual_dims}, expected {expected_dims}"
             )
 
+def has_tracer(*trees: Any) -> bool:
+    """Whether any leaf of any of ``trees`` is a JAX tracer (``None`` skipped).
+
+    The concrete-only fast paths (the Apple Metal kernels, which read their
+    inputs as host buffers) run only when this is False for *every* input
+    they consume: a ``jit``, ``grad``, ``jvp`` or ``vmap`` over any one input
+    makes it True, and the caller then takes the pure-JAX path.
+    """
+    for tree in trees:
+        if tree is None:
+            continue
+        for leaf in jax.tree_util.tree_leaves(tree):
+            if isinstance(leaf, jax.core.Tracer):
+                return True
+    return False
+
+
 def ones_like(x):
     return tree_map(jnp.ones_like, x)
 

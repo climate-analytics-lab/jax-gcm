@@ -80,7 +80,8 @@ class ModalMicrophysicsTerm(PhysicsTerm):
 
         Mirrors the established JAM core precision contract:
           * ``enable_x64`` sets global precision at construction (defaulting to
-            ``<env_prefix>_ENABLE_X64``, default ``"1"``).
+            ``<env_prefix>_ENABLE_X64``; unset, it is ``"1"`` except on the
+            Apple ``mps`` backend, which has no float64, where it is ``"0"``).
           * ``core_dtype`` selects ``"float32"`` or ``"float64"`` for this core
             (defaulting to ``<env_prefix>_CORE_DTYPE``, default ``"float64"``).
           * ``chunk_size`` optionally tiles grid cells into ``(n_chunks, chunk_size)``
@@ -95,7 +96,8 @@ class ModalMicrophysicsTerm(PhysicsTerm):
                 os.environ.get("JAX_PLATFORMS", "").strip().lower() == "mps"
                 or jax.default_backend() == "mps"
             ):
-                # Metal lacks native float64; default to float32 unless explicitly requested.
+                # Apple Metal has no float64, so an unset variable means float32
+                # there; an explicit setting still wins.
                 want_x64 = False
             else:
                 want_x64 = True

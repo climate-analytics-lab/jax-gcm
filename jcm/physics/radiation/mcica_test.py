@@ -908,3 +908,38 @@ def test_per_column_masks_do_not_depend_on_the_precision_mode(overlap):
                 jnp.asarray(cf64), jnp.asarray(dz64), n_subcols=64,
                 overlap=overlap, key=jax.random.PRNGKey(0))))
     np.testing.assert_array_equal(out[0], out[1])
+
+
+def test_threefry_rounds_match_the_jax_primitive():
+    """The hand-written rounds and ``threefry2x32_p`` return the same words.
+
+    ``_threefry2x32`` binds the primitive only on ``mps`` (where jax-mps fuses
+    it into one Metal kernel) and runs the hand-written rounds everywhere
+    else; the McICA masks are the same on every backend only while the two
+    agree bit for bit.
+    """
+    from jcm.physics.radiation import mcica
+
+    if mcica._THREEFRY2X32_P is None:
+        pytest.skip("this jax has no jax.extend.random.threefry2x32_p")
+    rng = np.random.default_rng(7)
+    words = [
+        jnp.asarray(rng.integers(0, 2**32, size=(64, 33), dtype=np.uint32))
+        for _ in range(4)
+    ]
+    hand = jax.jit(mcica._threefry2x32)(*words)
+    prim = jax.jit(lambda *w: tuple(mcica._THREEFRY2X32_P.bind(*w)))(*words)
+    for got, want in zip(hand, prim):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def test_mps_uniform_formula_equals_the_bitcast_for_every_mantissa():
+    """``m * 2**-23`` (the ``mps`` form) equals ``bitcast(m | 1.0) - 1``.
+
+    Checked for all 2**23 mantissas, so ``_uniform_at`` draws the same
+    float32 uniforms on ``mps`` as on every other backend.
+    """
+    m = np.arange(2**23, dtype=np.uint32)
+    via_scale = m.astype(np.float32) * np.float32(2.0**-23)
+    via_bits = (m | np.uint32(0x3F800000)).view(np.float32) - np.float32(1.0)
+    np.testing.assert_array_equal(via_scale, via_bits)

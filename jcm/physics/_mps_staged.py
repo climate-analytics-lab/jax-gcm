@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import functools
 from typing import Any
+import weakref
 
 import jax
 import jax.numpy as jnp
@@ -29,6 +30,7 @@ from jcm.physics_interface import (
     PhysicsTendency,
 )
 from jcm.terrain import TerrainData
+from jcm.utils import has_tracer
 
 try:
     import mlx.core as mx
@@ -89,13 +91,26 @@ _SUBSET_TENDENCY_RUN_TERMS: dict[str, tuple[str, ...]] = {
 }
 
 _ENTRY_CACHE: dict[tuple, Any] = {}
-_BLOCK_CACHE: dict[tuple, tuple[Any, tuple[int, ...], tuple[int, ...]]] = {}
-_BLOCK_STATE_READS: dict[tuple, tuple[int, ...]] = {}
 _EXIT_CACHE: dict[tuple, Any] = {}
-_PLAN_CACHE: dict[tuple, list] = {}
-_PHYSICS_META_CACHE: dict[tuple, tuple] = {}
-_SPLIT_TERMS_CACHE: dict[tuple, tuple] = {}
 _MLX_KERN_CACHE: dict[tuple, Any] = {}
+
+# Stage plans, split term states, compiled JAX blocks and per-composition
+# metadata, held per physics object. Their keys are term ids, which identify a
+# term only while it lives, and the split states do not keep their terms
+# alive; scoping the entries to the (weakly held) physics that owns the terms
+# means a model built later can never be served another model's parameters or
+# compiled block under a reused id, and a sweep that builds many models frees
+# each one's entries with it.
+_PHYSICS_SCOPED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _scoped(physics: Any, name: str) -> dict:
+    """Return ``physics``'s cache dict called ``name``, creating it if needed."""
+    per = _PHYSICS_SCOPED.get(physics)
+    if per is None:
+        per = {}
+        _PHYSICS_SCOPED[physics] = per
+    return per.setdefault(name, {})
 _BUDGET_SPEC_CACHE: dict[tuple[str, ...], tuple[tuple[str, ...], tuple[tuple[int, ...], ...]]] = {}
 _BUDGET_FINISH_CACHE: dict[tuple[tuple[str, ...], bool], Any] = {}
 
@@ -107,14 +122,6 @@ _EXTRA_METAL_PREP_TRACERS: frozenset[str] = _NON_NEGATIVE_TRACERS | frozenset({
 })
 
 _MLX_HEADER = "#include <metal_stdlib>\nusing namespace metal;\n"
-
-
-def has_any_tracer(tree: Any) -> bool:
-    """Return True if any leaf of ``tree`` is a JAX Tracer."""
-    return any(
-        isinstance(leaf, jax.core.Tracer)
-        for leaf in jax.tree_util.tree_leaves(tree)
-    )
 
 
 def has_mps_metal_terms(physics: Any) -> bool:
@@ -148,8 +155,8 @@ def can_use_mps_staged(
     ):
         return False
     param_state = nnx.state(physics, nnx.Param)
-    return not has_any_tracer(
-        (state, forcing, terrain, prev_physics_data, param_state)
+    return not has_tracer(
+        state, forcing, terrain, prev_physics_data, param_state
     )
 
 
@@ -224,66 +231,6 @@ def gather_working_tracers_mlx(
         grid=(gx, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(k_len, nlev, ncols)],
-        output_dtypes=[mx.float32],
-    )
-    return out_mx
-
-
-def gather_m7_tracers_mlx(
-    state_tr_mx: Any,
-    acc_tr_mx: Any,
-    aer_idx: tuple[int, ...],
-    h2_idx: int,
-    dt_f: float,
-) -> Any:
-    """Build M7's ``(n_aer + 2, nlev, ncols)`` input stack directly in MLX."""
-    _, nlev, ncols = state_tr_mx.shape
-    ncell = nlev * ncols
-    n_aer = len(aer_idx)
-    k_tot = n_aer + 2
-    key = ("gather_m7_v2", aer_idx, h2_idx)
-    kern = _MLX_KERN_CACHE.get(key)
-    if kern is None:
-        aer_c = "{" + ", ".join(str(i) for i in aer_idx) + "}"
-        hdr = _MLX_HEADER + f"constant int AER_MAP[{n_aer}] = {aer_c};\n"
-        src = f"""
-            const int N_AER = {n_aer};
-            const int K_TOT = {k_tot};
-            const int H2_IDX = {h2_idx};
-            uint tid = thread_position_in_grid.x;
-            uint ncell = uint(meta_i[0]);
-            if (tid >= uint(K_TOT) * ncell) return;
-            uint k = tid / ncell;
-            uint c = tid % ncell;
-            float dt = dt_arr[0];
-            if (int(k) < N_AER) {{
-                uint src = uint(AER_MAP[k]) * ncell + c;
-                out[tid] = max(state_tr[src] + dt * acc_tr[src], 0.0f);
-            }} else if (int(k) == N_AER) {{
-                out[tid] = max(state_tr[uint(H2_IDX) * ncell + c], 0.0f);
-            }} else {{
-                out[tid] = acc_tr[uint(H2_IDX) * ncell + c];
-            }}
-        """
-        ktag = abs(hash(key)) & 0xFFFFF
-        kern = mx.fast.metal_kernel(
-            name=f"mps_gather_m7_v2_k{k_tot}_{ktag}",
-            input_names=["meta_i", "dt_arr", "state_tr", "acc_tr"],
-            output_names=["out"],
-            header=hdr,
-            source=src,
-        )
-        _MLX_KERN_CACHE[key] = kern
-
-    total = k_tot * ncell
-    gx = ((total + 255) // 256) * 256
-    meta_i = mx.array([ncell], dtype=mx.int32)
-    dt_arr = mx.array([float(dt_f)], dtype=mx.float32)
-    (out_mx,) = kern(
-        inputs=[meta_i, dt_arr, state_tr_mx, acc_tr_mx],
-        grid=(gx, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(k_tot, nlev, ncols)],
         output_dtypes=[mx.float32],
     )
     return out_mx
@@ -490,7 +437,8 @@ def _apply_jax_deltas_to_mlx(
 def _get_stage_plan(physics: Any) -> list:
     terms = list(physics.terms)
     key = tuple(id(t) for t in terms)
-    cached = _PLAN_CACHE.get(key)
+    plans = _scoped(physics, "plan")
+    cached = plans.get(key)
     if cached is not None:
         return cached
 
@@ -518,7 +466,7 @@ def _get_stage_plan(physics: Any) -> list:
                 i += 1
             stages.append(("jax_block", tuple(block)))
 
-    _PLAN_CACHE[key] = stages
+    plans[key] = stages
     return stages
 
 
@@ -843,7 +791,7 @@ def get_needed_state_tr_indices(
             continue
         block_ids = tuple(id(t) for t in stage[1])
         sub_key = (block_ids, tracer_keys)
-        st_reads = _BLOCK_STATE_READS.get(sub_key)
+        st_reads = _scoped(physics, "block_reads").get(sub_key)
         if st_reads is None:
             return None
         needed.update(st_reads)
@@ -1024,9 +972,10 @@ def _get_exit_reshape_partial_jit(
     return _reshape
 
 
-def _split_block_terms(block_terms: tuple[Any, ...]):
+def _split_block_terms(physics: Any, block_terms: tuple[Any, ...]):
     block_ids = tuple(id(t) for t in block_terms)
-    cached = _SPLIT_TERMS_CACHE.get(block_ids)
+    splits = _scoped(physics, "split")
+    cached = splits.get(block_ids)
     if cached is not None:
         return cached
     specs = []
@@ -1043,7 +992,7 @@ def _split_block_terms(block_terms: tuple[Any, ...]):
             is_nnx.append(False)
             mod_states.append(None)
     res = (block_ids, tuple(specs), tuple(is_nnx), tuple(mod_states))
-    _SPLIT_TERMS_CACHE[block_ids] = res
+    splits[block_ids] = res
     return res
 
 
@@ -1109,6 +1058,7 @@ def _finalize_inside_jit(
 
 
 def _get_or_compile_jax_block(
+    physics: Any,
     block_ids: tuple[int, ...],
     specs: tuple[Any, ...],
     is_nnx: tuple[bool, ...],
@@ -1126,7 +1076,8 @@ def _get_or_compile_jax_block(
         band_config,
         in_treedef,
     )
-    cached = _BLOCK_CACHE.get(key)
+    blocks = _scoped(physics, "block")
+    cached = blocks.get(key)
     if cached is not None or sample_args is None:
         return cached
 
@@ -1207,8 +1158,8 @@ def _get_or_compile_jax_block(
         state_tr_arg_pos=2,
         n_tracers=len(tracer_keys),
     )
-    _BLOCK_CACHE[key] = compiled
-    _BLOCK_STATE_READS[(block_ids, tracer_keys)] = compiled[2]
+    blocks[key] = compiled
+    _scoped(physics, "block_reads")[(block_ids, tracer_keys)] = compiled[2]
     return compiled
 
 
@@ -1472,7 +1423,8 @@ def compute_tendencies_columns_mps(
             nic_val = nic_raw if isinstance(nic_raw, int) else int(nic_raw)
             break
     meta_cache_key = (term_ids_key, nic_val, physics.band_config)
-    cached_meta = _PHYSICS_META_CACHE.get(meta_cache_key)
+    meta_cache = _scoped(physics, "meta")
+    cached_meta = meta_cache.get(meta_cache_key)
     if cached_meta is None:
         jam_jax_readers = tuple(
             getattr(t, "name", "")
@@ -1580,9 +1532,7 @@ def compute_tendencies_columns_mps(
             physics._INTERNAL_DIAGNOSTIC_KEYS,
             stages_c,
         )
-        if len(_PHYSICS_META_CACHE) >= 16:
-            _PHYSICS_META_CACHE.clear()
-        _PHYSICS_META_CACHE[meta_cache_key] = cached_meta
+        meta_cache[meta_cache_key] = cached_meta
 
     static_ctx_base, slot_names, step_local_keys, internal_keys, stages = cached_meta
     mlx_ctx: dict[str, Any] = {
@@ -1661,7 +1611,9 @@ def compute_tendencies_columns_mps(
             stale_in_jax.update(p_qci_idx)
             mlx_ctx["acc_tr_is_zero"] = False
         if kind == "jax_block":
-            block_ids, specs, is_nnx, mod_states = _split_block_terms(stage[1])
+            block_ids, specs, is_nnx, mod_states = _split_block_terms(
+                physics, stage[1]
+            )
             probe_args = (
                 mod_states,
                 vec_state_notr,
@@ -1677,6 +1629,7 @@ def compute_tendencies_columns_mps(
             )
             in_treedef = jax.tree_util.tree_structure(probe_args)
             cached = _get_or_compile_jax_block(
+                physics=physics,
                 block_ids=block_ids,
                 specs=specs,
                 is_nnx=is_nnx,
@@ -1709,6 +1662,7 @@ def compute_tendencies_columns_mps(
                     terrain,
                 )
                 cached = _get_or_compile_jax_block(
+                    physics=physics,
                     block_ids=block_ids,
                     specs=specs,
                     is_nnx=is_nnx,

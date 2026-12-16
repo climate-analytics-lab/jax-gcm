@@ -267,101 +267,6 @@ class HamLutOpticsTerm(JamOpticsTerm):
             c.ang_band_nm,
         )(sw_out, lw_aod_out)
 
-    def _call_mps_stacked(
-        self,
-        vec_state,
-        state_tr_tup,
-        acc_u,
-        acc_v,
-        acc_t,
-        acc_q,
-        acc_tr_list,
-        tracer_keys,
-        tr_idx_map,
-        dyn_diag,
-        dt_seconds,
-        band_config,
-        forcing,
-        terrain,
-    ):
-        del tracer_keys, band_config, forcing, terrain
-        cached = dyn_diag.get("_jam_optics")
-        if (
-            self._optics_diagnostics
-            or self._spec.cloud_borne
-            or vec_state.temperature.ndim != 2
-            or not _ham_optics_metal.is_available()
-            or self._cache is None
-            or self._cache.sw_nm.size == 0
-            or self._cache.lw_nm.size == 0
-            or self._radiation_interval_s is None
-            or cached is None
-            or "radiation" not in dyn_diag
-        ):
-            return None
-
-        steps_per_call = max(int(round(self._radiation_interval_s / dt_seconds)), 1)
-        rad_step = int(np.asarray(dyn_diag["radiation"].step))
-        should_compute = (rad_step % steps_per_call) == 0
-
-        if should_compute:
-            static_meta = _get_ham_optics_static_meta(
-                self._cache, self._spec, self._nucleation_short
-            )
-            mass_names = static_meta["mass_names"]
-            if not all(nm in tr_idx_map for nm in mass_names):
-                return None
-            mass_idx = tuple(tr_idx_map[nm] for nm in mass_names)
-            state_sub = tuple(state_tr_tup[i] for i in mass_idx)
-            acc_sub = tuple(acc_tr_list[i] for i in mass_idx)
-            has_pfull = dyn_diag.get("pressure_full") is not None
-            mass_tr, env_in = _get_ham_optics_stacked_prep_jit(
-                len(mass_idx), has_pfull
-            )(
-                state_sub,
-                acc_sub,
-                jnp.asarray(dt_seconds, jnp.float32),
-                dyn_diag["air_density"],
-                dyn_diag["layer_thickness"],
-                dyn_diag.get("pressure_full"),
-            )
-            aer = dyn_diag["_jam_state"]
-            sw_out, lw_aod_out = _ham_optics_metal.run_ham_lut_optics_metal(
-                mass_tr=mass_tr,
-                r_wet=aer.r_wet,
-                r_dry=aer.r_dry,
-                number=aer.number,
-                env_in=env_in,
-                has_pfull=has_pfull,
-                ham_packed=self._ham_packed,
-                ham_tables=self._ham_tables,
-                static_meta=static_meta,
-            )
-            c = self._cache
-            fresh = _get_ham_optics_post_jit(
-                c.aod_band_idx,
-                c.ang_band_idx,
-                c.aod_band_nm,
-                c.ang_band_nm,
-            )(sw_out, lw_aod_out)
-            fields = jax.tree.map(lambda n, o: n.astype(o.dtype), fresh, cached)
-        else:
-            fields = cached
-
-        new_aerosol = dyn_diag["aerosol"].copy(
-            **{
-                k: v
-                for k, v in fields.items()
-                if k not in ("aod_550", "_optics_diag")
-            }
-        )
-        out_diag = {
-            **dyn_diag,
-            "aerosol": new_aerosol,
-            "_jam_optics": fields,
-        }
-        return acc_u, acc_v, acc_t, acc_q, acc_tr_list, out_diag
-
     def _call_mps_mlx(
         self,
         *,
@@ -489,7 +394,10 @@ class HamLutOpticsTerm(JamOpticsTerm):
         return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, out_diag
 
 
-_HAM_OPTICS_META_CACHE: dict[tuple, dict] = {}
+# Keyed by ``id`` of the optics table cache and the aerosol spec; each entry
+# holds both and is reused only while they are the objects keyed, since a
+# freed object's id can be reused by another model's.
+_HAM_OPTICS_META_CACHE: dict[tuple, tuple[object, object, dict]] = {}
 _HAM_OPTICS_PREP_CACHE: dict[tuple, object] = {}
 _HAM_OPTICS_POST_CACHE: dict[tuple, object] = {}
 
@@ -497,8 +405,8 @@ _HAM_OPTICS_POST_CACHE: dict[tuple, object] = {}
 def _get_ham_optics_static_meta(cache, spec, nucleation_short):
     key = (id(cache), id(spec), nucleation_short)
     cached = _HAM_OPTICS_META_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] is cache and cached[1] is spec:
+        return cached[2]
 
     import mlx.core as mx
 
@@ -567,7 +475,7 @@ def _get_ham_optics_static_meta(cache, spec, nucleation_short):
         meta["ri_sw_mx"],
         meta["ri_lw_mx"],
     )
-    _HAM_OPTICS_META_CACHE[key] = meta
+    _HAM_OPTICS_META_CACHE[key] = (cache, spec, meta)
     return meta
 
 
@@ -598,52 +506,6 @@ def _get_ham_optics_prep_jit(mass_names: tuple[str, ...], has_pfull: bool):
         return mass_tr, env_in
 
     _HAM_OPTICS_PREP_CACHE[key] = _prep
-    return _prep
-
-
-_HAM_OPTICS_STACKED_PREP_CACHE: dict[tuple, object] = {}
-
-
-def _get_ham_optics_env_prep_jit(has_pfull: bool):
-    key = ("env_only", has_pfull)
-    fn = _HAM_OPTICS_STACKED_PREP_CACHE.get(key)
-    if fn is not None:
-        return fn
-
-    @jax.jit
-    def _prep(air_density, dz, p_full):
-        col_fac = air_density * dz
-        return (
-            jnp.stack([col_fac, p_full], axis=0)
-            if has_pfull
-            else col_fac[jnp.newaxis]
-        )
-
-    _HAM_OPTICS_STACKED_PREP_CACHE[key] = _prep
-    return _prep
-
-
-def _get_ham_optics_stacked_prep_jit(n_mass: int, has_pfull: bool):
-    key = (n_mass, has_pfull)
-    fn = _HAM_OPTICS_STACKED_PREP_CACHE.get(key)
-    if fn is not None:
-        return fn
-
-    @jax.jit
-    def _prep(state_sub, acc_sub, dt, air_density, dz, p_full):
-        mass_tr = jnp.stack(
-            [jnp.maximum(state_sub[k] + dt * acc_sub[k], 0.0) for k in range(n_mass)],
-            axis=0,
-        )
-        col_fac = air_density * dz
-        env_in = (
-            jnp.stack([col_fac, p_full], axis=0)
-            if has_pfull
-            else col_fac[jnp.newaxis]
-        )
-        return mass_tr, env_in
-
-    _HAM_OPTICS_STACKED_PREP_CACHE[key] = _prep
     return _prep
 
 

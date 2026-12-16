@@ -35,7 +35,10 @@ _KERNEL_CACHE: dict[tuple, Any] = {}
 _KAPPA_TABLE_CACHE: dict[int, tuple[object, Any]] = {}
 _KAZIL_TABLE_CACHE: dict[int, tuple[object, Any, Any, tuple[int, ...]]] = {}
 _GCR_TABLE_CACHE: dict[int, tuple[object, np.ndarray, Any]] = {}
-_GCR_HORIZ_CACHE: dict[tuple, tuple[Any, Any]] = {}
+# Keyed by ``id`` of the column lat/lon and the cutoff-rigidity table, so each
+# entry holds those objects too and is reused only while they are the ones
+# keyed: a freed array's id can be reused by a different grid.
+_GCR_HORIZ_CACHE: dict[tuple, tuple[Any, Any, Any, Any, Any]] = {}
 _ONE_D_MX_CACHE: dict[tuple[str, int], tuple[object, int, Any]] = {}
 _SPEC_PROPS_CACHE: dict[bytes, Any] = {}
 
@@ -1225,8 +1228,13 @@ def _get_gcr_horiz_mx(
 ) -> tuple[Any, Any]:
     key = (id(lat_in), id(lon_in), id(vcr_np), ncols, float(year_f), float(doy_f))
     cached = _GCR_HORIZ_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if (
+        cached is not None
+        and cached[0] is lat_in
+        and cached[1] is lon_in
+        and cached[2] is vcr_np
+    ):
+        return cached[3], cached[4]
 
     epoch_years = np.array(
         (1965.0, 1970.0, 1975.0, 1980.0, 1985.0, 1990.0, 1995.0, 2000.0, 2005.0),
@@ -1312,7 +1320,7 @@ def _get_gcr_horiz_mx(
     mx.eval(ivcr0_mx, zv_mx)
     if len(_GCR_HORIZ_CACHE) >= 8:
         _GCR_HORIZ_CACHE.clear()
-    _GCR_HORIZ_CACHE[key] = (ivcr0_mx, zv_mx)
+    _GCR_HORIZ_CACHE[key] = (lat_in, lon_in, vcr_np, ivcr0_mx, zv_mx)
     return ivcr0_mx, zv_mx
 
 

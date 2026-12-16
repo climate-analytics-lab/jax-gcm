@@ -686,12 +686,13 @@ class WetScavenging(PhysicsTerm):
     # post-cloud block, only when the population prognoses a cloud-borne
     # phase (jax-gcm#673). The HAM schemes' stratiform inputs
     # (``precip_cover``/``pfrain``/``pfsnow``, and ``activated_cdnc`` for
-    # ``nucleation_activation="ham_arg"``) are read only by the
+    # ``nucleation_activation="ham_arg"``) and the 2M in-cloud radii
+    # (``reffl``/``reffi``, for in-cloud impaction) are read only by the
     # configurations that need them; ``__init__`` adds each to the
     # instance's ``requires``, so ``_validate_ordering`` enforces them there.
     optional_requires: ClassVar[tuple[str, ...]] = (
         "convection", "_jam_activation", "_conv_scav_flux", LIQUID_SHARE_KEY,
-        "precip_cover", "pfrain", "pfsnow", "activated_cdnc",
+        "precip_cover", "pfrain", "pfsnow", "activated_cdnc", "reffl", "reffi",
     )
 
     def __init__(
@@ -974,26 +975,6 @@ class WetScavenging(PhysicsTerm):
         # what every configuration reads, the class-level
         # ``optional_requires`` declares these for the static requires
         # audit, and ``_validate_ordering`` enforces these instance entries.
-
-    _MPS_DIAG_KEYS: ClassVar[tuple[str, ...]] = (
-        "_jam_state",
-        "activated_fraction",
-        "air_density",
-        "layer_thickness",
-        "_dt_seconds",
-        "clouds",
-        "convection",
-        "_jam_activation",
-        LIQUID_SHARE_KEY,
-        "pfrain",
-        "pfsnow",
-        "precip_cover",
-        "activated_cdnc",
-        "reffl",
-        "reffi",
-        "_tendency_run",
-        CARRY_KEY,
-    )
 
     def _compute_slots(self, state, diagnostics):
         params = self.params.get_value()
@@ -1602,7 +1583,14 @@ class WetScavenging(PhysicsTerm):
                 "reffl" not in diagnostics or "reffi" not in diagnostics
             ):
                 incloud_effective_radii(state, diagnostics)
-            if "qni" not in state.tracers:
+            # Same condition as the JAX path below: only these configurations
+            # read the post-microphysics ICNC, so only they need ``qni``.
+            needs_icnc = (
+                (has_jam_act and self.scheme != "ham")
+                or self._incloud_impaction != "none"
+                or self.scheme == "ham"
+            )
+            if needs_icnc and "qni" not in state.tracers:
                 post_microphysics_icnc(state, diagnostics, 0.0)
 
             prep_fn, meta_flags = _get_wetdep_metal_prep_jit(
@@ -1780,162 +1768,6 @@ class WetScavenging(PhysicsTerm):
                     key = f"wet_{species}"
                     diagnostics[key] = diagnostics[key] + flx
         return tendency, diagnostics
-
-    def _call_mps_stacked(
-        self,
-        vec_state,
-        state_tr_tup,
-        acc_u,
-        acc_v,
-        acc_t,
-        acc_q,
-        acc_tr_list,
-        tracer_keys,
-        tr_idx_map,
-        dyn_diag,
-        dt_seconds,
-        band_config,
-        forcing,
-        terrain,
-    ):
-        del tracer_keys, band_config, forcing, terrain
-        if (
-            self._spec.cloud_borne
-            or not tr_idx_map
-            or vec_state.temperature.ndim != 2
-            or vec_state.temperature.shape[0] > 128
-            or not _wetdep_metal.is_available()
-            or "qni" not in tr_idx_map
-            or not all(nm in tr_idx_map for nm in self._mps_names)
-        ):
-            return None
-
-        params = self.params.get_value()
-        has_conv = dyn_diag.get("convection") is not None
-        has_jam_act = dyn_diag.get("_jam_activation") is not None
-        if has_conv:
-            convection_record.require_fields(
-                dyn_diag["convection"],
-                (
-                    "precip_evap_fraction",
-                    "precip_flux",
-                    "mass_flux_up",
-                    "ktype",
-                    "qc_conv",
-                    "qi_conv",
-                )
-                + (
-                    ()
-                    if self._in_plume_convective
-                    else ("precip_formation",)
-                ),
-                consumer="JAM wet deposition (convective scavenging)",
-            )
-        if (
-            self.scheme == "ham"
-            and self._nucleation_activation == "ham_arg"
-            and not has_jam_act
-        ):
-            raise ValueError(
-                "scheme='ham' with nucleation_activation='ham_arg' requires "
-                "an activation term that publishes '_jam_activation'."
-            )
-        if self._incloud_impaction != "none" and (
-            "reffl" not in dyn_diag or "reffi" not in dyn_diag
-        ):
-            incloud_effective_radii(vec_state, dyn_diag)
-
-        state_tr = {
-            nm: state_tr_tup[tr_idx_map[nm]]
-            for nm in self._mps_needed_tracers
-            if nm in tr_idx_map
-        }
-        run_tr = {
-            nm: acc_tr_list[tr_idx_map[nm]]
-            for nm in self._mps_needed_tracers
-            if nm in tr_idx_map
-        }
-        mps_idx = tuple(tr_idx_map[nm] for nm in self._mps_names)
-        acc_sub = tuple(acc_tr_list[i] for i in mps_idx)
-        prep_fn, meta_flags = _get_wetdep_metal_prep_jit(
-            spec=self._spec,
-            impaction_tables=self._impaction_tables,
-            mps_names=self._mps_names,
-            ks_as_cs_idx=self._mps_ks_as_cs_idx,
-            scheme=self.scheme,
-            below_cloud_lookup=self._below_cloud_lookup,
-            incloud_impaction=self._incloud_impaction,
-            stratiform_nucleation=self._stratiform_nucleation,
-            nucleation_activation=self._nucleation_activation,
-            in_plume_convective=self._in_plume_convective,
-            has_conv=has_conv,
-            has_jam_act=has_jam_act,
-        )
-        (
-            q_stack,
-            cell_env,
-            r_wet,
-            nuc_rad,
-            nuc_frac,
-            alt_nuc,
-            ln_table,
-            params_f,
-            mode_meta_f,
-        ) = prep_fn(
-            params,
-            vec_state.temperature,
-            state_tr,
-            run_tr,
-            dyn_diag["_jam_state"],
-            dyn_diag["activated_fraction"],
-            dyn_diag["air_density"],
-            dyn_diag["layer_thickness"],
-            jnp.asarray(dt_seconds, dtype=jnp.float32),
-            dyn_diag["clouds"],
-            dyn_diag.get("convection"),
-            dyn_diag.get("_jam_activation"),
-            dyn_diag.get("pfrain"),
-            dyn_diag.get("pfsnow"),
-            dyn_diag.get("precip_cover"),
-            dyn_diag.get("activated_cdnc"),
-            dyn_diag.get("reffl"),
-            dyn_diag.get("reffi"),
-        )
-        net_dq, dep_flux = _wetdep_metal.run_wetdep_full_metal(
-            q_stack=q_stack,
-            cell_env=cell_env,
-            r_wet=r_wet,
-            nuc_rad=nuc_rad,
-            nuc_frac=nuc_frac,
-            alt_nuc=alt_nuc,
-            ln_table=ln_table,
-            params_f=params_f,
-            mode_meta_f=mode_meta_f,
-            mode_roles_i=self._mps_mode_roles,
-            slot_idx=self._mps_tracer_slots,
-            meta_flags=meta_flags,
-            n_modes=len(self._spec.modes),
-            n_slots=self._mps_n_slots,
-        )
-        new_acc_sub, wet_updates = _get_wetdep_stacked_post_jit(
-            self._mps_names, self._in_plume_convective
-        )(
-            acc_sub,
-            net_dq,
-            dep_flux,
-            {k: dyn_diag[k] for k in dyn_diag if k.startswith("wet_")},
-            dyn_diag.get("_conv_scav_flux") or {},
-        )
-        for pos, i in enumerate(mps_idx):
-            acc_tr_list[i] = new_acc_sub[pos]
-        return (
-            acc_u,
-            acc_v,
-            acc_t,
-            acc_q,
-            acc_tr_list,
-            {**dyn_diag, **wet_updates},
-        )
 
     def _call_mps_mlx(
         self,
@@ -2415,7 +2247,10 @@ class WetScavenging(PhysicsTerm):
         )
 
 
-_WETDEP_PREP_CACHE: dict[tuple, tuple[object, tuple[int, ...]]] = {}
+# Keyed by ``id(spec)`` (the spec holds a dict, so it is not hashable); each
+# entry holds the spec it was built from and is reused only for that object,
+# since a freed spec's id can be reused by a different population.
+_WETDEP_PREP_CACHE: dict[tuple, tuple[object, object]] = {}
 _WETDEP_POST_CACHE: dict[tuple, object] = {}
 
 
@@ -2447,8 +2282,8 @@ def _get_wetdep_metal_prep_jit(
         has_jam_act,
     )
     cached = _WETDEP_PREP_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] is spec:
+        return cached[1]
 
     scheme_id = {"jcm": 0, "ham_below_cloud": 1, "ham": 2}[scheme]
     bc_r7492 = 1 if below_cloud_lookup == "ham_r7492" else 0
@@ -2701,7 +2536,7 @@ def _get_wetdep_metal_prep_jit(
         )
 
     out = (_prep, meta_flags)
-    _WETDEP_PREP_CACHE[key] = out
+    _WETDEP_PREP_CACHE[key] = (spec, out)
     return out
 
 
@@ -2786,143 +2621,7 @@ def _get_wetdep_post_jit(names: tuple[str, ...], in_plume_convective: bool):
     return _post
 
 
-_WETDEP_STACKED_PREP_CACHE: dict[tuple, tuple[object, tuple[int, ...]]] = {}
 _WETDEP_STACKED_POST_CACHE: dict[tuple, object] = {}
-
-
-def _get_wetdep_stacked_prep_jit(
-    *,
-    spec: ModalAerosolSpec,
-    impaction_tables: tuple,
-    mps_names: tuple[str, ...],
-    ks_as_cs_idx: tuple[int, int, int],
-    scheme: str,
-    below_cloud_lookup: str,
-    incloud_impaction: str,
-    stratiform_nucleation: str,
-    nucleation_activation: str,
-    in_plume_convective: bool,
-    has_conv: bool,
-    has_jam_act: bool,
-    present_pairs: tuple[tuple[str, int], ...],
-):
-    key = (
-        id(spec),
-        mps_names,
-        scheme,
-        below_cloud_lookup,
-        incloud_impaction,
-        stratiform_nucleation,
-        nucleation_activation,
-        in_plume_convective,
-        has_conv,
-        has_jam_act,
-        present_pairs,
-    )
-    cached = _WETDEP_STACKED_PREP_CACHE.get(key)
-    if cached is not None:
-        return cached
-
-    inner_prep, meta_flags = _get_wetdep_metal_prep_jit(
-        spec=spec,
-        impaction_tables=impaction_tables,
-        mps_names=mps_names,
-        ks_as_cs_idx=ks_as_cs_idx,
-        scheme=scheme,
-        below_cloud_lookup=below_cloud_lookup,
-        incloud_impaction=incloud_impaction,
-        stratiform_nucleation=stratiform_nucleation,
-        nucleation_activation=nucleation_activation,
-        in_plume_convective=in_plume_convective,
-        has_conv=has_conv,
-        has_jam_act=has_jam_act,
-    )
-
-    @jax.jit
-    def _prep_stacked(
-        params,
-        temperature,
-        state_tr_stack,
-        acc_tr_stack,
-        aer,
-        activated_fraction,
-        air_density,
-        dz,
-        dt,
-        clouds,
-        conv,
-        jam_act,
-        pfrain_in,
-        pfsnow_in,
-        precip_cover_in,
-        activated_cdnc_in,
-        reffl_in,
-        reffi_in,
-    ):
-        state_tr = {nm: state_tr_stack[idx] for nm, idx in present_pairs}
-        run_tr = {nm: acc_tr_stack[idx] for nm, idx in present_pairs}
-        return inner_prep(
-            params,
-            temperature,
-            state_tr,
-            run_tr,
-            aer,
-            activated_fraction,
-            air_density,
-            dz,
-            dt,
-            clouds,
-            conv,
-            jam_act,
-            pfrain_in,
-            pfsnow_in,
-            precip_cover_in,
-            activated_cdnc_in,
-            reffl_in,
-            reffi_in,
-        )
-
-    out = (_prep_stacked, meta_flags)
-    _WETDEP_STACKED_PREP_CACHE[key] = out
-    return out
-
-
-def _get_wetdep_stacked_post_jit(
-    names: tuple[str, ...],
-    in_plume_convective: bool,
-):
-    key = (names, in_plume_convective)
-    fn = _WETDEP_STACKED_POST_CACHE.get(key)
-    if fn is not None:
-        return fn
-
-    from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
-        DEPOSITED_SPECIES,
-        _species_of,
-    )
-
-    n_names = len(names)
-    species_indices = {
-        sp: tuple(k for k, nm in enumerate(names) if _species_of(nm) == sp)
-        for sp in DEPOSITED_SPECIES
-    }
-
-    @jax.jit
-    def _post_stacked(
-        acc_sub,
-        net_dq,
-        dep_flux,
-        wet_diag,
-        conv_scav,
-    ):
-        new_acc_sub = tuple(acc_sub[k] + net_dq[k] for k in range(n_names))
-        out_wet = _accumulate_wet_flux_from_1d(
-            wet_diag, dep_flux, species_indices, in_plume_convective, conv_scav
-        )
-        return new_acc_sub, out_wet
-
-    _WETDEP_STACKED_POST_CACHE[key] = _post_stacked
-    return _post_stacked
 
 
 def _get_wetdep_env_prep_jit(
@@ -2951,8 +2650,8 @@ def _get_wetdep_env_prep_jit(
         has_jam_act,
     )
     cached = _WETDEP_PREP_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] is spec:
+        return cached[1]
 
     scheme_id = {"jcm": 0, "ham_below_cloud": 1, "ham": 2}[scheme]
     bc_r7492 = 1 if below_cloud_lookup == "ham_r7492" else 0
@@ -3140,7 +2839,7 @@ def _get_wetdep_env_prep_jit(
         return cell_env, ln_table, params_f, mode_meta_f
 
     out = (_prep_env, meta_flags)
-    _WETDEP_PREP_CACHE[key] = out
+    _WETDEP_PREP_CACHE[key] = (spec, out)
     return out
 
 
@@ -3199,8 +2898,8 @@ def _get_wetdep_mlx_compact_prep_jit(
         has_jam_act,
     )
     cached = _WETDEP_PREP_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] is spec:
+        return cached[1]
 
     scheme_id = {"jcm": 0, "ham_below_cloud": 1, "ham": 2}[scheme]
     bc_r7492 = 1 if below_cloud_lookup == "ham_r7492" else 0
@@ -3334,18 +3033,11 @@ def _get_wetdep_mlx_compact_prep_jit(
         return jax_env, ln_table, params_f, mode_meta_f
 
     out = (_prep_compact, meta_flags)
-    _WETDEP_PREP_CACHE[key] = out
+    _WETDEP_PREP_CACHE[key] = (spec, out)
     return out
 
 
 _WETDEP_PARAMS_MX_CACHE: dict[tuple, tuple] = {}
-
-
-@jax.jit
-def _pack_wetdep_qc_qi_jit(qc, qi):
-    return jnp.stack(
-        [jnp.asarray(qc, jnp.float32), jnp.asarray(qi, jnp.float32)], axis=0
-    )
 
 
 def _get_wetdep_params_only_jit(
@@ -3370,8 +3062,8 @@ def _get_wetdep_params_only_jit(
         has_jam_act,
     )
     cached = _WETDEP_PREP_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] is spec:
+        return cached[1]
 
     scheme_id = {"jcm": 0, "ham_below_cloud": 1, "ham": 2}[scheme]
     bc_r7492 = 1 if below_cloud_lookup == "ham_r7492" else 0
@@ -3449,5 +3141,5 @@ def _get_wetdep_params_only_jit(
         return ln_table, params_f, mode_meta_f
 
     out = (_prep_params, meta_flags)
-    _WETDEP_PREP_CACHE[key] = out
+    _WETDEP_PREP_CACHE[key] = (spec, out)
     return out

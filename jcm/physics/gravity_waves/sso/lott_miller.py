@@ -491,7 +491,12 @@ def _orosetup(
     pri = jnp.concatenate([jnp.zeros(1), pri_int, jnp.array([9999.0])])
 
     # ----- kkenvh: top of envelope/blocked layer (lines 886-910) ------------
-    # Cumulative integral pnu over jk = 2..klev-1 going UP (0-based: 1..nlev-2).
+    # Cumulative integral pnu over jk = 2..klev-1 going UP (Fortran loop is
+    # in increasing jk = 2..klev-1 with values appearing only when jk >= kknu).
+    # Crossing of pnu=gfrcrit -> kkenvh.
+    # In 0-based: jk = 1..nlev-2. The per-level increment does not depend on
+    # the running sum, so it is evaluated for all levels at once here and the
+    # scans below only accumulate it (and locate the threshold crossing).
     k_int = jnp.arange(1, nlev - 1, dtype=jnp.int32)
     zwind_dotted_arr = (
         (pulow * pum1[1:nlev - 1] + pvlow * pvm1[1:nlev - 1])
@@ -513,6 +518,7 @@ def _orosetup(
         pnu_prev, kkenvh = carry
         k, inc_raw = xs
         active = k >= kknu
+        # Levels below kknu contribute nothing (Fortran: jk >= kknu only).
         increment = jnp.where(active, inc_raw, 0.0)
         pnu_new = pnu_prev + increment
         crossed = ((pnu_prev <= _CRITICAL_FROUDE)
@@ -527,7 +533,8 @@ def _orosetup(
     )
 
     # ----- kkcrith: dynamical-mixing-height cumulative integral (lines 921-941)
-    # Same accumulation looping jk = klev-1 down to 2 (decreasing); crosses pi/2.
+    # Same accumulation looping jk = klev-1 down to 2 (decreasing, hence
+    # reverse=True over the shared increments); crosses pi/2.
     def cum_kkcrith_step(carry, xs):
         znup_prev, kkcrith = carry
         k, increment = xs
@@ -666,8 +673,11 @@ def _gwprofil(paphm1, prho, pri, pstab, pvph, pdmod, ptau0, pstd, psig,
         zdz2 = (ptau_h / jnp.maximum(znorm, _MIN_BV_FREQ)
                 / _safe_denom(zoro, _MIN_ANISOTROPY))
 
+        # Saturation only for h < kkcrith
         active = h < kkcrith
+        # Two break conditions:
         zero_branch = (ptau_hp1 < _MIN_ANISOTROPY) | (h <= kcrit)
+        # Else: compute zriw and possibly cap ptau.
         zsqr = jnp.sqrt(jnp.maximum(pri_h, 1e-30))
         zalfa = (jnp.sqrt(jnp.maximum(pstab_h * zdz2, 0.0))
                  / _safe_denom(pvph_h, _MIN_LOW_LEVEL_WIND))
@@ -677,9 +687,13 @@ def _gwprofil(paphm1, prho, pri, pstab, pvph, pdmod, ptau0, pstd, psig,
         zalpha = 0.5 * (-zb + jnp.sqrt(jnp.maximum(zdel, 0.0)))
         zdz2n = (pvph_h * zalpha) ** 2 / jnp.maximum(pstab_h, _MIN_BV_FREQ)
         ptau_capped = znorm * zdz2n * zoro
+        # If zriw < grcrit, replace with capped value; otherwise keep current.
         ptau_new_uncapped = jnp.where(zriw < _CRITICAL_RICHARDSON, ptau_capped, ptau_h)
+        # Limit: ptau[h] = min(ptau[h], ptau[h+1])
         ptau_after_min = jnp.minimum(ptau_new_uncapped, ptau_hp1)
+        # Apply zero_branch
         ptau_h_new = jnp.where(zero_branch, 0.0, ptau_after_min)
+        # Only modify if active (h < kkcrith)
         ptau_h_final = jnp.where(active, ptau_h_new, ptau_h)
         return ptau_h_final, ptau_h_final
 
@@ -1174,65 +1188,6 @@ class LottMillerSso(PhysicsTerm):
             specific_humidity=jnp.zeros_like(state.specific_humidity),
             tracers={},
         ), diagnostics
-
-    def _call_mps_stacked(
-        self,
-        vec_state,
-        state_tr_tup,
-        acc_u,
-        acc_v,
-        acc_t,
-        acc_q,
-        acc_tr_list,
-        tracer_keys,
-        tr_idx_map,
-        dyn_diag,
-        dt_seconds,
-        band_config,
-        forcing,
-        terrain,
-    ):
-        del (
-            state_tr_tup,
-            tracer_keys,
-            tr_idx_map,
-            band_config,
-            forcing,
-        )
-        if self._nktopg is None:
-            return None
-        params = self.params.get_value()
-        from jcm.physics.gravity_waves.sso import _sso_metal
-
-        if not _sso_metal.can_use_sso_metal(
-            vec_state.temperature,
-            vec_state.u_wind,
-            vec_state.v_wind,
-            dyn_diag["pressure_full"],
-            dyn_diag["pressure_half"],
-            dyn_diag["height_full"],
-            terrain,
-            params,
-            dt_seconds,
-        ):
-            return None
-        du, dv, dt_temp = _sso_metal.run_sso_metal_arrays(
-            dt=dt_seconds,
-            pressure_full=dyn_diag["pressure_full"],
-            pressure_half=dyn_diag["pressure_half"],
-            height_full=dyn_diag["height_full"],
-            temperature=vec_state.temperature,
-            u_wind=vec_state.u_wind,
-            v_wind=vec_state.v_wind,
-            terrain=terrain,
-            params=params,
-            nktopg=self._nktopg,
-            ntop=1,
-        )
-        new_u, new_v, new_t = _sso_metal._get_sso_add_jit()(
-            acc_u, acc_v, acc_t, du, dv, dt_temp
-        )
-        return new_u, new_v, new_t, acc_q, acc_tr_list, dyn_diag
 
     def _call_mps_mlx(
         self,

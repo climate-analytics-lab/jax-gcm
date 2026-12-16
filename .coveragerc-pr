@@ -142,13 +142,20 @@ omit =
     jcm/physics/vertical_diffusion/tte_tke/_tte_tke_metal.py
 
 [report]
+# The Apple Metal (``mps``) branches inside the shared physics files: the
+# ``mps``-only methods and helpers by their ``def`` line, and the blocks an
+# ``if jax.default_backend() == "mps"`` opens. Every pattern is anchored to the
+# start of its ``def`` or ``if`` line, because coverage excludes the whole
+# statement a matching line belongs to: unanchored, the ``if`` pattern also hit
+# conditional expressions such as ``unroll = n if jax.default_backend() ==
+# "mps" else 1``, hiding statements the CPU tests do run.
 exclude_also =
-    def _call_mps_(mlx|concrete|stacked|metal)\b
-    def run_vdiff_and_conv_mps_(stacked|mlx)\b
-    def _compute_fields_mps_concrete\b
-    def _mps_boundary_health_state\b
-    def _(get_|run_|pack_|accumulate_)?(conv|2m|m7|ham_arg|ham_optics|drydep|sedi|stokes_sedi|wetdep|vdiff|vdiff_conv|raw_conv|term_col_minor|replay_sw_only|replay_radiation)\w*_(jit|mlx|mx|metal|add_t)\b
-    if (\(\s*)?jax\.default_backend\(\) == ["']mps["']
+    ^\s*def _call_mps_(mlx|concrete|metal)\b
+    ^\s*def run_vdiff_and_conv_mps_mlx\b
+    ^\s*def _compute_fields_mps_concrete\b
+    ^\s*def _mps_boundary_health_state\b
+    ^\s*def _(get_|run_|pack_|accumulate_)?(conv|2m|m7|ham_arg|ham_optics|drydep|sedi|stokes_sedi|wetdep|vdiff|vdiff_conv|raw_conv|term_col_minor|replay_sw_only|replay_radiation)\w*_(jit|mlx|mx|metal|add_t)\b
+    ^\s*if (\(\s*)?jax\.default_backend\(\) == ["']mps["']
 # See the identical block in the base ``.coveragerc``: ``fail_under`` is judged
 # at the *reported* precision, so the default precision of 0 turned this file's
 # 80 floor into a 79.5 floor and let 79.68% pass while printing FAIL (#786).

@@ -100,17 +100,6 @@ def is_available() -> bool:
     return _MLX_AVAILABLE
 
 
-def has_tracer(*trees: Any) -> bool:
-    """Return True if any leaf in `trees` is a JAX Tracer."""
-    for tree in trees:
-        if tree is None:
-            continue
-        for leaf in jax.tree_util.tree_leaves(tree):
-            if isinstance(leaf, jax.core.Tracer):
-                return True
-    return False
-
-
 def _get_grid_phi_mx(grid: spherical_harmonic.Grid) -> tuple[Any, float, float]:
     phi_ext = semi_lagrangian._latitude_halo_axis(grid).astype(np.float32)
     key = (grid.longitude_nodes, grid.latitude_nodes, phi_ext.tobytes())

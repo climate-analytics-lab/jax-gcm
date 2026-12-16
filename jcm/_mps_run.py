@@ -26,6 +26,7 @@ from jcm.date import SECONDS_PER_DAY, DateData, parse_duration_seconds
 from jcm.dycore.base import Predictions
 from jcm.forcing import (
     MID_MONTH,
+    MONTH_START,
     WRAP_YEAR,
     ForcingData,
     TimeSeries,
@@ -41,7 +42,6 @@ from jcm.output_selection import (
 from jcm.physics._mps_staged import (
     compute_tendencies_columns_mps,
     get_needed_state_tr_indices,
-    has_any_tracer,
     has_mps_metal_terms,
 )
 from jcm.physics_interface import (
@@ -55,18 +55,33 @@ from jcm.physics_interface import (
     record_post_physics_anchor,
     verify_state,
 )
+from jcm.utils import has_tracer
 
 logger = logging.getLogger(__name__)
 
+# Per-model jitted closures. The builders read the model through
+# ``weakref.proxy`` once their entry is keyed: a closure holding the model
+# itself would keep its own key alive, and the entry (with every compiled
+# function and table it captures) would outlive the model.
 _MODEL_BRIDGE_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _MODEL_MLX_LOOP_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _MODEL_EMPTY_DIAG_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _MODEL_FRAME_FN_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-_FORCING_SELECTOR_CACHE: dict[tuple[int, int, Any], tuple[weakref.ref, Any, Any]] = {}
+# The selector of the most recent forcing, as ``(weakref(forcing), dt_seconds,
+# work_dtype, selector)``. One entry: a run uses one forcing object at a time,
+# and a forcing that changes per chunk (windowed nudging or emissions, or
+# ``Model.resume(forcing=None)`` building a fresh default each call) must not
+# keep every earlier window's tables alive on the device.
+_FORCING_SELECTOR_SLOT: tuple[Any, ...] | None = None
 _DIAG_FLUSH_JIT_CACHE: dict[tuple, Any] = {}
 _DIAG_FINAL_JIT_CACHE: dict[tuple, Any] = {}
 _STEP_FORCING_JIT_CACHE: dict[int, Any] = {}
 _BRACKET_SLICE_JIT_CACHE: dict[tuple[int, int], Any] = {}
+# The last bracket sliced, as ``(tables, n_month_start, bracket, slices)``, so a
+# new selector over the very same table arrays (a forcing re-wrapped per chunk)
+# reuses it. The tables are held, not their ids, so a freed table's id can never
+# match, and the month-start count is compared because the same arrays split
+# differently between month-start and mid-month tables slice differently.
 _LAST_FORCING_BRACKET: tuple[Any, ...] | None = None
 _MLX_CACHE_CONFIGURED = False
 
@@ -103,13 +118,24 @@ def can_use_mps_run(
     forcing: Any,
     observer_xs: Any,
 ) -> bool:
-    """Return True when ``model`` should execute the concrete MPS loop."""
+    """Return True when ``model`` should execute the concrete MPS loop.
+
+    The loop exists to keep the Metal column physics and the Metal
+    semi-Lagrangian transport on one MLX stream, so it needs MLX's Metal
+    runtime and a semi-Lagrangian :class:`DinosaurDycore`; any other
+    composition keeps :meth:`Model._run_from_state`.
+    """
     from flax import nnx
+    from jcm.dycore.dinosaur.dycore import SEMI_LAGRANGIAN, DinosaurDycore
     from jcm.model import _ambient_explicit_axis
+    from jcm.physics import _mps_staged
     from jcm.physics.physics_term import PhysicsTerm
 
     if (
         jax.default_backend() != "mps"
+        or not _mps_staged._MLX_AVAILABLE
+        or not isinstance(model.dycore, DinosaurDycore)
+        or model.dycore.advection != SEMI_LAGRANGIAN
         or _ambient_explicit_axis() is not None
         or not has_mps_metal_terms(model.physics)
         or any(
@@ -123,7 +149,7 @@ def can_use_mps_run(
         if isinstance(model.physics, nnx.Module)
         else None
     )
-    if has_any_tracer(
+    if has_tracer(
         (
             initial_state,
             initial_physics_state,
@@ -409,8 +435,9 @@ def _get_model_bridges(model: Any):
     bridges = _MODEL_BRIDGE_CACHE.get(model)
     if bridges is not None:
         return bridges
+    owner = model
+    model = weakref.proxy(model)
 
-    dt_seconds = int(model.dt_si.m)
     dt_float = float(model.dt_si.m)
     has_dycore_fields = bool(model._dycore_field_names)
     has_post_anchor = bool(model._post_physics_fields)
@@ -425,14 +452,6 @@ def _get_model_bridges(model: Any):
         )
         pstate_clamped = verify_state(pstate_raw)
         return pstate_clamped, extra
-
-    @jax.jit
-    def select_forcing_fn(forcing, clock, step_count):
-        date = DateData(clock, step_count, dt_seconds)
-        forcing_now = forcing.select(date)
-        clock_next = clock + jdt.Timedelta(seconds=jnp.int32(dt_seconds))
-        step_next = step_count + jnp.int32(1)
-        return forcing_now, clock_next, step_next
 
     surgical_verifier = _build_surgical_tendency_verifier(model.physics, dt_float)
     surgical_anchor = (
@@ -476,8 +495,8 @@ def _get_model_bridges(model: Any):
                 )
             return physics_tendency, new_physics_state
 
-    bridges = (project_state_fn, select_forcing_fn, finalize_step_fn)
-    _MODEL_BRIDGE_CACHE[model] = bridges
+    bridges = (project_state_fn, finalize_step_fn)
+    _MODEL_BRIDGE_CACHE[owner] = bridges
     return bridges
 
 
@@ -616,8 +635,15 @@ class _MpsForcingSelector:
                 self.base_leaves[idx] = leaf.values
                 continue
             align_code = int(np.asarray(leaf.align_mode))
-            anchors_code = int(np.asarray(leaf.anchors))
             if n_time == 12 and align_code == WRAP_YEAR:
+                # Anchors mean something only for a 12-record climatology;
+                # ``None`` selects the month-start hold, as
+                # ``forcing._select_time_series`` reads it.
+                anchors_code = (
+                    MONTH_START
+                    if leaf.anchors is None
+                    else int(np.asarray(leaf.anchors))
+                )
                 if anchors_code == MID_MONTH:
                     self.mid_indices.append(idx)
                     mid_tables.append(leaf.values)
@@ -631,7 +657,7 @@ class _MpsForcingSelector:
         self.ms_tables = tuple(ms_tables)
         self.mid_tables = tuple(mid_tables)
         self.dyn_ts = tuple(dyn_ts)
-        self.table_sig = tuple(id(t) for t in self.ms_tables + self.mid_tables)
+        self.tables = self.ms_tables + self.mid_tables
         self.slice_jit = (
             _get_bracket_slice_jit(len(self.ms_tables), len(self.mid_tables))
             if (self.ms_tables or self.mid_tables)
@@ -652,10 +678,14 @@ class _MpsForcingSelector:
         idx_cur, idx_other = bracket
         if (
             _LAST_FORCING_BRACKET is not None
-            and _LAST_FORCING_BRACKET[0] == self.table_sig
-            and _LAST_FORCING_BRACKET[1] == bracket
+            and len(_LAST_FORCING_BRACKET[0]) == len(self.tables)
+            and all(
+                a is b for a, b in zip(_LAST_FORCING_BRACKET[0], self.tables)
+            )
+            and _LAST_FORCING_BRACKET[1] == len(self.ms_tables)
+            and _LAST_FORCING_BRACKET[2] == bracket
         ):
-            ms_vals, self.mid_cur, self.mid_other = _LAST_FORCING_BRACKET[2]
+            ms_vals, self.mid_cur, self.mid_other = _LAST_FORCING_BRACKET[3]
         else:
             ms_vals, self.mid_cur, self.mid_other = self.slice_jit(
                 self.ms_tables,
@@ -664,7 +694,8 @@ class _MpsForcingSelector:
                 jnp.int32(idx_other),
             )
             _LAST_FORCING_BRACKET = (
-                self.table_sig,
+                self.tables,
+                len(self.ms_tables),
                 bracket,
                 (ms_vals, self.mid_cur, self.mid_other),
             )
@@ -695,10 +726,15 @@ class _MpsForcingSelector:
 def _get_cached_forcing_selector(
     forcing: ForcingData, dt_seconds: int, work_dtype: Any
 ) -> _MpsForcingSelector:
-    key = (id(forcing), dt_seconds, work_dtype)
-    entry = _FORCING_SELECTOR_CACHE.get(key)
-    if entry is not None and entry[0]() is forcing:
-        return entry[2]
+    global _FORCING_SELECTOR_SLOT  # noqa: PLW0603
+    slot = _FORCING_SELECTOR_SLOT
+    if (
+        slot is not None
+        and slot[0]() is forcing
+        and slot[1] == dt_seconds
+        and slot[2] == work_dtype
+    ):
+        return slot[3]
 
     flat_leaves = jax.tree_util.tree_leaves(forcing)
     needs_cast = any(
@@ -725,15 +761,11 @@ def _get_cached_forcing_selector(
     )
     selector = _MpsForcingSelector(forcing_f32, dt_seconds)
     try:
-        f_ref = weakref.ref(
-            forcing,
-            lambda _r, k=key, cache=_FORCING_SELECTOR_CACHE: (
-                cache.pop(k, None) if cache is not None else None
-            ),
+        _FORCING_SELECTOR_SLOT = (
+            weakref.ref(forcing), dt_seconds, work_dtype, selector
         )
-        _FORCING_SELECTOR_CACHE[key] = (f_ref, forcing_f32, selector)
     except TypeError:
-        pass
+        _FORCING_SELECTOR_SLOT = None
     return selector
 
 
@@ -1251,6 +1283,7 @@ def _get_frame_fns(
         return cached
 
     empty_diagnostics = _get_empty_diagnostics(model)
+    model = weakref.proxy(model)
     prune_excluded = _make_excluded_accum_pruner(model.physics, empty_diagnostics)
 
     select_physics = None
@@ -1395,7 +1428,7 @@ def _get_mlx_cross_step_bundle(model: Any, initial_state: Any):
         import mlx.core as mx
         from jcm.dycore.dinosaur import _sl_metal
         from jcm.dycore.dinosaur._sl_fast import build_mps_mlx_step_bundle
-        from jcm.dycore.dinosaur.dycore import DinosaurDycore
+        from jcm.dycore.dinosaur.dycore import SEMI_LAGRANGIAN, DinosaurDycore
         from jcm.dycore.dinosaur.state_bridge import (
             CONDENSATE_TRACERS,
             dynamics_state_to_physics_state,
@@ -1403,7 +1436,11 @@ def _get_mlx_cross_step_bundle(model: Any, initial_state: Any):
     except Exception:  # noqa: BLE001
         return None
 
-    if not isinstance(model.dycore, DinosaurDycore) or not _sl_metal.is_available():
+    if (
+        not isinstance(model.dycore, DinosaurDycore)
+        or model.dycore.advection != SEMI_LAGRANGIAN
+        or not _sl_metal.is_available()
+    ):
         return None
 
     tracer_keys = tuple(
@@ -1415,6 +1452,7 @@ def _get_mlx_cross_step_bundle(model: Any, initial_state: Any):
         _MODEL_MLX_LOOP_CACHE[model] = per_model
     if tracer_keys in per_model:
         return per_model[tracer_keys]
+    model = weakref.proxy(model)
 
     dycore_bundle = build_mps_mlx_step_bundle(model.dycore, tracer_keys)
     if dycore_bundle is None:
@@ -1943,7 +1981,7 @@ def run_from_state_mps(
                 for obs, ox in zip(observers, obs_x_step)
             )
 
-    project_state_fn, _, finalize_step_fn = _get_model_bridges(
+    project_state_fn, finalize_step_fn = _get_model_bridges(
         model
     )
     forcing_selector = _get_cached_forcing_selector(
@@ -1979,6 +2017,9 @@ def run_from_state_mps(
         {nm: [] for nm in snapshot_fields} if have_snapshots else {}
     )
 
+    # Ids of the placeholder leaves whose real values the MLX loop accumulates
+    # itself; the eager loop below has none, but passes the set all the same.
+    mlx_ph_ids: frozenset[int] = frozenset()
     mlx_loop = _get_mlx_cross_step_bundle(model, x)
     if mlx_loop is not None:
         mx = mlx_loop["mx"]
@@ -2072,7 +2113,6 @@ def run_from_state_mps(
             output_averages and not have_snapshots and not have_observers
         )
         mlx_out3d_placeholders: dict[str, Any] | None = None
-        mlx_ph_ids: frozenset[int] = frozenset()
         if use_mlx_out3d_defer:
             from jcm.physics.clouds.lohmann_2m.types import (
                 HeterogeneousFreezingAerosol,

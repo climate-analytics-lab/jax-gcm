@@ -44,6 +44,7 @@ from jcm.physics.aerosol.jam.population import ModalAerosolSpec
 from jcm.physics.aerosol.jam.removal_split import split_view
 from jcm.physics.aerosol.jam.tracer_layout import mass_name
 from jcm.physics.physics_term import PhysicsTendency, PhysicsTerm
+from jcm.utils import has_tracer
 
 _TINY = 1.0e-30
 
@@ -575,13 +576,82 @@ class JamOpticsTerm(PhysicsTerm):
                 v = mass / self._spec.species_props(sp).density
                 vol_dry = vol_dry + v
                 vol_sp[sp] = v
+            # Hygroscopic water volume from the DRY volume just summed
+            # and the mode's growth factor, ``V_w = V_dry·(g³ − 1)`` with
+            # ``g = r_wet/r_dry``. Both cores grow a mode by applying ONE
+            # ratio to the whole of it — the placeholder core's κ-Köhler
+            # factor with the Kelvin term dropped, MAM4's ``wateruptake``
+            # Köhler solve (Kelvin kept) rescaling ``dgncur_awet`` from
+            # ``dgncur_a`` — so every radius scales by the same ``g`` and
+            # the wet third moment is exactly ``g³`` times the dry one.
+            # Only that RATIO appears here, so the identity holds for any
+            # ``σ_g`` and also where a core clips ``dg`` to a per-mode
+            # bound.
+            #
+            # A per-particle ``N·(4/3)π·(r_wet³ − r_dry³)`` is NOT an
+            # equivalent substitute: ``r_dry`` is the NUMBER-MEDIAN
+            # radius, defined through the third moment
+            # ``V = N·(π/6)·Dg³·exp(4.5 ln²σ_g)``, so ``N·(4/3)π·r_dry³``
+            # is not ``V_dry`` but ``V_dry·(dg_clip/dg_true)³ /
+            # exp(4.5 ln²σ_g)``. Unclipped that understates the water by
+            # ``exp(4.5 ln²σ_g)`` — 2.70 at σ_g = 1.6 (Aitken, primary
+            # carbon), 4.73 at σ_g = 1.8 (accumulation, coarse) — but on a
+            # clip bound the factor moves either way: clipping DOWN to
+            # ``dgnum_hi`` understates further, while clipping UP to
+            # ``dgnum_lo`` (more number than the mass supports) can
+            # OVERSTATE the water instead. Either way the volume-mixed
+            # index is wrong (#790).
+            #
+            # Being number-free, the term is also identically zero on a
+            # mode with no dry material, whatever ringing the number
+            # field carries.
+            #
+            # The default backend normalizes the size integral to this
+            # mass-derived volume, even if the radius is clipped or lags
+            # the microphysics mass/number update (#823).
+            #
+            # ``r_dry`` is floored so the ratio and its cube stay finite
+            # in the arm ``where`` does not take (both are evaluated, and
+            # an ``inf`` there would poison the reverse pass); the select
+            # returns 1.0 — no growth, no water, and zero gradient — on a
+            # degenerate dry radius.
             ratio = r_wet / jnp.maximum(r_dry_i, _MIN_DRY_RADIUS)
             growth_cubed = jnp.where(
                 r_dry_i > _MIN_DRY_RADIUS, ratio ** 3, 1.0)
+            # Clamped at zero so a core that reports r_wet < r_dry cannot
+            # put a negative volume into the mixing rule.
             v_water = vol_dry * jnp.maximum(growth_cubed - 1.0, 0.0)
             vol_tot = vol_dry + v_water
+            # Double ``where`` rather than a floored denominator, here and
+            # in the apportionment below. A mode with no dry material has
+            # ``vol_tot`` EXACTLY zero — the water is proportional to
+            # ``vol_dry``. Dividing by a floored ``vol_tot`` is finite
+            # forward but not in reverse: the local partial of
+            # ``1/max(v, 1e-30)`` is ``-1e60``, which overflows float32 to
+            # ``-inf``, and the outer select's zero cotangent then gives
+            # ``0 × inf = NaN``. Substituting the denominator BEFORE the
+            # division keeps both arms finite, so clean columns contribute
+            # a zero gradient instead of poisoning the whole reverse pass.
             ok = vol_tot > _TINY
             safe = jnp.where(ok, vol_tot, 1.0)
+            # Physical mass gate: tau is EXACTLY zero where the mode
+            # carries no material. The number floor handles the NEGATIVE
+            # side of the cold-start Gibbs ringing, but the POSITIVE side
+            # pairs a tiny number with a garbage wet radius
+            # (r ~ (V/n)^(1/3) of two ringing fields), and
+            # n·q_ext·π·r² is then finite at EMPTY levels. At the
+            # 1 Pa model top the 1/Δp heating amplification turned
+            # that into 13,000 K/day of spurious SW absorption —
+            # +90 K in 6 h and a global NaN by day 10 of the first
+            # coupled JAM year. 1e-24 m³/kg (≈1e-21 kg/kg of aerosol)
+            # is radiatively nothing and far above ringing amplitudes.
+            # Gate on the DRY species volume: it is the quantity that
+            # says whether there is anything to condense on or to
+            # scatter from. (``vol_tot`` is ``vol_dry·g³`` — see above —
+            # so it is monotone in ``vol_dry`` and a total-volume gate
+            # would select the same cells, at a threshold differing by
+            # ``g³``. The extinction ``n·q_ext·π·r²``, built from the
+            # ringing fields, is what would otherwise sneak through.)
             gate = vol_dry > 1.0e-24
             log_2pi_rwet = jnp.log(jnp.maximum(2.0 * math.pi * r_wet, 1.0e-30))
             mode_geom.append((
@@ -609,8 +679,17 @@ class JamOpticsTerm(PhysicsTerm):
                     vol_n = vol_n + v * n_sp
                     vol_k = vol_k + v * k_sp
 
+                # Volume-mixed refractive index (double ``where``; see the
+                # per-mode geometry above).
                 m_n = jnp.where(ok, vol_n / safe, 1.5)
                 m_k = jnp.where(ok, vol_k / safe, 1.0e-8)
+                # The optical question, and only it, is delegated to the
+                # backend hook: how much extinction, scattering and
+                # scattering-weighted asymmetry this mode's lognormal carries
+                # at this wavelength. Everything around it — the volumes
+                # summed above, the gate below, the apportionment, the column
+                # diagnostics — stays here, so an alternative Mie pathway is a
+                # one-method override rather than a second copy of the term.
                 aod_i, scat_i, gscat_i = self._mode_optics(ModeOpticsInputs(
                     mode=mode, mode_index=i, wavelength_m=lam_m, r_wet=r_wet,
                     r_dry=r_dry_i, m_n=m_n, m_k=m_k, ri_band=ri_band,
@@ -619,6 +698,8 @@ class JamOpticsTerm(PhysicsTerm):
                     col_factor=col_factor, is_sw=is_sw,
                     log_2pi_rwet=log_2pi_rwet,
                 ))
+                # Mass gate (see ``gate`` above): tau is exactly zero where
+                # the mode carries no dry material.
                 aod_gated = jnp.where(gate, aod_i, 0.0)
                 scat_gated = jnp.where(gate, scat_i, 0.0)
                 aod = aod + aod_gated
@@ -929,10 +1010,10 @@ class JamOpticsTerm(PhysicsTerm):
                 jnp.maximum(jnp.round(self._radiation_interval_s / dt), 1)
             )
             should_compute = jnp.mod(diagnostics["radiation"].step, steps_per_call) == 0
-            if (
-                jax.default_backend() == "mps"
-                and not isinstance(should_compute, jax.core.Tracer)
-                and not isinstance(state.temperature, jax.core.Tracer)
+            # Concrete-only Metal/jit branch: every input it reads (the
+            # aerosol tracers and ``_jam_state`` included) must be concrete.
+            if jax.default_backend() == "mps" and not has_tracer(
+                should_compute, state, diagnostics, nnx.state(self, nnx.Param),
             ):
                 if bool(should_compute):
                     mps_fn = getattr(self, "_compute_fields_mps_concrete", None)

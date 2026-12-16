@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from jcm import constants as _c
+from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
 
 try:
     import mlx.core as mx
@@ -29,7 +30,6 @@ except Exception:  # noqa: BLE001
     _MLX_AVAILABLE = False
 
 _HINES_KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
-_HINES_PREP_CACHE: dict[int, Any] = {}
 _HINES_POST_CACHE: dict[int, Any] = {}
 
 _HINES_HEADER = r"""
@@ -122,17 +122,6 @@ inline float hines_integral_slope1_f32(
 def is_available() -> bool:
     """Return True when the MLX Metal runtime is available."""
     return _MLX_AVAILABLE
-
-
-def has_tracer(*trees: Any) -> bool:
-    """Return True if any leaf in `trees` is a JAX Tracer."""
-    for tree in trees:
-        if tree is None:
-            continue
-        for leaf in jax.tree_util.tree_leaves(tree):
-            if isinstance(leaf, jax.core.Tracer):
-                return True
-    return False
 
 
 def can_use_hines_metal(
@@ -479,48 +468,6 @@ def _get_hines_kernel(nlev: int, launch_idx: int, smoothing_passes: int):
     )
     _HINES_KERNEL_CACHE[key] = kern
     return kern
-
-
-def _get_hines_prep_jit():
-    fn = _HINES_PREP_CACHE.get(0)
-    if fn is not None:
-        return fn
-
-    @jax.jit
-    def _prep(params):
-        return jnp.stack(
-            [
-                jnp.asarray(params.rms_launch_wind, dtype=jnp.float32),
-                jnp.asarray(params.typical_horizontal_wavenumber, dtype=jnp.float32),
-                jnp.asarray(params.min_vertical_wavenumber, dtype=jnp.float32),
-                jnp.asarray(params.compute_heating, dtype=jnp.float32),
-                jnp.asarray(params.wave_amplitude_factor, dtype=jnp.float32),
-                jnp.asarray(params.spectrum_width_factor, dtype=jnp.float32),
-                jnp.asarray(params.mol_diffusion_factor, dtype=jnp.float32),
-                jnp.asarray(params.heating_efficiency, dtype=jnp.float32),
-                jnp.asarray(params.smoothing_coeff, dtype=jnp.float32),
-                jnp.asarray(_c.rd, dtype=jnp.float32),
-                jnp.asarray(_c.cpd, dtype=jnp.float32),
-                jnp.asarray(_c.grav, dtype=jnp.float32),
-            ],
-            axis=0,
-        )
-
-    _HINES_PREP_CACHE[0] = _prep
-    return _prep
-
-
-def _get_hines_add_jit():
-    fn = _HINES_POST_CACHE.get(0)
-    if fn is not None:
-        return fn
-
-    @jax.jit
-    def _add(acc_u, acc_v, acc_t, du, dv, dt_temp):
-        return acc_u + du, acc_v + dv, acc_t + dt_temp
-
-    _HINES_POST_CACHE[0] = _add
-    return _add
 
 
 def _get_hines_add3_jit():

@@ -32,6 +32,7 @@ from jcm.physics.aerosol.jam.wetdep.incloud_impaction_tables import (
     SCAVDROPN,
     SCAVICEPLATE,
 )
+from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
 
 try:
     import mlx.core as mx
@@ -40,6 +41,12 @@ try:
 except Exception:  # noqa: BLE001
     mx = None  # type: ignore[assignment]
     _MLX_AVAILABLE = False
+
+# The re-evaporation flux floor [kg/m²/s] below which a level re-injects
+# nothing. It must equal ``wetdep_term._FLUX_FLOOR`` (pinned by
+# ``wetdep_metal_test``): a smaller floor lets the Metal sweep divide the
+# float32 round-off left in ``cumsum(form - evap)`` and re-inject from it.
+FLUX_FLOOR = 1.0e-12
 
 _REINJECT_KERNEL_CACHE: dict[int, Any] = {}
 _SLOTS_KERNEL_CACHE: dict[int, Any] = {}
@@ -253,17 +260,6 @@ def is_available() -> bool:
     return _MLX_AVAILABLE
 
 
-def has_tracer(*trees: Any) -> bool:
-    """Return True if any leaf in `trees` is a JAX Tracer."""
-    for tree in trees:
-        if tree is None:
-            continue
-        for leaf in jax.tree_util.tree_leaves(tree):
-            if isinstance(leaf, jax.core.Tracer):
-                return True
-    return False
-
-
 def _get_static_tables_mx():
     global _STATIC_TABLES_MX
     if _STATIC_TABLES_MX is not None:
@@ -319,445 +315,6 @@ def _get_static_tables_mx():
     mx.eval(packed_mx)
     _STATIC_TABLES_MX = (packed_mx,)
     return _STATIC_TABLES_MX
-
-
-def _get_wetdep_slots_kernel(n_modes: int):
-    kern = _SLOTS_KERNEL_CACHE.get(n_modes)
-    if kern is not None:
-        return kern
-
-    src = f"""
-        const int N_MODES = {n_modes};
-        const float ZEPS = 2.22044605e-16f;
-        const float ZEPS_MASS = 1.0e-30f;
-        const float INV_DLN_DG = 4.4814201177245515f; // 1 / log(1.25)
-        const float SNOW_SCALE = 0.6f / 0.027f;
-        const float RATE_FLOOR = 1.0e-15f;
-
-        uint c_idx = thread_position_in_grid.x;
-        uint ncell = uint(meta_i[0]);
-        if (c_idx >= ncell) return;
-
-        int scheme_id = meta_i[1];
-        int bc_r7492 = meta_i[2];
-        int imp_mode = meta_i[3];
-        int strat_nuc_mode = meta_i[4];
-        int has_jam_act = meta_i[5];
-        int ks_q_idx = meta_i[6];
-        int as_q_idx = meta_i[7];
-        int cs_q_idx = meta_i[8];
-        uint n_slots = uint(meta_i[9]);
-
-        float dt = params_f[0];
-        float inv_dt = 1.0f / dt;
-        float incloud_scale = params_f[1];
-        float sol_factb = params_f[2];
-        float tmelt = params_f[3];
-        float cthomi = params_f[4];
-
-        const device float* croft_crain = static_tab + 0;
-        const device float* croft_caero = static_tab + 10;
-        const device float* croft_bcrn = static_tab + 71;
-        const device float* croft_bcrm = static_tab + 681;
-        const device float* croft_snow = static_tab + 1291;
-        const device float* imp_caero = static_tab + 1352;
-        const device float* imp_cdrop_ham = static_tab + 1413;
-        const device float* imp_cdrop_r7492 = static_tab + 1424;
-        const device float* imp_cplate = static_tab + 1435;
-        const device float* imp_dropn = static_tab + 1470;
-        const device float* imp_dropm = static_tab + 2080;
-        const device float* imp_plate = static_tab + 2690;
-
-        float flux_in = cell_env[3 * ncell + c_idx];
-        float conv_flux_in = max(cell_env[4 * ncell + c_idx], 0.0f);
-        float conv_cover = cell_env[5 * ncell + c_idx];
-        float rate_conv_ic = cell_env[6 * ncell + c_idx];
-        float f_wat = cell_env[7 * ncell + c_idx];
-        float f_ice = cell_env[8 * ncell + c_idx];
-        float pice = cell_env[9 * ncell + c_idx];
-        float cf_proc = cell_env[10 * ncell + c_idx];
-        float pfrain = cell_env[11 * ncell + c_idx];
-        float pfsnow = cell_env[12 * ncell + c_idx];
-        float precip_cover = cell_env[13 * ncell + c_idx];
-        float reffl = cell_env[14 * ncell + c_idx];
-        float reffi = cell_env[15 * ncell + c_idx];
-        float icnc = cell_env[16 * ncell + c_idx];
-        float temp = cell_env[17 * ncell + c_idx];
-        float rho = cell_env[18 * ncell + c_idx];
-        float cdnc_ic = cell_env[19 * ncell + c_idx];
-        float nuc_na = cell_env[20 * ncell + c_idx];
-        float cf_tot = cell_env[21 * ncell + c_idx];
-        float fallback_form_base = cell_env[22 * ncell + c_idx];
-
-        int rx1 = 0, rx2 = 0;
-        if (scheme_id != 0 && pfrain > 0.0f) {{
-            float frac = floor(2.0f * log10(3600.0f * pfrain) + 5.0f);
-            float upper = (bc_r7492 != 0) ? (frac + 1.0f) : (max(frac, 0.0f) + 1.0f);
-            rx1 = int(clamp(frac, 0.0f, 9.0f));
-            rx2 = int(clamp(upper, 0.0f, 9.0f));
-        }}
-
-        int di1 = 0, di2 = 0, pi1 = 0, pi2 = 0;
-        int imp_r7492 = (imp_mode == 2) ? 1 : 0;
-        float icnc_m3 = icnc * rho;
-        const device float* cdrop_axis = (imp_r7492 != 0) ? imp_cdrop_r7492 : imp_cdrop_ham;
-        if (imp_mode != 0) {{
-            if (reffl > ZEPS) {{
-                float fd = floor(reffl / 5.0f);
-                di1 = int(clamp(fd, 0.0f, 9.0f));
-                di2 = int(clamp(fd + 1.0f, 0.0f, 9.0f));
-            }}
-            if (icnc_m3 >= ZEPS) {{
-                float pstep = (imp_r7492 != 0) ? 50.0f : 25.0f;
-                if (reffi >= 50.0f) {{
-                    float gp = floor(reffi / pstep);
-                    pi1 = int(clamp(8.0f + gp, 0.0f, 34.0f));
-                    pi2 = int(clamp(9.0f + gp, 0.0f, 34.0f));
-                }} else if (reffi >= 1.0f) {{
-                    float fp = floor(reffi / 5.0f);
-                    pi1 = int(clamp(fp, 0.0f, 10.0f));
-                    pi2 = int(clamp(fp + 1.0f, 0.0f, 10.0f));
-                }}
-            }}
-        }}
-
-        float icnc_ic = 0.0f, n_ks = 0.0f, n_as = 0.0f, n_cs = 0.0f;
-        if (scheme_id == 2) {{
-            icnc_ic = icnc * cf_tot;
-            n_ks = (ks_q_idx >= 0) ? (q_in[uint(ks_q_idx) * ncell + c_idx] * cf_tot) : 0.0f;
-            n_as = (as_q_idx >= 0) ? (q_in[uint(as_q_idx) * ncell + c_idx] * cf_tot) : 0.0f;
-            n_cs = (cs_q_idx >= 0) ? (q_in[uint(cs_q_idx) * ncell + c_idx] * cf_tot) : 0.0f;
-        }}
-
-        bool is_mixed = (temp <= tmelt) && (temp > cthomi);
-        bool is_cold = (temp <= cthomi);
-
-        for (int m = 0; m < N_MODES; ++m) {{
-            int m8 = m * 8;
-            float dgnum = mode_meta_f[m8 + 0];
-            float cmedr = mode_meta_f[m8 + 1];
-            float ln_sig = mode_meta_f[m8 + 2];
-            bool can_act = (mode_meta_f[m8 + 3] > 0.5f);
-            float csr_wat = mode_meta_f[m8 + 5];
-            float csr_mix = mode_meta_f[m8 + 6];
-            float csr_ice = mode_meta_f[m8 + 7];
-
-            int role_id = mode_roles_i[m * 3 + 0];
-            int num_slot = mode_roles_i[m * 3 + 1];
-            int mass_slot = mode_roles_i[m * 3 + 2];
-
-            float r_w = r_wet[uint(m) * ncell + c_idx];
-
-            // Slinn impaction lookup (20-node log-linear growth grid).
-            float ratio_g = max(2.0f * r_w, 1.0e-12f) / dgnum;
-            float xg = max(log(ratio_g) * INV_DLN_DG, -7.0f);
-            float j_fl = clamp(floor(xg), -7.0f, 11.0f);
-            int idx_g = int(j_fl) + 7;
-            float fg = xg - j_fl;
-            int base_ln_n = (m * 2 + 0) * 20 + idx_g;
-            int base_ln_v = (m * 2 + 1) * 20 + idx_g;
-            float coef_num = exp(ln_table[base_ln_n] + fg * (ln_table[base_ln_n + 1] - ln_table[base_ln_n]));
-            float coef_mass = exp(ln_table[base_ln_v] + fg * (ln_table[base_ln_v + 1] - ln_table[base_ln_v]));
-
-            float below_strat_num, below_strat_mass;
-            if (scheme_id != 0) {{
-                float mr_num_um = min(r_w, 50.0e-6f) * 1.0e6f;
-                float mr_mass_um = min(r_w * cmedr, 50.0e-6f) * 1.0e6f;
-                int bn1, bn2, bm1, bm2;
-                aerosol_bins_f32(mr_num_um, croft_caero, bc_r7492, bn1, bn2);
-                aerosol_bins_f32(mr_mass_um, croft_caero, bc_r7492, bm1, bm2);
-                float sfrain_n = interp2d_table_f32(
-                    croft_bcrn, croft_crain, croft_caero, pfrain, mr_num_um, rx1, rx2, bn1, bn2, bc_r7492
-                );
-                float sfrain_m = interp2d_table_f32(
-                    croft_bcrm, croft_crain, croft_caero, pfrain, mr_mass_um, rx1, rx2, bm1, bm2, bc_r7492
-                );
-                float sfsnow_n = 0.0f;
-                float sfsnow_m = 0.0f;
-                if (pfsnow > ZEPS) {{
-                    float eff_n = bilinterp_f32(
-                        0.0f, mr_num_um, 1.0f, 1.0f, croft_caero[bn1], croft_caero[bn2],
-                        croft_snow[bn1], croft_snow[bn2], croft_snow[bn1], croft_snow[bn2]
-                    );
-                    float eff_m = bilinterp_f32(
-                        0.0f, mr_mass_um, 1.0f, 1.0f, croft_caero[bm1], croft_caero[bm2],
-                        croft_snow[bm1], croft_snow[bm2], croft_snow[bm1], croft_snow[bm2]
-                    );
-                    sfsnow_n = SNOW_SCALE * pfsnow * eff_n;
-                    sfsnow_m = SNOW_SCALE * pfsnow * eff_m;
-                }}
-                float rem_n = neg_expm1_neg_f32((sfrain_n + sfsnow_n) * dt);
-                float rem_m = neg_expm1_neg_f32((sfrain_m + sfsnow_m) * dt);
-                below_strat_num = frac_to_rate_f32(precip_cover * rem_n, inv_dt);
-                below_strat_mass = frac_to_rate_f32(precip_cover * rem_m, inv_dt);
-            }} else {{
-                float f_pos = max(flux_in, 0.0f);
-                below_strat_num = sol_factb * coef_num * f_pos;
-                below_strat_mass = sol_factb * coef_mass * f_pos;
-            }}
-
-            float rem_cv_n = neg_expm1_neg_f32(sol_factb * coef_num * conv_flux_in * dt);
-            float rem_cv_m = neg_expm1_neg_f32(sol_factb * coef_mass * conv_flux_in * dt);
-            float below_conv_num = frac_to_rate_f32(conv_cover * rem_cv_n, inv_dt);
-            float below_conv_mass = frac_to_rate_f32(conv_cover * rem_cv_m, inv_dt);
-
-            float imp_nw = 0.0f, imp_ni = 0.0f, imp_mw = 0.0f, imp_mi = 0.0f;
-            if (imp_mode != 0) {{
-                float mr_num_um = min(r_w, 50.0e-6f) * 1.0e6f;
-                float mr_mass_um = min(r_w * cmedr, 50.0e-6f) * 1.0e6f;
-                int in1, in2, im1, im2;
-                aerosol_bins_f32(mr_num_um, imp_caero, imp_r7492, in1, in2);
-                aerosol_bins_f32(mr_mass_um, imp_caero, imp_r7492, im1, im2);
-                imp_nw = clamp(interp2d_table_f32(
-                    imp_dropn, cdrop_axis, imp_caero, reffl, mr_num_um, di1, di2, in1, in2, imp_r7492
-                ), 0.0f, 1.0f);
-                imp_mw = clamp(interp2d_table_f32(
-                    imp_dropm, cdrop_axis, imp_caero, reffl, mr_mass_um, di1, di2, im1, im2, imp_r7492
-                ), 0.0f, 1.0f);
-                float kern_n = max(interp2d_table_f32(
-                    imp_plate, imp_cplate, imp_caero, reffi, mr_num_um, pi1, pi2, in1, in2, imp_r7492
-                ), 0.0f);
-                float kern_m = max(interp2d_table_f32(
-                    imp_plate, imp_cplate, imp_caero, reffi, mr_mass_um, pi1, pi2, im1, im2, imp_r7492
-                ), 0.0f);
-                imp_ni = clamp(neg_expm1_neg_f32(kern_n * 1.0e-6f * icnc_m3 * dt), 0.0f, 1.0f);
-                imp_mi = clamp(neg_expm1_neg_f32(kern_m * 1.0e-6f * icnc_m3 * dt), 0.0f, 1.0f);
-            }}
-
-            float form_num = 0.0f;
-            float form_mass = 0.0f;
-            float conv_num = below_conv_num;
-            float conv_mass = below_conv_mass;
-            float pwat = 1.0f - pice;
-
-            if (can_act) {{
-                conv_num += rate_conv_ic;
-                conv_mass += rate_conv_ic;
-                if (scheme_id == 2) {{
-                    float fn_w = 0.0f, fm_w = 0.0f, fn_i = 0.0f, fm_i = 0.0f;
-                    if (role_id > 0) {{
-                        float rad_m = nuc_rad[uint(m) * ncell + c_idx];
-                        float nfrac_m = nuc_frac[uint(m) * ncell + c_idx];
-                        bool ok_w = (cdnc_ic > ZEPS_MASS) && (nuc_na > ZEPS);
-                        float xie_w = ok_w
-                            ? (1.0f - 2.0f * clamp((cdnc_ic * rho * nfrac_m) / nuc_na, 0.0f, 1.0f))
-                            : 1.0f;
-                        float ratio_i = 0.0f;
-                        if (role_id == 3) {{
-                            ratio_i = (n_cs > ZEPS) ? (icnc_ic / n_cs) : 0.0f;
-                        }} else if (role_id == 2) {{
-                            ratio_i = (n_as > ZEPS) ? (max(icnc_ic - n_cs, 0.0f) / n_as) : 0.0f;
-                        }} else if (role_id == 1) {{
-                            ratio_i = (n_ks > ZEPS) ? (max(icnc_ic - n_cs - n_as, 0.0f) / n_ks) : 0.0f;
-                        }}
-                        float xie_i = (icnc_ic > ZEPS_MASS)
-                            ? (1.0f - 2.0f * clamp(ratio_i, 0.0f, 1.0f))
-                            : 1.0f;
-                        float rc_w = ham_m7_invertlogtail_f32(rad_m, xie_w, ln_sig);
-                        fn_w = clamp(ham_logtail_f32(rad_m, rc_w, ln_sig, 1.0f), 0.0f, 1.0f);
-                        fm_w = clamp(ham_logtail_f32(rad_m, rc_w, ln_sig, cmedr), 0.0f, 1.0f);
-                        float rc_i = ham_m7_invertlogtail_f32(rad_m, xie_i, ln_sig);
-                        fn_i = clamp(ham_logtail_f32(rad_m, rc_i, ln_sig, 1.0f), 0.0f, 1.0f);
-                        fm_i = clamp(ham_logtail_f32(rad_m, rc_i, ln_sig, cmedr), 0.0f, 1.0f);
-                    }}
-                    float fl_n = (imp_mode != 0) ? min(fn_w + imp_nw, 1.0f) : fn_w;
-                    float fi_n = (imp_mode != 0) ? min(fn_i + imp_ni, 1.0f) : fn_i;
-                    float fl_m = (imp_mode != 0) ? min(fm_w + imp_mw, 1.0f) : fm_w;
-                    float fi_m = (imp_mode != 0) ? min(fm_i + imp_mi, 1.0f) : fm_i;
-                    form_num = incloud_scale * frac_to_rate_f32(cf_proc * (pwat * fl_n * f_wat + pice * fi_n * f_ice), inv_dt);
-                    form_mass = incloud_scale * frac_to_rate_f32(cf_proc * (pwat * fl_m * f_wat + pice * fi_m * f_ice), inv_dt);
-                }} else if (strat_nuc_mode == 0) {{
-                    float fl_reg = is_mixed ? csr_mix : csr_wat;
-                    float fi_reg = is_cold ? csr_ice : (is_mixed ? csr_mix : csr_wat);
-                    float fl_n = (imp_mode != 0) ? min(fl_reg + imp_nw, 1.0f) : fl_reg;
-                    float fi_n = (imp_mode != 0) ? min(fi_reg + imp_ni, 1.0f) : fi_reg;
-                    float fl_m = (imp_mode != 0) ? min(fl_reg + imp_mw, 1.0f) : fl_reg;
-                    float fi_m = (imp_mode != 0) ? min(fi_reg + imp_mi, 1.0f) : fi_reg;
-                    form_num = incloud_scale * frac_to_rate_f32(cf_proc * (pwat * fl_n * f_wat + pice * fi_n * f_ice), inv_dt);
-                    form_mass = incloud_scale * frac_to_rate_f32(cf_proc * (pwat * fl_m * f_wat + pice * fi_m * f_ice), inv_dt);
-                }} else if (has_jam_act != 0) {{
-                    float nl_n = alt_nuc[uint(0 * N_MODES + m) * ncell + c_idx];
-                    float nl_m = alt_nuc[uint(1 * N_MODES + m) * ncell + c_idx];
-                    float ni_n = alt_nuc[uint(2 * N_MODES + m) * ncell + c_idx];
-                    float ni_m = alt_nuc[uint(3 * N_MODES + m) * ncell + c_idx];
-                    float fl_n = (imp_mode != 0) ? min(nl_n + imp_nw, 1.0f) : nl_n;
-                    float fi_n = (imp_mode != 0) ? min(ni_n + imp_ni, 1.0f) : ni_n;
-                    float fl_m = (imp_mode != 0) ? min(nl_m + imp_mw, 1.0f) : nl_m;
-                    float fi_m = (imp_mode != 0) ? min(ni_m + imp_mi, 1.0f) : ni_m;
-                    form_num = incloud_scale * frac_to_rate_f32(cf_proc * (pwat * fl_n * f_wat + pice * fi_n * f_ice), inv_dt);
-                    form_mass = incloud_scale * frac_to_rate_f32(cf_proc * (pwat * fl_m * f_wat + pice * fi_m * f_ice), inv_dt);
-                }} else {{
-                    form_num = fallback_form_base;
-                    form_mass = fallback_form_base;
-                    if (imp_mode != 0) {{
-                        form_num += incloud_scale * frac_to_rate_f32(cf_proc * (pwat * imp_nw * f_wat + pice * imp_ni * f_ice), inv_dt);
-                        form_mass += incloud_scale * frac_to_rate_f32(cf_proc * (pwat * imp_mw * f_wat + pice * imp_mi * f_ice), inv_dt);
-                    }}
-                }}
-            }} else if (scheme_id != 2 && strat_nuc_mode == 0) {{
-                float fl_reg = is_mixed ? csr_mix : csr_wat;
-                float fi_reg = is_cold ? csr_ice : (is_mixed ? csr_mix : csr_wat);
-                float fl_n = (imp_mode != 0) ? min(fl_reg + imp_nw, 1.0f) : fl_reg;
-                float fi_n = (imp_mode != 0) ? min(fi_reg + imp_ni, 1.0f) : fi_reg;
-                float fl_m = (imp_mode != 0) ? min(fl_reg + imp_mw, 1.0f) : fl_reg;
-                float fi_m = (imp_mode != 0) ? min(fi_reg + imp_mi, 1.0f) : fi_reg;
-                form_num = incloud_scale * frac_to_rate_f32(cf_proc * (pwat * fl_n * f_wat + pice * fi_n * f_ice), inv_dt);
-                form_mass = incloud_scale * frac_to_rate_f32(cf_proc * (pwat * fl_m * f_wat + pice * fi_m * f_ice), inv_dt);
-            }} else if (imp_mode != 0) {{
-                form_num = incloud_scale * frac_to_rate_f32(cf_proc * (pwat * imp_nw * f_wat + pice * imp_ni * f_ice), inv_dt);
-                form_mass = incloud_scale * frac_to_rate_f32(cf_proc * (pwat * imp_mw * f_wat + pice * imp_mi * f_ice), inv_dt);
-            }}
-
-            // Write number slot.
-            {{
-                float b_u = max(below_strat_num, 0.0f);
-                float f_u = max(form_num, 0.0f);
-                float c_u = max(conv_num, 0.0f);
-                float rate_u = b_u + f_u + c_u;
-                float rem_f = neg_expm1_neg_f32(rate_u * dt);
-                bool live_u = (rate_u > RATE_FLOOR);
-                float inv_r = live_u ? (1.0f / rate_u) : 0.0f;
-                uint sb = uint(num_slot) * ncell + c_idx;
-                slot_rates[0 * n_slots * ncell + sb] = rem_f;
-                slot_rates[1 * n_slots * ncell + sb] = live_u ? (b_u * inv_r) : 0.0f;
-                slot_rates[2 * n_slots * ncell + sb] = live_u ? (f_u * inv_r) : 0.0f;
-                slot_rates[3 * n_slots * ncell + sb] = live_u ? (c_u * inv_r) : 0.0f;
-            }}
-
-            // Write mass slot if present.
-            if (mass_slot >= 0) {{
-                float b_u = max(below_strat_mass, 0.0f);
-                float f_u = max(form_mass, 0.0f);
-                float c_u = max(conv_mass, 0.0f);
-                float rate_u = b_u + f_u + c_u;
-                float rem_f = neg_expm1_neg_f32(rate_u * dt);
-                bool live_u = (rate_u > RATE_FLOOR);
-                float inv_r = live_u ? (1.0f / rate_u) : 0.0f;
-                uint sb = uint(mass_slot) * ncell + c_idx;
-                slot_rates[0 * n_slots * ncell + sb] = rem_f;
-                slot_rates[1 * n_slots * ncell + sb] = live_u ? (b_u * inv_r) : 0.0f;
-                slot_rates[2 * n_slots * ncell + sb] = live_u ? (f_u * inv_r) : 0.0f;
-                slot_rates[3 * n_slots * ncell + sb] = live_u ? (c_u * inv_r) : 0.0f;
-            }}
-        }}
-    """
-    kern = mx.fast.metal_kernel(
-        name=f"wetdep_slots_m{n_modes}",
-        input_names=[
-            "meta_i",
-            "params_f",
-            "mode_meta_f",
-            "mode_roles_i",
-            "static_tab",
-            "ln_table",
-            "cell_env",
-            "r_wet",
-            "nuc_rad",
-            "nuc_frac",
-            "alt_nuc",
-            "q_in",
-        ],
-        output_names=["slot_rates"],
-        header=_SLOTS_HEADER,
-        source=src,
-    )
-    _SLOTS_KERNEL_CACHE[n_modes] = kern
-    return kern
-
-
-def _get_wetdep_reinject_kernel(nlev: int):
-    kern = _REINJECT_KERNEL_CACHE.get(nlev)
-    if kern is not None:
-        return kern
-
-    src = f"""
-        const int NLEV = {nlev};
-        uint tid = thread_position_in_grid.x;
-        uint k_tot = uint(meta_i[0]);
-        uint ncols = uint(meta_i[1]);
-        uint n_slots = uint(meta_i[2]);
-        uint total_threads = k_tot * ncols;
-        if (tid >= total_threads) return;
-
-        uint k_tr = tid / ncols;
-        uint col = tid % ncols;
-        uint slot = uint(slot_idx[k_tr]);
-        uint ncell = uint(NLEV) * ncols;
-        float inv_dt = inv_dt_arr[0];
-
-        float carried_strat = 0.0f;
-        float carried_conv = 0.0f;
-
-        for (int lev = 0; lev < NLEV; ++lev) {{
-            uint c_idx = uint(lev) * ncols + col;
-            uint q_idx = (k_tr * uint(NLEV) + uint(lev)) * ncols + col;
-            uint s_base = slot * ncell + c_idx;
-
-            float q_val = max(q_in[q_idx], 0.0f);
-            float rem_frac = slot_rates[0 * n_slots * ncell + s_base];
-            float sh_b = slot_rates[1 * n_slots * ncell + s_base];
-            float sh_f = slot_rates[2 * n_slots * ncell + s_base];
-            float sh_c = slot_rates[3 * n_slots * ncell + s_base];
-
-            float dm_k = env_in[0 * ncell + c_idx];
-            float evap_s = env_in[1 * ncell + c_idx];
-            float evap_c = env_in[2 * ncell + c_idx];
-
-            float dq_k = -(rem_frac * q_val) * inv_dt;
-            float rem_flux = -dq_k * dm_k;
-
-            float incoming = carried_strat + rem_flux * sh_b;
-            float rel_strat = incoming * evap_s;
-            carried_strat = incoming - rel_strat + rem_flux * sh_f;
-
-            float tot_conv = carried_conv + rem_flux * sh_c;
-            float rel_conv = tot_conv * evap_c;
-            carried_conv = tot_conv - rel_conv;
-
-            dq_out[q_idx] = dq_k + (rel_strat + rel_conv) / dm_k;
-        }}
-    """
-    kern = mx.fast.metal_kernel(
-        name=f"wetdep_reinject_l{nlev}",
-        input_names=["meta_i", "inv_dt_arr", "slot_idx", "q_in", "slot_rates", "env_in"],
-        output_names=["dq_out"],
-        header="#include <metal_stdlib>\nusing namespace metal;\n",
-        source=src,
-    )
-    _REINJECT_KERNEL_CACHE[nlev] = kern
-    return kern
-
-
-def run_wetdep_reinject_metal(
-    q_stack: jax.Array,
-    slot_rates: jax.Array,
-    slot_idx: tuple[int, ...],
-    env_stack: jax.Array,
-    dt: float,
-) -> jax.Array:
-    """Run fused wet-deposition removal + stratiform/convective re-evaporation."""
-    k_tot, nlev, ncols = q_stack.shape
-    n_slots = slot_rates.shape[1]
-    meta_i = mx.array([k_tot, ncols, n_slots], dtype=mx.int32)
-    inv_dt_mx = mx.array([1.0 / float(dt)], dtype=mx.float32)
-    slot_idx_mx = mx.array(list(slot_idx), dtype=mx.int32)
-
-    q_mx = mx.array(np.asarray(q_stack))
-    rates_mx = mx.array(np.asarray(slot_rates))
-    env_mx = mx.array(np.asarray(env_stack))
-
-    kern = _get_wetdep_reinject_kernel(nlev)
-    total_threads = k_tot * ncols
-    gx = ((total_threads + 255) // 256) * 256
-    (dq_mx,) = kern(
-        inputs=[meta_i, inv_dt_mx, slot_idx_mx, q_mx, rates_mx, env_mx],
-        grid=(gx, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(k_tot, nlev, ncols)],
-        output_dtypes=[mx.float32],
-    )
-    mx.eval(dq_mx)
-    return jax.device_put(np.array(dq_mx, copy=False))
 
 
 def _get_wetdep_fused_col_kernel(
@@ -1020,7 +577,7 @@ def _get_wetdep_fused_col_kernel(
         const int NLEV = {nlev};
         const float ZEPS = 2.22044605e-16f;
         const float ZEPS_MASS = 1.0e-30f;
-        const float FLUX_FLOOR = 1.0e-20f;
+        const float FLUX_FLOOR = {FLUX_FLOOR:.9e}f;
         const float INV_DLN_DG = 4.4814201177245515f;
         const float SNOW_SCALE = 0.6f / 0.027f;
         const float RATE_FLOOR = 1.0e-15f;
@@ -1495,7 +1052,7 @@ def build_wetdep_cell_env_direct_mlx(
             const int IMP_MODE = {int(imp_mode)};
             const float LEDGER_MIN = 1.0e-10f;
             const float NUM_FLOOR = 1.0e-3f;
-            const float FLUX_FLOOR = 1.0e-15f;
+            const float FLUX_FLOOR = {FLUX_FLOOR:.9e}f;
 
             uint col = thread_position_in_grid.x;
             uint ncols = uint(meta_i[0]);
