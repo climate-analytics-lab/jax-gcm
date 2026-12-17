@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 
 import jcm.constants as c
+from jcm.utils import scan_unroll
 from jcm.physics.surface.echam import jsbach_land
 from jcm.physics.surface.slim import slim_land
 from jcm.physics.thermodynamics import jsbach_surface_humidity_boundary
@@ -161,13 +162,11 @@ def setup_matrix_system(
     # conserves that measure.
     dt_factor = dt * params.tpfac1
     dp = jnp.diff(state.pressure_half, axis=1)                    # (ncol, nlev)
-    matrix_coeffs = _full_level_rows(matrix_coeffs, dt_factor * conductances.momentum, dp, 0)
-    matrix_coeffs = _full_level_rows(matrix_coeffs, dt_factor * conductances.heat, dp, 1)
-    matrix_coeffs = _full_level_rows(matrix_coeffs, dt_factor * conductances.heat, dp, 2)
-    matrix_coeffs = _full_level_rows(matrix_coeffs, dt_factor * conductances.heat, dp, 3)
+    m0 = _full_level_block(dt_factor * conductances.momentum, dp)
+    m_heat = _full_level_block(dt_factor * conductances.heat, dp)
     dp_mid = jnp.diff(state.pressure_full, axis=1)                # (ncol, nlev-1)
-    matrix_coeffs = _interface_rows(matrix_coeffs, dt_factor * conductances.tke, dp_mid, 4)
-    matrix_coeffs = _interface_rows(matrix_coeffs, dt_factor * conductances.thv, dp_mid, 5)
+    m4 = _interface_block(dt_factor * conductances.tke, dp_mid)
+    m5 = _interface_block(dt_factor * conductances.thv, dp_mid)
 
     rhs_vectors = setup_rhs_vectors(state, params)
 
@@ -176,10 +175,26 @@ def setup_matrix_system(
         c_mom, u_s, v_s = surface_momentum
         rho_s = _surface_air_density(state)
         k_sfc_mom = dt_factor * rho_s * c_mom * c.grav / dp[:, -1]
-        matrix_coeffs = matrix_coeffs.at[:, -1, 1, 0].add(k_sfc_mom)
+        m0_diag = jnp.concatenate(
+            [m0[:, :-1, 1], (m0[:, -1, 1] + k_sfc_mom)[:, None]], axis=1)
+        m0 = jnp.stack([m0[:, :, 0], m0_diag, m0[:, :, 2]], axis=-1)
         tpfac2 = params.tpfac2
-        rhs_vectors = rhs_vectors.at[:, -1, 0].add(tpfac2 * k_sfc_mom * u_s)
-        rhs_vectors = rhs_vectors.at[:, -1, 1].add(tpfac2 * k_sfc_mom * v_s)
+        u_rhs = jnp.concatenate(
+            [rhs_vectors[:, :-1, 0],
+             (rhs_vectors[:, -1, 0] + tpfac2 * k_sfc_mom * u_s)[:, None]],
+            axis=1,
+        )
+        v_rhs = jnp.concatenate(
+            [rhs_vectors[:, :-1, 1],
+             (rhs_vectors[:, -1, 1] + tpfac2 * k_sfc_mom * v_s)[:, None]],
+            axis=1,
+        )
+        rhs_vectors = jnp.concatenate(
+            [u_rhs[:, :, None], v_rhs[:, :, None], rhs_vectors[:, :, 2:]],
+            axis=2,
+        )
+
+    matrix_coeffs = jnp.stack([m0, m_heat, m_heat, m_heat, m4, m5], axis=-1)
 
     return VDiffMatrixSystem(
         matrix_coeffs=matrix_coeffs,
@@ -190,27 +205,26 @@ def setup_matrix_system(
     )
 
 
-def _set_rows(matrix_coeffs, sub, sup, matrix_idx):
-    """Write a tridiagonal block from its off-diagonals (diag = 1 − sub − sup)."""
-    matrix_coeffs = matrix_coeffs.at[:, :, 0, matrix_idx].set(sub)
-    matrix_coeffs = matrix_coeffs.at[:, :, 2, matrix_idx].set(sup)
-    return matrix_coeffs.at[:, :, 1, matrix_idx].set(1.0 - sub - sup)
+def _block_from_offdiag(sub, sup):
+    """Build a (ncol, nlev, 3) tridiagonal block from off-diagonals (diag = 1 - sub - sup)."""
+    return jnp.stack([sub, 1.0 - sub - sup, sup], axis=-1)
 
 
-def _full_level_rows(matrix_coeffs, scaled_conductance, dp, matrix_idx):
+def _full_level_block(scaled_conductance, dp):
     """Rows of a full-level variable from interior-interface coefficients.
 
     ``scaled_conductance`` is ``α·Δt·G`` (ncol, nlev − 1), ECHAM's ``zcf``;
     row ``k`` couples upward with ``zcf(k−1)/Δp_k`` and downward with
-    ``zcf(k)/Δp_k`` (``vdiff.f90`` l.913-923 and 1373-1379).
+    ``zcf(k)/Δp_k`` (``vdiff.f90`` l.913-923 and 1373-1379). Returns the
+    (ncol, nlev, 3) block.
     """
     zero = jnp.zeros_like(dp[:, :1])
     sub = -jnp.concatenate([zero, scaled_conductance], axis=1) / dp
     sup = -jnp.concatenate([scaled_conductance, zero], axis=1) / dp
-    return _set_rows(matrix_coeffs, sub, sup, matrix_idx)
+    return _block_from_offdiag(sub, sup)
 
 
-def _interface_rows(matrix_coeffs, scaled_coefficient, dp_mid, matrix_idx):
+def _interface_block(scaled_coefficient, dp_mid):
     """Rows of an interface variable (TKE, θ_v variance), l.1242-1293.
 
     ``scaled_coefficient`` is ``α·Δt`` times the transport coefficient of
@@ -226,10 +240,9 @@ def _interface_rows(matrix_coeffs, scaled_coefficient, dp_mid, matrix_idx):
     sup_int = -mean / dp_mid
     sub = jnp.concatenate([sub_int, zero], axis=1)
     sup = jnp.concatenate([sup_int, zero], axis=1)
-    return _set_rows(matrix_coeffs, sub, sup, matrix_idx)
+    return _block_from_offdiag(sub, sup)
 
 
-@jax.jit
 def setup_rhs_vectors(
     state: VDiffState,
     params: VDiffParameters
@@ -244,61 +257,49 @@ def setup_rhs_vectors(
     The tpfac2 factor scales the RHS to achieve the semi-implicit scheme.
     Heat is the dry static energy over ``c_pd`` (:func:`heat_variable`).
     """
-    ncol, nlev = state.u.shape
-    # Fixed number of variables: u, v, s/cp, qv, qc, qi, TKE, thv_var
-    rhs = jnp.zeros((ncol, nlev, 8))
-
-    # Apply tpfac2 scaling to RHS as in ICON
-    tpfac2 = params.tpfac2
-
-    rhs = rhs.at[:, :, 0].set(tpfac2 * state.u)  # u
-    rhs = rhs.at[:, :, 1].set(tpfac2 * state.v)  # v
-    rhs = rhs.at[:, :, 2].set(tpfac2 * heat_variable(state))  # s/cp
-    rhs = rhs.at[:, :, 3].set(tpfac2 * state.qv)  # qv
-    rhs = rhs.at[:, :, 4].set(tpfac2 * state.qc)  # qc
-    rhs = rhs.at[:, :, 5].set(tpfac2 * state.qi)  # qi
-    rhs = rhs.at[:, :, 6].set(tpfac2 * state.tke)  # TKE
-    rhs = rhs.at[:, :, 7].set(tpfac2 * state.thv_variance)  # thv_var
-
-    return rhs
+    # Variable order: u, v, s/cp, qv, qc, qi, TKE, thv_var. The tpfac2 factor
+    # scales the RHS as in ICON's semi-implicit scheme.
+    return params.tpfac2 * jnp.stack([
+        state.u,
+        state.v,
+        heat_variable(state),
+        state.qv,
+        state.qc,
+        state.qi,
+        state.tke,
+        state.thv_variance,
+    ], axis=-1)
 
 
-@jax.jit
 def solve_tridiagonal_system(
     matrix_coeffs: jnp.ndarray,
     rhs_vectors: jnp.ndarray,
     variable_to_matrix: jnp.ndarray
 ) -> jnp.ndarray:
-    """Solve the tridiagonal matrix system using Thomas algorithm.
-    
+    """Solve the tridiagonal matrix system using batched Thomas algorithm.
+
+    All variables are eliminated in one sweep, each reading the matrix its
+    ``variable_to_matrix`` entry selects.
+
     Args:
         matrix_coeffs: Coefficient matrices [ncol, nlev, 3, nmatrix]
         rhs_vectors: Right-hand side vectors [ncol, nlev, nvar]
         variable_to_matrix: Mapping from variables to matrix types
-        
+
     Returns:
         Solution vectors [ncol, nlev, nvar]
 
     """
-    ncol, nlev, nvar = rhs_vectors.shape
-    solution = jnp.zeros_like(rhs_vectors)
-    
-    # Process each variable
-    for ivar in range(nvar):
-        matrix_idx = variable_to_matrix[ivar]
-        
-        # Get matrix coefficients for this variable
-        a = matrix_coeffs[:, :, 0, matrix_idx]  # sub-diagonal
-        b = matrix_coeffs[:, :, 1, matrix_idx]  # diagonal
-        c = matrix_coeffs[:, :, 2, matrix_idx]  # super-diagonal
-        d = rhs_vectors[:, :, ivar]             # RHS
-        
-        # Solve tridiagonal system for this variable
-        solution = solution.at[:, :, ivar].set(
-            solve_tridiagonal_single(a, b, c, d)
-        )
-    
-    return solution
+    mc_vars = jnp.stack(
+        [matrix_coeffs[:, :, :, variable_to_matrix[i]]
+         for i in range(rhs_vectors.shape[2])],
+        axis=-1,
+    )
+    cp, dp, _ = forward_sweep(
+        mc_vars[:, :, 0, :], mc_vars[:, :, 1, :], mc_vars[:, :, 2, :],
+        rhs_vectors,
+    )
+    return back_substitute(cp, dp, dp[:, -1, :])
 
 
 def _safe_pivot(x):
@@ -313,17 +314,22 @@ def _safe_pivot(x):
 
 
 def forward_sweep(a, b, c, d):
-    """Thomas elimination from the top: ``(cp, dp, pivot)``, each [ncol, nlev].
+    """Thomas elimination from the top: ``(cp, dp, pivot)``, each [ncol, nlev, ...].
 
     Row ``k`` is reduced to ``x_k = dp_k − cp_k·x_{k+1}``. ``pivot_k`` is the
     eliminated diagonal ``b_k − a_k·cp_{k−1}``, so at the bottom row
     ``pivot_K`` and ``dp_K·pivot_K`` are ECHAM's eliminated ``1 + zfac·(1 −
     zebsh_{K−1})`` and ``ztdif_K + zfac·ztdif_{K−1}`` (``vdiff.f90:887-931``,
     with ``cp = −zebsh``), the inputs of the Richtmyer–Morton coefficients.
+    Supports both ``(ncol, nlev)`` and batched ``(ncol, nlev, nvar)`` inputs.
     """
-    pivot_0 = _safe_pivot(b[:, 0])
-    cp_0 = c[:, 0] / pivot_0
-    dp_0 = d[:, 0] / pivot_0
+    a_lev = jnp.moveaxis(a, 1, 0)
+    b_lev = jnp.moveaxis(b, 1, 0)
+    c_lev = jnp.moveaxis(c, 1, 0)
+    d_lev = jnp.moveaxis(d, 1, 0)
+    pivot_0 = _safe_pivot(b_lev[0])
+    cp_0 = c_lev[0] / pivot_0
+    dp_0 = d_lev[0] / pivot_0
 
     def step(carry, inputs):
         cp_prev, dp_prev = carry
@@ -333,11 +339,15 @@ def forward_sweep(a, b, c, d):
         dp_i = (d_i - a_i * dp_prev) / pivot_i
         return (cp_i, dp_i), (cp_i, dp_i, pivot_i)
 
+    _unroll = scan_unroll(a.shape[1] - 1)
     _, (cp_r, dp_r, pv_r) = jax.lax.scan(
-        step, (cp_0, dp_0), (a[:, 1:].T, b[:, 1:].T, c[:, 1:].T, d[:, 1:].T))
-    cp = jnp.concatenate([cp_0[None, :], cp_r], axis=0).T
-    dp = jnp.concatenate([dp_0[None, :], dp_r], axis=0).T
-    pivot = jnp.concatenate([pivot_0[None, :], pv_r], axis=0).T
+        step, (cp_0, dp_0),
+        (a_lev[1:], b_lev[1:], c_lev[1:], d_lev[1:]),
+        unroll=_unroll,
+    )
+    cp = jnp.moveaxis(jnp.concatenate([cp_0[None], cp_r], axis=0), 0, 1)
+    dp = jnp.moveaxis(jnp.concatenate([dp_0[None], dp_r], axis=0), 0, 1)
+    pivot = jnp.moveaxis(jnp.concatenate([pivot_0[None], pv_r], axis=0), 0, 1)
     return cp, dp, pivot
 
 
@@ -348,8 +358,13 @@ def back_substitute(cp, dp, x_bottom):
         x_i = dp_i - cp_i * x_next
         return x_i, x_i
 
-    _, x_rest = jax.lax.scan(step, x_bottom, (cp[:, :-1].T[::-1], dp[:, :-1].T[::-1]))
-    return jnp.concatenate([x_rest[::-1], x_bottom[None, :]], axis=0).T
+    cp_lev = jnp.moveaxis(cp[:, :-1], 1, 0)
+    dp_lev = jnp.moveaxis(dp[:, :-1], 1, 0)
+    _unroll = scan_unroll(cp.shape[1] - 1)
+    _, x_upper = jax.lax.scan(
+        step, x_bottom, (cp_lev, dp_lev), reverse=True, unroll=_unroll,
+    )
+    return jnp.moveaxis(jnp.concatenate([x_upper, x_bottom[None]], axis=0), 0, 1)
 
 
 @jax.jit
@@ -486,7 +501,9 @@ def _momentum_stress(solution, state, params, surface_momentum):
 
 def couple_surface_tiles(state: VDiffState, params: VDiffParameters,
                          matrix_system: VDiffMatrixSystem, dt: float,
-                         tiles: SurfaceTiles):
+                         tiles: SurfaceTiles, *,
+                         eliminated_tq: tuple | None = None,
+                         skip_backsub: bool = False):
     """Heat and moisture coupled to the surface tile by tile, as ECHAM does.
 
     ECHAM eliminates the column from the top once (``vdiff.f90:887-931``),
@@ -527,13 +544,18 @@ def couple_surface_tiles(state: VDiffState, params: VDiffParameters,
     tp1, tp2, tp3 = params.tpfac1, params.tpfac2, params.tpfac3
     mc, rhs = matrix_system.matrix_coeffs, matrix_system.rhs_vectors
 
-    def eliminate(ivar, imat):
-        cp, dp, pivot = forward_sweep(mc[:, :, 0, imat], mc[:, :, 1, imat],
-                                      mc[:, :, 2, imat], rhs[:, :, ivar])
-        return cp, dp, pivot[:, -1], dp[:, -1] * pivot[:, -1]
+    if eliminated_tq is not None:
+        cp_t, dp_t, den_t, cp_q, dp_q, den_q = eliminated_tq
+        r_t = dp_t[:, -1] * den_t
+        r_q = dp_q[:, -1] * den_q
+    else:
+        def eliminate(ivar, imat):
+            cp, dp, pivot = forward_sweep(mc[:, :, 0, imat], mc[:, :, 1, imat],
+                                          mc[:, :, 2, imat], rhs[:, :, ivar])
+            return cp, dp, pivot[:, -1], dp[:, -1] * pivot[:, -1]
 
-    cp_t, dp_t, den_t, r_t = eliminate(2, 1)
-    cp_q, dp_q, den_q, r_q = eliminate(3, 2)
+        cp_t, dp_t, den_t, r_t = eliminate(2, 1)
+        cp_q, dp_q, den_q, r_q = eliminate(3, 2)
 
     rho_s = _surface_air_density(state)
     k_scale = (dt * tp1 * rho_s / state.air_mass[:, -1])[:, None]
@@ -634,8 +656,13 @@ def couple_surface_tiles(state: VDiffState, params: VDiffParameters,
     x_k = en * x_s + fn                      # X̂_K per tile (update_land)
     q_k = eq * q_s + fq
     frac = tiles.fraction
-    sol_t = back_substitute(cp_t, dp_t, tp2 * jnp.sum(frac * x_k, axis=1))
-    sol_q = back_substitute(cp_q, dp_q, tp2 * jnp.sum(frac * q_k, axis=1))
+    bot_t = tp2 * jnp.sum(frac * x_k, axis=1)
+    bot_q = tp2 * jnp.sum(frac * q_k, axis=1)
+    if skip_backsub:
+        sol_t, sol_q = bot_t, bot_q
+    else:
+        sol_t = back_substitute(cp_t, dp_t, bot_t)
+        sol_q = back_substitute(cp_q, dp_q, bot_q)
 
     rho = rho_s[:, None]
     sh_t = rho * cpd * tiles.exchange_heat * (x_s - x_k)
@@ -742,21 +769,36 @@ def vertical_diffusion_step(
     matrix_system = setup_matrix_system(
         state, params, conductances, dt, surface_momentum=surface_momentum,
     )
-    solution = solve_tridiagonal_system(
-        matrix_system.matrix_coeffs,
-        matrix_system.rhs_vectors,
-        matrix_system.variable_to_matrix
+    mc = matrix_system.matrix_coeffs
+    mc_vars = jnp.stack(
+        [mc[:, :, :, m] for m in (0, 0, 1, 2, 3, 3, 4, 5)],
+        axis=-1,
     )
+    cp_all, dp_all, pv_all = forward_sweep(
+        mc_vars[:, :, 0, :], mc_vars[:, :, 1, :], mc_vars[:, :, 2, :],
+        matrix_system.rhs_vectors,
+    )
+    x_bottom = dp_all[:, -1, :]
 
     ncol = state.u.shape[0]
-    zero = jnp.zeros(ncol)
+    zero = jnp.zeros(ncol, dtype=state.u.dtype)
     fluxes = dict(evaporation=zero, sensible_heat=zero, sensible_heat_dry=zero,
                   latent_heat=zero)
     land = None
     if surface_tiles is not None:
-        sol_t, sol_q, fluxes, land = couple_surface_tiles(
-            state, params, matrix_system, dt, surface_tiles)
-        solution = solution.at[:, :, 2].set(sol_t).at[:, :, 3].set(sol_q)
+        eliminated_tq = (
+            cp_all[:, :, 2], dp_all[:, :, 2], pv_all[:, -1, 2],
+            cp_all[:, :, 3], dp_all[:, :, 3], pv_all[:, -1, 3],
+        )
+        bot_t, bot_q, fluxes, land = couple_surface_tiles(
+            state, params, matrix_system, dt, surface_tiles,
+            eliminated_tq=eliminated_tq, skip_backsub=True,
+        )
+        x_bottom = jnp.concatenate(
+            [x_bottom[:, :2], bot_t[:, None], bot_q[:, None], x_bottom[:, 4:]],
+            axis=1,
+        )
+    solution = back_substitute(cp_all, dp_all, x_bottom)
     stress_u = stress_v = zero
     if surface_momentum is not None:
         stress_u, stress_v = _momentum_stress(solution, state, params, surface_momentum)
