@@ -1003,13 +1003,15 @@ def test_rollout_refuses_a_pin_that_is_not_the_forward_map_of_its_cut(gain_setup
     kw = dict(model=model, forcing=default_forcing(model.coords.horizontal))
 
     def build(keep_terms="all", cut_tracers=("toy_kept",), pin_tracers=("toy_kept",),
-              cut=True, pin=True, pin_parts=(True, True)):
+              cut=True, pin=True, pin_parts=(True, True),
+              cut_parts=(True, True)):
         physics, d, dc = S.fixed_meteorology(
             model, keep_terms=keep_terms, keep_tracers=cut_tracers)
         p, pc = S.pin_meteorology(model, keep_tracers=pin_tracers)
         args = dict(physics=physics)
         if cut:
-            args.update(detach_state=d, detach_carry=dc)
+            args.update(detach_state=d if cut_parts[0] else None,
+                        detach_carry=dc if cut_parts[1] else None)
         if pin:
             args.update(pin_state=p if pin_parts[0] else None,
                         pin_carry=pc if pin_parts[1] else None)
@@ -1022,6 +1024,12 @@ def test_rollout_refuses_a_pin_that_is_not_the_forward_map_of_its_cut(gain_setup
         build(pin_parts=(False, True))
     with pytest.raises(ValueError, match="detach_state and detach_carry"):
         build(cut=False)
+    # Half a cut leaves the tangent differentiable through leaves the pin
+    # overwrites.
+    with pytest.raises(ValueError, match="detach_state and detach_carry"):
+        build(cut_parts=(True, False))
+    with pytest.raises(ValueError, match="detach_state and detach_carry"):
+        build(cut_parts=(False, True))
     with pytest.raises(ValueError, match="detaches terms whole"):
         build(keep_terms=["toy_gain"])
     with pytest.raises(ValueError, match="different leaves"):

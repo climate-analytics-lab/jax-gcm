@@ -763,8 +763,9 @@ class Rollout:
         ``pin_state(state, reference_state)`` and
         ``pin_carry(carry, reference_carry)`` from :func:`pin_meteorology`;
         needed only by :meth:`primal_pinned`. Given together with a cut that
-        they do not match, a cut without them, a cut that detaches terms
-        whole, or only one of the two, the constructor raises ``ValueError``
+        they do not match, with only one of ``detach_state`` and
+        ``detach_carry``, with a cut that detaches terms whole, or as only
+        one of the two, the constructor raises ``ValueError``
         (see :func:`pin_meteorology`).
 
     """
@@ -806,7 +807,9 @@ class Rollout:
         if self._pin_state is None or self._pin_carry is None:
             raise ValueError("A pin needs both pin_state and pin_carry: with "
                              "one of them part of the cut is not reproduced.")
-        if not self._has_cut:
+        # Both halves of the cut: the pin overwrites state and carry leaves,
+        # so a tangent that cuts only one of them differentiates another map.
+        if detach_state is None or detach_carry is None:
             raise ValueError("A pin is the forward map of a cut: pass the "
                              "detach_state and detach_carry it pins for.")
         pin_tags = {getattr(f, "_cut_leaves", None)
