@@ -31,6 +31,15 @@ New capabilities
   member's tangent (``tangent_by_member``) and the number of members whose own
   tangent is informative (``single_informative``). Each extra member costs one
   more tangent rollout.
+- **The sensitivity check can compare a fixed-meteorology tangent with a
+  finite difference that pins the meteorology.**
+  ``sensitivity.finite_difference.meteorology=fixed`` (with
+  ``fixed_meteorology.keep_terms=all``) overwrites every perturbed run's cut
+  leaves with those of an unperturbed reference run after each step, which is
+  the forward map whose derivative the fixed-meteorology tangent is
+  (``jcm.sensitivity.pin_meteorology``, ``Rollout.primal_pinned``). The default
+  ``free`` finite difference is unchanged. The dataset records the choice as
+  ``fd_meteorology``.
 - **An objective of the sensitivity check can be reported but not enforced.**
   ``enforce: false`` with a ``known_gap`` naming the tracked reason keeps the
   objective in the table and the dataset but excludes it from
