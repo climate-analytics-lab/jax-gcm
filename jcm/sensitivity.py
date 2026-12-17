@@ -786,21 +786,23 @@ class Rollout:
         self._has_cut = detach_state is not None or detach_carry is not None
         self._pin_state = pin_state
         self._pin_carry = pin_carry
-        self._check_pin(detach_state, detach_carry)
-        self._binding = split_parameters(
-            physics if physics is not None else model.physics)
+        physics = physics if physics is not None else model.physics
+        self._check_pin(detach_state, detach_carry, physics)
+        self._binding = split_parameters(physics)
         self._dt = int(model.dt_si.m)
         self._programs: dict = {}
         self._loss_programs: dict = {}
 
-    def _check_pin(self, detach_state, detach_carry):
+    def _check_pin(self, detach_state, detach_carry, physics):
         """Refuse a pin that is not the forward map of the cut.
 
         The pin reproduces the between-step cut of a physics with no term
         detached whole, selecting the same leaves. A tag
-        (``_cut_leaves = (all terms kept, kept tracers)``) on the functions of
-        :func:`fixed_meteorology` and :func:`pin_meteorology` makes that
-        checkable; functions without it are the caller's responsibility.
+        (``_cut_leaves = (no term detached, kept tracers)``) on the functions
+        of :func:`fixed_meteorology` and :func:`pin_meteorology` makes the
+        selection checkable; functions without it are the caller's
+        responsibility. The detached terms are read from ``physics``, the
+        composition the rollout differentiates, whoever built it.
         """
         if self._pin_state is None and self._pin_carry is None:
             return
@@ -816,11 +818,14 @@ class Rollout:
                     for f in (self._pin_state, self._pin_carry)} - {None}
         cut_tags = {getattr(f, "_cut_leaves", None)
                     for f in (detach_state, detach_carry)} - {None}
-        if any(not all_kept for all_kept, _ in cut_tags):
+        detached = tuple(getattr(physics, "detach_terms", ()) or ())
+        if detached or any(not all_kept for all_kept, _ in cut_tags):
             raise ValueError(
                 "The cut detaches terms whole (keep_terms a list that omits "
-                "a term), which also cuts inside the step; a step-boundary "
-                "pin does not reproduce that. Use keep_terms='all'.")
+                f"a term, or physics.detach_terms; detached here: "
+                f"{list(detached)}), which also cuts inside the step; a "
+                "step-boundary pin does not reproduce that. Use "
+                "keep_terms='all' on a physics with no detached term.")
         norm = lambda tags: {(a, frozenset(k)) for a, k in tags}  # noqa: E731
         if len(norm(cut_tags)) > 1 or len(norm(pin_tags)) > 1 or (
                 cut_tags and pin_tags and norm(cut_tags) != norm(pin_tags)):
@@ -1425,8 +1430,10 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers,
         return blend_carry(carry, stop(carry) if isinstance(carry, dict)
                            else carry)
 
-    # What the cut selects, for ``Rollout`` to compare with a pin's.
-    tag = (set(keep_terms) == set(names), tuple(keep_tracers))
+    # What the cut selects, for ``Rollout`` to compare with a pin's. The
+    # physics may arrive with terms already detached, which keep_terms does
+    # not restore, so the first entry is read from the result.
+    tag = (not physics.detach_terms, tuple(keep_tracers))
     detach_state._cut_leaves = detach_carry._cut_leaves = tag
     return physics, detach_state, detach_carry
 
@@ -1453,7 +1460,9 @@ def pin_meteorology(model, *, keep_tracers, close_coupled_tracers=True):
     The pin reproduces only the step-boundary cut. With terms detached whole
     (``keep_terms`` a list that omits a term) the tangent is also cut inside
     the step, which a step-boundary pin does not reproduce, so pinning is
-    defined only for ``keep_terms="all"``. The functions carry the leaves they
+    defined only for ``keep_terms="all"`` on a physics that has no term
+    detached already (``keep_terms`` adds to a composition's
+    ``detach_terms``, it does not clear them). The functions carry the leaves they
     select as an attribute, as those of :func:`fixed_meteorology` do, and
     :class:`Rollout` refuses a pin whose tag differs from the cut's or whose
     cut detaches terms, and a pin without both halves of a cut or with only

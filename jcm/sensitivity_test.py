@@ -1,4 +1,5 @@
 """Tests for :mod:`jcm.sensitivity` on a SPEEDY T21 model, a handful of steps."""
+import copy
 import dataclasses
 
 import jax
@@ -990,12 +991,13 @@ def test_pinned_finite_difference_converges_to_the_cut_tangent(gain_setup):
         results[h] = (central((jp, jm)), central((fp, fm)))
     pinned_err = {h: abs(v[0] - tan) / abs(tan) for h, v in results.items()}
     free_err = {h: abs(v[1] - tan) / abs(tan) for h, v in results.items()}
-    # Float32 sets the floor of the pinned difference (1e-5 relative).
-    assert max(pinned_err.values()) < 2e-5
-    # The free difference carries the SST response at every step size, an
-    # order of magnitude above the pinned one.
+    # Float32 round-off over the six steps sets the floor of the pinned
+    # difference, and it depends on the CPU's vectorisation: 1e-6 to 5e-5
+    # relative across the hosts this has run on. The free difference carries
+    # the SST response at every step size, 2e-3 relative.
+    assert max(pinned_err.values()) < 2e-4
+    assert min(free_err.values()) > 1e-3
     assert min(free_err.values()) > 5 * max(pinned_err.values())
-    assert min(free_err.values()) > 2e-4
 
 
 def test_rollout_refuses_a_pin_that_is_not_the_forward_map_of_its_cut(gain_setup):
@@ -1032,6 +1034,21 @@ def test_rollout_refuses_a_pin_that_is_not_the_forward_map_of_its_cut(gain_setup
         build(cut_parts=(False, True))
     with pytest.raises(ValueError, match="detaches terms whole"):
         build(keep_terms=["toy_gain"])
+    # A term detached in the composition itself is not restored by
+    # keep_terms="all": the cut's tag says so, and so does the physics the
+    # rollout is given.
+    physics, d, dc = S.fixed_meteorology(
+        model, keep_terms="all", keep_tracers=("toy_kept",))
+    p, pc = S.pin_meteorology(model, keep_tracers=("toy_kept",))
+    with pytest.raises(ValueError, match=r"detached here: \['toy_gain'\]"):
+        S.Rollout(model, kw["forcing"],
+                  physics=physics.with_detached_terms("toy_gain"),
+                  detach_state=d, detach_carry=dc, pin_state=p, pin_carry=pc)
+    inherited = copy.copy(model)
+    inherited.physics = model.physics.with_detached_terms("toy_gain")
+    _, d_in, _ = S.fixed_meteorology(
+        inherited, keep_terms="all", keep_tracers=("toy_kept",))
+    assert d_in._cut_leaves[0] is False and d._cut_leaves[0] is True
     with pytest.raises(ValueError, match="different leaves"):
         build(pin_tracers=())
     # A list naming every term detaches none: accepted.

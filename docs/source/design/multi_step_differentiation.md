@@ -218,10 +218,12 @@ and the like) are differentiable in the cut tangent and evolve with the kept
 tracers in the pinned run, consistently.
 
 The API takes the selection arguments twice, so the match is enforced where the
-functions meet: both carry a tag (`_cut_leaves`: whether every term is kept and
-the kept tracers after closure), and `Rollout` refuses a pin whose tag differs
-from the cut's, a cut that detaches terms whole, a pin without both halves of
-a cut (`detach_state` and `detach_carry`), and a carry-only or state-only pin. Cut functions without the tag are not verified.
+functions meet: both carry a tag (`_cut_leaves`: whether no term is detached
+and the kept tracers after closure), and `Rollout` refuses a pin whose tag
+differs from the cut's, a physics with a term detached whole (through
+`keep_terms` or already in the composition's `detach_terms`), a pin without
+both halves of a cut (`detach_state` and `detach_carry`), and a carry-only or
+state-only pin. Cut functions without the tag are not verified.
 The Hydra run mode builds both from one set of keys.
 
 `Rollout.primal_pinned(state, carry, thetas, reference_theta, ...)` runs the
