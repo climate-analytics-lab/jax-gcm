@@ -759,13 +759,23 @@ class Rollout:
     physics : ComposablePhysics, optional
         Physics to differentiate in place of ``model.physics`` (e.g. with
         detached terms); it must be structurally identical to it.
+    pin_state, pin_carry : callable, optional
+        ``pin_state(state, reference_state)`` and
+        ``pin_carry(carry, reference_carry)`` from :func:`pin_meteorology`;
+        needed only by :meth:`primal_pinned`. Given together with a cut that
+        they do not match, with only one of ``detach_state`` and
+        ``detach_carry``, with a cut that detaches terms whole, or as only
+        one of the two, the constructor raises ``ValueError``
+        (see :func:`pin_meteorology`).
 
     """
 
     def __init__(self, model, forcing, *, controls: Callable | None = None,
                  objective: Callable | None = None,
                  detach_state: Callable | None = None,
-                 detach_carry: Callable | None = None, physics=None):
+                 detach_carry: Callable | None = None, physics=None,
+                 pin_state: Callable | None = None,
+                 pin_carry: Callable | None = None):
         """Snapshot the physics parameters and set up lazily jitted programs."""
         self.model = model
         self.forcing = forcing
@@ -774,11 +784,55 @@ class Rollout:
         self._detach = detach_state
         self._detach_carry = detach_carry
         self._has_cut = detach_state is not None or detach_carry is not None
-        self._binding = split_parameters(
-            physics if physics is not None else model.physics)
+        self._pin_state = pin_state
+        self._pin_carry = pin_carry
+        physics = physics if physics is not None else model.physics
+        self._check_pin(detach_state, detach_carry, physics)
+        self._binding = split_parameters(physics)
         self._dt = int(model.dt_si.m)
         self._programs: dict = {}
         self._loss_programs: dict = {}
+
+    def _check_pin(self, detach_state, detach_carry, physics):
+        """Refuse a pin that is not the forward map of the cut.
+
+        The pin reproduces the between-step cut of a physics with no term
+        detached whole, selecting the same leaves. A tag
+        (``_cut_leaves = (no term detached, kept tracers)``) on the functions
+        of :func:`fixed_meteorology` and :func:`pin_meteorology` makes the
+        selection checkable; functions without it are the caller's
+        responsibility. The detached terms are read from ``physics``, the
+        composition the rollout differentiates, whoever built it.
+        """
+        if self._pin_state is None and self._pin_carry is None:
+            return
+        if self._pin_state is None or self._pin_carry is None:
+            raise ValueError("A pin needs both pin_state and pin_carry: with "
+                             "one of them part of the cut is not reproduced.")
+        # Both halves of the cut: the pin overwrites state and carry leaves,
+        # so a tangent that cuts only one of them differentiates another map.
+        if detach_state is None or detach_carry is None:
+            raise ValueError("A pin is the forward map of a cut: pass the "
+                             "detach_state and detach_carry it pins for.")
+        pin_tags = {getattr(f, "_cut_leaves", None)
+                    for f in (self._pin_state, self._pin_carry)} - {None}
+        cut_tags = {getattr(f, "_cut_leaves", None)
+                    for f in (detach_state, detach_carry)} - {None}
+        detached = tuple(getattr(physics, "detach_terms", ()) or ())
+        if detached or any(not all_kept for all_kept, _ in cut_tags):
+            raise ValueError(
+                "The cut detaches terms whole (keep_terms a list that omits "
+                f"a term, or physics.detach_terms; detached here: "
+                f"{list(detached)}), which also cuts inside the step; a "
+                "step-boundary pin does not reproduce that. Use "
+                "keep_terms='all' on a physics with no detached term.")
+        norm = lambda tags: {(a, frozenset(k)) for a, k in tags}  # noqa: E731
+        if len(norm(cut_tags)) > 1 or len(norm(pin_tags)) > 1 or (
+                cut_tags and pin_tags and norm(cut_tags) != norm(pin_tags)):
+            raise ValueError(
+                f"The pin and the cut select different leaves (cut {cut_tags}, "
+                f"pin {pin_tags}): build both with the same keep_tracers and "
+                "close_coupled_tracers.")
 
     # -- single step ------------------------------------------------------
 
@@ -817,6 +871,14 @@ class Rollout:
             def primal_step(forcing, theta, x, c, clock, k):
                 return self._cut(*self._step(forcing, theta, x, c, clock, k))
             prog = jax.jit(primal_step)
+        elif name == "pin":
+            def pin(x, c, xr, cr):
+                if self._pin_state is not None:
+                    x = self._pin_state(x, xr)
+                if self._pin_carry is not None:
+                    c = self._pin_carry(c, cr)
+                return x, c
+            prog = jax.jit(pin)
         elif name == "cut_jvp":
             def cut_jvp(x, c, dx, dc):
                 (xn, cn), (dxn, dcn) = jax.jvp(self._cut, (x, c), (dx, dc))
@@ -929,6 +991,82 @@ class Rollout:
                 for name, v in self._program("obj")(x, c).items():
                     vals.setdefault(name, []).append(float(v))
         return PrimalResult(rec, {n: np.asarray(v) for n, v in vals.items()}, x, c)
+
+    def primal_pinned(self, state, carry, thetas, reference_theta=None, *,
+                      n_steps: int, record_steps=None, start_time=None,
+                      start_step: int = 0) -> tuple[PrimalResult, ...]:
+        """Run with the cut leaves pinned to an unperturbed reference run.
+
+        The forward map whose derivative the between-step cut of
+        :func:`fixed_meteorology` is: one reference run at
+        ``reference_theta`` and one run per entry of ``thetas``, all from the
+        same initial ``state`` and ``carry`` and stepped together. After every
+        step each perturbed run's pinned leaves (:func:`pin_meteorology`: all
+        but the kept tracers and the carry entries the cut leaves alone) are
+        overwritten with the reference's post-step values, so the runs differ
+        only through the kept tracers and the carry entries the cut leaves
+        alone (those ``detach_carry`` does not name, which stay each run's own
+        exactly as the cut leaves them differentiable). The reference is
+        stepped once per step, however many ``thetas`` there are.
+
+        The objective is evaluated after the step and its pin, as
+        :meth:`tangent` evaluates it after the step and its cut: the same
+        point of the step sequence, on the same (pinned) state. A central
+        difference of these objectives is the finite-amplitude counterpart of
+        the tangent. The reference's own objective needs no pin.
+
+        Parameters
+        ----------
+        state, carry, n_steps, record_steps, start_time, start_step
+            As :meth:`primal`.
+        thetas : sequence
+            Control values of the perturbed runs.
+        reference_theta
+            Control value of the reference run (``None`` for a Rollout
+            without controls).
+
+        Returns
+        -------
+        tuple of PrimalResult
+            The reference run first, then one result per entry of ``thetas``.
+
+        Raises
+        ------
+        ValueError
+            If the Rollout was built without ``pin_state`` and ``pin_carry``.
+
+        """
+        if self._pin_state is None or self._pin_carry is None:
+            raise ValueError(
+                "primal_pinned needs pin_state and pin_carry "
+                "(jcm.sensitivity.pin_meteorology).")
+        ref_theta = self._theta(reference_theta)
+        thetas = [self._theta(t) for t in thetas]
+        rec = _check_steps([n_steps] if record_steps is None else record_steps,
+                           n_steps, "record_steps")
+        start = self._start(start_time)
+        step, pin = self._program("primal"), self._program("pin")
+        runs = [(state, carry)] * (1 + len(thetas))
+        vals: list[dict[str, list]] = [{} for _ in runs]
+
+        def record(i, x, c):
+            for name, v in self._program("obj")(x, c).items():
+                vals[i].setdefault(name, []).append(float(v))
+
+        for j in range(n_steps):
+            clock, k = self._clock(start, start_step, j)
+            xr, cr = step(self.forcing, ref_theta, *runs[0], clock, k)
+            new = [(xr, cr)]
+            for th, (x, c) in zip(thetas, runs[1:]):
+                x, c = step(self.forcing, th, x, c, clock, k)
+                new.append(pin(x, c, xr, cr))
+            runs = new
+            if self._objective is not None and (j + 1) in rec:
+                for i, (x, c) in enumerate(runs):
+                    record(i, x, c)
+        return tuple(
+            PrimalResult(rec, {n: np.asarray(v) for n, v in vals[i].items()},
+                         *runs[i]) for i in range(len(runs)))
 
     def tangent(self, state, carry, theta=None, *, dtheta=None, dstate=None,
                 dcarry=None, n_steps: int, record_steps=None,
@@ -1107,12 +1245,14 @@ class Rollout:
 # ---------------------------------------------------------------------------
 
 
-def _close_coupled_tracers(terms, keep_terms, keep_tracers, tracer_names):
+def _close_coupled_tracers(terms, keep_terms, keep_tracers, tracer_names,
+                           quiet=False):
     """Return ``keep_tracers`` closed under the kept terms' coupled groups.
 
     A group sharing a member with the kept set is added whole, repeatedly
     until nothing is added, so groups that overlap (of one term or of several)
-    are kept together; members absent from the state are skipped.
+    are kept together; members absent from the state are skipped. The added
+    names are logged as a warning unless ``quiet``.
     """
     kept = list(keep_tracers)
     groups = [(term.name, tuple(group)) for term in terms
@@ -1126,7 +1266,7 @@ def _close_coupled_tracers(terms, keep_terms, keep_tracers, tracer_names):
             added = [n for n in group if n not in kept
                      and (tracer_names is None or n in tracer_names)]
             if added:
-                logger.warning(
+                (logger.debug if quiet else logger.warning)(
                     "fixed_meteorology: term %s updates %s jointly with the "
                     "kept tracers; keeping them differentiable as well "
                     "(close_coupled_tracers=False keeps the list as given).",
@@ -1134,6 +1274,89 @@ def _close_coupled_tracers(terms, keep_terms, keep_tracers, tracer_names):
                 kept.extend(added)
                 grew = True
     return tuple(kept)
+
+
+def _select_kept(model, keep_terms, keep_tracers, close_coupled_tracers,
+                 quiet=False):
+    """Validate and resolve the kept terms and tracers of a fixed meteorology.
+
+    Shared by :func:`fixed_meteorology` and :func:`pin_meteorology`, so the
+    cut and the pin keep the same tracers.
+
+    Returns
+    -------
+    (term names, kept terms, kept tracers, tracers named by the caller)
+
+    """
+    names = [t.name for t in model.physics.terms]
+    if isinstance(keep_terms, str):
+        if keep_terms != "all":
+            raise ValueError(f"keep_terms is a list of term names or 'all', got {keep_terms!r}.")
+        keep_terms = names
+    keep_terms, keep_tracers = tuple(keep_terms), tuple(keep_tracers)
+    missing = [n for n in keep_terms if n not in names]
+    if missing:
+        raise ValueError(f"Unknown terms {missing}; the composition has {names}.")
+    tracer_names = set(getattr(model.dycore_state, "tracers", {}) or {}) \
+        if model.dycore_state is not None else None
+    if tracer_names is not None:
+        bad = [n for n in keep_tracers if n not in tracer_names]
+        if bad:
+            raise ValueError(f"Unknown tracers {bad}; the state has "
+                             f"{sorted(tracer_names)}.")
+    given = keep_tracers
+    if close_coupled_tracers:
+        keep_tracers = _close_coupled_tracers(
+            model.physics.terms, keep_terms, keep_tracers, tracer_names,
+            quiet=quiet)
+    return names, keep_terms, keep_tracers, given
+
+
+def _blenders(keep_tracers, given):
+    """``(blend_state, blend_carry)``: the single definition of the cut leaves.
+
+    ``blend_state(own, other)`` takes every float leaf of the dycore state
+    from ``other`` except the kept tracers, which stay ``own``'s;
+    ``blend_carry(own, other)`` does the same for the carry entries that
+    :func:`fixed_meteorology` cuts (the previous-step record, the post-physics
+    anchor except its kept tracers) and leaves the other entries ``own``'s.
+    ``other = stop_gradient(own)`` is the cut; ``other`` = a reference run's
+    value is the pin (:func:`pin_meteorology`). Integer leaves stay ``own``'s.
+    """
+    def take(own, other):
+        return jax.tree_util.tree_map(
+            lambda a, b: b if _is_float(a) else a, own, other)
+
+    def blend_state(own, other):
+        out = take(own, other)
+        tracers = dict(out.tracers)
+        for n in keep_tracers:
+            # A name the caller gave must exist; one the closure added
+            # without a state to check it against is kept where present.
+            if n in given or n in own.tracers:
+                tracers[n] = own.tracers[n]
+        return out.replace(tracers=tracers)
+
+    def blend_carry(own, other):
+        if not isinstance(own, dict):
+            return own
+        out = dict(own)
+        if "_prev_step" in out:
+            out["_prev_step"] = take(own["_prev_step"], other["_prev_step"])
+        anchor = own.get(POST_PHYSICS_STATE_KEY)
+        if anchor is not None:
+            ref = other[POST_PHYSICS_STATE_KEY]
+            # The anchor's tracers are keyed by the same names as the dycore
+            # state's, so the kept ones are found by name.
+            tracers = {n: (v if n in keep_tracers else take(v, ref["tracers"][n]))
+                       for n, v in anchor["tracers"].items()}
+            out[POST_PHYSICS_STATE_KEY] = {
+                **take({k: v for k, v in anchor.items() if k != "tracers"},
+                       {k: v for k, v in ref.items() if k != "tracers"}),
+                "tracers": tracers}
+        return out
+
+    return blend_state, blend_carry
 
 
 def fixed_meteorology(model, *, keep_terms, keep_tracers,
@@ -1190,58 +1413,93 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers,
         If a kept term or tracer does not exist.
 
     """
-    names = [t.name for t in model.physics.terms]
-    if isinstance(keep_terms, str):
-        if keep_terms != "all":
-            raise ValueError(f"keep_terms is a list of term names or 'all', got {keep_terms!r}.")
-        keep_terms = names
-    keep_terms, keep_tracers = tuple(keep_terms), tuple(keep_tracers)
-    missing = [n for n in keep_terms if n not in names]
-    if missing:
-        raise ValueError(f"Unknown terms {missing}; the composition has {names}.")
+    names, keep_terms, keep_tracers, given = _select_kept(
+        model, keep_terms, keep_tracers, close_coupled_tracers)
     physics = model.physics.with_detached_terms(
         *[n for n in names if n not in keep_terms])
-    tracer_names = set(getattr(model.dycore_state, "tracers", {}) or {}) \
-        if model.dycore_state is not None else None
-    if tracer_names is not None:
-        bad = [n for n in keep_tracers if n not in tracer_names]
-        if bad:
-            raise ValueError(f"Unknown tracers {bad}; the state has "
-                             f"{sorted(tracer_names)}.")
-    given = keep_tracers
-    if close_coupled_tracers:
-        keep_tracers = _close_coupled_tracers(
-            model.physics.terms, keep_terms, keep_tracers, tracer_names)
+    blend_state, blend_carry = _blenders(keep_tracers, given)
 
     def stop(tree):
         return jax.tree_util.tree_map(
             lambda v: jax.lax.stop_gradient(v) if _is_float(v) else v, tree)
 
     def detach_state(state):
-        cut = stop(state)
-        tracers = dict(cut.tracers)
-        for n in keep_tracers:
-            # A name the caller gave must exist; one the closure added
-            # without a state to check it against is kept where present.
-            if n in given or n in state.tracers:
-                tracers[n] = state.tracers[n]
-        return cut.replace(tracers=tracers)
+        return blend_state(state, stop(state))
 
     def detach_carry(carry):
-        if not isinstance(carry, dict):
-            return carry
-        out = dict(carry)
-        if "_prev_step" in out:
-            out["_prev_step"] = stop(out["_prev_step"])
-        anchor = out.get(POST_PHYSICS_STATE_KEY)
-        if anchor is not None:
-            # The anchor's tracers are keyed by the same names as the dycore
-            # state's, so the kept ones are found by name.
-            tracers = {n: (v if n in keep_tracers else stop(v))
-                       for n, v in anchor["tracers"].items()}
-            out[POST_PHYSICS_STATE_KEY] = {
-                **stop({k: v for k, v in anchor.items() if k != "tracers"}),
-                "tracers": tracers}
-        return out
+        return blend_carry(carry, stop(carry) if isinstance(carry, dict)
+                           else carry)
 
+    # What the cut selects, for ``Rollout`` to compare with a pin's. The
+    # physics may arrive with terms already detached, which keep_terms does
+    # not restore, so the first entry is read from the result.
+    tag = (not physics.detach_terms, tuple(keep_tracers))
+    detach_state._cut_leaves = detach_carry._cut_leaves = tag
     return physics, detach_state, detach_carry
+
+
+def pin_meteorology(model, *, keep_tracers, close_coupled_tracers=True):
+    """Pin functions: the forward map whose derivative ``fixed_meteorology`` is.
+
+    The between-step cut of :func:`fixed_meteorology` (``keep_terms="all"``)
+    stops the derivative of every float leaf of the state and of the carry
+    entries it names, except the kept tracers. That tangent is the derivative
+    of the following map: after every step, the cut leaves of a perturbed run
+    are overwritten with those of an unperturbed reference run stepped
+    alongside it, and the kept tracers keep the perturbed run's own values. A
+    finite difference of that map (:meth:`Rollout.primal_pinned`) is therefore
+    the like-for-like reference for the cut tangent, which a free-running
+    finite difference is not: that one also contains the response through the
+    meteorology.
+
+    The leaves selected are those of :func:`fixed_meteorology`, from the same
+    code (including the closure of ``keep_tracers`` under
+    ``close_coupled_tracers``), so the pin and the cut cannot drift apart.
+    Integer leaves are never replaced.
+
+    The pin reproduces only the step-boundary cut. With terms detached whole
+    (``keep_terms`` a list that omits a term) the tangent is also cut inside
+    the step, which a step-boundary pin does not reproduce, so pinning is
+    defined only for ``keep_terms="all"`` on a physics that has no term
+    detached already (``keep_terms`` adds to a composition's
+    ``detach_terms``, it does not clear them). The functions carry the leaves they
+    select as an attribute, as those of :func:`fixed_meteorology` do, and
+    :class:`Rollout` refuses a pin whose tag differs from the cut's or whose
+    cut detaches terms, and a pin without both halves of a cut or with only
+    one of ``pin_state`` and ``pin_carry``; the Hydra run mode builds both
+    from one set of keys. Cut functions without the tag are not verified.
+
+    Parameters
+    ----------
+    model : jcm.model.Model
+        Model whose physics is a ``ComposablePhysics``.
+    keep_tracers : sequence of str
+        Names of the dycore tracers that keep the perturbed run's values.
+    close_coupled_tracers : bool
+        As in :func:`fixed_meteorology` (all terms are kept here). The names
+        the closure adds are logged by :func:`fixed_meteorology` only.
+
+    Returns
+    -------
+    (pin_state, pin_carry)
+        ``pin_state(state, reference_state)`` returns ``state``'s kept tracers
+        on top of ``reference_state``'s everything else;
+        ``pin_carry(carry, reference_carry)`` does the same for the carry
+        entries ``detach_carry`` cuts (the previous-step record and the
+        post-physics anchor except its kept tracers) and leaves every other
+        carry entry the run's own. Pass as ``Rollout(..., pin_state=...,
+        pin_carry=...)``.
+
+    Raises
+    ------
+    ValueError
+        If a kept tracer does not exist.
+
+    """
+    # The closure is logged by ``fixed_meteorology``, which builds the cut the
+    # pin is compared with.
+    _, _, keep_tracers, given = _select_kept(
+        model, "all", keep_tracers, close_coupled_tracers, quiet=True)
+    pin_state, pin_carry = _blenders(keep_tracers, given)
+    pin_state._cut_leaves = pin_carry._cut_leaves = (True, tuple(keep_tracers))
+    return pin_state, pin_carry

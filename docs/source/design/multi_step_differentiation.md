@@ -195,6 +195,84 @@ tangent over the week is 1.6. Cutting the insoluble modes instead, which the
 sulfur never enters as mass, is also wrong: the accumulation-mode number
 tangent is then three times the finite difference.
 
+### The finite difference that pins the meteorology
+
+The ensemble finite difference of the sensitivity check is free-running by
+default: its plus and minus runs contain the response through the meteorology
+and decorrelate as weather. A fixed-meteorology tangent is the derivative of a
+different map, so the two are not the same quantity, and the cloud response of
+an aerosol control cannot be judged against the free difference.
+
+The map whose derivative the between-step cut is exists: after every step the
+perturbed run's cut leaves are overwritten with the values of an unperturbed
+reference run stepped alongside it, and only the kept tracers keep the
+perturbed run's own values. `pin_meteorology(model, keep_tracers)` returns
+`pin_state(state, reference_state)` and `pin_carry(carry, reference_carry)` for
+it. They select the leaves with the same helper as `fixed_meteorology`
+(including the closure of the kept tracers over coupled groups, logged once by
+`fixed_meteorology`), so the derivative of the pin with respect to the run's
+own argument is the cut, and with respect to the reference it is the
+complement. Integer leaves and the carry entries `detach_carry` leaves alone
+stay the run's own: those slots (turbulence state, last step's cloud fields,
+and the like) are differentiable in the cut tangent and evolve with the kept
+tracers in the pinned run, consistently.
+
+The API takes the selection arguments twice, so the match is enforced where the
+functions meet: both carry a tag (`_cut_leaves`: whether no term is detached
+and the kept tracers after closure), and `Rollout` refuses a pin whose tag
+differs from the cut's, a physics with a term detached whole (through
+`keep_terms` or already in the composition's `detach_terms`), a pin without
+both halves of a cut (`detach_state` and `detach_carry`), and a carry-only or
+state-only pin. Cut functions without the tag are not verified.
+The Hydra run mode builds both from one set of keys.
+
+`Rollout.primal_pinned(state, carry, thetas, reference_theta, ...)` runs the
+reference at `reference_theta` and one run per entry of `thetas`, stepped
+together, and returns the reference's result followed by theirs. The objective
+is evaluated after the step and its pin, the point at which `tangent`
+evaluates it after the step and its cut. `run_check(fd_meteorology="fixed")`
+(Hydra: `sensitivity.finite_difference.meteorology=fixed`) pins each member's
+plus/minus pair to that member's own unperturbed run from the same initial
+state.
+
+**The verdict is paired.** A tangent member and the pinned difference of the
+same member share their trajectory, so the like-for-like statistic is each
+member's tangent over its own difference: `ratio` is the median of those, and
+`informative` applies the rule of `verdict` (resolved, same sign, within the
+factor) to it. `resolved` is still the ensemble of pinned differences against
+`noise_multiple` standard errors, and `single_informative` counts members
+informative against their own difference. The dataset attribute
+`fd_meteorology` and the summary's reference line say which comparison the
+ratio is.
+
+**Step size.** The reference run is the run at the unperturbed control that a
+free difference lacks. `fd_nonlinearity` is the median over members of
+`|J+ - 2 J0 + J-| / |J+ - J-|`, 0 for a response linear over the step; the
+summary shows it in fixed mode. At 1 or above the two one-sided differences
+have opposite signs in the median member, and the central difference is then
+not an estimate of a derivative whatever the ratio reads. A smaller step helps
+only where the difference between the plus and minus runs shrinks with it,
+which the pin does not guarantee: the kept tracers and the carry entries
+that stay the run's own can differ between the two runs by an amount that
+scatters over members as much at a small step as at a large one (the liquid
+water path of the sea-salt control in {doc}`bounded_multi_step_derivatives`
+is the measured case).
+
+When to use which. `free` is the default and measures the full response,
+meteorology included. `fixed` is the like-for-like reference for a
+fixed-meteorology tangent; it leaves out the response through the meteorology,
+which `free` contains. It costs three primal rollouts per member instead of two
+(the reference is stepped once, alongside the pair). It requires
+`fixed_meteorology.keep_terms: all` (or a list naming every term): with terms
+detached whole the tangent is also cut inside the step, which a step-boundary
+pin does not reproduce. It requires at least two members, because with one the
+noise would be taken from a free-running twin, which is the weather noise this
+reference removes, and a non-empty `keep_tracers`, because with none every leaf
+is pinned and the difference is identically zero. The run mode rejects each
+combination, and the check warns about an objective whose pinned difference is
+exactly zero at every horizon and member, which does not depend on the kept
+tracers at fixed meteorology.
+
 ## The growth monitor
 
 Every tangent and adjoint step reports, for each float leaf of the (state,
@@ -332,8 +410,9 @@ relative humidity; the sea-salt emission scale over a stratocumulus box; and
 the anthropogenic SO2 emission scale over East Asia. The three two-moment
 configurations take the median over six tangent trajectories, and the two
 aerosol ones run at fixed meteorology with every term kept and take the median
-over three (see {doc}`bounded_multi_step_derivatives` for what each gives over
-a week and why).
+over three; the sea-salt one scores it against sixteen free-running members,
+which its cloud objectives need (see {doc}`bounded_multi_step_derivatives` for
+what each gives over a week and why).
 
 The mode writes the result dataset into the run directory and the summary to
 the log. With `acceptance.enforce: true` it then raises, after the dataset is
@@ -343,8 +422,10 @@ finite. A tangent that goes non-finite on a minority of the members does not
 fail the run; the summary reports its first non-finite step.
 
 An objective spec may carry `enforce: false` together with a `known_gap` naming
-the tracked reason (for example the McICA cloud occurrence, which has no cover
-derivative). Such an objective stays in the table, the summary (marked
+the reason: a tracked gap (for example the McICA cloud occurrence, which has no
+cover derivative), or a response the configured ensemble resolves too
+marginally for one run to decide (the cloud objectives of the sea-salt
+configuration). Such an objective stays in the table, the summary (marked
 `(not enforced)`) and the dataset (`enforced`, `known_gap`), but its pairs
 cannot fail an enforced run, so a use case with a known gap can still be
 enforced. The exemption must name its reason, and a `known_gap` on an enforced

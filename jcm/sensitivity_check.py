@@ -838,14 +838,39 @@ def verdict(tangent, fd, *, factor: float = 2.0, noise_multiple: float = 3.0,
         resolved = (np.isfinite(mean) & np.isfinite(noise) & (mean != 0)
                     & (np.abs(mean) >= noise_multiple * noise))
         ratio = tangent / mean
-        informative = (resolved & np.isfinite(tangent) & (tangent * mean > 0)
-                       & (ratio >= 1.0 / factor) & (ratio <= factor))
+        informative = _within_band(resolved, tangent, mean, factor)
     return Verdict(mean, noise, resolved, ratio, informative)
+
+
+def _within_band(resolved, tangent, reference, factor: float):
+    """Apply the informative rule: resolved, finite, same sign, ratio in band.
+
+    The single definition of the rule, applied by :func:`verdict` to the
+    tangent against the ensemble-mean finite difference and by
+    :func:`run_check` to the paired comparison of the pinned reference.
+    """
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ratio = tangent / reference
+        return (resolved & np.isfinite(tangent) & (tangent * reference > 0)
+                & (ratio >= 1.0 / factor) & (ratio <= factor))
 
 
 # ---------------------------------------------------------------------------
 # Result
 # ---------------------------------------------------------------------------
+
+
+#: The finite differences :func:`run_check` can compare the tangent with.
+FD_METEOROLOGY = ("free", "fixed")
+
+_FD_REFERENCE_TEXT = {
+    "free": "reference: free-running finite difference (contains the "
+            "response through the meteorology)",
+    "fixed": "reference: finite difference with the meteorology pinned to the "
+             "unperturbed run after every step (leaves out the response "
+             "through the meteorology); ratio = median over paired members of "
+             "tangent / the same member's pinned difference",
+}
 
 
 @dataclasses.dataclass
@@ -914,6 +939,22 @@ class SensitivityCheckResult:
         Number of ensemble members a tangent was taken on.
     fd_step, factor, noise_multiple : float
         The settings used.
+    fd_meteorology : str
+        ``"free"`` or ``"fixed"``: which finite difference the ratios are
+        against, see :func:`run_check`. With ``"fixed"`` the ratio is paired:
+        the median over the tangent members of each member's tangent over its
+        own pinned difference, ``informative`` applies the rule of
+        :func:`verdict` to it (``resolved`` is still the ensemble of pinned
+        differences against ``noise_multiple`` standard errors), and
+        ``single_informative`` counts the members informative against their
+        own difference.
+    fd_nonlinearity : numpy.ndarray
+        ``(objective, horizon)``: the median over members of
+        ``|J+ - 2 J0 + J-| / |J+ - J-|`` (``J0`` the reference run at the
+        unperturbed control), the second difference over the first; 0 means
+        the response is linear over +-``fd_step``. NaN where the first
+        difference is zero, and everywhere with ``"free"``, which has no run
+        at the unperturbed control.
     enforced : numpy.ndarray
         Boolean, one per objective; ``failures`` lists only the pairs of
         enforced objectives. All true when not given.
@@ -949,10 +990,17 @@ class SensitivityCheckResult:
     noise_multiple: float
     enforced: np.ndarray | None = None
     known_gaps: tuple | None = None
+    fd_meteorology: str = "free"
+    fd_nonlinearity: np.ndarray | None = None
 
     def __post_init__(self):
         """Default to every objective enforced, and check the lengths."""
+        if self.fd_meteorology not in FD_METEOROLOGY:
+            raise ValueError(f"fd_meteorology must be one of {FD_METEOROLOGY}, "
+                             f"got {self.fd_meteorology!r}.")
         n = len(self.objectives)
+        if self.fd_nonlinearity is None:
+            self.fd_nonlinearity = np.full(np.shape(self.tangent), np.nan)
         self.enforced = (np.ones(n, bool) if self.enforced is None
                          else np.asarray(self.enforced, bool))
         self.known_gaps = (("",) * n if self.known_gaps is None
@@ -1013,6 +1061,12 @@ class SensitivityCheckResult:
             "enforced": (("objective",), self.enforced.astype(np.int8)),
             "known_gap": (("objective",),
                           np.array(self.known_gaps, dtype=str)),
+            "fd_nonlinearity": (oh, self.fd_nonlinearity, {"long_name": (
+                "second difference over the first difference of the "
+                "finite-difference runs, median over members: "
+                "|J+ - 2 J0 + J-| / |J+ - J-|; 0 means the response is linear "
+                "over +-fd_step; NaN without a run at the unperturbed control "
+                "(fd_meteorology free)")}),
             "tangent_growth": (("horizon",), self.tangent_growth),
             "tangent_growth_by_leaf": (("state_leaf", "horizon"),
                                        self.tangent_growth_by_leaf),
@@ -1024,6 +1078,7 @@ class SensitivityCheckResult:
             "dt_seconds": float(self.dt_seconds),
             "fd_step": float(self.fd_step), "factor": float(self.factor),
             "noise_multiple": float(self.noise_multiple),
+            "fd_meteorology": self.fd_meteorology,
             "description": ("tangent (median over tangent_members "
                             "trajectories) versus ensemble-mean central finite "
                             "difference; informative = resolved, same sign, "
@@ -1033,10 +1088,13 @@ class SensitivityCheckResult:
     def summary(self) -> str:
         """Fixed-width table of every objective and horizon for the log."""
         many = self.tangent_members > 1
+        fixed = self.fd_meteorology == "fixed"
         head = (f"{'objective':<28}{'day':>7}{'value':>13}{'tangent':>13}"
                 f"{'fd mean':>13}{'stderr':>12}{'ratio':>8}"
-                + (f"{'k/N':>6}" if many else "") + "  verdict")
+                + (f"{'k/N':>6}" if many else "")
+                + (f"{'nonlin':>9}" if fixed else "") + "  verdict")
         lines = [head, "-" * len(head)]
+        lines.insert(0, _FD_REFERENCE_TEXT[self.fd_meteorology])
         if many:
             lines.insert(0, f"tangent: median over {self.tangent_members} "
                             "ensemble members; k/N = members informative on "
@@ -1057,6 +1115,7 @@ class SensitivityCheckResult:
                     f"{self.fd_stderr[i, j]:>12.3g}{self.ratio[i, j]:>8.2f}"
                     + (f"{f'{int(self.single_informative[i, j])}/{self.tangent_members}':>6}"
                        if many else "")
+                    + (f"{self.fd_nonlinearity[i, j]:>9.2g}" if fixed else "")
                     + f"  {word}"
                     + ("" if self.enforced[i] else " (not enforced)"))
         n_res = int(self.resolved.sum())
@@ -1156,13 +1215,25 @@ def _median_over_members(by_member: np.ndarray) -> np.ndarray:
     return out
 
 
+def _median_over_members_any(by_member: np.ndarray) -> np.ndarray:
+    """Median over the last axis ignoring NaN members, NaN if none is finite."""
+    out = np.full(by_member.shape[:-1], np.nan)
+    for idx in np.ndindex(*out.shape):
+        col = by_member[idx]
+        col = col[np.isfinite(col)]
+        if col.size:
+            out[idx] = np.median(col)
+    return out
+
+
 def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
               fd_step: float, members: int = 4, amplitude: float = 1e-6,
               seed: int = 0, factor: float = 2.0, noise_multiple: float = 3.0,
               start_time=None, start_step: int = 0,
               perturb: Callable | None = None,
               tangent_members: int = 1, enforce: Mapping | None = None,
-              known_gaps: Mapping | None = None) -> SensitivityCheckResult:
+              known_gaps: Mapping | None = None,
+              fd_meteorology: str = "free") -> SensitivityCheckResult:
     """Compare a multi-step tangent with the ensemble finite difference.
 
     One tangent rollout along ``direction`` on each of the first
@@ -1219,6 +1290,28 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
         not named are enforced with no gap; a name the objective does not
         return is an error.
 
+    fd_meteorology : {"free", "fixed"}
+        The finite difference the tangent is compared with. ``"free"`` runs
+        the perturbed model as it is, so the difference contains the response
+        through the meteorology. ``"fixed"`` computes each member's pair with
+        :meth:`jcm.sensitivity.Rollout.primal_pinned`, pinned after every step
+        to that member's own unperturbed run from the same initial state: the
+        finite-amplitude counterpart of a fixed-meteorology tangent
+        (:func:`jcm.sensitivity.fixed_meteorology` with ``keep_terms="all"``),
+        which the free difference is not. It costs three primal rollouts per
+        member instead of two (the reference is stepped once, alongside the
+        pair), and since the dycore state is shared by the pair it resolves
+        with fewer members. It requires the ``rollout`` to have been built
+        with the functions of :func:`jcm.sensitivity.pin_meteorology` and at
+        least two members: the noise of a single member would come from a
+        free-running twin, the weather noise this mode removes. A tangent
+        member and the pinned difference of the same member share their
+        trajectory, so the ratio is paired (see
+        :class:`SensitivityCheckResult`), and ``fd_nonlinearity`` reports the
+        size of the finite-amplitude error from the reference run. An
+        objective whose pinned difference is exactly zero at every horizon and
+        member is logged as not depending on the kept tracers.
+
     Returns
     -------
     SensitivityCheckResult
@@ -1227,9 +1320,25 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     ------
     ValueError
         If ``members < 1``, ``tangent_members`` is outside ``1..members``,
-        ``fd_step`` is zero or the horizons are invalid.
+        ``fd_step`` is zero, the horizons are invalid, or ``fd_meteorology`` is
+        not ``"free"`` or ``"fixed"`` (or is ``"fixed"`` on a rollout without
+        pin functions, or with fewer than two members).
 
     """
+    if fd_meteorology not in FD_METEOROLOGY:
+        raise ValueError(f"fd_meteorology must be one of {FD_METEOROLOGY}, "
+                         f"got {fd_meteorology!r}.")
+    if fd_meteorology == "fixed" and (rollout._pin_state is None
+                                      or rollout._pin_carry is None):
+        raise ValueError(
+            "fd_meteorology='fixed' needs a Rollout built with pin_state and "
+            "pin_carry (jcm.sensitivity.pin_meteorology).")
+    if fd_meteorology == "fixed" and members < 2:
+        raise ValueError(
+            "fd_meteorology='fixed' needs at least 2 members: with one the "
+            "noise would be taken from a free-running twin, the weather noise "
+            "that the pinned difference does not have, and every pair would "
+            "come out unresolved.")
     if members < 1:
         raise ValueError("members must be at least 1.")
     if not 1 <= tangent_members <= members:
@@ -1295,15 +1404,33 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
                          f"that the objective does not return ({list(names)}).")
     fd = np.full((nO, nH, members), np.nan)
     twin = np.full((nO, nH, members), np.nan)
+    second = np.full((nO, nH, members), np.nan)
     for m in range(members):
         logger.info("sensitivity check: finite differences, member %d of %d",
                     m + 1, members)
         x0 = initial_state(m)
-        jp = rollout.primal(x0, carry, theta_p, **kw)
-        jm = rollout.primal(x0, carry, theta_m, **kw)
+        if fd_meteorology == "fixed":
+            j0, jp, jm = rollout.primal_pinned(
+                x0, carry, (theta_p, theta_m), theta, **kw)
+        else:
+            jp = rollout.primal(x0, carry, theta_p, **kw)
+            jm = rollout.primal(x0, carry, theta_m, **kw)
         for i, n in enumerate(names):
             fd[i, :, m] = (jp.objective[n] - jm.objective[n]) / (2.0 * fd_step)
             twin[i, :, m] = 0.5 * (jp.objective[n] + jm.objective[n])
+            if fd_meteorology == "fixed":
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    first = np.abs(jp.objective[n] - jm.objective[n])
+                    second[i, :, m] = np.where(
+                        first > 0, np.abs(jp.objective[n] - 2.0 * j0.objective[n]
+                                          + jm.objective[n]) / first, np.nan)
+    if fd_meteorology == "fixed":
+        for i, n in enumerate(names):
+            if not np.any(fd[i] != 0.0):
+                logger.warning(
+                    "sensitivity check: objective %s does not depend on the "
+                    "kept tracers at fixed meteorology (its pinned difference "
+                    "is exactly zero at every horizon and member).", n)
     # Member 0's value where the tangent did not reach: its twin.
     value = np.where(np.isfinite(value), value, twin[:, :, 0])
 
@@ -1319,12 +1446,27 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     v = verdict(tangent, np.moveaxis(fd, 2, 0), factor=factor,
                 noise_multiple=noise_multiple, twin_diff=twin_diff)
     fd_members = np.moveaxis(fd, 2, 0)
+    ratio, informative = v.ratio, v.informative
     # Each member's own tangent through the same arithmetic as the median's.
     single = np.zeros((nO, nH), dtype=int)
-    for k in range(tangent_members):
-        single += verdict(tangent_by_member[:, :, k], fd_members, factor=factor,
-                          noise_multiple=noise_multiple,
-                          twin_diff=twin_diff).informative
+    if fd_meteorology == "fixed":
+        # A tangent member and the pinned difference of the same member share
+        # their trajectory, so the like-for-like statistic is paired: each
+        # member's tangent over its own difference. The rule is the one of
+        # ``verdict`` applied to that ratio (against 1), and ``resolved``
+        # stays that of the ensemble of pinned differences.
+        with np.errstate(invalid="ignore", divide="ignore"):
+            paired = tangent_by_member / fd[:, :, :tangent_members]
+        ratio = _median_over_members(paired)
+        informative = _within_band(v.resolved, ratio, 1.0, factor)
+        for k in range(tangent_members):
+            single += _within_band(v.resolved, paired[:, :, k], 1.0, factor)
+    else:
+        for k in range(tangent_members):
+            single += verdict(tangent_by_member[:, :, k], fd_members,
+                              factor=factor, noise_multiple=noise_multiple,
+                              twin_diff=twin_diff).informative
+    nonlin = _median_over_members_any(second)
     with np.errstate(invalid="ignore"):
         spread = twin.std(axis=2, ddof=1) if members > 1 else np.zeros((nO, nH))
     return SensitivityCheckResult(
@@ -1332,7 +1474,7 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
         dt_seconds=float(rollout._dt), value=value, tangent=tangent,
         tangent_by_member=tangent_by_member, single_informative=single, fd=fd,
         twin=twin, fd_mean=v.fd_mean, fd_stderr=v.noise, twin_spread=spread,
-        ratio=v.ratio, resolved=v.resolved, informative=v.informative,
+        ratio=ratio, resolved=v.resolved, informative=informative,
         first_nonfinite_step=first_bad,
         tangent_growth=_median_growth(growth_by_leaf),
         state_leaves=state_leaves, tangent_growth_by_leaf=growth_by_leaf,
@@ -1340,4 +1482,5 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
         fd_step=float(fd_step),
         factor=float(factor), noise_multiple=float(noise_multiple),
         enforced=np.array([enforce.get(n, True) for n in names], bool),
-        known_gaps=tuple(known_gaps.get(n, "") for n in names))
+        known_gaps=tuple(known_gaps.get(n, "") for n in names),
+        fd_meteorology=fd_meteorology, fd_nonlinearity=nonlin)

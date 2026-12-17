@@ -52,9 +52,10 @@ control:
 # Any entry may also carry `enforce` (default true) and `known_gap` (free text).
 # `enforce: false` keeps the objective in the table and the dataset but excludes
 # it from `acceptance.enforce`; it is for a response that is known not to be
-# informative for a tracked reason, and needs a non-empty `known_gap` naming it
-# (e.g. "#1093: McICA cloud occurrence has no cover derivative"). `known_gap`
-# without `enforce: false` is an error.
+# informative for a tracked reason, or that the configured ensemble resolves
+# too marginally for a single run to decide, and needs a non-empty `known_gap`
+# naming the reason (e.g. "#1093: McICA cloud occurrence has no cover
+# derivative"). `known_gap` without `enforce: false` is an error.
 # Radiation-derived diagnostics are those of the last radiation solve (a
 # staircase in time). An objective that names a carry entry or tracer the
 # selected preset does not have fails at start-up with the available names.
@@ -73,8 +74,33 @@ horizons_days: [1, 3, 5, 7]
 # run). `amplitude` is the initial-condition noise relative to 250 K
 # (1e-6 -> 2.5e-4 K white noise on the temperature), a pure weather-noise
 # seed. `seed` is the base seed; member m uses seed + m.
+# `meteorology` chooses which finite difference the tangent is compared with:
+#   free   the perturbed model run as it is: the difference contains the
+#          response through the meteorology, and its plus and minus runs
+#          decorrelate as weather (hence the ensemble).
+#   fixed  after every step the perturbed run's dycore state, previous-step
+#          record and post-physics anchor are pinned to an unperturbed
+#          reference run stepped alongside it, except for the kept tracers: the
+#          finite-amplitude counterpart of a fixed_meteorology tangent, the map
+#          whose derivative that tangent is. Choose it to judge such a tangent
+#          like for like (a free difference measures a different quantity, and
+#          the cloud response of an aerosol control, say, is buried in it).
+#          The runs differ only through the kept tracers and the carry entries
+#          the cut leaves alone (they stay each run's own, as the cut leaves
+#          them differentiable), so few members resolve it, and each tangent
+#          member is judged against its own member's difference (paired
+#          ratio). It leaves out the response through the meteorology, which
+#          `free` contains, and costs three primal rollouts per member instead
+#          of two; the reference run also yields `fd_nonlinearity`, the second
+#          difference over the first, a free check of the step size. Needs
+#          fixed_meteorology.keep_terms: all (or a list of every term; a
+#          step-boundary pin does not reproduce a cut inside the step), a
+#          non-empty keep_tracers (with none every leaf is pinned and the
+#          difference is zero) and members >= 2 (with one, the noise would be
+#          the free-running twin's weather).
 finite_difference:
   step: 0.01
+  meteorology: free
   members: 4
   amplitude: 1.0e-6
   seed: 0

@@ -1099,3 +1099,201 @@ def test_parameter_control_on_a_detached_term_is_refused():
     sc.require_live_control({"kind": "forcing_offset", "field": "sst"}, ("toy_a",))
     with pytest.raises(ValueError, match="identically zero"):
         sc.require_live_control(spec, ("toy_a", "toy_b"))
+
+
+# ---------------------------------------------------------------------------
+# The finite difference with the meteorology pinned
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def pinned_setup(setup):
+    """Return the SPEEDY setup with the between-step cut and its pin (nothing kept).
+
+    With no tracer kept the SST reaches the objectives only through the
+    within-step paths, which the cut tangent and the pinned difference share.
+    """
+    physics, detach, detach_c = S.fixed_meteorology(
+        setup.model, keep_terms="all", keep_tracers=())
+    pin, pin_c = S.pin_meteorology(setup.model, keep_tracers=())
+    rollout = S.Rollout(setup.model, setup.forcing, controls=setup.control.fn,
+                        objective=setup.objective, physics=physics,
+                        detach_state=detach, detach_carry=detach_c,
+                        pin_state=pin, pin_carry=pin_c)
+    return SimpleNamespace(**{**vars(setup), "rollout": rollout})
+
+
+@pytest.fixture(scope="module")
+def checked_fixed(pinned_setup):
+    return _check(pinned_setup, fd_meteorology="fixed")
+
+
+def test_fixed_reference_is_recorded_and_the_cut_tangent_is_informative(
+        checked_fixed):
+    res = checked_fixed
+    assert res.fd_meteorology == "fixed"
+    assert res.to_dataset().attrs["fd_meteorology"] == "fixed"
+    assert "pinned to the unperturbed run" in res.summary()
+    # The latent heat flux of the last step responds to the SST within that
+    # step, a path the cut keeps: tangent and pinned difference agree.
+    for name in ("lhf_global", "lhf_tropics"):
+        i = res.objectives.index(name)
+        assert res.informative[i].all(), res.summary()
+        np.testing.assert_allclose(res.ratio[i], 1.0, atol=0.05)
+    # The pair shares its meteorology exactly, so the members agree closely.
+    i = res.objectives.index("lhf_global")
+    assert np.all(res.fd_stderr[i] < 0.05 * np.abs(res.fd_mean[i]))
+
+
+def test_fixed_reference_leaves_out_the_response_through_the_meteorology(
+        pinned_setup, checked_fixed):
+    # The column water vapour responds to the SST only through the
+    # meteorology (the state is pinned and the cut removes the same path from
+    # the tangent): the pinned difference is zero where the free one is not.
+    free = _check(pinned_setup, fd_meteorology="free")
+    i = free.objectives.index("cwv_global")
+    assert np.all(np.abs(free.fd_mean[i]) > 0.0)
+    assert np.all(np.abs(checked_fixed.fd_mean[i])
+                  < 1e-3 * np.abs(free.fd_mean[i]))
+    assert free.fd_meteorology == "free"
+    assert "free-running" in free.summary()
+    assert free.to_dataset().attrs["fd_meteorology"] == "free"
+
+
+def test_free_reference_is_the_default_and_unchanged(setup, checked):
+    # The default is the free finite difference, and naming it changes nothing.
+    explicit = _check(setup, fd_meteorology="free")
+    assert checked.fd_meteorology == "free"
+    for field in ("fd", "twin", "tangent", "ratio"):
+        np.testing.assert_array_equal(getattr(checked, field),
+                                      getattr(explicit, field))
+
+
+def test_fixed_reference_argument_errors(setup):
+    with pytest.raises(ValueError, match="fd_meteorology must be one of"):
+        _check(setup, fd_meteorology="pinned")
+    with pytest.raises(ValueError, match="pin_meteorology"):
+        _check(setup, fd_meteorology="fixed")  # a rollout without pin functions
+    with pytest.raises(ValueError, match="fd_meteorology must be one of"):
+        dataclasses.replace(_result(), fd_meteorology="pinned")
+
+
+def test_door_passes_the_reference_choice_to_the_check(door_model, tmp_path,
+                                                       monkeypatch):
+    seen = {}
+
+    def fake(*a, **k):
+        seen["rollout"] = a[0]
+        seen.update(k)
+        return _result()
+
+    monkeypatch.setattr(sc, "run_check", fake)
+    runners.run(_door_cfg(tmp_path), door_model)
+    assert seen["fd_meteorology"] == "free"
+    assert seen["rollout"]._pin_state is None
+    runners.run(_door_cfg(
+        tmp_path, "sensitivity.finite_difference.meteorology=fixed",
+        "sensitivity.fixed_meteorology.keep_terms=all",
+        "sensitivity.fixed_meteorology.keep_tracers=[specific_humidity]"),
+        door_model)
+    assert seen["fd_meteorology"] == "fixed"
+    assert seen["rollout"]._pin_state is not None
+    assert seen["rollout"]._pin_carry is not None
+
+
+def test_door_rejects_the_pinned_reference_without_the_cut_of_every_term(
+        door_model, tmp_path):
+    fixed = "sensitivity.finite_difference.meteorology=fixed"
+    with pytest.raises(ValueError, match="fixed_meteorology.keep_terms=all"):
+        runners.run(_door_cfg(tmp_path, fixed), door_model)
+    with pytest.raises(ValueError, match="fixed_meteorology.keep_terms=all"):
+        runners.run(_door_cfg(
+            tmp_path, fixed,
+            "sensitivity.fixed_meteorology.keep_terms=[speedy_convection]"),
+            door_model)
+    keep = "sensitivity.fixed_meteorology.keep_terms=all"
+    with pytest.raises(ValueError, match="keep_tracers"):
+        runners.run(_door_cfg(tmp_path, fixed, keep), door_model)
+    with pytest.raises(ValueError, match="finite_difference.members >= 2"):
+        runners.run(_door_cfg(
+            tmp_path, fixed, keep, "sensitivity.finite_difference.members=1",
+            "sensitivity.fixed_meteorology.keep_tracers=[specific_humidity]"),
+            door_model)
+    with pytest.raises(ValueError, match="finite_difference.meteorology must"):
+        runners.run(_door_cfg(
+            tmp_path, "sensitivity.finite_difference.meteorology=other"),
+            door_model)
+
+
+def test_door_runs_the_pinned_reference_end_to_end(door_model, tmp_path):
+    cfg = _door_cfg(tmp_path,
+                    "sensitivity.finite_difference.meteorology=fixed",
+                    "sensitivity.fixed_meteorology.keep_terms=all",
+                    "sensitivity.fixed_meteorology.keep_tracers=[specific_humidity]")
+    res = runners.run(cfg, door_model)
+    assert res.fd_meteorology == "fixed"
+    ds = xr.open_dataset(tmp_path / "check.nc")
+    assert ds.attrs["fd_meteorology"] == "fixed"
+    ds.close()
+
+
+def test_door_takes_a_list_of_every_term_as_all(door_model, tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(sc, "run_check", lambda *a, **k: seen.update(
+        pin=a[0]._pin_state) or _result())
+    names = [t.name for t in door_model.physics.terms]
+    runners.run(_door_cfg(
+        tmp_path, "sensitivity.finite_difference.meteorology=fixed",
+        f"sensitivity.fixed_meteorology.keep_terms=[{','.join(names)}]",
+        "sensitivity.fixed_meteorology.keep_tracers=[specific_humidity]"),
+        door_model)
+    assert seen["pin"] is not None
+
+
+def test_fixed_reference_needs_two_members(pinned_setup):
+    with pytest.raises(ValueError, match="at least 2 members.*free-running twin"):
+        _check(pinned_setup, fd_meteorology="fixed", members=1)
+
+
+def test_fixed_verdict_is_paired_per_member(pinned_setup):
+    res = _check(pinned_setup, fd_meteorology="fixed", members=3,
+                 tangent_members=2)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        paired = res.tangent_by_member / res.fd[:, :, :2]
+    np.testing.assert_allclose(res.ratio, np.median(paired, axis=2))
+    # The same rule as verdict, applied to the paired ratio.
+    expect = (res.resolved & (res.ratio >= 1 / res.factor)
+              & (res.ratio <= res.factor))
+    np.testing.assert_array_equal(res.informative, expect)
+    for k in range(2):
+        np.testing.assert_array_equal(
+            sc._within_band(res.resolved, paired[:, :, k], 1.0, res.factor),
+            sc._within_band(res.resolved, res.tangent_by_member[:, :, k],
+                            res.fd[:, :, k], res.factor))
+    assert res.single_informative.max() <= 2
+    # Not the ratio against the member mean (the free arithmetic).
+    assert not np.array_equal(res.ratio, res.tangent / res.fd_mean)
+
+
+def test_fixed_reference_reports_the_step_size_diagnostic(
+        pinned_setup, checked_fixed, checked):
+    i = checked_fixed.objectives.index("lhf_global")
+    nl = checked_fixed.fd_nonlinearity
+    assert nl.shape == checked_fixed.tangent.shape
+    assert np.all(np.isfinite(nl[i])) and np.all(nl[i] >= 0)
+    ds = checked_fixed.to_dataset()
+    assert "second difference over the first" in ds.fd_nonlinearity.attrs["long_name"]
+    assert "nonlin" in checked_fixed.summary()
+    # Free mode has no run at the unperturbed control.
+    assert np.all(np.isnan(checked.fd_nonlinearity))
+    assert "nonlin" not in checked.summary()
+
+
+def test_fixed_reference_warns_about_an_objective_that_cannot_respond(
+        pinned_setup, caplog):
+    with caplog.at_level("WARNING", logger="jcm.sensitivity_check"):
+        res = _check(pinned_setup, fd_meteorology="fixed")
+    i = res.objectives.index("cwv_global")
+    assert np.all(res.fd[i] == 0.0)
+    assert "cwv_global does not depend on the kept tracers" in caplog.text
+    assert "lhf_global does not depend" not in caplog.text
