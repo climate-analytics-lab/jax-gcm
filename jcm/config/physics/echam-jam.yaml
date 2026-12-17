@@ -100,8 +100,7 @@ radiation_column_block: auto
 # Derivative of the RRTMGP fluxes with respect to cloud occurrence: ``true``
 # adds the likelihood-ratio (score) term of the maximum-random McICA sampling,
 # which the pathwise derivative through the hard masks cannot supply. Forward
-# values are unchanged. Needs a jax-rrtmgp that accepts the pattern
-# log-probabilities; see docs/source/design/mcica_score_gradient.md.
+# values are unchanged. See docs/source/design/mcica_score_gradient.md.
 radiation_mcica_score_gradient: false
 # The fixed-substep MAM4-JAX core: the one every ``jax.grad`` through an
 # ECHAM+JAM model goes through (the adaptive ASTEM solve runs a

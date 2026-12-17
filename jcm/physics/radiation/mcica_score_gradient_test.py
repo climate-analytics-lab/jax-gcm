@@ -3,13 +3,11 @@
 The probability law is checked by enumeration on small columns (every mask of
 3 or 4 layers), which also gives the exact derivative of an expectation to
 hold the likelihood-ratio estimator against, and by frequency against the
-sampler. Two term-level tests drive the option through ``RRTMGPRadiation``:
-one checks what jcm passes to the library and runs with any ``jax-rrtmgp``,
-the other compares the resulting gradient with a finite difference and needs
-a ``jax-rrtmgp`` that accepts the pattern log-probabilities.
+sampler. The option is then driven through ``RRTMGPRadiation``: what it
+rejects when the term is built, and the gradient it yields against a finite
+difference.
 """
 
-import inspect
 import itertools
 
 import jax
@@ -238,9 +236,10 @@ def test_opt_in_requires_both_library_score_arguments(monkeypatch):
             return kwargs
 
     monkeypatch.setattr(radiation, "RRTMGP", MissingScoreAPI)
-    # Released dependencies must continue to construct the default term.
+    # A library older than the requirement (a stale checkout on PYTHONPATH)
+    # still builds the default term; only the option is refused.
     assert not radiation.RRTMGPRadiation()._mcica_score_gradient
-    with pytest.raises(RuntimeError, match="pull request 50"):
+    with pytest.raises(RuntimeError, match="jax-rrtmgp>=0.9.0"):
         radiation.RRTMGPRadiation(mcica_score_gradient=True)
 
     class PartialScoreAPI:
@@ -248,7 +247,7 @@ def test_opt_in_requires_both_library_score_arguments(monkeypatch):
             return cloud_log_probability_lw_per_gpt
 
     monkeypatch.setattr(radiation, "RRTMGP", PartialScoreAPI)
-    with pytest.raises(RuntimeError, match="pull request 50"):
+    with pytest.raises(RuntimeError, match="jax-rrtmgp>=0.9.0"):
         radiation.RRTMGPRadiation(mcica_score_gradient=True)
 
     class ScoreAPI:
@@ -264,125 +263,24 @@ def test_opt_in_requires_both_library_score_arguments(monkeypatch):
     assert radiation.RRTMGPRadiation(mcica_score_gradient=True)._mcica_score_gradient
 
 
-# The library output the term reads its TOA outgoing longwave flux from.
-_TOA_LW = "toa_lw_flux_outgoing_2d_xy"
-
-
-def _recording_library(record):
-    """Patch the library call to accept, record and drop the score arguments.
-
-    The installed ``jax-rrtmgp`` then solves as it always does, so the jcm
-    side of the option (the probe, the checks, the log-probabilities it
-    passes) runs against any library version. ``record`` receives the static
-    facts of each call; the returned TOA longwave flux gains
-    ``s - stop_gradient(s)`` with ``s`` the sum of the log-probabilities, so
-    a derivative shows that they reach the call as functions of the cover.
-    """
-    from unittest import mock
-
-    from jcm.physics.radiation import rrtmgp as radiation
-
-    radiation._ensure_rrtmgp()
-    solve = radiation.RRTMGP.compute_heating_rate_zc
-
-    def compute_heating_rate_zc(
-            self, *args, cloud_log_probability_lw_per_gpt=None,
-            cloud_log_probability_sw_per_gpt=None, **kwargs):
-        out = dict(solve(self, *args, **kwargs))
-        logp = (cloud_log_probability_lw_per_gpt, cloud_log_probability_sw_per_gpt)
-        record.append(dict(
-            logp_shapes=tuple(None if x is None else x.shape for x in logp),
-            mask_shapes=(kwargs["cloud_mask_lw_per_gpt"].shape,
-                         kwargs["cloud_mask_sw_per_gpt"].shape)))
-        if logp[0] is not None:
-            s = jnp.sum(logp[0]) + jnp.sum(logp[1])
-            out[_TOA_LW] = out[_TOA_LW] + (
-                s - jax.lax.stop_gradient(s)).astype(out[_TOA_LW].dtype)
-        return out
-
-    return mock.patch.object(
-        radiation.RRTMGP, "compute_heating_rate_zc", compute_heating_rate_zc)
-
-
 def test_unsupported_settings_are_rejected_when_the_term_is_built():
     from jcm.physics.radiation.radiation_types import RadiationParameters
     from jcm.physics.radiation.rrtmgp import RRTMGPRadiation
 
-    with _recording_library([]):
-        assert RRTMGPRadiation(mcica_score_gradient=True)._mcica_score_gradient
-        for kwargs, named in (
-                (dict(gas_optics_mode="per_gpt"), "gas_optics_mode='all_gpts'"),
-                (dict(use_scan=False, gpt_chunk=1), "use_scan=True"),
-                (dict(gpt_chunk=1), "gpt_chunk > 1")):
-            with pytest.raises(ValueError, match=named):
-                RRTMGPRadiation(mcica_score_gradient=True, **kwargs)
-        for overlap in (0, 2):
-            with pytest.raises(ValueError, match="maximum_random"):
-                RRTMGPRadiation(
-                    mcica_score_gradient=True,
-                    params=RadiationParameters.default(cloud_overlap=overlap))
-        with pytest.warns(UserWarning, match="compute_cre=False"):
-            RRTMGPRadiation(mcica_score_gradient=True, compute_cre=False)
-
-
-@pytest.mark.slow
-def test_term_passes_each_spectrum_its_own_log_probabilities():
-    """The jcm side of the enabled option, against the installed library.
-
-    With the option on, the column-minor call receives one log-probability
-    per g-point and column for each spectrum, shaped like that spectrum's
-    masks, and they depend on the cover; with it off it receives none.
-    Forward values are the same either way.
-    """
-    from jcm.physics.radiation.rrtmgp import RRTMGPRadiation
-    from jcm.physics.radiation.rrtmgp_test import _RRTMGPTermFixture
-
-    class Fixture(_RRTMGPTermFixture):
-        COMPUTE_CRE = True
-
-    fixture = Fixture()
-    base, state, diag, forcing = fixture._term_and_inputs()
-    diag, state = fixture._seed_aerosol_and_cloud(diag, state)
-    cover = jnp.broadcast_to(
-        jnp.linspace(0.25, 0.65, Fixture.NLEV)[:, None],
-        (Fixture.NLEV, Fixture.NCOLS))
-
-    def tangent(score, record):
-        with _recording_library(record):
-            term = RRTMGPRadiation(params=base.params.get_value(),
-                                   compute_cre=True, mcica_score_gradient=score)
-            term._lats, term._lons = base._lats, base._lons
-
-            def fn(scale):
-                clouds = diag["clouds"].copy(cloud_fraction=cover * scale)
-                rad = term(state, {**diag, "clouds": clouds}, forcing, None)[1]
-                return jnp.mean(rad["radiation"].toa_lw_up)
-            return jax.jvp(fn, (jnp.float32(1.0),), (jnp.float32(1.0),))
-
-    calls_on, calls_off = [], []
-    value_on, tangent_on = tangent(True, calls_on)
-    value_off, tangent_off = tangent(False, calls_off)
-    assert calls_on and calls_off
-    for call in calls_on:
-        mask_lw, mask_sw = call["mask_shapes"]
-        # Masks are (nlev, n_gpt, ncols); the two spectra differ in n_gpt,
-        # so a swapped pairing cannot pass.
-        assert mask_lw[1] != mask_sw[1]
-        assert call["logp_shapes"] == (mask_lw[1:], mask_sw[1:])
-    assert all(call["logp_shapes"] == (None, None) for call in calls_off)
-    assert float(value_on) == float(value_off)
-    assert np.isfinite(float(tangent_on))
-    assert abs(float(tangent_on) - float(tangent_off)) > 1.0
-
-
-def _library_has_score_api():
-    from jcm.physics.radiation import rrtmgp as radiation
-
-    radiation._ensure_rrtmgp()
-    method = getattr(radiation.RRTMGP, "compute_heating_rate_zc", None)
-    return method is not None and {
-        "cloud_log_probability_lw_per_gpt", "cloud_log_probability_sw_per_gpt",
-    } <= set(inspect.signature(method).parameters)
+    assert RRTMGPRadiation(mcica_score_gradient=True)._mcica_score_gradient
+    for kwargs, named in (
+            (dict(gas_optics_mode="per_gpt"), "gas_optics_mode='all_gpts'"),
+            (dict(use_scan=False, gpt_chunk=1), "use_scan=True"),
+            (dict(gpt_chunk=1), "gpt_chunk > 1")):
+        with pytest.raises(ValueError, match=named):
+            RRTMGPRadiation(mcica_score_gradient=True, **kwargs)
+    for overlap in (0, 2):
+        with pytest.raises(ValueError, match="maximum_random"):
+            RRTMGPRadiation(
+                mcica_score_gradient=True,
+                params=RadiationParameters.default(cloud_overlap=overlap))
+    with pytest.warns(UserWarning, match="compute_cre=False"):
+        RRTMGPRadiation(mcica_score_gradient=True, compute_cre=False)
 
 
 @pytest.mark.slow
@@ -398,9 +296,6 @@ def test_enabled_term_recovers_the_response_to_cloud_cover():
     sign and, within the sampling noise of 32 columns, the size of the finite
     difference. Forward values are identical with and without the option.
     """
-    if not _library_has_score_api():
-        pytest.skip("the installed jax-rrtmgp does not accept the cloud-pattern "
-                    "log-probabilities this option passes")
     from flax import nnx
     from jcm.physics.radiation.rrtmgp import RRTMGPRadiation
     from jcm.physics.radiation.rrtmgp_test import _RRTMGPTermFixture

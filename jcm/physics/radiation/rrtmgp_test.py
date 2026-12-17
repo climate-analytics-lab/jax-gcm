@@ -3233,5 +3233,5 @@ def test_a_library_without_the_column_minor_solve_is_refused(monkeypatch):
 
     monkeypatch.setattr(rrtmgp_module, "_GLOBAL_RRTMGP_INSTANCE", None)
     monkeypatch.setattr(rrtmgp_module, "RRTMGP", _LibraryBeforeColumnMinor)
-    with pytest.raises(RuntimeError, match=re.escape("jax-rrtmgp>=0.8.0")):
+    with pytest.raises(RuntimeError, match=re.escape("jax-rrtmgp>=0.9.0")):
         rrtmgp_module._ensure_rrtmgp()

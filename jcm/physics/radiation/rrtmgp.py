@@ -116,7 +116,7 @@ def _ensure_rrtmgp():
             "the installed jax-rrtmgp has no column-minor solve "
             "(RRTMGP.compute_heating_rate_zc), which jcm's RRTMGP term "
             "calls. Install a current release:\n"
-            "    pip install 'jax-rrtmgp>=0.8.0'\n"
+            "    pip install 'jax-rrtmgp>=0.9.0'\n"
             "and remove any older jax-rrtmgp checkout from PYTHONPATH.")
     # Constructed under scoped x64-off so the lookup tables load float32 even
     # on x64 hosts (pySES / MAM4-JAX) — see the compute_heating_rate call in
@@ -2380,10 +2380,11 @@ class RRTMGPRadiation(PhysicsTerm):
                 column-minor solve (``gas_optics_mode="all_gpts"``,
                 ``use_scan=True``, ``gpt_chunk > 1``, and on CPU an
                 unsharded column axis) only; anything else raises, at
-                construction where it is known then. Needs a ``jax-rrtmgp`` whose
-                ``compute_heating_rate_zc`` accepts the pattern
-                log-probabilities (construction raises otherwise). Default
-                ``False``. See ``docs/source/design/mcica_score_gradient.md``.
+                construction where it is known then. Uses the pattern
+                log-probability arguments of ``compute_heating_rate_zc``
+                (``jax-rrtmgp`` 0.9.0 and later; construction raises on an
+                older library). Default ``False``. See
+                ``docs/source/design/mcica_score_gradient.md``.
             base_seed: McICA PRNG base seed. The generator folds this
                 with ``model_step`` and the per-column index, so the
                 same ``base_seed`` always produces the same stochastic
@@ -2572,10 +2573,9 @@ class RRTMGPRadiation(PhysicsTerm):
                     "RRTMGP.compute_heating_rate_zc accepts "
                     "cloud_log_probability_lw_per_gpt and "
                     "cloud_log_probability_sw_per_gpt; the installed one does "
-                    "not. No jax-rrtmgp release carries them yet: install the "
-                    "library from its pull request 50 (branch "
-                    "feat/mcica-score-gradient), as "
-                    "docs/source/design/mcica_score_gradient.md describes.")
+                    "not. Install a current release:\n"
+                    "    pip install 'jax-rrtmgp>=0.9.0'\n"
+                    "and remove any older jax-rrtmgp checkout from PYTHONPATH.")
         self._use_host_effective_radii = bool(use_host_effective_radii)
         if lw_solver not in LW_SOLVERS:
             raise ValueError(

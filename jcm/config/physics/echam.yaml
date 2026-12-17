@@ -92,8 +92,8 @@ terms:
     # Derivative of the fluxes with respect to cloud occurrence: ``true`` adds
     # the likelihood-ratio (score) term of the maximum-random McICA sampling,
     # which the pathwise derivative through the hard masks cannot supply.
-    # Forward values are unchanged. Needs a jax-rrtmgp that accepts the
-    # pattern log-probabilities; see docs/source/design/mcica_score_gradient.md.
+    # Forward values are unchanged. See
+    # docs/source/design/mcica_score_gradient.md.
     mcica_score_gradient: false
   # ECHAM physc ordering: vdiff (with the surface exchange in its
   # implicit solve) runs BEFORE convection, so the Tiedtke zdqpbl

@@ -4092,28 +4092,6 @@ class TestEmulatorWeightsBuilderPath(unittest.TestCase):
             "emulator_weights_per_band_u64.nc"))
 
 
-def _library_with_score_api():
-    """Stand in a ``jax-rrtmgp`` that accepts the cloud-pattern log-probabilities.
-
-    ``RRTMGPRadiation(mcica_score_gradient=True)`` checks the library's
-    signature at construction; the wiring tests only build the term, so a
-    stub with that signature is enough and keeps them independent of the
-    installed library version.
-    """
-    from unittest import mock
-
-    from jcm.physics.radiation import rrtmgp as radiation
-
-    class _ScoreAPI:
-        def compute_heating_rate_zc(
-                self, *, cloud_log_probability_lw_per_gpt=None,
-                cloud_log_probability_sw_per_gpt=None):
-            raise AssertionError("the wiring tests never solve")
-
-    radiation._ensure_rrtmgp()
-    return mock.patch.object(radiation, "RRTMGP", _ScoreAPI)
-
-
 class TestRadiationLwSolverBuilderPath(unittest.TestCase):
     """``radiation_lw_solver`` via the echam_physics builder.
 
@@ -4165,8 +4143,7 @@ class TestRadiationLwSolverBuilderPath(unittest.TestCase):
 
     def test_score_gradient_reaches_the_term_and_is_rejected_elsewhere(self):
         self.assertFalse(self._rad_term(self._build())._mcica_score_gradient)
-        with _library_with_score_api():
-            on = self._rad_term(self._build(radiation_mcica_score_gradient=True))
+        on = self._rad_term(self._build(radiation_mcica_score_gradient=True))
         self.assertTrue(on._mcica_score_gradient)
         with self.assertRaisesRegex(ValueError, "radiation_mcica_score_gradient"):
             self._build(radiation_scheme="emulated",
@@ -4210,10 +4187,9 @@ class TestRadiationLibraryOptionsThroughHydra(unittest.TestCase):
         self.assertEqual(self._options(tuned),
                          ("noscat", "per_gpt", 8, False, 4))
         self.assertFalse(self._term(base)._mcica_score_gradient)
-        with _library_with_score_api():
-            self.assertTrue(self._term([
-                *base, "physics.radiation_mcica_score_gradient=true",
-            ])._mcica_score_gradient)
+        self.assertTrue(self._term([
+            *base, "physics.radiation_mcica_score_gradient=true",
+        ])._mcica_score_gradient)
 
     def test_term_composed_preset_overrides_need_no_plus(self):
         base = ["physics=echam"]
@@ -4228,10 +4204,9 @@ class TestRadiationLibraryOptionsThroughHydra(unittest.TestCase):
         self.assertEqual(self._options(tuned),
                          ("noscat", "per_gpt", 8, False, None))
         self.assertFalse(self._term(base)._mcica_score_gradient)
-        with _library_with_score_api():
-            self.assertTrue(self._term([
-                *base, "physics.terms.rrtmgp_radiation.mcica_score_gradient=true",
-            ])._mcica_score_gradient)
+        self.assertTrue(self._term([
+            *base, "physics.terms.rrtmgp_radiation.mcica_score_gradient=true",
+        ])._mcica_score_gradient)
 
     def test_every_factory_preset_declares_the_options(self):
         # ``echam-jam`` and ``echam-jam-m7`` carry the same keys (their JAM
