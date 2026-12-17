@@ -251,9 +251,10 @@ have opposite signs in the median member, and the central difference is then
 not an estimate of a derivative whatever the ratio reads. A smaller step helps
 only where the difference between the plus and minus runs shrinks with it,
 which the pin does not guarantee: the kept tracers and the carry entries
-that stay the run's own still decorrelate (the liquid water path of the
-sea-salt control in {doc}`bounded_multi_step_derivatives` is the measured
-case).
+that stay the run's own can differ between the two runs by an amount that
+scatters over members as much at a small step as at a large one (the liquid
+water path of the sea-salt control in {doc}`bounded_multi_step_derivatives`
+is the measured case).
 
 When to use which. `free` is the default and measures the full response,
 meteorology included. `fixed` is the like-for-like reference for a
@@ -419,8 +420,10 @@ finite. A tangent that goes non-finite on a minority of the members does not
 fail the run; the summary reports its first non-finite step.
 
 An objective spec may carry `enforce: false` together with a `known_gap` naming
-the tracked reason (for example the McICA cloud occurrence, which has no cover
-derivative). Such an objective stays in the table, the summary (marked
+the reason: a tracked gap (for example the McICA cloud occurrence, which has no
+cover derivative), or a response the configured ensemble resolves too
+marginally for one run to decide (the cloud objectives of the sea-salt
+configuration). Such an objective stays in the table, the summary (marked
 `(not enforced)`) and the dataset (`enforced`, `known_gap`), but its pairs
 cannot fail an enforced run, so a use case with a known gap can still be
 enforced. The exemption must name its reason, and a `known_gap` on an enforced

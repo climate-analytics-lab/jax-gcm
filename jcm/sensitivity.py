@@ -1456,9 +1456,9 @@ def pin_meteorology(model, *, keep_tracers, close_coupled_tracers=True):
     defined only for ``keep_terms="all"``. The functions carry the leaves they
     select as an attribute, as those of :func:`fixed_meteorology` do, and
     :class:`Rollout` refuses a pin whose tag differs from the cut's or whose
-    cut detaches terms, and a pin without a cut or with only one of
-    ``pin_state`` and ``pin_carry``; the Hydra run mode builds both from one
-    set of keys. Cut functions without the tag are not verified.
+    cut detaches terms, and a pin without both halves of a cut or with only
+    one of ``pin_state`` and ``pin_carry``; the Hydra run mode builds both
+    from one set of keys. Cut functions without the tag are not verified.
 
     Parameters
     ----------

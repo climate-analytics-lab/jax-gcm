@@ -52,9 +52,10 @@ control:
 # Any entry may also carry `enforce` (default true) and `known_gap` (free text).
 # `enforce: false` keeps the objective in the table and the dataset but excludes
 # it from `acceptance.enforce`; it is for a response that is known not to be
-# informative for a tracked reason, and needs a non-empty `known_gap` naming it
-# (e.g. "#1093: McICA cloud occurrence has no cover derivative"). `known_gap`
-# without `enforce: false` is an error.
+# informative for a tracked reason, or that the configured ensemble resolves
+# too marginally for a single run to decide, and needs a non-empty `known_gap`
+# naming the reason (e.g. "#1093: McICA cloud occurrence has no cover
+# derivative"). `known_gap` without `enforce: false` is an error.
 # Radiation-derived diagnostics are those of the last radiation solve (a
 # staircase in time). An objective that names a carry entry or tracer the
 # selected preset does not have fails at start-up with the available names.

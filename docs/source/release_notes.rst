@@ -42,6 +42,11 @@ New capabilities
   member's pinned difference, and ``fd_nonlinearity`` reports the second
   difference over the first. The default ``free`` finite difference is
   unchanged. The dataset records the choice as ``fd_meteorology``.
+- **The sea-salt sensitivity configuration runs sixteen free-running
+  members.** ``sensitivity=seasalt-emission-scale`` needs them to resolve the
+  cloud response of its stratocumulus box at days 3 and 5 (about 1.5 hours of
+  A100 for the week-long check). It enforces the sea-salt burden and reports
+  the three cloud objectives.
 - **An objective of the sensitivity check can be reported but not enforced.**
   ``enforce: false`` with a ``known_gap`` naming the tracked reason keeps the
   objective in the table and the dataset but excludes it from
