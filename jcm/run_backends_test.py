@@ -12,7 +12,7 @@ import pytest
 import xarray as xr
 from flax import nnx
 
-from jcm import run_backends
+from jcm import provenance, run_backends
 from jcm.model import Model
 from jcm.physics.held_suarez.held_suarez_physics import held_suarez_physics
 from jcm.physics.held_suarez.utils import get_held_suarez_coords
@@ -89,6 +89,23 @@ def test_auto_uses_an_installed_backend_and_records_it(install):
     assert reference.run_facts == {"run_backend": run_backends.JAX}
     np.testing.assert_array_equal(preds.dynamics.temperature,
                                   reference.dynamics.temperature)
+
+
+def test_parameters_are_recorded_whichever_loop_ran(install):
+    """A backend that never calls jcm's loop still gets them in its output."""
+    result = _model(run_backend=run_backends.JAX)
+    result.run(**WINDOW)
+    canned = result._run_from_state
+
+    class OwnLoop(FakeBackend):
+        def run(self, model, request):
+            return canned(*request.run_args())
+
+    install(OwnLoop())
+    model = _model()
+    preds = model.run(**WINDOW)
+    assert preds.params
+    assert preds.params.keys() == provenance.describe_params(model.physics).keys()
 
 
 def test_resume_uses_the_backend_too(install):

@@ -1721,17 +1721,20 @@ class Model:
         # already-traced physics (see ``_FIRST_COMPILED_PARAMS``). Captured
         # at the end of the traced body, so a trace that fails first (a bad
         # ``total_time``) binds nothing and records nothing.
-        if self._traced_params is None:
-            try:
-                self._traced_params = _first_compiled_params(
-                    self.physics, _compile_signature(self), record=True)
-            except Exception:  # noqa: BLE001 — provenance never fails a run
-                logger.warning(
-                    "provenance: trace-time parameter capture failed",
-                    exc_info=True)
-                self._traced_params = {}
+        self._record_compiled_params()
         return (final_dycore_state, final_physics_state, final_time, final_step,
                 predictions, observations, snapshots)
+
+    def _record_compiled_params(self) -> None:
+        """Keep the physics parameters of the first run for its provenance."""
+        if self._traced_params is not None:
+            return
+        try:
+            self._traced_params = _first_compiled_params(
+                self.physics, _compile_signature(self), record=True)
+        except Exception:  # noqa: BLE001 — provenance never fails a run
+            logger.warning("provenance: parameter capture failed", exc_info=True)
+            self._traced_params = {}
 
     def _integrate(self, request: run_backends.RunRequest) -> tuple[tuple, dict]:
         """Run one window on the loop :attr:`run_backend` selects.
@@ -1747,6 +1750,7 @@ class Model:
             return (self._run_from_state(*request.run_args()),
                     {"run_backend": run_backends.JAX})
         result = backend.run(self, request)
+        self._record_compiled_params()
         describe = getattr(backend, "run_facts", None)
         return result, {"run_backend": backend.name,
                         **(describe(self) if describe is not None else {})}
