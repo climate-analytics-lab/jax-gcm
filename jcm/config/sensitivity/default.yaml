@@ -73,8 +73,24 @@ horizons_days: [1, 3, 5, 7]
 # run). `amplitude` is the initial-condition noise relative to 250 K
 # (1e-6 -> 2.5e-4 K white noise on the temperature), a pure weather-noise
 # seed. `seed` is the base seed; member m uses seed + m.
+# `meteorology` chooses which finite difference the tangent is compared with:
+#   free   the perturbed model run as it is: the difference contains the
+#          response through the meteorology, and its plus and minus runs
+#          decorrelate as weather (hence the ensemble).
+#   fixed  after every step the perturbed run is pinned to an unperturbed
+#          reference run stepped alongside it, except for the kept tracers: the
+#          finite-amplitude counterpart of a fixed_meteorology tangent, the map
+#          whose derivative that tangent is. Choose it to judge such a tangent
+#          like for like (a free difference measures a different quantity, and
+#          the cloud response of an aerosol control, say, is buried in it).
+#          The pair shares its weather exactly, so few members resolve it. It
+#          leaves out the response through the meteorology, which `free`
+#          contains, and costs three primal rollouts per member instead of two.
+#          Needs fixed_meteorology.keep_terms: all (a step-boundary pin does not
+#          reproduce a cut inside the step).
 finite_difference:
   step: 0.01
+  meteorology: free
   members: 4
   amplitude: 1.0e-6
   seed: 0

@@ -2776,6 +2776,20 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
             "state of one finite-difference member.")
     acc = scfg.get("acceptance", {})
     fixed = scfg.get("fixed_meteorology", {}) or {}
+    fd_meteorology = str(fd_cfg.get("meteorology", "free"))
+    if fd_meteorology not in sc.FD_METEOROLOGY:
+        raise ValueError(
+            "sensitivity.finite_difference.meteorology must be one of "
+            f"{sc.FD_METEOROLOGY}, got {fd_meteorology!r}.")
+    # The pinned reference reproduces the between-step cut only; terms
+    # detached whole also cut the derivative inside the step, which a
+    # step-boundary pin does not reproduce.
+    if fd_meteorology == "fixed" and fixed.get("keep_terms") != "all":
+        raise ValueError(
+            "sensitivity.finite_difference.meteorology=fixed pins the "
+            "meteorology of the between-step cut, so it needs "
+            "sensitivity.fixed_meteorology.keep_terms=all (got "
+            f"{fixed.get('keep_terms')!r}).")
 
     if model is None:
         model = build_model(cfg)
@@ -2809,6 +2823,12 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
                 fixed.get("close_coupled_tracers", True)))
         rollout_kwargs = {"physics": physics, "detach_state": detach_state,
                           "detach_carry": detach_carry}
+        if fd_meteorology == "fixed":
+            rollout_kwargs["pin_state"], rollout_kwargs["pin_carry"] = \
+                S.pin_meteorology(
+                    model, keep_tracers=fixed.get("keep_tracers") or (),
+                    close_coupled_tracers=bool(
+                        fixed.get("close_coupled_tracers", True)))
     sc.require_live_control(
         scfg["control"],
         rollout_kwargs.get("physics", model.physics).detach_terms)
@@ -2825,7 +2845,8 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
         seed=int(fd_cfg.get("seed", 0)),
         factor=float(acc.get("factor", 2.0)),
         noise_multiple=float(acc.get("noise_multiple", 3.0)),
-        enforce=enforce_by_name, known_gaps=gap_by_name)
+        enforce=enforce_by_name, known_gaps=gap_by_name,
+        fd_meteorology=fd_meteorology)
 
     output_path = _sensitivity_output_path(cfg)
     output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -1176,3 +1176,51 @@ def test_fixed_reference_argument_errors(setup):
         _check(setup, fd_meteorology="fixed")  # a rollout without pin functions
     with pytest.raises(ValueError, match="fd_meteorology must be one of"):
         dataclasses.replace(_result(), fd_meteorology="pinned")
+
+
+def test_door_passes_the_reference_choice_to_the_check(door_model, tmp_path,
+                                                       monkeypatch):
+    seen = {}
+
+    def fake(*a, **k):
+        seen["rollout"] = a[0]
+        seen.update(k)
+        return _result()
+
+    monkeypatch.setattr(sc, "run_check", fake)
+    runners.run(_door_cfg(tmp_path), door_model)
+    assert seen["fd_meteorology"] == "free"
+    assert seen["rollout"]._pin_state is None
+    runners.run(_door_cfg(
+        tmp_path, "sensitivity.finite_difference.meteorology=fixed",
+        "sensitivity.fixed_meteorology.keep_terms=all"), door_model)
+    assert seen["fd_meteorology"] == "fixed"
+    assert seen["rollout"]._pin_state is not None
+    assert seen["rollout"]._pin_carry is not None
+
+
+def test_door_rejects_the_pinned_reference_without_the_cut_of_every_term(
+        door_model, tmp_path):
+    fixed = "sensitivity.finite_difference.meteorology=fixed"
+    with pytest.raises(ValueError, match="fixed_meteorology.keep_terms=all"):
+        runners.run(_door_cfg(tmp_path, fixed), door_model)
+    with pytest.raises(ValueError, match="fixed_meteorology.keep_terms=all"):
+        runners.run(_door_cfg(
+            tmp_path, fixed,
+            "sensitivity.fixed_meteorology.keep_terms=[speedy_convection]"),
+            door_model)
+    with pytest.raises(ValueError, match="finite_difference.meteorology must"):
+        runners.run(_door_cfg(
+            tmp_path, "sensitivity.finite_difference.meteorology=other"),
+            door_model)
+
+
+def test_door_runs_the_pinned_reference_end_to_end(door_model, tmp_path):
+    cfg = _door_cfg(tmp_path,
+                    "sensitivity.finite_difference.meteorology=fixed",
+                    "sensitivity.fixed_meteorology.keep_terms=all")
+    res = runners.run(cfg, door_model)
+    assert res.fd_meteorology == "fixed"
+    ds = xr.open_dataset(tmp_path / "check.nc")
+    assert ds.attrs["fd_meteorology"] == "fixed"
+    ds.close()
