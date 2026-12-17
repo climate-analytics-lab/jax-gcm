@@ -77,17 +77,26 @@ horizons_days: [1, 3, 5, 7]
 #   free   the perturbed model run as it is: the difference contains the
 #          response through the meteorology, and its plus and minus runs
 #          decorrelate as weather (hence the ensemble).
-#   fixed  after every step the perturbed run is pinned to an unperturbed
+#   fixed  after every step the perturbed run's dycore state, previous-step
+#          record and post-physics anchor are pinned to an unperturbed
 #          reference run stepped alongside it, except for the kept tracers: the
 #          finite-amplitude counterpart of a fixed_meteorology tangent, the map
 #          whose derivative that tangent is. Choose it to judge such a tangent
 #          like for like (a free difference measures a different quantity, and
 #          the cloud response of an aerosol control, say, is buried in it).
-#          The pair shares its weather exactly, so few members resolve it. It
-#          leaves out the response through the meteorology, which `free`
-#          contains, and costs three primal rollouts per member instead of two.
-#          Needs fixed_meteorology.keep_terms: all (a step-boundary pin does not
-#          reproduce a cut inside the step).
+#          The runs differ only through the kept tracers and the carry entries
+#          the cut leaves alone (they stay each run's own, as the cut leaves
+#          them differentiable), so few members resolve it, and each tangent
+#          member is judged against its own member's difference (paired
+#          ratio). It leaves out the response through the meteorology, which
+#          `free` contains, and costs three primal rollouts per member instead
+#          of two; the reference run also yields `fd_nonlinearity`, the second
+#          difference over the first, a free check of the step size. Needs
+#          fixed_meteorology.keep_terms: all (or a list of every term; a
+#          step-boundary pin does not reproduce a cut inside the step), a
+#          non-empty keep_tracers (with none every leaf is pinned and the
+#          difference is zero) and members >= 2 (with one, the noise would be
+#          the free-running twin's weather).
 finite_difference:
   step: 0.01
   meteorology: free

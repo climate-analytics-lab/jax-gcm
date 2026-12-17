@@ -209,11 +209,20 @@ reference run stepped alongside it, and only the kept tracers keep the
 perturbed run's own values. `pin_meteorology(model, keep_tracers)` returns
 `pin_state(state, reference_state)` and `pin_carry(carry, reference_carry)` for
 it. They select the leaves with the same helper as `fixed_meteorology`
-(including the closure of the kept tracers over coupled groups), so the pin and
-the cut cannot drift apart: the derivative of the pin with respect to the
-run's own argument is the cut, and with respect to the reference it is the
+(including the closure of the kept tracers over coupled groups, logged once by
+`fixed_meteorology`), so the derivative of the pin with respect to the run's
+own argument is the cut, and with respect to the reference it is the
 complement. Integer leaves and the carry entries `detach_carry` leaves alone
-stay the run's own.
+stay the run's own: those slots (turbulence state, last step's cloud fields,
+and the like) are differentiable in the cut tangent and evolve with the kept
+tracers in the pinned run, consistently.
+
+The API takes the selection arguments twice, so the match is enforced where the
+functions meet: both carry a tag (`_cut_leaves`: whether every term is kept and
+the kept tracers after closure), and `Rollout` refuses a pin whose tag differs
+from the cut's, a cut that detaches terms whole, a pin without a cut, and a
+carry-only or state-only pin. Cut functions without the tag are not verified.
+The Hydra run mode builds both from one set of keys.
 
 `Rollout.primal_pinned(state, carry, thetas, reference_theta, ...)` runs the
 reference at `reference_theta` and one run per entry of `thetas`, stepped
@@ -222,18 +231,37 @@ is evaluated after the step and its pin, the point at which `tangent`
 evaluates it after the step and its cut. `run_check(fd_meteorology="fixed")`
 (Hydra: `sensitivity.finite_difference.meteorology=fixed`) pins each member's
 plus/minus pair to that member's own unperturbed run from the same initial
-state, and everything downstream (twin, noise, verdict) is unchanged.
+state.
+
+**The verdict is paired.** A tangent member and the pinned difference of the
+same member share their trajectory, so the like-for-like statistic is each
+member's tangent over its own difference: `ratio` is the median of those, and
+`informative` applies the rule of `verdict` (resolved, same sign, within the
+factor) to it. `resolved` is still the ensemble of pinned differences against
+`noise_multiple` standard errors, and `single_informative` counts members
+informative against their own difference. The dataset attribute
+`fd_meteorology` and the summary's reference line say which comparison the
+ratio is.
+
+**Step size.** The reference run is the run at the unperturbed control that a
+free difference lacks. `fd_nonlinearity` is the median over members of
+`|J+ - 2 J0 + J-| / |J+ - J-|`, 0 for a response linear over the step; the
+summary shows it in fixed mode.
 
 When to use which. `free` is the default and measures the full response,
 meteorology included. `fixed` is the like-for-like reference for a
-fixed-meteorology tangent: the pair shares its weather exactly, so few members
-resolve it, and it leaves out the response through the meteorology, which
-`free` contains. It costs three primal rollouts per member instead of two (the
-reference is stepped once, alongside the pair). It requires
-`fixed_meteorology.keep_terms: all`: with terms detached whole the tangent is
-also cut inside the step, which a step-boundary pin does not reproduce, and the
-run mode rejects the combination. The check records the choice (the dataset
-attribute `fd_meteorology` and a line of the summary).
+fixed-meteorology tangent; it leaves out the response through the meteorology,
+which `free` contains. It costs three primal rollouts per member instead of two
+(the reference is stepped once, alongside the pair). It requires
+`fixed_meteorology.keep_terms: all` (or a list naming every term): with terms
+detached whole the tangent is also cut inside the step, which a step-boundary
+pin does not reproduce. It requires at least two members, because with one the
+noise would be taken from a free-running twin, which is the weather noise this
+reference removes, and a non-empty `keep_tracers`, because with none every leaf
+is pinned and the difference is identically zero. The run mode rejects each
+combination, and the check warns about an objective whose pinned difference is
+exactly zero at every horizon and member, which does not depend on the kept
+tracers at fixed meteorology.
 
 ## The growth monitor
 
