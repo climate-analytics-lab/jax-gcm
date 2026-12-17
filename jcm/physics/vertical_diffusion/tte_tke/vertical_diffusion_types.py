@@ -9,11 +9,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import tree_math
+from flax import struct
 
 from jcm.physics.surface.echam.ocean import CHARNOCK_ALPHA_DEFAULT
 
 
-@tree_math.struct
+@struct.dataclass
 class VDiffParameters:
     """Parameters for vertical diffusion scheme."""
 
@@ -122,6 +123,24 @@ class VDiffParameters:
     free_convection_coefficient: float   # cfreec
     free_convection_exponent: float      # cgam
 
+    # Weight of the interior closure's own dependence on the trajectory state
+    # in the derivative, in [0, 1] (static: it selects a derivative rule, it is
+    # not a tunable and not a leaf). The closure (buoyancy, shear, Richardson
+    # number, mixing length, km/kh and the conductances) is evaluated on the
+    # state it then diffuses, and a multi-step tangent through that feedback has
+    # a per-step gain above one, so derivatives of a long run grow without
+    # bound although the forward model is stable. 0 (the default) differentiates
+    # the closure at the frozen trajectory state: its parameters keep their
+    # derivative, and the implicit solve and the surface exchange stay
+    # differentiated through the live state. The TKE and theta_v-variance
+    # source step is part of the closure, so at 0 the carried TKE and variance
+    # and the closure diagnostics (Richardson number, boundary-layer height,
+    # mixing length, exchange coefficients) have no derivative with respect to
+    # the state, the previous step's TKE included. Forward values are the same for
+    # every setting; 1.0 is the exact derivative.
+    closure_state_derivative_scale: float = struct.field(
+        pytree_node=False, default=0.0)
+
     SCHEME_BUSINGER_DYER = 0
     SCHEME_ECHAM_LOUIS = 1
     # Documented string aliases → canonical int flag. Kept as a class
@@ -171,6 +190,9 @@ class VDiffParameters:
     def validate(self):
         """Reject a TKE floor that is not positive, when its value is known.
 
+        The static ``closure_state_derivative_scale`` is always checked to lie
+        in [0, 1].
+
         ``ztkemin`` must be positive: the closure reads a carried TKE of
         exactly 0 as an interface with no previous step (ECHAM's ``lstart``),
         so a floor of 0 would cold-start every floored interface on every
@@ -181,6 +203,12 @@ class VDiffParameters:
         zero tangent, whose ``totte_min`` is legitimately 0. A traced leaf
         carries no value to check and passes through.
         """
+        scale = self.closure_state_derivative_scale
+        if not 0.0 <= scale <= 1.0:
+            raise ValueError(
+                f"VDiffParameters.closure_state_derivative_scale = {scale!r} "
+                "must lie in [0, 1] (0 freezes the closure's state derivative, "
+                "1 keeps it exact).")
         totte_min = self.totte_min
         if isinstance(totte_min, jax.core.Tracer):
             return
@@ -210,7 +238,8 @@ class VDiffParameters:
                  surface_layer_fsl=0.4,
                  louis_cb=5.0, louis_cc=5.0,
                  free_convection_coefficient=1.0e-3,
-                 free_convection_exponent=1.25) -> 'VDiffParameters':
+                 free_convection_exponent=1.25,
+                 closure_state_derivative_scale=0.0) -> 'VDiffParameters':
         """Return default vertical diffusion parameters.
 
         ``surface_layer_scheme`` accepts either the int constant
@@ -251,6 +280,7 @@ class VDiffParameters:
             louis_cc=jnp.array(louis_cc),
             free_convection_coefficient=jnp.array(free_convection_coefficient),
             free_convection_exponent=jnp.array(free_convection_exponent),
+            closure_state_derivative_scale=float(closure_state_derivative_scale),
         )
         params.validate()
         return params

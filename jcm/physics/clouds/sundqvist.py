@@ -41,6 +41,7 @@ import jax.numpy as jnp
 from flax import struct
 
 import jcm.constants as c
+from jcm.guarded_math import scale_derivative
 from jcm.physics import thermodynamics
 from jcm.physics.clouds import echam_saturation as es
 from jcm.physics.convection import record as convection_record
@@ -87,6 +88,20 @@ class CloudParameters:
       that define the derivatives; the value does not depend on them, so a
       gradient with respect to them would mean nothing. Zero selects the
       reference derivative.
+    * ``state_derivative_scale`` weights, in ``[0, 1]``, the derivative of the
+      cover with respect to the trajectory state it is diagnosed from, other
+      than temperature (``COVER_DAMPED_STATE_INPUTS``). The cover is
+      rediagnosed from the relative humidity every step and sets the
+      condensation that changes that humidity; linearised, that loop through
+      the humidity has a per-step gain above one, so a multi-step tangent
+      grows without bound although the forward model, whose cover is bounded,
+      is stable. The default 0.5 halves the loop gain, which keeps a 24 h
+      tangent bounded. Temperature keeps its exact derivative: it carries the
+      response of the cover to a warming, and it is stable on its own. The
+      cover parameters (``crt``, ``crs``, ``nex``, ``csatsc``, ...) keep
+      their direct derivative, values are unchanged for every setting, 1.0 is
+      the exact derivative and 0 takes the cover at the frozen humidity and
+      pressure.
     * ``defaults_truncation`` records the truncation whose defaults the
       fields were built from (``None`` for a non-spectral grid), so that the
       term can warn when it runs on a different grid.
@@ -108,6 +123,7 @@ class CloudParameters:
     smooth_inv_thr: float = struct.field(pytree_node=False, default=2.0e-4)
     defaults_truncation: int | None = struct.field(
         pytree_node=False, default=63)
+    state_derivative_scale: float = struct.field(pytree_node=False, default=0.5)
 
     @classmethod
     def default(cls, *, truncation: int | None = 63, jam_aerosol: bool = False,
@@ -145,7 +161,8 @@ class CloudParameters:
                 f"unknown CloudParameters field(s) {unknown}; valid fields: "
                 f"{sorted(valid)}")
         values.update(overrides)
-        static = {"nadd", "smooth_b0", "smooth_inv_thr", "defaults_truncation"}
+        static = {"nadd", "smooth_b0", "smooth_inv_thr", "defaults_truncation",
+                  "state_derivative_scale"}
         params = cls(**{
             name: (value if name in static or isinstance(value, jax.Array)
                    else jnp.asarray(value))
@@ -163,6 +180,10 @@ class CloudParameters:
         if int(self.nadd) != self.nadd or self.nadd < 0:
             raise ValueError(f"nadd must be a non-negative integer, got "
                              f"{self.nadd!r}")
+        if not 0.0 <= float(self.state_derivative_scale) <= 1.0:
+            raise ValueError("state_derivative_scale must lie in [0, 1] (0 "
+                             "freezes the cover's humidity and pressure "
+                             "derivative, 1 keeps it exact)")
         for name in ("smooth_b0", "smooth_inv_thr"):
             if float(getattr(self, name)) < 0.0:
                 raise ValueError(f"{name} must be >= 0 (0 selects the "
@@ -528,6 +549,16 @@ def cover_from_b0(b0_raw: jnp.ndarray, width: float) -> jnp.ndarray:
         _cover_exact, lambda x: _cover_surrogate(x, width))(b0_raw)
 
 
+# The trajectory-state inputs of ``calculate_cloud_fraction`` whose derivative
+# ``CloudParameters.state_derivative_scale`` weights, by argument name: the
+# humidity the cover is diagnosed from and the fields that enter its
+# saturation and critical humidity. Temperature is not listed and keeps its
+# exact derivative; the cover parameters and ``enhance_allowed`` are not state.
+COVER_DAMPED_STATE_INPUTS = (
+    "cloud_ice", "pressure", "specific_humidity", "surface_pressure",
+    "geopotential")
+
+
 def calculate_cloud_fraction(
     temperature: jnp.ndarray,
     specific_humidity: jnp.ndarray,
@@ -562,9 +593,20 @@ def calculate_cloud_fraction(
     Returns:
         ``(cloud_fraction, relative_humidity)``, each ``(nlev, *horiz)``.
         ``relative_humidity`` is ``q/qs`` with the cover's ``qs`` (ice where
-        ``lo2``), without the inversion factor and unclipped.
+        ``lo2``), without the inversion factor and unclipped. Both carry the
+        derivative described under ``state_derivative_scale`` in
+        :class:`CloudParameters`: exact in temperature and weighted in the
+        other state inputs.
 
     """
+    # The cover sees the humidity and pressure fields with their derivative
+    # weighted by ``config.state_derivative_scale``; see ``CloudParameters``.
+    damped = {name: scale_derivative(value, float(config.state_derivative_scale))
+              for name, value in zip(COVER_DAMPED_STATE_INPUTS, (
+                  cloud_ice, pressure, specific_humidity, surface_pressure,
+                  geopotential))}
+    cloud_ice, pressure, specific_humidity, surface_pressure, geopotential = (
+        damped[name] for name in COVER_DAMPED_STATE_INPUTS)
     qs = cover_saturation_specific_humidity(
         temperature, cloud_ice, pressure, config)
     rhc = critical_relative_humidity(pressure, surface_pressure, config)

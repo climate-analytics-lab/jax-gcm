@@ -115,18 +115,29 @@ scheme does (`speedy_vdiff._pbl_moisture_flux`).
 
 | Site | Exact value | Surrogate | Width |
 |---|---|---|---|
-| Tiedtke ascent test, each interface (`convection/tiedtke_nordeng/switches.py::ascent_test`) | `cuasc`'s `pqu < zqold`, `zbuo > 0`, `pmfu ≥ 0.01·pmfub` (`mo_cuascent.f90:442-451`) | product of a rescaled logistic of the condensate and logistics of `zbuo` and of the flux fraction | `ascent_condensate_width` 1e-8 kg/kg, `ascent_buoyancy_width` 0.01 K, `ascent_mass_flux_width` 2e-3 |
+| Tiedtke ascent test, each interface (`convection/tiedtke_nordeng/switches.py::ascent_test`) | `cuasc`'s `pqu < zqold`, `zbuo > 0`, `pmfu ≥ 0.01·pmfub` (`mo_cuascent.f90:442-451`) | product of a rescaled logistic of the condensate and logistics of `zbuo` and of the flux fraction | `ascent_condensate_width` and `ascent_buoyancy_width` 0 by default (the step, zero derivative: plume on/off gates; positive widths in kg/kg and K select the logistic), `ascent_mass_flux_width` 2e-3 |
 | Tiedtke precipitation onset (`updraft.py`) | `zpbase − paphp1 ≥ zdnoprc` (l.454-455) | logistic of the depth excess | `precip_onset_width` 2000 Pa |
-| Tiedtke cloud-base level (`tiedtke_nordeng.py::_convection_surrogate`) | first reachable condensing, buoyant interface | complete neighboring columns interpolated at the dry parcel's saturation crossing | `cloud_base_interpolation=True`; no tunable width |
+| Tiedtke cloud-base level (`tiedtke_nordeng.py::_convection_surrogate`) | first reachable condensing, buoyant interface | complete neighboring columns interpolated at the dry parcel's saturation crossing | `cloud_base_interpolation=True` (off by default); no tunable width |
 | Tiedtke downdraft start (`downdraft.py::find_lfs`) | highest eligible negatively buoyant mixture | neighboring starts interpolated at zero mixture buoyancy, each carried through closure and the final ledger | `lfs_interpolation=True`; no tunable width |
 | CAPE/CIN diagnostic LFC and EL (`switches.py::cape_cin_window`) | first contiguous buoyant layer at or above cloud base | logistic first-layer window and softplus positive/negative work | `cape_buoyancy_width` 0.01 m/s²; diagnostic only |
 | Tiedtke deep/shallow type (`tiedtke_nordeng.py::_convection_surrogate`) | `zdqcv > zhelp` (`mo_cumastr.f90:571-574`) | logistic blend of complete shallow and deep columns, opt-in | `deep_convergence_width` 0 by default (reference derivative); positive widths in kg m⁻² s⁻¹ |
-| Tiedtke `zlo1` gate (`tiedtke_nordeng.py`) | `zdqpbl > 0` and `zqumqe > zdqmin` (l.563-566) | logistic, and logistic relative to `zdqmin` | `sub_cloud_supply_width` 2e-7 kg m⁻² s⁻¹, `cloud_base_excess_width` 0.1 |
+| Tiedtke `zlo1` gate (`tiedtke_nordeng.py`) | `zdqpbl > 0` and `zqumqe > zdqmin` (l.563-566) | logistic, and logistic relative to `zdqmin` | `sub_cloud_supply_width` (kg m⁻² s⁻¹) and `cloud_base_excess_width` (fraction of `zdqmin`), both 0 by default (plume on/off gates: the reference derivative) |
 | Tiedtke `ldcum` | the chain `zlo1` → first ascent → final ascent (`mo_cuascent.f90:541`) | the links' surrogates, chained as above; it weights the whole ledger and the published mass fluxes | – |
 | DeMott (2010) INP, `n_aer_coarse ** exponent` (`clouds/lohmann_2m/deposition_freezing.py::demott2010_inp`) | the fractional power, 0 at `n_aer_coarse <= 0` | `where(n_aer_coarse > 0, max(n_aer_coarse, floor) ** exponent, 0)` -- ONE function; at `n_aer_coarse <= 0` the value is identically 0 for every `exponent`, so both partials are exactly 0 there (not DeMott's own, since the fit does not apply); for `0 < n_aer_coarse`, including below the floor where the fit is itself undefined, both partials are this one surrogate's | `_DEMOTT_N_AER_FLOOR_CM3` 0.01 cm⁻³, the fit's own calibration floor |
 
 The cloud cover and the one-moment microphysics use it as recorded in their
 science pages.
+
+The Tiedtke plume on/off gates (the ascent condensate and buoyancy tests, the
+deep/shallow type and the two `zlo1` terms) default to width 0, the reference
+derivative: a logistic of width w across a decision over a whole plume has
+slope (whole-plume tendency)/(4w), which nothing the step controls bounds, so
+it can give a multi-step tangent a per-step gain far above one
+({doc}`bounded_multi_step_derivatives`). A positive width selects the
+surrogate for single-step use. The surrogates that default on have a bounded
+slope: `ascent_mass_flux_width` acts where the plume flux is already about
+1 % of its base flux, `precip_onset_width` spans about one layer, and
+`lfs_interpolation` blends complete solutions at neighbouring levels.
 
 The COSP satellite simulators (`jcm.physics.diagnostics.cosp_cloudsat`, the
 optional `cosp` extra) follow the same convention inside `jax-cosp`, whose
@@ -222,8 +233,8 @@ parcel and saturation calculation are the same ones used by `cubase`.
 An absent or inhibited surface cloud base is not extrapolated, and the
 lowest testable interface has no lower candidate. These cases use the
 existing column. The forward calculation still uses the exact integer base.
-`cloud_base_interpolation=False` restores the derivative with that index held
-fixed. The mid-level trigger and other level selections are unchanged. Integer diagnostics still have
+The default `cloud_base_interpolation=False` holds that index fixed in the
+derivative; `True` selects the interpolation. The mid-level trigger and other level selections are unchanged. Integer diagnostics still have
 no tangent; downstream decisions made from them are not smoothed by this
 column surrogate.
 
@@ -314,7 +325,7 @@ the complete-column logistic derivative, or use the Hydra override
 This is a choice of surrogate, not a validated width for sensitivity analysis.
 The other running-scheme widths keep their defaults. To select reference derivatives for
 all Tiedtke decisions in Python, use
-`ConvectionParameters.default(cloud_base_interpolation=False, lfs_interpolation=False, **{name: 0.0 for name in SURROGATE_WIDTH_FIELDS})`,
+`ConvectionParameters.default(cloud_base_interpolation=False, lfs_interpolation=False, **{name: 0.0 for name in SURROGATE_WIDTH_FIELDS})` (`cloud_base_interpolation` is already off by default),
 with both names imported from `jcm.physics.convection.tiedtke_nordeng.types`.
 
 ## What a user has to know

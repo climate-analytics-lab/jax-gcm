@@ -97,7 +97,12 @@ cloud being present, its minimum droplet number, the optical depth below which
 an aerosol layer does nothing. It is a named constant with a unit and a
 reason. It is never chosen from the float format, and it is never below the
 forward floor, because between the two the value would be floored while its
-derivative was not.
+derivative was not. Two literal thresholds in the wrong order are refused when
+the expression is built. A floor that is a tunable parameter (the Tiedtke
+minimum mass flux `cmfcmin` beside the plume-flux hold, for instance) can be
+set above the hold of its call sites after the fact, so the functions compare
+against the larger of the two: the value is the floored expression for every
+setting of the floor, and the derivative is held up to it.
 
 In the terms of [](surrogate_gradients.md) this is a surrogate derivative with
 an exact value. The surrogate is "the ratio does not respond below `hold`",
@@ -110,7 +115,7 @@ its threshold is a statement about when a reservoir is empty.
 
 ### Expressions written for float32, not as the reference writes them
 
-Three expressions are not the reference's formula evaluated term by term,
+Four expressions are not the reference's formula evaluated term by term,
 because that evaluation is wrong in float32 at arguments the model reaches.
 Each computes the same quantity.
 
@@ -127,6 +132,21 @@ Each computes the same quantity.
 - **Injection weights.** `gaussian_injection_weights` normalises in the log
   domain, which agrees with the plain Gaussian to rounding and stays accurate
   where the plain sum is a float32 subnormal.
+- **Cirrus `XFRZHOM` coefficient `A3`.** `mo_cirrus.f90` writes
+  `A3 = 0.001·XWW²·HEAT² / (AVOG·XWA·p·T·CPAIR)` in cgs units. The
+  denominator is 1.5e36 to 4e37 over cirrus conditions, one to two decades
+  under the float32 maximum: the value is representable, but the tangent of
+  the partial product `AVOG·XWA·p·T` (about 1e30 times the relative tangent
+  of `p·T`) times `CPAIR` (1e7) leaves the range once a state tangent is
+  between one and a hundred times the state, and the quotient rule returns
+  NaN for a coefficient of order 1e-15 whose derivative is finite.
+  `lohmann_2m.cirrus` folds the constants into one coefficient in double
+  precision at import and divides it by `p·T`, which agrees with the
+  term-by-term value to 3e-7 relative. A trace of the whole cirrus chain
+  (`xfrzmstr`) and of the deposition rate that consumes it, evaluated
+  equation by equation in float64 over cirrus conditions, finds no other
+  state-dependent intermediate outside 1e-20 to 1e20, apart from the
+  cancellation `xmi - xmi0` of a diagnostic the scheme does not use.
 
 One behaviour follows from the guarded functions themselves: `guarded_sqrt`
 returns NaN for a NaN argument, so a NaN turbulent kinetic energy reaching the

@@ -313,7 +313,10 @@ class TestLandEnergyBalance:
                 st = st._replace(surface_cair=jnp.stack([ones, ones, cair], 1),
                                  surface_csat=jnp.stack([ones, ones, csat], 1))
                 land = _land_inputs(st)._replace(params=p)
-                _, d = vertical_diffusion_column(st, VDiffParameters.default(), DT, land=land)
+                # An exact-derivative test: scale 1.0 keeps the closure's own
+                # state derivative, which the default freezes.
+                params = VDiffParameters.default(closure_state_derivative_scale=1.0)
+                _, d = vertical_diffusion_column(st, params, DT, land=land)
                 lb = d.land_balance
                 return lb.temperature, lb.evaporation, lb.sensible_heat_flux
             return f

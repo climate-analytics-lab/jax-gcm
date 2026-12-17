@@ -124,7 +124,7 @@ agree to 2.1e-12 or better (``cumastr_reference_test.py``).
 
 The decisions support named surrogate derivatives (``switches.py`` and
 ``_convection_surrogate``; see {doc}`../design/surrogate_gradients`): the
-value is ECHAM's. The default ``cloud_base_interpolation=True`` interpolates
+value is ECHAM's. With ``cloud_base_interpolation=True`` (off by default) the scheme interpolates
 complete neighboring plumes at the dry parcel's saturation crossing for
 derivatives only. Both candidates run their own budgets and closures; their
 heat, water and flux outputs use the same interpolation weight. The
@@ -132,29 +132,41 @@ interpolant supplies the derivative of each layer's extensive ledger, and
 the division by the layer air mass is differentiated exactly, so the tangent
 column budgets close under a surface-pressure perturbation too. This removes
 the base-level jump from that interpolant while leaving other discrete
-decisions in place. Set it to ``False`` for a fixed-index derivative.
+decisions in place. The default ``False`` holds the base index fixed in the
+derivative: the interpolated base, like a logistic of the cloud-top buoyancy
+test, has a derivative that amplifies a perturbation at every step of a
+multi-step tangent ({doc}`../design/bounded_multi_step_derivatives`).
 The default ``lfs_interpolation=True`` similarly interpolates neighboring
 downdraft starts at zero mixture buoyancy. Both candidates must pass the
 reference cloud/rain eligibility tests, and each feeds its own closure,
 final ascent and flux ledger. The complete outputs share one weight;
 setting the option to ``False`` restores the fixed-start derivative.
 The separate surface-parcel CAPE/CIN diagnostic uses a smooth first-buoyant-
-layer window with ``cape_buoyancy_width=0.01`` m/s², together with the
-cloud-base interpolation. Zero width restores the exact LFC/EL window.
+layer window with ``cape_buoyancy_width=0.01`` m/s² and, with
+``cloud_base_interpolation=True``, the cloud-base interpolation. Zero width
+restores the exact LFC/EL window.
 These choices change derivatives only; no forward cloud or rain is added.
-A positive width selects a logistic derivative for the other switches. Defaults are
-``ascent_buoyancy_width`` (0.01 K), ``ascent_mass_flux_width`` (2e-3 of the
-cloud-base flux), ``ascent_condensate_width`` (1e-8 kg/kg, a rescaled
-logistic that is exactly zero without condensation),
-``precip_onset_width`` (2000 Pa), ``deep_convergence_width`` (0, reference
-derivative), ``sub_cloud_supply_width`` (2e-7 kg m⁻² s⁻¹) and
-``cloud_base_excess_width`` (0.1 of ``zdqmin``). They are static fields of
-``ConvectionParameters``; zero selects the reference derivative. The deep/shallow
-surrogate is opt-in: its narrow logistic amplifies humidity changes through the
-lagged dynamics tendency ``(q_now - q_after_physics)/dt``. The default keeps the
+A positive width selects a logistic derivative for a switch; zero selects the
+reference derivative (the step, with zero derivative). The plume on/off gates
+default to zero: ``ascent_buoyancy_width`` (K), ``ascent_condensate_width``
+(kg/kg; the logistic is a rescaled one that is exactly zero without
+condensation), ``deep_convergence_width``, ``sub_cloud_supply_width`` (kg m⁻² s⁻¹)
+and ``cloud_base_excess_width`` (fraction of ``zdqmin``). A logistic of width
+w across a decision over a whole plume has slope (whole-plume tendency)/(4w),
+and the widths that keep it sharp are far smaller than the change one step
+makes in the gated quantity, so nothing the step controls bounds the slope;
+a single column can then carry a one-step gain of tens to hundreds. The
+surrogates that default on have a bounded slope: ``ascent_mass_flux_width``
+(2e-3 of the cloud-base flux, where the plume flux is already about 1 % of its
+base flux), ``precip_onset_width`` (2000 Pa, about one layer, so the slope is
+about the per-level change) and ``lfs_interpolation`` (a blend of complete
+solutions at neighbouring levels). All widths are static fields of
+``ConvectionParameters``. The deep/shallow surrogate, when selected, amplifies
+humidity changes through the lagged dynamics tendency
+``(q_now - q_after_physics)/dt``. The default keeps the
 derivative with type held fixed. A positive width blends complete shallow and
 deep column outputs, including their closures, but can still amplify the
-lagged humidity sensitivity. Forward values are unchanged. The
+lagged humidity sensitivity (#1223). Forward values are unchanged. The
 per-level ascent test is one surrogate, used for the continuing flux, the
 overshoot and, at the first interface above a cloud base at ``klevm1``, the
 column's ``ldcum``; the chain of decisions that makes ``ldcum`` weights the
@@ -162,6 +174,8 @@ whole ledger and the published mass fluxes, each link only where the links
 before it passed, so a column that is off carries the derivative of the
 switch that turned it off, applied to the ledger of the plume the scheme ran
 for it (at ECHAM's first-guess flux for a plume the ``zlo1`` gate rejects).
+That derivative is zero for a switch at width 0, which is the default of the
+plume on/off gates: an off column then has no derivative at all.
 Tiedtke-Nordeng's saturation is ECHAM's
 ``ua`` table, Sonntag (1990) over ice at and below the melting point and over
 water above (``jcm/physics/convection/tiedtke_nordeng/cuadjtq.py`` on

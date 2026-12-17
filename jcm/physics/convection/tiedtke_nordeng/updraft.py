@@ -109,10 +109,11 @@ class UpdatedraftState(NamedTuple):
                          # ascent, ``kctop /= klevm1`` (mo_cuascent.f90:541),
                          # as 1.0/0.0. Where the first ascent test decides it
                          # (a ``cubase`` plume based at ``klevm1``) it is that
-                         # test's value and carries its surrogate derivative
-                         # (``switches.ascent_test``), so a column's
-                         # convection can be differentiated across its own
-                         # onset; elsewhere it is a constant.
+                         # test's value and carries the derivative of
+                         # ``switches.ascent_test`` (that of each gate whose
+                         # width is positive; zero for one at width 0), so a
+                         # column's convection can be differentiated across
+                         # its own onset; elsewhere it is a constant.
     peff: jnp.ndarray | None = None  # Fraction of the plume condensate
                          # converted to precipitation in layer k — HAMMOZ's
                          # convective ``peffwat``/``peffice`` combined over
@@ -837,10 +838,12 @@ def calculate_updraft(
             # plume) — carries at least 1 % of the cloud-base flux, and lies
             # at or below the cloud-top bound ``kctop0``. The decision is
             # ECHAM's exactly: ``s`` is 1.0 or 0.0. Its derivative is that of
-            # the product of three smooth gates (``switches.ascent_test``),
-            # so the continuing flux, the overshoot and the column's
-            # convection respond to the buoyancy, flux and condensate that
-            # decide them.
+            # the product of three gates (``switches.ascent_test``), each
+            # smooth where its width is positive and a step (zero derivative)
+            # at width 0, so the continuing flux, the overshoot and the
+            # column's convection respond to those of the buoyancy, flux and
+            # condensate whose surrogate is selected. By default that is the
+            # flux alone (``ConvectionParameters``).
             first_mid_step = is_midlevel & (k == kbase)
             zbuo = (tu_new * (1.0 + c.vtmpc1 * qu_new - lu_new)
                     - tenh_k * (1.0 + c.vtmpc1 * qenh_k)

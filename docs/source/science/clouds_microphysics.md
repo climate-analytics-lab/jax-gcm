@@ -426,6 +426,28 @@ soluble-aerosol number from a CCN climatology with a floor of 10⁷ kg⁻¹.
   whole enhancement wherever two levels compete. The ``lo2`` phase switch
   keeps its reference derivative (that of the branch in use). Widths of zero
   select the reference derivatives.
+- Cover, `differentiability` over many steps — the cover is diagnosed from
+  the relative humidity and sets the condensation that changes it; the
+  linearisation of that loop through the humidity has a gain above one per
+  step, so a multi-step derivative with the exact cover grows without bound
+  within hours although the cover itself is bounded. By default the
+  derivative of the cover with respect to humidity, cloud ice, pressure,
+  surface pressure and geopotential is weighted by one half
+  (``CloudParameters.state_derivative_scale = 0.5``), which bounds the loop;
+  its derivative with respect to temperature, which is stable and carries the
+  response to a warming, and with respect to its parameters is exact. Values
+  are the same for every setting and 1.0 is the exact derivative
+  ({doc}`../design/bounded_multi_step_derivatives`).
+- Two-moment scheme, `differentiability` over many steps — two one-step
+  feedbacks of the scheme are stiff in the forward model and in its
+  derivative alike, and bound the horizon over which a multi-step derivative
+  of the ECHAM hosts is informative to about two days: the sublimation of ice
+  falling into a nearly clear layer, weighted by a cover diagnosed just above
+  its threshold (one-step eigenvalue about 7), and the deposition of vapour on
+  an ice mass near zero in air supersaturated with respect to ice, where the
+  crystal number and size are diagnosed from that mass (a 1e-10 kg/kg seed
+  deposits about a thousand times its mass within the step). Neither is
+  regularised (#1281).
 - Cover, saturation vapour pressure — ECHAM's: the Sonntag (1990) fit that
   ECHAM's lookup tables hold (``mo_echam_convect_tables.f90``), evaluated
   analytically rather than through the 0.025 K spline (they agree to 1e-10),

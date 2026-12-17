@@ -351,6 +351,43 @@ New capabilities
   it converts ``geopotential`` to ``zg`` with the model's own ``c.grav``, and
   it no longer leaves a partly written file behind.
 
+- **Multi-step derivatives of the ECHAM column physics stay bounded.** The
+  closures and decisions whose linearisation amplifies a perturbation,
+  although the forward model is stable, are differentiated differently by
+  default: the TTE-TKE closure at the frozen trajectory state
+  (``VDiffParameters.closure_state_derivative_scale``, default 0); the
+  Sundqvist cover with its humidity and pressure dependence at half weight
+  and its temperature dependence exact
+  (``CloudParameters.state_derivative_scale``, default 0.5); and the five
+  Tiedtke decisions that switch a whole plume on or off, and the cloud base,
+  at their reference derivative (``sub_cloud_supply_width``,
+  ``cloud_base_excess_width``, ``deep_convergence_width``,
+  ``ascent_condensate_width`` and ``ascent_buoyancy_width`` 0,
+  ``cloud_base_interpolation`` off). Forward values are bitwise unchanged and
+  the two scales have a setting for the exact derivative. On ``t63-echam-2m``
+  the sensitivity check finds every resolved response of global-mean cloud
+  cover, water paths, column water vapour, outgoing longwave and
+  precipitation to a cloud parameter, an SST offset and a convection
+  parameter informative (right sign, within a factor of two of the ensemble
+  finite difference) at 12, 24 and 36 h, and all but two at 48 h; on
+  ``t63-echam-jam`` the cloud cover and liquid water path responses to the
+  cloud parameter are informative through 24 h. With the exact derivatives
+  and the plume surrogates the tangent of the liquid water path with respect
+  to the cloud parameter exceeds the finite-difference response a hundredfold
+  after 2 h. Beyond two days the derivative is limited by the two-moment
+  microphysics. The shortwave response to cloud cover is not covered: the
+  McICA sampling of cloud occurrence has no pathwise derivative.
+  ``jcm.guarded_math.scale_derivative`` is the helper. See
+  :doc:`design/bounded_multi_step_derivatives`.
+- **The cirrus homogeneous-freezing coefficient keeps float32 headroom in
+  its derivative.** ``XFRZHOM``'s ``A3`` is one double-precision coefficient
+  over ``p·T`` (``jcm/physics/clouds/lohmann_2m/cirrus.py``). Evaluated term
+  by term its cgs denominator reaches 4e37, and the tangent of a partial
+  product left the float32 range once a state tangent exceeded about a
+  hundred times the state: a multi-step derivative on ``t63-echam-jam`` with
+  the aerosol sinks detached turned non-finite after 15 h. The value agrees
+  with the term-by-term one to 3e-7 relative. See
+  :doc:`design/finite_derivatives`.
 - **Gradients through the column physics stay finite at empty reservoirs.** A
   gradient through ECHAM-2M, JAM, RRTMGP-driven or COSP-diagnosed physics no
   longer contains an ``inf`` or ``nan`` local derivative at a state with an
@@ -388,10 +425,11 @@ Bug fixes
   each file on the first file's grid (``jcm.forcing.snap_to_grid``) when the
   coordinates agree to 1e-9; a different grid still raises.
 - **Tiedtke column transitions use complete plume calculations** (#665, #1223).
-  Cloud-base derivatives interpolate neighboring plume outputs at the dry
-  parcel's saturation crossing. This includes each candidate's moisture
-  budget, closure and heat/water ledger. The static option
-  ``cloud_base_interpolation=False`` restores the fixed-index derivative.
+  The static option ``cloud_base_interpolation=True`` makes cloud-base
+  derivatives interpolate neighboring plume outputs at the dry parcel's
+  saturation crossing, including each candidate's moisture budget, closure
+  and heat/water ledger; it is off by default, which holds the base index
+  fixed in the derivative.
   Downdraft-start interpolation likewise carries both candidate descents
   through their closures and final ledgers; ``lfs_interpolation=False``
   restores the fixed-start derivative. The separate CAPE/CIN diagnostic

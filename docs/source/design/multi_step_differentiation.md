@@ -100,6 +100,17 @@ without `jax.checkpoint`, since there is no reverse pass through it to bound;
 that also makes the detection of a pass-through diagnostic by object identity
 possible.
 
+A cut changes the stability of the linearisation as well as its content.
+Removing a term that damps a quantity leaves the tangent of that quantity
+undamped: on `t63-echam-jam`, detaching wet deposition and the aqueous sulfur
+chemistry makes the aerosol tangents about a thousand times those of the full
+derivative within 6 h and lets them grow roughly exponentially from there,
+through activation and the droplet number into the meteorology, by three to
+seven decades in 18 h depending on the trajectory. Such a derivative is finite but is no longer the
+response of anything; detach a term to remove an amplifier, check the growth
+monitor afterwards, and prefer [fixed meteorology](#fixed-meteorology), which
+keeps a chain with its sinks, for an aerosol response.
+
 Pass-through is decided by identity, not by value: a leaf counts as passed
 through only when the term returns the very array it received. A term that
 rebuilds a leaf it does not change is treated as producing it, so its derivative
@@ -134,7 +145,10 @@ the kept tracers, so the meteorology (winds, temperature, humidity, clouds) is a
 fixed background in the derivative. The tangent in this mode isolates the part
 that is the aerosol response from the part that is the growth of meteorological
 perturbations, which is what an aerosol-source control wants to read. A kept
-term still sees the meteorology through the forward values.
+term still sees the meteorology through the forward values. Keep the number
+tracer of every mode whose mass is kept: a modal mass differentiated at fixed
+number is the growth of the same particles, and on `t63-echam-jam` the
+droplet-number response to a sea-salt source then has the opposite sign.
 
 ## The growth monitor
 
