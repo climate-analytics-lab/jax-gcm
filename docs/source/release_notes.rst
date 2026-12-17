@@ -7,6 +7,15 @@ dev (unreleased)
 New capabilities
 ^^^^^^^^^^^^^^^^
 
+- **Other packages can supply the run loop for a particular machine.** A
+  package that registers under the ``jcm.run_backends`` entry point is used
+  automatically where it supports the model and the machine;
+  ``run.backend=jax`` (``Model(run_backend="jax")``) keeps the built-in loop
+  and ``run.backend=<name>`` requires that one. The output's provenance
+  names the backend that ran, and derivatives always use the built-in loop.
+  The first is `jcm-metal
+  <https://github.com/climate-analytics-lab/jcm-metal>`_, for Apple Silicon.
+  See :doc:`design/run_backends`.
 - **Multi-step derivatives have a supported API, and a run mode that checks
   them.** ``jcm.sensitivity.Rollout`` steps one compiled single-step program
   from Python, so a tangent or an adjoint over days costs one compile and

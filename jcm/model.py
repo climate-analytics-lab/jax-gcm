@@ -17,7 +17,7 @@ sim-time / date bookkeeping, and produces an xarray trajectory.
 
 import jax
 import jax.numpy as jnp
-from jax.tree_util import tree_leaves, tree_map
+from jax.tree_util import tree_map
 import jax_datetime as jdt
 import tree_math
 from typing import Callable, Any
@@ -29,7 +29,7 @@ import os
 import sys
 import weakref
 
-from jcm import profiling, provenance
+from jcm import profiling, provenance, run_backends
 # Aliased: several methods below have their own ``progress`` bool parameter
 # (#320), which would otherwise shadow the module.
 from jcm import progress as _progress
@@ -50,6 +50,7 @@ from jcm.physics_interface import (
 )
 from jcm.physics.speedy.speedy_terms import speedy_physics
 from jcm.terrain import TerrainData
+from jcm.utils import has_tracer
 from jcm.dycore.base import DynamicalCore, Predictions
 from jcm.dycore.dinosaur.dycore import DinosaurDycore
 
@@ -117,11 +118,6 @@ def _reshard_columns(tree, ncols: int, axis: str):
     return reshard(tree, _column_partition_specs(tree, ncols, axis))
 
 
-def _contains_tracers(tree) -> bool:
-    """Whether any leaf of *tree* is a JAX tracer rather than a real array."""
-    return any(isinstance(leaf, jax.core.Tracer) for leaf in tree_leaves(tree))
-
-
 def _datetime_pair(start: jdt.Datetime, end: jdt.Datetime) -> jdt.Datetime:
     """Stack two exact datetimes without converting through floating time."""
     return jdt.Datetime(jdt.Timedelta(
@@ -140,7 +136,7 @@ def _run_window_seconds(initial_time: jdt.Datetime, total_seconds: int):
     JAX transformation): there is no concrete window to check, and validation
     must never force a host read of a tracer.
     """
-    if _contains_tracers(initial_time):
+    if has_tracer(initial_time):
         return None
     start = (int(initial_time.delta.days) * SECONDS_PER_DAY
              + int(initial_time.delta.seconds))
@@ -625,7 +621,8 @@ class Model:
                  terrain: TerrainData = None,
                  physics: Physics = None,
                  start_time: jdt.Datetime | str | None = None,
-                 observers=()) -> None:
+                 observers=(),
+                 run_backend: str = run_backends.AUTO) -> None:
         """Initialise the model.
 
         Args:
@@ -684,8 +681,17 @@ class Model:
                 automatically so state fields are sampleable. Results ride
                 on :class:`~jcm.predictions.ModelPredictions` — see
                 :meth:`~jcm.predictions.ModelPredictions.observation_datasets`.
+            run_backend: Which run loop integrates the model: ``"auto"`` uses
+                an installed machine-specific backend that supports the run
+                and the built-in JAX loop otherwise, ``"jax"`` always uses
+                the built-in loop, and a backend's name requires it. See
+                :mod:`jcm.run_backends`.
 
         """
+        self.run_backend = run_backends.check_choice(run_backend)
+        # The backend the latest run used (``None``: the built-in loop);
+        # ``run_chunked`` asks it how to hand a chunk to the I/O thread.
+        self.last_run_backend: run_backends.RunBackend | None = None
         # Default built HERE, not as a def-time default: a def-time
         # ``jdt.to_datetime(...)`` freezes its array dtypes at import time,
         # and a backend that enables jax_enable_x64 later (pySES does,
@@ -978,7 +984,7 @@ class Model:
                 "restore_state requires both a dycore state and its matching "
                 "physics carry."
             )
-        if _contains_tracers((dycore_state, physics_carry, time, step)):
+        if has_tracer((dycore_state, physics_carry, time, step)):
             raise ValueError(
                 "restore_state cannot retain JAX tracers on Model; thread "
                 "them explicitly with run_from_state_with_carry instead."
@@ -1727,6 +1733,22 @@ class Model:
         return (final_dycore_state, final_physics_state, final_time, final_step,
                 predictions, observations, snapshots)
 
+    def _integrate(self, request: run_backends.RunRequest) -> tuple:
+        """Run one window on the loop :attr:`run_backend` selects.
+
+        A backend's name is recorded with the run's provenance, so an output
+        file says which loop produced it; a file without the fact came from
+        the built-in loop.
+        """
+        backend = run_backends.select_backend(self, request, self.run_backend)
+        self.last_run_backend = backend
+        if backend is None:
+            if provenance.recorded_fact("run_backend") is not None:
+                provenance.record_fact("run_backend", run_backends.JAX)
+            return self._run_from_state(*request.run_args())
+        provenance.record_fact("run_backend", backend.name)
+        return backend.run(self, request)
+
     def run_from_state(self,
                        initial_state,
                        forcing: ForcingData,
@@ -1868,7 +1890,7 @@ class Model:
             # traced exact clock cannot be converted to a Python float here;
             # retain the legacy value only as optional host metadata. Concrete
             # clocks still take the mismatch guard below.
-            if (_contains_tracers(initial_time)
+            if (has_tracer(initial_time)
                     or isinstance(observer_t0_days, jax.core.Tracer)):
                 return None
             expected = self._observer_window_start(initial_time)
@@ -1917,7 +1939,7 @@ class Model:
         caller builds the tables outside the transform with
         :meth:`prepare_observers` and passes them as ``observer_xs``.
         """
-        if _contains_tracers(initial_time):
+        if has_tracer(initial_time):
             raise ValueError(
                 "This Model has observers and run() was called inside a JAX "
                 "transformation with a traced exact clock, so the window's "
@@ -2088,13 +2110,11 @@ class Model:
         # read the same way: this call IS one chunk as far as progress
         # reporting is concerned.
         with _progress.bar(1, desc="jcm chunks", enabled=progress) as b:
-            result = self._run_from_state(
-                    initial_state, initial_physics_state, initial_time, initial_step, forcing,
-                    save_interval, total_time,
-                    output_averages, observer_xs,
-                    snapshot_stride, tuple(snapshot_variables),
-                    output_selection,
-            )
+            result = self._integrate(run_backends.RunRequest(
+                initial_state, initial_physics_state, initial_time, initial_step,
+                forcing, save_interval, total_time, output_averages,
+                observer_xs, snapshot_stride, tuple(snapshot_variables),
+                output_selection))
             if progress:
                 # Opt-in only, so the default (progress=False) path keeps
                 # JAX's async dispatch untouched: ``_run_from_state``
@@ -2265,7 +2285,7 @@ class Model:
         # ``UnexpectedTracerError`` far from the cause. The run itself is
         # fine — its results are returned, not read back off the model — so
         # record that there is no carry rather than keeping a broken one.
-        if _contains_tracers(final_run_state):
+        if has_tracer(final_run_state):
             self._record_state(None, None, carry_was_traced=True)
         else:
             self._record_state(final_run_state.dynamics, final_run_state.physics,
