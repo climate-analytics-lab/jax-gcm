@@ -848,6 +848,18 @@ def verdict(tangent, fd, *, factor: float = 2.0, noise_multiple: float = 3.0,
 # ---------------------------------------------------------------------------
 
 
+#: The finite differences :func:`run_check` can compare the tangent with.
+FD_METEOROLOGY = ("free", "fixed")
+
+_FD_REFERENCE_TEXT = {
+    "free": "reference: free-running finite difference (contains the "
+            "response through the meteorology)",
+    "fixed": "reference: finite difference with the meteorology pinned to the "
+             "unperturbed run after every step (leaves out the response "
+             "through the meteorology)",
+}
+
+
 @dataclasses.dataclass
 class SensitivityCheckResult:
     """Outcome of :func:`run_check`.
@@ -914,6 +926,9 @@ class SensitivityCheckResult:
         Number of ensemble members a tangent was taken on.
     fd_step, factor, noise_multiple : float
         The settings used.
+    fd_meteorology : str
+        ``"free"`` or ``"fixed"``: which finite difference the ratios are
+        against, see :func:`run_check`.
     enforced : numpy.ndarray
         Boolean, one per objective; ``failures`` lists only the pairs of
         enforced objectives. All true when not given.
@@ -949,9 +964,13 @@ class SensitivityCheckResult:
     noise_multiple: float
     enforced: np.ndarray | None = None
     known_gaps: tuple | None = None
+    fd_meteorology: str = "free"
 
     def __post_init__(self):
         """Default to every objective enforced, and check the lengths."""
+        if self.fd_meteorology not in FD_METEOROLOGY:
+            raise ValueError(f"fd_meteorology must be one of {FD_METEOROLOGY}, "
+                             f"got {self.fd_meteorology!r}.")
         n = len(self.objectives)
         self.enforced = (np.ones(n, bool) if self.enforced is None
                          else np.asarray(self.enforced, bool))
@@ -1024,6 +1043,7 @@ class SensitivityCheckResult:
             "dt_seconds": float(self.dt_seconds),
             "fd_step": float(self.fd_step), "factor": float(self.factor),
             "noise_multiple": float(self.noise_multiple),
+            "fd_meteorology": self.fd_meteorology,
             "description": ("tangent (median over tangent_members "
                             "trajectories) versus ensemble-mean central finite "
                             "difference; informative = resolved, same sign, "
@@ -1037,6 +1057,7 @@ class SensitivityCheckResult:
                 f"{'fd mean':>13}{'stderr':>12}{'ratio':>8}"
                 + (f"{'k/N':>6}" if many else "") + "  verdict")
         lines = [head, "-" * len(head)]
+        lines.insert(0, _FD_REFERENCE_TEXT[self.fd_meteorology])
         if many:
             lines.insert(0, f"tangent: median over {self.tangent_members} "
                             "ensemble members; k/N = members informative on "
@@ -1162,7 +1183,8 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
               start_time=None, start_step: int = 0,
               perturb: Callable | None = None,
               tangent_members: int = 1, enforce: Mapping | None = None,
-              known_gaps: Mapping | None = None) -> SensitivityCheckResult:
+              known_gaps: Mapping | None = None,
+              fd_meteorology: str = "free") -> SensitivityCheckResult:
     """Compare a multi-step tangent with the ensemble finite difference.
 
     One tangent rollout along ``direction`` on each of the first
@@ -1219,6 +1241,20 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
         not named are enforced with no gap; a name the objective does not
         return is an error.
 
+    fd_meteorology : {"free", "fixed"}
+        The finite difference the tangent is compared with. ``"free"`` runs
+        the perturbed model as it is, so the difference contains the response
+        through the meteorology. ``"fixed"`` computes each member's pair with
+        :meth:`jcm.sensitivity.Rollout.primal_pinned`, pinned after every step
+        to that member's own unperturbed run from the same initial state: the
+        finite-amplitude counterpart of a fixed-meteorology tangent
+        (:func:`jcm.sensitivity.fixed_meteorology` with ``keep_terms="all"``),
+        which the free difference is not. It costs three primal rollouts per
+        member instead of two (the reference is stepped once, alongside the
+        pair), and since the pair shares its meteorology exactly it resolves
+        with fewer members. It requires the ``rollout`` to have been built
+        with the functions of :func:`jcm.sensitivity.pin_meteorology`.
+
     Returns
     -------
     SensitivityCheckResult
@@ -1227,9 +1263,19 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     ------
     ValueError
         If ``members < 1``, ``tangent_members`` is outside ``1..members``,
-        ``fd_step`` is zero or the horizons are invalid.
+        ``fd_step`` is zero, the horizons are invalid, or ``fd_meteorology`` is
+        not ``"free"`` or ``"fixed"`` (or is ``"fixed"`` on a rollout without
+        pin functions).
 
     """
+    if fd_meteorology not in FD_METEOROLOGY:
+        raise ValueError(f"fd_meteorology must be one of {FD_METEOROLOGY}, "
+                         f"got {fd_meteorology!r}.")
+    if fd_meteorology == "fixed" and rollout._pin_state is None \
+            and rollout._pin_carry is None:
+        raise ValueError(
+            "fd_meteorology='fixed' needs a Rollout built with pin_state and "
+            "pin_carry (jcm.sensitivity.pin_meteorology).")
     if members < 1:
         raise ValueError("members must be at least 1.")
     if not 1 <= tangent_members <= members:
@@ -1299,8 +1345,12 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
         logger.info("sensitivity check: finite differences, member %d of %d",
                     m + 1, members)
         x0 = initial_state(m)
-        jp = rollout.primal(x0, carry, theta_p, **kw)
-        jm = rollout.primal(x0, carry, theta_m, **kw)
+        if fd_meteorology == "fixed":
+            _, jp, jm = rollout.primal_pinned(
+                x0, carry, (theta_p, theta_m), theta, **kw)
+        else:
+            jp = rollout.primal(x0, carry, theta_p, **kw)
+            jm = rollout.primal(x0, carry, theta_m, **kw)
         for i, n in enumerate(names):
             fd[i, :, m] = (jp.objective[n] - jm.objective[n]) / (2.0 * fd_step)
             twin[i, :, m] = 0.5 * (jp.objective[n] + jm.objective[n])
@@ -1340,4 +1390,5 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
         fd_step=float(fd_step),
         factor=float(factor), noise_multiple=float(noise_multiple),
         enforced=np.array([enforce.get(n, True) for n in names], bool),
-        known_gaps=tuple(known_gaps.get(n, "") for n in names))
+        known_gaps=tuple(known_gaps.get(n, "") for n in names),
+        fd_meteorology=fd_meteorology)

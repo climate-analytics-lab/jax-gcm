@@ -1099,3 +1099,80 @@ def test_parameter_control_on_a_detached_term_is_refused():
     sc.require_live_control({"kind": "forcing_offset", "field": "sst"}, ("toy_a",))
     with pytest.raises(ValueError, match="identically zero"):
         sc.require_live_control(spec, ("toy_a", "toy_b"))
+
+
+# ---------------------------------------------------------------------------
+# The finite difference with the meteorology pinned
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def pinned_setup(setup):
+    """The SPEEDY setup with the between-step cut and its pin (nothing kept).
+
+    With no tracer kept the SST reaches the objectives only through the
+    within-step paths, which the cut tangent and the pinned difference share.
+    """
+    physics, detach, detach_c = S.fixed_meteorology(
+        setup.model, keep_terms="all", keep_tracers=())
+    pin, pin_c = S.pin_meteorology(setup.model, keep_tracers=())
+    rollout = S.Rollout(setup.model, setup.forcing, controls=setup.control.fn,
+                        objective=setup.objective, physics=physics,
+                        detach_state=detach, detach_carry=detach_c,
+                        pin_state=pin, pin_carry=pin_c)
+    return SimpleNamespace(**{**vars(setup), "rollout": rollout})
+
+
+@pytest.fixture(scope="module")
+def checked_fixed(pinned_setup):
+    return _check(pinned_setup, fd_meteorology="fixed")
+
+
+def test_fixed_reference_is_recorded_and_the_cut_tangent_is_informative(
+        checked_fixed):
+    res = checked_fixed
+    assert res.fd_meteorology == "fixed"
+    assert res.to_dataset().attrs["fd_meteorology"] == "fixed"
+    assert "pinned to the unperturbed run" in res.summary()
+    # The latent heat flux of the last step responds to the SST within that
+    # step, a path the cut keeps: tangent and pinned difference agree.
+    for name in ("lhf_global", "lhf_tropics"):
+        i = res.objectives.index(name)
+        assert res.informative[i].all(), res.summary()
+        np.testing.assert_allclose(res.ratio[i], 1.0, atol=0.05)
+    # The pair shares its meteorology exactly, so the members agree closely.
+    i = res.objectives.index("lhf_global")
+    assert np.all(res.fd_stderr[i] < 0.05 * np.abs(res.fd_mean[i]))
+
+
+def test_fixed_reference_leaves_out_the_response_through_the_meteorology(
+        pinned_setup, checked_fixed):
+    # The column water vapour responds to the SST only through the
+    # meteorology (the state is pinned and the cut removes the same path from
+    # the tangent): the pinned difference is zero where the free one is not.
+    free = _check(pinned_setup, fd_meteorology="free")
+    i = free.objectives.index("cwv_global")
+    assert np.all(np.abs(free.fd_mean[i]) > 0.0)
+    assert np.all(np.abs(checked_fixed.fd_mean[i])
+                  < 1e-3 * np.abs(free.fd_mean[i]))
+    assert free.fd_meteorology == "free"
+    assert "free-running" in free.summary()
+    assert free.to_dataset().attrs["fd_meteorology"] == "free"
+
+
+def test_free_reference_is_the_default_and_unchanged(setup, checked):
+    # The default is the free finite difference, and naming it changes nothing.
+    explicit = _check(setup, fd_meteorology="free")
+    assert checked.fd_meteorology == "free"
+    for field in ("fd", "twin", "tangent", "ratio"):
+        np.testing.assert_array_equal(getattr(checked, field),
+                                      getattr(explicit, field))
+
+
+def test_fixed_reference_argument_errors(setup):
+    with pytest.raises(ValueError, match="fd_meteorology must be one of"):
+        _check(setup, fd_meteorology="pinned")
+    with pytest.raises(ValueError, match="pin_meteorology"):
+        _check(setup, fd_meteorology="fixed")  # a rollout without pin functions
+    with pytest.raises(ValueError, match="fd_meteorology must be one of"):
+        dataclasses.replace(_result(), fd_meteorology="pinned")
