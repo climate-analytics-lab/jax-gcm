@@ -4,6 +4,7 @@ Split out of the monolithic ``lohmann_2m.py`` module (pure move, no
 numerical change).
 """
 
+import jax
 import jax.numpy as jnp
 
 import jcm.constants as c
@@ -251,6 +252,25 @@ def melting_snow_and_ice(
     )
 
 
+def _ice_fall_speed(mean_mass, air_density_correction, params):
+    """Ice crystal fall speed [m/s] for a mean crystal mass [kg].
+
+    The three-regime power law of ``sedimentation_ice``
+    (mo_cloud_micro_2m.f90:2213-2230), limited to 1 cm/s - 2 m/s.
+    """
+    ll_small = mean_mass < params.ri_vol_mean_1
+    ll_mid = jnp.logical_and(~ll_small, mean_mass < params.ri_vol_mean_2)
+
+    zalfased = jnp.where(ll_small, params.alfased_1, params.alfased_2)
+    zalfased = jnp.where(ll_mid, params.alfased_3, zalfased)
+
+    zbetased = jnp.where(ll_small, params.betased_1, params.betased_2)
+    zbetased = jnp.where(ll_mid, params.betased_3, zbetased)
+
+    speed = params.fall * zalfased * (mean_mass ** zbetased) * air_density_correction
+    return jnp.clip(speed, 0.001, 2.0)
+
+
 def sedimentation_ice(
     cloud_fraction: jnp.ndarray,          # paclc [0..1]
     air_density_correction: jnp.ndarray,  # paaa  (air-density correction for fall speed)
@@ -287,6 +307,10 @@ def sedimentation_ice(
     - `ice_flux` and `ice_flux_n` are **falling** ice fluxes coming from above (Fortran `pxiflux`, `pxifluxn`).
       They are updated by adding the flux contribution from sedimentation out of this level.
     - The fall speed depends on an effective mean mass-per-crystal proxy and is limited to [0.001, 2.0] m/s.
+      With ``params.sediment_inflow_at_own_speed`` the ice entering from above relaxes at the speed of
+      its own mean crystal mass (``ice_flux / ice_flux_n``) instead of the layer's; with
+      ``params.sediment_mean_mass_cover_floor`` the layer's mean crystal mass takes the cover
+      floored at ``clc_min``.
     - `falling_ice_fraction` is updated with `gridbox_frac_falling_hydrometeor(...)`, consistent with other
       precip/falling-hydrometeor routines in this module.
     - Finally, `ice_flux_n` is passed through `consistency_number_to_mass(...)` to enforce that number flux
@@ -348,44 +372,80 @@ def sedimentation_ice(
     zicnc_gridmean = jnp.maximum(zicnc_gridmean, params.icemin)
     zicnc_gridmean_bf_sed = zicnc_gridmean
 
-    # --- Mean mass per crystal proxy
-    zmmean = air_density * ice_mmr_gridmean / jnp.maximum(zicnc_gridmean, params.eps)
+    # --- Mean mass per crystal of the ice already in the layer
+    # ECHAM divides by the grid-mean number picnc·paclc with the raw cover;
+    # ``sediment_mean_mass_cover_floor`` floors the cover at clc_min, the
+    # in-cloud convention of the rest of the scheme (see CloudParams2M).
+    if params.sediment_mean_mass_cover_floor:
+        zicnc_for_mass_raw = icnc_in_cloud * jnp.maximum(cloud_fraction, params.clc_min)
+    else:
+        zicnc_for_mass_raw = icnc_in_cloud * cloud_fraction
+    zicnc_for_mass = jnp.maximum(zicnc_for_mass_raw, params.icemin)
+    zmmean = air_density * ice_mmr_gridmean / jnp.maximum(zicnc_for_mass, params.eps)
     zmmean = jnp.maximum(zmmean, params.mi)
 
-    # --- Regime selection for sedimentation parameters
-    ll_small = zmmean < params.ri_vol_mean_1
-    ll_mid = jnp.logical_and(~ll_small, zmmean < params.ri_vol_mean_2)
-
-    zalfased = jnp.where(ll_small, params.alfased_1, params.alfased_2)
-    zalfased = jnp.where(ll_mid, params.alfased_3, zalfased)
-
-    zbetased = jnp.where(ll_small, params.betased_1, params.betased_2)
-    zbetased = jnp.where(ll_mid, params.betased_3, zbetased)
-
     # --- Fall speed (mass and number use same here), limited as in Fortran
-    zxifallmc = params.fall * zalfased * (zmmean ** zbetased) * air_density_correction
-    zxifallmc = jnp.clip(zxifallmc, 0.001, 2.0)
+    zxifallmc = _ice_fall_speed(zmmean, air_density_correction, params)
+
+    # --- Fall speed of the ice falling in from above
+    # The step solves dq/dt = g·F/Δp − (g·ρ·v/Δp)·q in closed form for the
+    # ice already in the layer (decaying at its speed v) and for the ice that
+    # enters it at the constant rate F (relaxing towards F/(ρ·v_in)).
+    # ``sediment_inflow_at_own_speed`` False is ECHAM's form, v_in = v: one
+    # speed per layer, set by the mean crystal mass of the ice already there.
+    # True gives the incoming ice the speed of its own mean crystal mass,
+    # pxiflux/pxifluxn (the flux ratio is the concentration ratio because both
+    # moments fall at one speed), so its hold-up does not depend on the
+    # layer's own ice, which can be a trace with no crystals of its own; see
+    # the switch on CloudParams2M. An incoming flux without a number flux has
+    # no mean mass and keeps the layer's speed.
+    if params.sediment_inflow_at_own_speed:
+        has_number = ice_flux_n > 0.0
+        zmmean_in = jnp.where(
+            has_number,
+            ice_flux / jnp.where(has_number, ice_flux_n, 1.0),
+            zmmean)
+        zmmean_in = jnp.maximum(zmmean_in, params.mi)
+        zxifall_in = _ice_fall_speed(zmmean_in, air_density_correction, params)
+    elif params.sediment_inflow_speed_held:
+        # ECHAM's value, v_in = v. Where the ice already in the layer is a
+        # trace beside the ice entering it in one step, the derivative holds
+        # that speed for the incoming ice (see the switch on CloudParams2M):
+        # the hold-up F/(rho*v) keeps its exact slope with respect to the
+        # incoming flux F and loses only its slope, through v, with respect to
+        # the trace.
+        inflow_per_step = ice_flux * ztmst * c.grav / jnp.maximum(pressure_thickness, params.eps)
+        resident_share = zxi_bf_sed / jnp.maximum(zxi_bf_sed + inflow_per_step, params.eps)
+        zxifall_in = jnp.where(resident_share < params.sediment_inflow_hold_share,
+                               jax.lax.stop_gradient(zxifallmc), zxifallmc)
+    else:
+        zxifall_in = zxifallmc
     zxifallnc = zxifallmc
 
-    # --- Exponential coefficients
+    # --- Exponential coefficients (``_in``: the incoming ice; the same
+    # numbers as zal1/zal3 when the incoming ice falls at the layer's speed)
     zal1 = ztmst * c.grav * zxifallmc * air_density / jnp.maximum(pressure_thickness, params.eps)
     zal3 = c.grav * ztmst * zxifallnc * air_density / jnp.maximum(pressure_thickness, params.eps)
+    zal1_in = ztmst * c.grav * zxifall_in * air_density / jnp.maximum(pressure_thickness, params.eps)
+    zal3_in = c.grav * ztmst * zxifall_in * air_density / jnp.maximum(pressure_thickness, params.eps)
 
     # --- Incoming-flux "equilibria" (MERGE to 0 if fall speed is too small)
-    ll_mass = zxifallmc > params.eps
-    zal2_raw = ice_flux * inv_air_density_rcp / jnp.maximum(zxifallmc, params.eps)
+    ll_mass = zxifall_in > params.eps
+    zal2_raw = ice_flux * inv_air_density_rcp / jnp.maximum(zxifall_in, params.eps)
     zal2 = jnp.where(ll_mass, zal2_raw, 0.0)
 
-    ll_num = zxifallnc > params.eps
-    zal4_raw = ice_flux_n / jnp.maximum(zxifallnc, params.eps)
+    ll_num = zxifall_in > params.eps
+    zal4_raw = ice_flux_n / jnp.maximum(zxifall_in, params.eps)
     zal4 = jnp.where(ll_num, zal4_raw, 0.0)
 
     # --- Update grid-mean ice mmr and grid-mean ICNC via relaxation form
     exp1 = jnp.exp(-zal1)
     exp3 = jnp.exp(-zal3)
+    exp1_in = jnp.exp(-zal1_in)
+    exp3_in = jnp.exp(-zal3_in)
 
-    ice_mmr_gridmean = ice_mmr_gridmean * exp1 + zal2 * (1.0 - exp1)
-    zicnc_gridmean = zicnc_gridmean * exp3 + zal4 * (1.0 - exp3)
+    ice_mmr_gridmean = ice_mmr_gridmean * exp1 + zal2 * (1.0 - exp1_in)
+    zicnc_gridmean = zicnc_gridmean * exp3 + zal4 * (1.0 - exp3_in)
 
     # --- Convert back to in-cloud ICNC where cloud fraction is meaningful
     has_cloud = cloud_fraction > params.clc_min

@@ -87,6 +87,22 @@ class ModalMicrophysicsTerm(PhysicsTerm):
         """Interstitial + cloud-borne tracers for this population."""
         return tracer_specs(self.spec)
 
+    def coupled_tracers(self) -> tuple[tuple[str, ...], ...]:
+        """One group: every interstitial tracer of the population.
+
+        Coagulation moves number and mass between modes, and the mode
+        transfer (M7 ``m7_dconc``, the MAM renaming) moves a fraction of
+        every species of a mode together, the fraction set by the mode's
+        total mass and number. Holding the derivative of some species
+        while the others move turns that transfer into an amplifying
+        tangent map: with only the sulfate tracers kept, the M7
+        number-mass block of the Aitken and accumulation modes, which has
+        an eigenvalue of one when every species moves, acquires an
+        eigenvalue above one, and the tangent grows without bound while
+        the forward response stays finite.
+        """
+        return (tuple(s.name for s in tracer_specs(self.spec)),)
+
     # ------------------------------------------------------------------
     # Shared precision, tracer-extraction, chunking, and JamAerosolState
     # ------------------------------------------------------------------

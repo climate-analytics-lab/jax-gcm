@@ -223,7 +223,7 @@ class ConvectionParameters:
     # A plume on/off gate: default 0 (see the class docstring). A positive
     # width gives the scheme a humidity derivative of order 1e5 through the
     # lagged dynamics tendency, with the sign of the type change rather than
-    # of the humidity response (#1223).
+    # of the humidity response (docs/source/design/surrogate_gradients.md).
     deep_convergence_width: float = struct.field(
         pytree_node=False, default=0.0)
     # Interpolate complete neighboring plumes at the parcel's saturation level
@@ -270,6 +270,33 @@ class ConvectionParameters:
     conservative_downdraft_uptake: bool = struct.field(
         pytree_node=False, default=True)
 
+    # The derivative of the organized-detrainment cap ``zodmax``
+    # (mo_cuascent.f90:375-382): ``max((zhcbase − zmse)/znevn · Δp/ρ ·
+    # pmfu, 0)``. Near cloud base the plume's moist static energy ``zmse``
+    # equals the cloud-base value ``zhcbase`` to within the rounding of two
+    # ~3e5 J/kg numbers, and ``znevn = Δgeoh·(zmse − zhhatt)/g`` can be
+    # small, so the ratio is set by rounding there and its slope (of order
+    # 1/znevn) has no meaning at any finite perturbation: a single step of
+    # a T63 tangent was measured to gain a factor 300 in one column through
+    # it, while a 1e-3 K perturbation of the forward moves the column by
+    # 1/200 of that. ``True`` (the default) keeps ECHAM's value and holds
+    # the ratio in the derivative where its numerator is unresolved (below
+    # ``organized_detrainment_hold_gap``), so the cap there still scales
+    # with the plume flux and layer depth it multiplies; ``False``
+    # differentiates the ratio as written everywhere.
+    organized_detrainment_cap_derivative: bool = struct.field(
+        pytree_node=False, default=True)
+    # Relative numerator ``|zhcbase − zmse|/|zhcbase|`` below which the
+    # ratio is held: 1e-5 is 3.5 J/kg, the moist static energy a 3.5e-3 K
+    # perturbation moves. The bursts the hold is for have numerators of one
+    # f32 ulp of 3e5 J/kg (0.03 J/kg, relative 1e-7). Where the numerator
+    # is resolved (270-8800 J/kg in deep tropical plumes) the ratio is a
+    # physical quantity: holding it there was measured to make the
+    # detrained-ice derivative 2.4 times the forward model's own slope, which
+    # the exact derivative matches.
+    organized_detrainment_hold_gap: float = struct.field(
+        pytree_node=False, default=1.0e-5)
+
     @classmethod
     def default(cls, entrpen=1.0e-4, entrscv=3.0e-3, entrmid=1.0e-4,
                  cu_centrmax=3.0e-4,
@@ -286,14 +313,19 @@ class ConvectionParameters:
                  conservative_downdraft_uptake=True,
                  cloud_base_interpolation=False,
                  lfs_interpolation=True,
+                 organized_detrainment_cap_derivative=True,
+                 organized_detrainment_hold_gap=1.0e-5,
                  **widths) -> 'ConvectionParameters':
         """Return default convection parameters.
 
         The numeric arguments become array leaves. ``widths`` may set any of
         the static surrogate widths (:data:`SURROGATE_WIDTH_FIELDS`), which
         stay Python floats. ``cloud_base_interpolation`` and
-        ``lfs_interpolation`` select neighboring-level derivatives and stay
-        Python bools.
+        ``lfs_interpolation`` select neighboring-level derivatives, and
+        ``organized_detrainment_cap_derivative`` the derivative of the
+        ``zodmax`` cap; all three stay Python bools.
+        ``organized_detrainment_hold_gap`` is that derivative's static
+        threshold, a Python float.
         """
         unknown = sorted(set(widths) - set(SURROGATE_WIDTH_FIELDS))
         if unknown:
@@ -330,6 +362,9 @@ class ConvectionParameters:
             conservative_downdraft_uptake=bool(conservative_downdraft_uptake),
             cloud_base_interpolation=bool(cloud_base_interpolation),
             lfs_interpolation=bool(lfs_interpolation),
+            organized_detrainment_cap_derivative=bool(
+                organized_detrainment_cap_derivative),
+            organized_detrainment_hold_gap=float(organized_detrainment_hold_gap),
             **{k: float(v) for k, v in widths.items()},
         )
         params.validate()

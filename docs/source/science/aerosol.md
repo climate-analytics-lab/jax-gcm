@@ -130,6 +130,26 @@ See {doc}`../design/jam_carbon_aging`.
   whose modes hold next to nothing, reached a few steps into a cold start of
   ``t63-echam-jam-mam4`` (#1279).
 
+- `differentiability` — four derivatives of the M7 host are not the exact ones
+  of the reference formulation; every value is. Two are holds of a quantity
+  that is a ratio of trace amounts ({doc}`../design/surrogate_gradients`):
+  the step-start radius of the nucleation mode's residents where they are
+  under a tenth of the mode after the step's nucleation (``m7_dnum`` coagulates
+  the new particles at that radius), and the radius of an insoluble mode at or
+  below a tenth of its lower size bound (the insoluble modes are never
+  repartitioned, ``m7_dconc`` acting on the soluble ones only, so a mode can
+  keep number with a residue of mass). Two are table lookups that the
+  reference reads at the nearest node, HAM's Mie tables
+  (``mo_ham_rad.f90::ham_rad_fitplus``) and M7's kappa growth-factor table
+  (``m7_kappa``): their exact derivative with respect to particle size,
+  composition and humidity is zero, and the derivative used is the table's
+  slope at the node read. With the exact derivatives the tangent of the
+  optical depth to an SO2 emission scale is 0.4 of the ensemble
+  finite-amplitude response over a week and the coarse-insoluble number
+  tangent grows by 10⁷; with these it is 0.89 to 1.29 and the state tangent
+  grows by 1.6 ({doc}`../design/bounded_multi_step_derivatives`). The MAM4
+  host's optics interpolate their tables and need no such treatment.
+
 **Status & known limitations.** Every shipped MAM4 configuration (``echam-jam``
 and its AeroCom/ACI variants; ``echam-jam-m7`` pins ``m7_jax`` instead) pins
 ``jam_microphysics: mam4_jax`` (requiring ``jcm[mam4]``, MAM4-JAX 0.5.1), the

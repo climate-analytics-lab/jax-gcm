@@ -67,6 +67,7 @@ host/device casts or 4-D transposes.
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 from pathlib import Path
 from typing import ClassVar
@@ -169,6 +170,43 @@ def pbl_top_level(dry_static_energy, height, ustar, coriolis):
     return jnp.minimum(ihpblc, ihpbld)
 
 
+logger = logging.getLogger(__name__)
+
+#: Default of ``M7JaxMicrophysics(resident_hold_share=...)``: the largest share
+#: of the nucleation mode, after the step's nucleation, that its residents can
+#: hold and still have their step-start radius and density held in the
+#: derivative. M7 (``m7_dnum``, as ``mo_ham_m7.f90``) coagulates the residents
+#: and the new particles together with kernels at the residents' radius
+#: ``(mass/number)**(1/3)``. Where the residents are a trace beside the new
+#: particles that radius decides how many new particles survive the step, and
+#: the slope of that survival with respect to the trace's number and mass is
+#: the survivors over the trace: in a January state of ``t63-echam-jam`` over
+#: East Asia, residents of 4e-6 cm-3 beside 500 new particles cm-3 give
+#: ``d n_out/d n_in = -4.4e6``, real only for perturbations of the order of the
+#: trace. Residents under 10 % of the mode give one-step gains up to 4e6
+#: exactly and at most 1 held; above 10 % the exact gain is at most 1.5 and is
+#: kept.
+RESIDENT_HOLD_SHARE = 0.1
+
+#: Default of ``M7JaxMicrophysics(insoluble_residue_hold=...)``: the fraction of
+#: an insoluble mode's lower size bound (KI 5 nm, AI 50 nm, CI 0.5 um) at or
+#: below which its count-median radius and density are constants in the
+#: derivative. M7 never repartitions the insoluble modes, so removal that
+#: takes the mass faster than the number (settling, ageing) can leave a mode
+#: of nanometre "particles" whose mass is a residue; the radius
+#: ``(mass/number)**(1/3)`` is then a ratio of residues, and the ageing number
+#: transfer (``m7_concoag``, coating threshold ~ radius**2) has an exact
+#: slope with respect to that mass which holds only for perturbations far
+#: below the residue. In ``t63-echam-jam`` under an SO2-emission tangent, an
+#: Arctic CI mode of 232 kg-1 at 2.3 nm with 2.6e-19 kg/kg of dust (tangent 1e5
+#: times the value) gave a one-step n_ci gain of 4e4: the slope was the
+#: finite-difference one only for steps under 1e-6 of the tangent, and 1e4
+#: times the secant at a step of 0.1. A tenth of the bound means the mean
+#: particle carries under a thousandth of the mass of the mode's smallest
+#: proper particle.
+INSOLUBLE_RESIDUE_HOLD = 0.1
+
+
 def _default_kappa_table_path() -> Path:
     """``M7_JAX_KAPPA_TABLE`` if set, else the table ``m7-jax`` ships as package data."""
     env = os.environ.get("M7_JAX_KAPPA_TABLE")
@@ -202,6 +240,16 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
     optional_requires: ClassVar[tuple[str, ...]] = ("clouds", "vertical_diffusion")
     spec: ClassVar[ModalAerosolSpec] = M7_SPEC
 
+    def coupled_tracers(self) -> tuple[tuple[str, ...], ...]:
+        """Return the population plus the H2SO4 gas it condenses and nucleates from.
+
+        The gas left after condensation and nucleation is carried to the
+        next step, and how much is left depends on the modes' condensation
+        sink, so the gas and the modes are one coupled system.
+        """
+        (group,) = super().coupled_tracers()
+        return ((*group, gas_name("h2so4")),)
+
     def __init__(
         self,
         spec: ModalAerosolSpec | None = None,
@@ -216,6 +264,9 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         kappa_table: str | os.PathLike | None = None,
         kappa_so4: float | None = None,
         n_so4_monolayers: float | None = None,
+        resident_hold_share: float = RESIDENT_HOLD_SHARE,
+        interpolated_growth_derivative: bool = True,
+        insoluble_residue_hold: float = INSOLUBLE_RESIDUE_HOLD,
     ):
         """Validate the population, switches, precision, and chunking; load lookup tables.
 
@@ -234,6 +285,35 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         an ``m7-jax`` whose ``step_all_soa`` takes ``sulfate_kappa`` and
         ``so4_coating_threshold``; with neither set nothing new is passed, so
         any pinned ``m7-jax`` runs unchanged.
+
+        ``resident_hold_share`` changes the derivative only, never a value: where
+        the nucleation mode's residents are at most this share of the residents
+        plus the particles nucleated in the step, the residents' step-start
+        radius and density, which set the coagulation kernels applied to the
+        new particles, are constants in the derivative (``m7-jax``'s
+        ``step_all_soa(resident_hold_share=...)``; why and the evidence for the
+        default are at :data:`RESIDENT_HOLD_SHARE`). ``0.0`` gives the exact
+        derivative. It is static configuration, not a tunable. An ``m7-jax``
+        without the argument runs with the exact derivative and a warning.
+
+        ``interpolated_growth_derivative`` also changes the derivative only.
+        M7's water uptake reads the growth factor from the nearest node of the
+        kappa table (``m7_kappa``), so the wet radius is piecewise constant in
+        temperature, relative humidity, dry radius and kappa and its exact
+        derivative with respect to them is zero: a tangent sees no change of
+        particle size from a change of composition or humidity. ``True``
+        (default) differentiates the lookup through the table's slope at the node read
+        (``m7-jax``'s ``step_all_soa(interpolated_growth_derivative=...)``);
+        ``False`` gives the exact derivative. An ``m7-jax`` without the
+        argument runs with the exact derivative and a warning.
+
+        ``insoluble_residue_hold`` also changes the derivative only: an
+        insoluble mode whose count-median radius is at or below this fraction
+        of its lower size bound has a constant radius and density in the
+        derivative (``m7-jax``'s ``step_all_soa(insoluble_residue_hold=...)``;
+        why and the evidence at :data:`INSOLUBLE_RESIDUE_HOLD`). ``0.0`` gives
+        the exact derivative. An ``m7-jax`` without the argument runs with the
+        exact derivative and a warning.
         """
         if spec is not None:
             self.spec = spec
@@ -264,6 +344,39 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
                 f"The installed m7-jax's step_all_soa has no {missing} argument(s), "
                 "needed for kappa_so4 / n_so4_monolayers; install an m7-jax that has them.")
 
+        if not 0.0 <= float(resident_hold_share) < 1.0:
+            raise ValueError(
+                f"resident_hold_share must be in [0, 1), got {resident_hold_share}.")
+        self._derivative_kwargs = {}
+        if float(resident_hold_share) > 0.0:
+            if "resident_hold_share" in inspect.signature(step_all_soa).parameters:
+                self._derivative_kwargs["resident_hold_share"] = float(resident_hold_share)
+            else:
+                logger.warning(
+                    "The installed m7-jax's step_all_soa has no resident_hold_share "
+                    "argument: M7 runs with the exact derivative of the nucleation "
+                    "mode's step-start radius (values are the same either way).")
+        if interpolated_growth_derivative:
+            if "interpolated_growth_derivative" in inspect.signature(step_all_soa).parameters:
+                self._derivative_kwargs["interpolated_growth_derivative"] = True
+            else:
+                logger.warning(
+                    "The installed m7-jax's step_all_soa has no "
+                    "interpolated_growth_derivative argument: the kappa-table water "
+                    "uptake keeps its exact (zero) derivative with respect to size, "
+                    "composition and humidity (values are the same either way).")
+        if not 0.0 <= float(insoluble_residue_hold) < 1.0:
+            raise ValueError(
+                f"insoluble_residue_hold must be in [0, 1), got {insoluble_residue_hold}.")
+        if float(insoluble_residue_hold) > 0.0:
+            if "insoluble_residue_hold" in inspect.signature(step_all_soa).parameters:
+                self._derivative_kwargs["insoluble_residue_hold"] = float(insoluble_residue_hold)
+            else:
+                logger.warning(
+                    "The installed m7-jax's step_all_soa has no insoluble_residue_hold "
+                    "argument: M7 runs with the exact derivative of an emptied insoluble "
+                    "mode's radius (values are the same either way).")
+
         self.configure_core_execution(
             enable_x64=enable_x64,
             core_dtype=core_dtype,
@@ -285,9 +398,13 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         _growth_np, _radius_np, _temp_np, _hum_np, _kap_np = (
             np.asarray(x, dtype=np_cdt) for x in _table64)
         self._kappa_dims = tuple(int(d) for d in _growth_np.shape)
-        self._kappa_growth_flat_np = nnx.data(
-            np.ascontiguousarray(np.transpose(_growth_np, (1, 2, 0, 3)).reshape(-1))
-        )
+        _growth_thrk = np.transpose(_growth_np, (1, 2, 0, 3))
+        self._kappa_growth_flat_np = nnx.data(np.ascontiguousarray(_growth_thrk.reshape(-1)))
+        # The table's slopes along its (T, RH, r, kappa) index axes at every node,
+        # read by m7-jax's interpolated growth derivative (an m7-jax whose
+        # PreparedKappaTable has no growth_slopes_flat does not take them).
+        self._kappa_slopes_flat_np = nnx.data(np.ascontiguousarray(
+            np.stack(np.gradient(_growth_thrk), axis=-1).reshape(-1, 4).astype(np_cdt)))
         _log_r_np = np.log(_radius_np)
         self._kappa_bounds = tuple(
             float(v)
@@ -370,7 +487,10 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
         sg = lambda v: jax.lax.stop_gradient(jnp.asarray(v, dtype=cdt))  # noqa: E731
         n_r, n_t, n_rh, n_k = self._kappa_dims
         b = self._kappa_bounds
+        slopes = ({"growth_slopes_flat": sg(self._kappa_slopes_flat_np)}
+                  if "growth_slopes_flat" in PreparedKappaTable._fields else {})
         return PreparedKappaTable(
+            **slopes,
             growth_thrk_flat=sg(self._kappa_growth_flat_np),
             n_r=n_r, n_t=n_t, n_rh=n_rh, n_k=n_k,
             r_log_lo=sg(b[0]), r_log_hi=sg(b[1]),
@@ -434,7 +554,7 @@ class M7JaxMicrophysics(ModalMicrophysicsTerm):
                   if forest is not None else zeros)
         in_pbl = self._in_pbl(state, diagnostics, terrain, temperature, q, shape, cdt)
 
-        step_kwargs = dict(self._options, **self._sulfate_kwargs)
+        step_kwargs = dict(self._options, **self._sulfate_kwargs, **self._derivative_kwargs)
         if self._options["nucleation_scheme"] == 2:
             step_kwargs["kazil_lovejoy_table"] = self._prepared_kazil_table(cdt)
             step_kwargs["ion_pair_rate"] = self._gcr_ion_pair_rate(

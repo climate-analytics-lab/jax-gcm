@@ -24,6 +24,23 @@ New capabilities
   non-finite; named controls cover an SST offset, a convection and a cloud
   parameter, and sea-salt and SO2 emission scales. See
   :doc:`design/multi_step_differentiation`.
+- **The sensitivity check can take its tangent on several ensemble members.**
+  ``sensitivity.tangent.members=N`` runs a tangent from the initial state of
+  each of the first N finite-difference members and reports the median, which a
+  burst in one trajectory's tangent does not move. The dataset carries every
+  member's tangent (``tangent_by_member``) and the number of members whose own
+  tangent is informative (``single_informative``). Each extra member costs one
+  more tangent rollout.
+- **An objective of the sensitivity check can be reported but not enforced.**
+  ``enforce: false`` with a ``known_gap`` naming the tracked reason keeps the
+  objective in the table and the dataset but excludes it from
+  ``acceptance.enforce``.
+- **The sensitivity check reports tangent growth per state variable.** The
+  state variables carry different units, so a single growth factor over the
+  whole state is not meaningful. Each variable's tangent is measured against
+  its own first horizon; the check reports the median over variables and names
+  the fastest-growing one, and the dataset carries every variable's growth as
+  ``tangent_growth_by_leaf``.
 - **SPEEDY can run the SLIM land.** ``physics.land_model=slim`` on a SPEEDY
   preset (``speedy_physics(land_model="slim")``) replaces the slab land with
   SLIM's soil-water and snow buckets and ten-layer soil column, under
@@ -379,6 +396,69 @@ New capabilities
   McICA sampling of cloud occurrence has no pathwise derivative.
   ``jcm.guarded_math.scale_derivative`` is the helper. See
   :doc:`design/bounded_multi_step_derivatives`.
+- **Three more derivatives hold a factor that no step resolves.** The value is
+  ECHAM's in each, and the held factor is cut from the derivative only where it
+  is unresolved: the moist-static-energy ratio of the Tiedtke organized-detrainment
+  cap ``zodmax`` where its numerator is under
+  ``organized_detrainment_hold_gap`` (1e-5) of the cloud-base energy
+  (``ConvectionParameters.organized_detrainment_cap_derivative``, default
+  true); the fall speed applied to the ice entering a layer in two-moment
+  sedimentation where the layer's own ice is under 1 % of resident plus
+  incoming ice (``CloudParams2M.sediment_inflow_speed_held`` and
+  ``sediment_inflow_hold_share``); and the snow mixing ratio in the riming and
+  accretion rates below ``CloudParams2M.snow_collection_trace_hold`` (1e-8
+  kg/kg). One-step column gains of 35 to 517 at the events that set them fall
+  to 0.8-1.2. ``organized_detrainment_cap_derivative=false``,
+  ``sediment_inflow_speed_held=false`` and ``snow_collection_trace_hold=0``
+  give the exact derivatives. See :doc:`design/surrogate_gradients` and
+  :doc:`design/bounded_multi_step_derivatives`.
+- **Fixed meteorology keeps coupled tracers together, can keep every term,
+  and is cut between steps.** A term declares the tracers it updates jointly
+  (``PhysicsTerm.coupled_tracers()``; the modal aerosol microphysics declares
+  its whole population), and ``fixed_meteorology`` keeps such a group whole
+  once one member is kept (``close_coupled_tracers``, default true; the run
+  log names the tracers added). Keeping part of an M7 mode is not the
+  derivative of any forward model: with only the sulfur tracers kept, the
+  sulfate response to an SO2 source left the finite difference after a day.
+  ``keep_terms: all`` keeps every term, so only the cut between steps fixes
+  the meteorology and the diagnostics of a step respond to that step's
+  aerosol. ``Rollout`` now applies ``detach_state`` and ``detach_carry`` to
+  the tangent (cotangent) in a program of their own between steps; the
+  derivative is the same, and the differentiated step is the same compiled
+  program with and without a cut, which removes a 250 s per step GPU slow
+  path. See :doc:`design/multi_step_differentiation`.
+- **Derivatives of the modal aerosol that follow finite changes.** Values are
+  unchanged. HAM's Mie lookup and M7's kappa growth-factor lookup read the
+  nearest table node, so their exact derivative with respect to particle size,
+  composition and humidity is zero; they are now differentiated through the
+  table's slope at the node read (``physics.jam_optics_interpolated_derivative``
+  and the M7 option ``interpolated_growth_derivative``, both default true).
+  The M7 adapter also holds, in the derivative only, the radius of the
+  nucleation mode's residents where they are a trace beside the step's new
+  particles (``resident_hold_share``, 0.1) and the radius of an insoluble
+  mode emptied of its mass (``insoluble_residue_hold``, 0.1). Over a week at
+  fixed meteorology the optical-depth tangent to an SO2 emission scale goes
+  from 0.4 to 0.89-1.29 of the ensemble finite difference, and the growth of
+  the state tangent from 8600 to 1.6. The M7 settings need an ``m7-jax``
+  later than 0.2.0; with that release the adapter warns and uses the exact
+  derivative for them, and the Mie derivative and the fixed-meteorology
+  changes still apply. See :doc:`design/surrogate_gradients`.
+- **The named sensitivity configurations state what they enforce.** The three
+  two-moment configurations take the median over six tangent trajectories and
+  the two aerosol ones run at fixed meteorology with every term kept, a
+  finite-difference step of 0.5 and the median over three. Objectives whose
+  tangent is not yet informative carry ``enforce: false`` with the reason.
+  :doc:`design/bounded_multi_step_derivatives` has the week-long scores.
+- **Two opt-in switches for two-moment ice sedimentation.**
+  ``CloudParams2M.sediment_inflow_at_own_speed`` relaxes the ice falling into a
+  layer at the fall speed of its own mean crystal mass, and
+  ``sediment_mean_mass_cover_floor`` takes the cover in the layer's mean
+  crystal mass no smaller than ``clc_min``. Both default to false, ECHAM's
+  single speed per layer, so values are unchanged. With both on, the largest
+  one-step spectral radius of the microphysics is about 8 instead of
+  252-1755; a 30-day January A/B moves the days 5-10 liquid water path by
+  +0.57 % and the top-of-atmosphere shortwave by +0.32 W m⁻², below the
+  threshold for changing the default. See :doc:`science/clouds_microphysics`.
 - **The cirrus homogeneous-freezing coefficient keeps float32 headroom in
   its derivative.** ``XFRZHOM``'s ``A3`` is one double-precision coefficient
   over ``p·T`` (``jcm/physics/clouds/lohmann_2m/cirrus.py``). Evaluated term

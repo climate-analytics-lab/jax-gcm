@@ -87,6 +87,9 @@ surrogate instead.
 | Sundqvist cloud cover (`clouds/sundqvist.py::calculate_cloud_fraction`) | The dependence of the cover on humidity, cloud ice, pressure, surface pressure and geopotential (`COVER_DAMPED_STATE_INPUTS`) is weighted by one half. | `CloudParameters.state_derivative_scale = 0.5` | `1.0` |
 | Tiedtke-Nordeng plume decisions (`convection/tiedtke_nordeng/switches.py`, `tiedtke_nordeng.py`) | The five tests that switch a whole plume on or off (sub-cloud moisture supply and cloud-base excess of the `zlo1` gate, deep or shallow, and the condensate and buoyancy tests that end the ascent) are the reference step, with zero derivative across the decision. | `ConvectionParameters.sub_cloud_supply_width`, `cloud_base_excess_width`, `deep_convergence_width`, `ascent_condensate_width`, `ascent_buoyancy_width`, all `0.0` | not applicable: a positive width selects a logistic surrogate |
 | Tiedtke-Nordeng cloud base (`tiedtke_nordeng.py::_convection_surrogate`) | The cloud-base level is held fixed in the derivative. | `ConvectionParameters.cloud_base_interpolation = False` | not applicable: `True` selects the interpolating surrogate |
+| Tiedtke-Nordeng organized-detrainment cap (`convection/tiedtke_nordeng/updraft.py::organized_detrainment_cap`) | The moist-static-energy ratio of `zodmax` is held where its numerator is under a relative `organized_detrainment_hold_gap` of the cloud-base energy. | `ConvectionParameters.organized_detrainment_cap_derivative = True`, `organized_detrainment_hold_gap = 1e-5` | `organized_detrainment_cap_derivative = False` |
+| Two-moment ice sedimentation (`clouds/lohmann_2m/sedimentation_melt.py::sedimentation_ice`) | The fall speed applied to the incoming ice is held where the resident ice is under a share of resident plus incoming ice. | `CloudParams2M.sediment_inflow_speed_held = True`, `sediment_inflow_hold_share = 0.01` | `sediment_inflow_speed_held = False` |
+| Two-moment snow collection (`clouds/lohmann_2m/precip.py::precip_formation_cold`) | The snow mixing ratio in the riming and accretion rates is held below a trace. | `CloudParams2M.snow_collection_trace_hold = 1e-8` kg/kg | `snow_collection_trace_hold = 0.0` |
 
 The first two use `jcm.guarded_math.scale_derivative(x, scale)`: the value is
 `x` itself, and its derivative is multiplied by `scale` in forward and reverse
@@ -122,8 +125,9 @@ sensitivity to the initial TKE is zero, and a closure parameter acts on the
 TKE for one step.
 An intermediate scale keeps part of it. At 0.5 the column water vapour
 response to an SST change is closer to the finite-amplitude one, and the
-outgoing longwave response at 12 h has the wrong sign, which is why 0 is the
-default.
+outgoing longwave response at 12 h has the wrong sign, and over a week the
+state tangent grows by a factor of 10⁴ where the default grows by tens, which
+is why 0 is the default.
 
 ### Cloud cover: the humidity loop at half gain
 
@@ -209,6 +213,58 @@ it moves the base between two candidate columns, each with its own closure and
 budget, and the difference between the candidates enters the derivative
 divided by a small saturation deficit. It is off by default.
 
+### Trace states and unresolved differences
+
+A slope is only worth carrying through a step if the forward model has it over
+some perturbation the step can make. Three terms contain a factor whose slope
+is real only over a range smaller than any such perturbation, and in each the
+value is ECHAM's and the factor is held in the derivative
+([](surrogate_gradients.md) lists the sites and the Hydra keys). The remaining
+factors keep their exact derivatives, so the term still responds to the state
+and the fluxes it multiplies.
+
+- **The organized-detrainment cap `zodmax`** (`mo_cuascent.f90:375-382`) is
+  proportional to `(zhcbase − zmse)/znevn`. Near cloud base the numerator is
+  the difference of two moist static energies of about 3×10⁵ J/kg and can be a
+  single float32 rounding unit, over a small `znevn`. The slope exists over
+  about 10⁻⁵ K, and which side of a rounding unit the numerator lands on
+  differs between CPU and GPU. The ratio is held where the numerator is under
+  `organized_detrainment_hold_gap` of `zhcbase`, and the cap keeps its
+  dependence on the mass flux and the layer depth. Elsewhere the ratio is a
+  physical quantity (270-8800 J/kg in deep tropical plumes) and its
+  derivative is exact. One-step column gains at nine events of a 7-day tangent
+  are 163 (median) and 517 (largest) without the hold and at most 1.02 with
+  it.
+- **The speed of the incoming ice in two-moment sedimentation** is ECHAM's
+  single speed per layer, set by the mean crystal mass of the ice already
+  there. Where that ice is a trace beside the flux entering the layer in the
+  step (2×10⁻¹¹ to 2×10⁻⁸ kg/kg against 10⁻⁶ to 5×10⁻⁵ kg/kg), the hold-up of
+  the incoming flux depends on the trace through the speed, with
+  `d q_new / d q` of −74 to −2212. The forward model has that slope only for
+  perturbations smaller than the trace: a finite difference equals the
+  derivative up to a step of the resident mass, a quarter of it at ten times
+  the resident mass, a hundredth at a thousand times. The speed is held in the
+  derivative where the resident share is under 1 %: the hold-up keeps its exact
+  slope in the incoming flux, and the trace keeps the slope of its own decay.
+  Held layers have shares up to 0.44 % and the nearest layers whose exact slope
+  is valid are at 1.3-1.8 %. One-step gains of 35 to 156 at six events become
+  0.9-1.2, and the columns of a January state with a one-step gain above 10
+  number 27 and 35 without the hold and none with it. The hold is not read
+  when `sediment_inflow_at_own_speed` selects a speed set by the incoming ice
+  itself ({doc}`../science/clouds_microphysics`).
+- **Snow collection** (riming and accretion) is proportional to
+  `zxsp**0.8125`, with relative slope `0.8125/zxsp`. At a snow mixing ratio of
+  4×10⁻¹⁰ kg/kg the one-step column gain is 109 and the forward finite
+  difference is 0.056, 0.009 and 0.001 of the derivative at relative steps of
+  10⁻⁴, 10⁻³ and 10⁻². The snow is held below `snow_collection_trace_hold` and
+  the gain is 0.8. A threshold of 10⁻⁹ kg/kg leaves a gain of 35.
+
+What the three share is a difference or a trace that carries no information at
+the scale of a step: the slope of a rounding unit, or of a mixing ratio far
+below the flux that is about to replace it. The thresholds are placed at the
+edge of what the forward model resolves, and above it the exact derivative is
+kept.
+
 ## How the defaults were chosen
 
 All numbers in this section are from `t63-echam-2m` (T63L47, 12-minute step,
@@ -226,59 +282,145 @@ identity, cutting every carried field between steps, or removing the momentum
 inputs of the schemes does not change the growth: it is local to the column
 physics.
 
-**What the defaults give.** The sensitivity check
-([](multi_step_differentiation.md)) with an 8-member ensemble, finite
-differences at `crt` and `cprcon` ±10 % and SST ±1 K. Global-mean response,
-tangent divided by ensemble-mean finite difference; a dash marks a horizon at
-which the ensemble does not resolve the finite-amplitude response:
+**What the defaults give over the first two days.** The sensitivity check
+([](multi_step_differentiation.md)) with one tangent and an 8-member ensemble,
+finite differences at `crt` and `cprcon` ±10 % and SST ±1 K. Global-mean
+response, tangent divided by ensemble-mean finite difference:
 
-| Control → objective | 6 h | 12 h | 24 h | 36 h | 48 h | 60 h | 72 h |
-|---|---|---|---|---|---|---|---|
-| `crt` → cloud cover | 0.87 | 0.83 | 0.72 | 0.77 | 0.70 | 0.48 | −0.75 |
-| `crt` → liquid water path | 1.14 | 1.24 | 1.12 | 1.10 | 1.10 | 1.31 | 0.96 |
-| `crt` → TOA net shortwave | −0.11 | −0.43 | −0.17 | −0.58 | −0.61 | −0.29 | 0.41 |
-| SST → column water vapour | 0.61 | 0.69 | 0.77 | 0.80 | 0.81 | 0.84 | 1.19 |
-| SST → liquid water path | 3.1 | 1.21 | 1.09 | 1.08 | 1.43 | 2.03 | 3.55 |
-| SST → precipitation | 1.14 | 0.70 | 0.77 | 0.75 | 0.88 | −0.07 | −5.6 |
-| SST → cloud cover | 6.7 | 1.98 | 1.70 | 1.49 | 2.03 | 2.26 | 6.9 |
-| SST → outgoing longwave | 0.91 | 0.68 | 0.67 | 1.27 | 12 | 340 | – |
-| `cprcon` → column water vapour | 1.01 | 1.07 | 1.29 | 1.43 | 1.53 | 1.46 | 3.3 |
-| `cprcon` → ice water path | 0.85 | 0.77 | 0.84 | 0.87 | 0.88 | 0.96 | −2.6 |
-| `cprcon` → outgoing longwave | 0.73 | 0.64 | 0.69 | 0.76 | 1.49 | 19 | 8.4 |
+| Control → objective | 6 h | 12 h | 24 h | 36 h | 48 h |
+|---|---|---|---|---|---|
+| `crt` → cloud cover | 0.87 | 0.83 | 0.72 | 0.77 | 0.70 |
+| `crt` → liquid water path | 1.14 | 1.24 | 1.12 | 1.10 | 1.10 |
+| `crt` → TOA net shortwave | −0.11 | −0.43 | −0.17 | −0.58 | −0.61 |
+| SST → column water vapour | 0.61 | 0.69 | 0.77 | 0.80 | 0.81 |
+| SST → liquid water path | 3.1 | 1.21 | 1.09 | 1.08 | 1.43 |
+| SST → precipitation | 1.14 | 0.70 | 0.77 | 0.75 | 0.88 |
+| SST → cloud cover | 6.7 | 1.98 | 1.70 | 1.49 | 2.03 |
+| SST → outgoing longwave | 0.91 | 0.68 | 0.67 | 1.27 | 12 |
+| `cprcon` → column water vapour | 1.01 | 1.07 | 1.29 | 1.43 | 1.53 |
+| `cprcon` → ice water path | 0.85 | 0.77 | 0.84 | 0.87 | 0.88 |
+| `cprcon` → outgoing longwave | 0.73 | 0.64 | 0.69 | 0.76 | 1.49 |
 
 By the check's definition (right sign, within a factor of two) every pair is
 informative from 12 h through 36 h except the shortwave response to `crt`,
 which fails for a reason unrelated to growth, and at 6 h the cloud cover and
 liquid water path responses to SST are too large (both are under
-[what is not covered](#what-is-not-covered)). At 48 h
-two more fail, the cloud cover and longwave responses to SST. From 60 h only
-water vapour and water path responses remain informative, and not all of
-them. The precipitation response to `cprcon` is not resolved by eight members
-at any horizon.
-
-The r.m.s. of the state tangent grows by a factor of 9 to 10 between 12 h and
-36 h for the SST and `cprcon` controls and stays near 1 for `crt`; between
-48 h and 60 h it jumps by 80 (SST) and 100 (`cprcon`). What remains after the
-convection decisions are quiet is in the two-moment microphysics
-(see [below](#what-is-not-covered)).
+[what is not covered](#what-is-not-covered)). The precipitation response to
+`cprcon` is not resolved by eight members at any horizon.
 
 With every switch at its exact setting and the plume surrogates on, the
 tangent of the liquid water path with respect to `crt` is a hundred times the
 finite-difference response after 2 h.
 
+**One trajectory and several.** Beyond two days the tangent of one trajectory
+is no longer one number. A tangent that is close to the finite-amplitude
+response for days is, in some trajectories, carried for a few steps by a
+single column (most often through the ice number of a mixed-phase or cirrus
+column, see [below](#what-is-not-covered)), and a global mean then takes the
+value of that column. Which trajectory meets such a column, and when, differs
+between runs that differ at round-off: of six trajectories started from the
+same state with initial perturbations of 2.5×10⁻⁴ K, the tangent of the cloud
+cover with respect to `crt` is within a factor of two of the ensemble response
+at 7 days in three, and the other three are off by factors of tens with either
+sign. The mean over trajectories inherits the outliers. The **median** does
+not, and it is what `sensitivity.tangent.members` reports
+([](multi_step_differentiation.md)): the tangent is taken on each of the first
+members of the finite-difference ensemble and the median over them is compared
+with the ensemble-mean finite difference.
+
+**What the defaults give over a week.** Median over six tangents, six-member
+finite-difference ensemble, started 31 December. In brackets, how many of the
+six tangents are informative on their own; a dash marks a horizon at which the
+ensemble does not resolve the finite-amplitude response:
+
+| Control → objective | 1 d | 3 d | 5 d | 7 d |
+|---|---|---|---|---|
+| `crt` → cloud cover | 0.74 (6) | 0.72 (3) | 0.77 (4) | 1.30 (3) |
+| `crt` → liquid water path | 1.13 (6) | 1.37 (5) | 0.63 (2) | 1.10 (3) |
+| `crt` → TOA net shortwave | −0.25 (0) | −0.58 (0) | −1.73 (0) | 0.00 (0) |
+| SST → column water vapour | 0.77 (6) | 0.84 (6) | 0.86 (5) | 0.92 (4) |
+| SST → precipitation | 0.77 (6) | 0.94 (4) | 1.25 (5) | 0.67 (4) |
+| SST → cloud cover | 1.63 (6) | 2.14 (2) | 3.06 (0) | 5.00 (0) |
+| SST → liquid water path | 1.08 (6) | 2.27 (3) | 3.21 (0) | 3.07 (0) |
+| SST → outgoing longwave | 0.62 (5) | – | 0.29 (1) | −3.84 (0) |
+| `cprcon` → column water vapour | 1.30 (6) | 1.35 (4) | 1.07 (4) | 1.11 (4) |
+| `cprcon` → ice water path | 0.86 (6) | 0.73 (4) | 1.98 (3) | 0.53 (3) |
+| `cprcon` → outgoing longwave | 0.67 (6) | 0.83 (3) | 0.31 (3) | 0.61 (1) |
+
+The median is informative at all four horizons for the response of cover and
+liquid water path to `crt`, of water vapour and precipitation to SST, and of
+water vapour to `cprcon`; these are the objectives the sensitivity presets
+enforce. The ice water path and longwave responses to `cprcon` are informative
+at days 1 and 3 and at the edge of the factor of two after that. The cloud and
+longwave responses to SST are informative on the first day only, and the
+shortwave response to `crt` at none, each for a reason given under
+[what is not covered](#what-is-not-covered); the presets report those
+objectives without enforcing them. The same medians over six trajectories that
+differ by a change of gravity of 1 to 5 ppm, on this start date and on
+1 January 2010, give the same picture (SST → water vapour 0.85 to 0.89 at 5 to
+7 days).
+
+The r.m.s. of the state tangent, each prognostic field normalised by its own
+value at day 1 and the median taken over fields and over the six tangents,
+grows by 4 (SST), 5 (`crt`) and 12 (`cprcon`) to day 3 and by 33, 40 and 95 to
+day 7. The field that grows most is the divergence for the SST control
+(78 at day 7) and the temperature for the other two (101 and 216).
+
+
 **The modal-aerosol host.** `t63-echam-jam` (the M7 aerosol with interactive
-droplet activation) uses the same schemes and needs nothing further. With
-four members, the response to `crt` at 6, 12, 18 and 24 h is 0.68, 0.74, 0.71
-and 0.69 of the finite-amplitude one for cloud cover and 0.86, 0.75, 0.88 and
-0.80 for the liquid water path, and the state tangent doubles over the day. For a sea-salt emission scale
-over a stratocumulus box (eight members, emission ±50 %) the response of the
-sea-salt burden in the box is 1.00 to 1.02 of the finite-amplitude one at the
-same four horizons, in the full derivative and in fixed-meteorology mode
-alike. The responses of droplet number, liquid water path and reflected
-shortwave in the box are not resolved by eight members within a day; at 24 h
-the tangent has their sign and 0.75, 1.04 and 1.4 of their size.
-With the plume surrogates on, the same run meets a column on the `zlo1`
-threshold at 13 h and its tangent grows a hundredfold in five steps.
+droplet activation) uses the same schemes, and the cloud and convection
+settings above need nothing further there: with four members, the response to
+`crt` at 6, 12, 18 and 24 h is 0.68, 0.74, 0.71 and 0.69 of the
+finite-amplitude one for cloud cover and 0.86, 0.75, 0.88 and 0.80 for the
+liquid water path, and the state tangent doubles over the day. With the plume
+surrogates on, the same run meets a column on the `zlo1` threshold at 13 h and
+its tangent grows a hundredfold in five steps.
+
+An aerosol-source control on this host is read at fixed meteorology
+({doc}`multi_step_differentiation`), and four further things decide whether
+its tangent follows the finite-amplitude response over a week. Each is a
+default, and each alone is enough to lose the SO2 or the sea-salt
+configuration when it is missing:
+
+- *The whole modal population is kept.* Carrying the derivative of part of a
+  mode is an amplifying tangent map of M7's mode transfer.
+- *Every term is kept* (`keep_terms: all`), so the optical depth and the
+  fluxes of a step respond to that step's aerosol.
+- *Two holds in M7* ({doc}`surrogate_gradients`): the radius of the
+  nucleation mode's residents where they are a trace beside the step's new
+  particles (one-step gain 4.4e6 exact, at most 1 held), and the radius of an
+  insoluble mode emptied of its mass (one-step gain 4e4 exact, 0.74 held).
+  Without the second the coarse-insoluble number tangent grows by 10⁷ over a
+  week from single Arctic cells.
+- *The two nearest-node lookups are differentiated through the table's slope*
+  (HAM's Mie tables and M7's kappa growth factor). Their exact derivative is
+  zero, which leaves the optical-depth tangent at 0.4 of the response.
+
+Tangent over the ensemble finite-amplitude response at 1, 3, 5 and 7 days
+(emission ±50 % in the box, four members, median of three tangents, January):
+
+| Control → objective | 1 d | 3 d | 5 d | 7 d |
+|---|---|---|---|---|
+| SO2 emission → SO2 burden | 1.00 | 0.99 | 1.01 | 1.01 |
+| SO2 emission → sulfate burden | 0.99 | 1.06 | 1.31 | 1.05 |
+| SO2 emission → optical depth | 0.89 | 1.09 | 1.29 | 0.99 |
+| sea-salt emission → sea-salt burden | 1.02 | 1.04 | 1.04 | 1.05 |
+| sea-salt emission → reflected shortwave | unresolved | 1.03 | 0.58 | 0.45 |
+| sea-salt emission → droplet number | unresolved | unresolved | 0.63 | unresolved |
+| sea-salt emission → liquid water path | unresolved | unresolved | unresolved | unresolved |
+
+Every one of the three tangents is informative on its own wherever the median
+is. The median growth of the state tangent over the week is 1.6 for the SO2
+control and 9.6 for the sea-salt one; with the exact M7 derivatives and
+lookups it is 8600 and 4200, and the optical-depth row reads 0.42, 0.40, 0.53
+and 0.30. The free-running tangent of the same SO2 control follows the burdens
+for three days (sulfate 1.00 and 1.02 at days 1 and 3) and is lost by day 5 to
+the growth of the meteorological perturbation, which is the reason for fixed
+meteorology. The cloud rows of the sea-salt control are open (#1285): four
+members do not resolve the liquid water path, and the reflected-shortwave
+tangent is half of the response after day 3, where the response through the
+meteorology, which the reference contains and fixed meteorology leaves out,
+has not been separated from a derivative that is too small.
 
 **The alternatives for the cover**, with the closure frozen and the buoyancy
 test and cloud base at their reference derivative, on the SST control and
@@ -302,6 +444,32 @@ dependence is the unstable loop, and the response of the cover to a warming is
 a near-cancellation between its temperature and humidity dependences that a
 single weight on both cannot keep.
 
+**The cover scale over a week.** Three trajectories that differ at round-off,
+from each of two start dates, median tangent, the cover's humidity scale at
+0.5 and at 0.75:
+
+| | 1 d | 2 d | 3 d | 5 d | 7 d |
+|---|---|---|---|---|---|
+| SST control, pairs informative of 10, scale 0.5 | 10 | 8 | 8 | 5 | 3 |
+| SST control, scale 0.75 | 9 | 7 | 5 | 4 | 1 |
+| `crt` control, pairs informative of 4, scale 0.5 | 4 | 4 | 4 | 3 | 1 |
+| `crt` control, scale 0.75 | 2 | 0 | 1 | 0 | 0 |
+
+(The SST pairs are water vapour, precipitation, cover, liquid water path and
+longwave on two start dates; the `crt` pairs are cover and liquid water path.)
+At 0.75 the cover response to SST is 1.04, 1.03, 1.14 and 1.69 of the
+finite-amplitude one at 1, 2, 3 and 5 days on one start date, where the
+default gives 1.79, 2.09, 2.00 and 3.00: the overestimate of the default is the
+price of the half gain. But at 0.75 the loop is not bounded for every control
+and trajectory. The cover response to `crt` on the three trajectories of the
+other start date is −1.4, −10 and +3.2 of the finite-amplitude one at day 1
+and in the hundreds at day 7, where the default gives 0.72, 0.71 and 0.70 at
+day 1; the SST control on that start date loses its water vapour response by
+day 5. The finite-amplitude response itself is linear in the SST offset
+between 0.25 and 3 K at every horizon to 7 days, so the overestimate belongs
+to the tangent and not to the reference.
+
+
 ## What a user has to know
 
 - **Nothing changes in a forward run**, and the one-step derivative of a
@@ -313,6 +481,32 @@ single weight on both cannot keep.
   check of [](multi_step_differentiation.md) is how to find out whether it is
   informative for a given control, objective and horizon; run it before
   trusting a gradient in an optimisation.
+- **Beyond two days, use several trajectories.** One trajectory's tangent is
+  informative at 5 to 7 days in two to five of six trajectories, depending on
+  the objective, and the others are wrong by large factors. The median over
+  trajectories is informative where the table above says so. The sensitivity
+  check does this with `sensitivity.tangent.members`. The corresponding
+  estimator in an optimisation is the element-wise median of the gradients of
+  several initial states, not their mean, which inherits the outliers; no
+  optimisation has been run to measure it.
+- **For an aerosol source, fix the meteorology and keep every term.**
+  `sensitivity.fixed_meteorology.keep_terms=all` with the source's tracers in
+  `keep_tracers` is how the two aerosol configurations run, and
+  `jcm.sensitivity.fixed_meteorology(model, keep_terms="all", keep_tracers=...)`
+  gives the same derivative to a `Rollout` in an optimisation. The burdens and
+  the optical depth then follow a source over a week; the free-running
+  tangent follows them for about three days. The M7 derivative settings are
+  on by default and need an `m7-jax` later than 0.2.0 (with that release the
+  adapter warns and uses the exact ones);
+  `++physics.jam_optics_interpolated_derivative=false` and
+  `++physics.jam_microphysics_options.interpolated_growth_derivative=false`,
+  `.resident_hold_share=0` and `.insoluble_residue_hold=0` give the exact
+  derivatives.
+- **For reverse mode at T63L47, chunk the radiation.** The reverse pass of
+  the RRTMGP term alone needs 237 GiB on the full grid; with
+  `JCM_RRTMGP_COL_CHUNKS=8` set in the environment `Rollout.adjoint` peaks at
+  42 GiB on `t63-echam-jam` (2.2 s a step) and 32 GiB on `t63-echam-2m`
+  (1.4 s a step) ([](multi_step_differentiation.md)).
 - **To recover the exact derivative** of a scheme, for a one-step study or a
   comparison with a finite difference of that scheme alone. On a preset built
   from a term list (`t63-echam-2m`):
@@ -346,22 +540,37 @@ single weight on both cannot keep.
 
 ## What is not covered
 
-- **Horizons beyond two days.** Two mechanisms in the two-moment microphysics
-  remain, and in both the derivative is the true slope of the forward scheme,
-  so neither is removed by a derivative setting. Ice falling into a nearly
-  clear layer under a cloud: the cover of that layer, diagnosed just above the
-  Sundqvist threshold, weights how much of the falling ice sublimates, and
-  the humidity that sublimation adds changes the cover; the one-step Jacobian
-  of such a column has an eigenvalue of 7, and the finite difference of the
-  forward scheme is at least as steep as its derivative. Ice-free air supersaturated with respect to ice: an ice mixing
-  ratio of 10⁻¹⁰ kg/kg deposits about a thousand times its own mass of vapour
-  within the step, because the crystal number and size that set the
-  deposition rate are diagnosed from the ice mass. The temperature response
-  to that seed is 3·10⁶ K per kg/kg in the derivative and in the finite
-  difference of the forward scheme alike for seeds of 10⁻¹¹ to 10⁻¹⁰ kg/kg.
-  About a thousand columns of a January state have a one-step gain above 1.5
-  from these; a control that reaches one of them puts a large tangent into a
-  single column, which then dominates a global mean. Tracked in #1281.
+- **The ice number of single columns, and with it the outgoing longwave
+  flux.** What carries one trajectory's tangent away after two days is, in the
+  events examined, mostly a true sensitivity of the two-moment scheme and not
+  a derivative that a setting can repair. Ice detrained by convection into a
+  layer that holds almost none sets that layer's crystal number, with a
+  relative sensitivity of about 30 that the finite difference of the scheme
+  reproduces; the crystal number sets the effective radius and the radius the
+  longwave emission (removing the ice-number tangent for ten steps takes an
+  outgoing-longwave tangent of −4.5 to −0.33, and across a 7-day run the r.m.s.
+  ice-number tangent and the size of the longwave tangent have a logarithmic
+  correlation of 0.90). Two further slopes of this kind are equally those of
+  the forward scheme: ice falling into a nearly clear layer whose cover,
+  diagnosed just above the Sundqvist threshold, weights how much of it
+  sublimates (a one-step eigenvalue of 7), and deposition onto a seed of ice
+  in ice-supersaturated air (10⁻¹⁰ kg/kg deposits about a thousand times its
+  own mass within the step). Three kinks keep their reference derivative and
+  are met occasionally: the clip of the cover seen by falling ice (a one-step
+  gain of 13.5 at the event examined), the floor of the riming efficiency
+  (19), and melting pinned at the melting point (a factor of two per step over
+  five steps). The median over trajectories is the remedy for all of these as
+  far as it reaches; it does not reach the longwave response beyond day 1 for
+  an SST control or beyond day 3 for `cprcon`. Tracked in #1281; the forward
+  formulations behind these slopes are catalogued in #1284.
+- **The cloud response to a state perturbation after the first day.** With the
+  cover's humidity dependence at half gain the tangent overestimates the
+  response of cover and liquid water path to SST by a factor of 2 at day 3 and
+  3 to 5 at day 7, in every trajectory. A larger scale removes the
+  overestimate and loses the bound
+  ([the cover scale over a week](#how-the-defaults-were-chosen)). The response
+  to the cover's own parameters is not affected: it keeps its direct
+  derivative.
 - **The response of the shortwave flux to cloud cover** has the wrong sign
   from the first step, for a reason unrelated to growth: the McICA sampling of
   cloud occurrence has no pathwise derivative (#1093).
@@ -370,10 +579,20 @@ single weight on both cannot keep.
   small at 6 h; the tangent has the later sign and size throughout, which
   makes it seven (cover) and three (liquid water path) times too large at 6 h
   and its cover response about twice too large at 12 h.
-- **Other hosts.** The settings were chosen on `t63-echam-2m` and apply to
-  every host that uses these schemes; the one-moment host has not been
-  scored. The modal aerosol microphysics has its own growth on a cold start
-  of `t63-echam-jam-mam4` (#1279).
+- **The cloud response to an aerosol source.** On `t63-echam-jam` the
+  tangents of droplet number, liquid water path and, after day 3, reflected
+  shortwave to a sea-salt source are not established against the ensemble
+  (#1285).
+- **Reverse mode over a week.** The scores above are forward-mode tangents.
+  `Rollout.adjoint` is the transpose of the same linearisation (tested on
+  small grids, and at T63L47 over six steps of both hosts), so a
+  field-valued control such as an emission map has the same derivative, but
+  no week-long adjoint has been scored against an ensemble.
+- **Other hosts.** The cloud and convection settings were chosen on
+  `t63-echam-2m` and apply to every host that uses these schemes; the
+  one-moment host has not been scored. The MAM4 aerosol microphysics has its
+  own growth on a cold start of `t63-echam-jam-mam4` (#1279), and its
+  sensitivity to an aerosol source has not been scored.
 
 ## References
 

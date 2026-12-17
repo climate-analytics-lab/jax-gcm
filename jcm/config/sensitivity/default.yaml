@@ -49,6 +49,12 @@ control:
 #   precipitation        total precipitation rate [mm/day] from ECHAM's
 #                        large-scale and convective fluxes (`components`
 #                        overrides the carry paths; `scale` the conversion).
+# Any entry may also carry `enforce` (default true) and `known_gap` (free text).
+# `enforce: false` keeps the objective in the table and the dataset but excludes
+# it from `acceptance.enforce`; it is for a response that is known not to be
+# informative for a tracked reason, and needs a non-empty `known_gap` naming it
+# (e.g. "#1093: McICA cloud occurrence has no cover derivative"). `known_gap`
+# without `enforce: false` is an error.
 # Radiation-derived diagnostics are those of the last radiation solve (a
 # staircase in time). An objective that names a carry entry or tracer the
 # selected preset does not have fails at start-up with the available names.
@@ -73,24 +79,47 @@ finite_difference:
   amplitude: 1.0e-6
   seed: 0
 
+# The tangent. `members` is the number of ensemble members (the first ones,
+# 1 <= members <= finite_difference.members) a tangent is taken on, each from
+# the initial state of its own finite-difference member; the reported tangent is
+# the MEDIAN over them. One trajectory's tangent can be dominated by a single
+# column for a few steps, at a time that differs between trajectories that differ
+# by round-off, so a median over trajectories is a steadier estimate than one
+# tangent, as the ensemble mean is for the finite difference. Each extra member
+# costs one more tangent rollout, about the cost of three forward runs.
+tangent:
+  members: 1
+
 # Fixed-meteorology mode, for aerosol and other tracer-driven controls: the
-# FORWARD run is unchanged, but the derivative flows only through the listed
-# physics terms and the dycore's transport of the listed tracers (every other
-# term is detached whole, and the dycore state and the meteorological physics
-# carry slots are stop-gradiented except those tracers). null `keep_terms` disables it. Example for an aerosol control:
+# FORWARD run is unchanged, but between steps the derivative is carried only
+# by the listed tracers (the rest of the dycore state and the meteorological
+# physics carry slots are cut), and within a step only through the listed
+# physics terms. null `keep_terms` disables it. Example for an aerosol control:
 #   fixed_meteorology:
-#     keep_terms: [<aerosol emission/microphysics/optics terms>]
+#     keep_terms: all              # or a list of term names; others are detached whole
 #     keep_tracers: [<aerosol tracers>]
-# Derivative cuts of the physics itself go through `physics.detach_terms`.
+# `all` fixes the meteorology between steps only, which keeps every one-step
+# path exact (a kept tracer's effect on the optical depth, the fluxes and the
+# droplet number diagnosed in the same step); a list of names detaches the
+# other terms whole and removes those paths too. Derivative cuts of the
+# physics itself go through `physics.detach_terms`.
+# A kept term that updates a group of tracers jointly (a modal aerosol core:
+# its whole population) keeps the group whole once one member is kept:
+# carrying the derivative of the sulfate tracers while the other species of
+# the same modes are held turns M7's mode transfer into an amplifying tangent
+# map. `close_coupled_tracers: false` keeps exactly `keep_tracers`.
 fixed_meteorology:
   keep_terms: null
   keep_tracers: []
+  close_coupled_tracers: true
 
 # Acceptance: `factor` and `noise_multiple` define "informative" (see above).
 # With `enforce: true` the run raises (non-zero exit) after writing its dataset
-# if any objective/horizon pair is resolved but not informative, or has a
-# non-finite tangent; unresolved pairs never fail. Off by default: the check
-# reports, and a later change is scored by it.
+# if any objective/horizon pair is resolved but not informative, or its tangent
+# (the median over the tangent members) is not finite; unresolved pairs never
+# fail, and neither does a non-finite tangent on a minority of the members,
+# which the summary reports as the first non-finite step. Off by default: the
+# check reports, and a later change is scored by it.
 acceptance:
   factor: 2.0
   noise_multiple: 3.0

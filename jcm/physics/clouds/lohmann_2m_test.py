@@ -385,6 +385,57 @@ class TestAutoconversion_2M:
         assert jnp.allclose(prpr[false_idx], 0.0)
         assert jnp.allclose(prprn[false_idx], 0.0)
 
+    @staticmethod
+    def _cold_liquid(snow, params):
+        """In-cloud liquid after riming, as a function of the snow from above."""
+        n = 2
+        f32 = jnp.float32
+        rho = jnp.full((n,), 1.0, f32)
+
+        def run(snow_from_above):
+            outs = precip_formation_cold(
+                cloud_mask=jnp.array([True, True]),
+                autoconversion_factor=jnp.full((n,), 0.5, f32),
+                cloud_fraction=jnp.full((n,), 0.5, f32),
+                minimum_cloud_precip_fraction=jnp.full((n,), 0.2, f32),
+                inverse_air_density=1.0 / rho, inverse_air_density_rcp=1.0 / rho,
+                temperature=jnp.full((n,), 262.0, f32),
+                dynamic_viscosity=jnp.full((n,), 1.7e-5, f32),
+                snow_mass_mmr_from_above=snow_from_above, air_density=rho,
+                minimum_droplet_number=jnp.full((n,), 1e6, f32),
+                ice_number=jnp.full((n,), 1e5, f32),
+                droplet_number=jnp.full((n,), 5e7, f32),
+                snow_rate_in_cloud=jnp.zeros((n,), f32),
+                # Ice too small to autoconvert: the snow is the one from above.
+                in_cloud_ice=jnp.full((n,), 1e-9, f32),
+                in_cloud_liquid=jnp.full((n,), 1e-4, f32),
+                dt=jnp.asarray(720.0, f32), params=params)
+            return jnp.sum(outs[4])
+        return run
+
+    def test_trace_snow_collection_hold(self):
+        """A trace of snow rimes with ECHAM's value and a held derivative."""
+        exact_params = _P.replace(snow_collection_trace_hold=0.0)
+        for snow, held_slope_zero in ((4e-10, True), (1e-5, False)):
+            x = jnp.full((2,), snow, jnp.float32)
+            held = self._cold_liquid(snow, _P)
+            exact = self._cold_liquid(snow, exact_params)
+            assert np.asarray(held(x)).tobytes() == np.asarray(exact(x)).tobytes()
+            g_held = np.asarray(jax.grad(held)(x))
+            g_exact = np.asarray(jax.grad(exact)(x))
+            assert np.all(g_exact != 0.0), snow
+            if held_slope_zero:
+                np.testing.assert_array_equal(g_held, 0.0)
+            else:
+                assert g_held.tobytes() == g_exact.tobytes()
+
+    def test_trace_snow_hold_is_static(self):
+        import dataclasses
+        field = {f.name: f for f in dataclasses.fields(_P)}[
+            "snow_collection_trace_hold"]
+        assert not field.metadata.get("pytree_node", True)
+        assert _P.snow_collection_trace_hold == 1.0e-8
+
     def test_precip_formation_cold_basic_invariants_and_shapes(self):
         """Smoke/invariant test for precip_formation_cold.
 

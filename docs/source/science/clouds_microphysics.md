@@ -448,6 +448,60 @@ soluble-aerosol number from a CCN climatology with a floor of 10⁷ kg⁻¹.
   crystal number and size are diagnosed from that mass (a 1e-10 kg/kg seed
   deposits about a thousand times its mass within the step). Neither is
   regularised (#1281).
+- Two-moment ice sedimentation, `science` — ECHAM's scheme is the default
+  (``sedimentation_ice``, ``mo_cloud_micro_2m.f90`` lines 2206-2248): one fall
+  speed per layer, from the mean crystal mass ``ρ·qi/(picnc·paclc)`` of the
+  ice already in the layer, applied both to that ice and to the ice falling in
+  from above. Two static switches of ``CloudParams2M``, both off, select
+  alternatives that change values. ``sediment_inflow_at_own_speed`` relaxes
+  the incoming ice at the fall speed of its own mean crystal mass
+  (``pxiflux/pxifluxn``), the exact solution for two populations that do not
+  exchange crystals within the step; ECHAM's form is the case of equal
+  crystals. ``sediment_mean_mass_cover_floor`` takes the cover in the layer's
+  mean crystal mass no smaller than ``clc_min``, the in-cloud convention the
+  scheme uses for the same crystals' radius. Where a layer holds a trace of
+  ice with no crystals of its own, or a cover far below ``clc_min``, ECHAM's
+  speed follows a vanishing quantity and so does the hold-up of a finite
+  incoming flux: the largest one-step spectral radius of the microphysics is
+  252-1755 with ECHAM's form and about 8 with both switches on. A 30-day
+  January A/B of both switches against a noise twin (gravity raised by
+  1 ppm) moves, over days 5-10, the liquid water path by +0.57 % (13 times the
+  twin), the top-of-atmosphere shortwave up by +0.32 W m⁻² (6.7 times) and the
+  outgoing longwave by −0.28 W m⁻²; the 30-day means of ice water path
+  (−1.65 %) and precipitation (−1.16 %) are both under three times the twin.
+  That is below the project's A/B threshold for a climate-impact change, so
+  the switches are opt-in and ECHAM's form is the default. On a term-list
+  preset: ``+physics.terms.lohmann_2m_microphysics.params.sediment_inflow_at_own_speed=true``
+  and likewise ``sediment_mean_mass_cover_floor``. These belong to the
+  ill-conditioned forward behaviour catalogued in #1284.
+- Two-moment ice sedimentation, `differentiability` —
+  ``sediment_inflow_speed_held`` (static, on) keeps ECHAM's value and holds
+  the speed applied to the incoming ice in the derivative where the resident
+  ice is less than ``sediment_inflow_hold_share`` (static, 0.01) of the
+  resident plus incoming ice of the step. The hold-up of the incoming flux
+  keeps its exact slope with respect to that flux, and the trace keeps the
+  slope of its own decay. In the layers it holds, resident ice is 2×10⁻¹¹ to
+  2×10⁻⁸ kg/kg against 10⁻⁶ to 5×10⁻⁵ kg/kg of inflow per step, and the
+  slope of the new ice with respect to the old is −74 to −2212; that slope
+  equals a finite difference only up to a step of the resident mass (a quarter
+  of it at ten times the resident mass, a hundredth at a thousand times).
+  One-step gains of 35 to 156 at six events are 0.9-1.2 with the hold, and the
+  columns of a January state with a one-step gain above 10 number 27 and 35
+  without it and none with it. Held layers have shares up to 0.44 %; the
+  nearest layers whose exact slope is valid are at 1.3-1.8 %, which places the
+  1 % threshold. ``sediment_inflow_speed_held=false`` is the exact derivative;
+  the hold is not read when ``sediment_inflow_at_own_speed`` is on.
+- Two-moment snow collection, `differentiability` —
+  ``snow_collection_trace_hold`` (static, 10⁻⁸ kg/kg) keeps ECHAM's value of
+  the riming and accretion rates, proportional to ``zxsp**0.8125``
+  (``precip_formation_cold``, ``mo_cloud_micro_2m.f90`` lines 3253 and 3292),
+  and holds the snow mixing ratio in their derivative below the threshold
+  (0 disables the hold). The relative slope ``0.8125/zxsp`` is real only over
+  perturbations of the trace's own size: at a snow mixing ratio of
+  4×10⁻¹⁰ kg/kg the one-step column gain is 109 and the forward finite
+  difference is 0.056, 0.009 and 0.001 of the derivative at relative steps of
+  10⁻⁴, 10⁻³ and 10⁻². With the hold the gain is 0.8; a threshold of 10⁻⁹ is
+  not enough (gain 35). The same catalogue, #1284.
 - Cover, saturation vapour pressure — ECHAM's: the Sonntag (1990) fit that
   ECHAM's lookup tables hold (``mo_echam_convect_tables.f90``), evaluated
   analytically rather than through the 0.025 K spline (they agree to 1e-10),

@@ -6,6 +6,7 @@ sublimation plus rain evaporation. Split out of the monolithic
 ``lohmann_2m.py`` module (pure move, no numerical change).
 """
 
+import jax
 import jax.numpy as jnp
 from math import pi
 
@@ -716,6 +717,14 @@ def precip_formation_cold(
 
     # total snow mass mixing ratio available (from above + newly formed)
     zxsp = snow_mass_mmr_from_above + zxsp2
+    # The collection rates below (riming, accretion of crystals) see a
+    # trace of snow through a held derivative; the value is unchanged
+    # (``CloudParams2M.snow_collection_trace_hold`` says why).
+    if params.snow_collection_trace_hold > 0.0:
+        zxsp_collect = jnp.where(zxsp < params.snow_collection_trace_hold,
+                                 jax.lax.stop_gradient(zxsp), zxsp)
+    else:
+        zxsp_collect = zxsp
 
     # ---------------------------------------------------------------------
     # 4) Riming: accretion of snow with cloud droplets (zsaclin, psacl, psacln)
@@ -739,7 +748,7 @@ def precip_formation_cold(
     # lambda_snow proxy and collection coefficient. Double-where guard on
     # the fractional power (zxsp can be 0 where ll2 is False; ztmp2 is
     # where-masked, so the safe base only changes the masked region).
-    zlamsm = params.cons4 * jnp.where(ll2, zxsp, 1.0) ** 0.8125
+    zlamsm = params.cons4 * jnp.where(ll2, zxsp_collect, 1.0) ** 0.8125
     ztmp2 = pi * params.cn0s * 3.078 * zlamsm * (inverse_air_density ** 0.5)
     ztmp2 = jnp.where(ll2, ztmp2, 0.0)
 
@@ -781,7 +790,7 @@ def precip_formation_cold(
 
     # Double-where guard on the fractional power (zsaci is where-masked on
     # ll2, so the safe base only changes the masked region).
-    zlamsm = params.cons4 * jnp.where(ll2, zxsp, 1.0) ** 0.8125
+    zlamsm = params.cons4 * jnp.where(ll2, zxsp_collect, 1.0) ** 0.8125
     ztmp1 = pi * params.cn0s * 3.078 * zlamsm * (inverse_air_density ** 0.5)
     survival = jnp.exp(-dt * ztmp1 * zcolleffi)
     zsaci = in_cloud_ice * (1.0 - survival)
