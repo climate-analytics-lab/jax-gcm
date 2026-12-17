@@ -208,10 +208,8 @@ def test_gradient_of_tau550_wrt_mode_number_is_finite():
 
     tau = num_per_area * q_norm * lambda**2 is LINEAR in the mode number
     (through num_per_area), so its gradient is finite and nonzero even
-    though the nearest-neighbour table lookup itself has a flat (but still
-    finite -- zero, not NaN) gradient in x/refractive index almost
-    everywhere, faithfully matching HAM's own non-interpolated lookup
-    (loint=.FALSE.) rather than smoothing it.
+    though the nearest-neighbour table lookup's own value is flat in
+    x/refractive index between nodes.
     """
     spec, state, diagnostics, band = _setup()
     term = _term(band, spec)
@@ -229,12 +227,9 @@ def test_gradient_of_tau550_wrt_mode_number_is_finite():
 
 
 def test_gradient_through_mass_is_finite_even_though_flat():
-    """A nearest-neighbour lookup's gradient through the refractive index
+    """The gradient through the refractive index (a function of species
 
-    (itself a function of species mass) is zero almost everywhere -- not
-    NaN, not smoothed. This is the faithful consequence of porting HAM's
-    un-interpolated table exactly, not a defect to fix (see
-    ham_mie_tables.py's docstring on ``loint=.FALSE.``).
+    mass) is finite under both derivative settings of the lookup.
     """
     spec, state, diagnostics, band = _setup()
     term = _term(band, spec)
@@ -339,3 +334,65 @@ def test_table_source_logged_once_at_construction(caplog):
     records = [r for r in caplog.records if "HamLutOpticsTerm" in r.message]
     assert len(records) == 1
     assert term.table_source in records[0].message
+
+
+def _spread_radius_setup(ncols=64):
+    """One level, many columns whose wet radii span several table bins."""
+    spec, state, diagnostics, band = _setup(nlev=1, ncols=ncols)
+    aer = diagnostics["_jam_state"]
+    r = jnp.asarray(np.exp(np.linspace(np.log(0.05e-6), np.log(0.5e-6), ncols)))[None, None, :]
+    aer = aer.copy(r_wet=jnp.broadcast_to(r, aer.r_wet.shape), r_dry=jnp.broadcast_to(0.6 * r, aer.r_dry.shape))
+    return spec, state, {**diagnostics, "_jam_state": aer}, band
+
+
+def _aod_of_radius_scale(term, state, diagnostics):
+    aer = diagnostics["_jam_state"]
+    idx = term._cache.aod_band_idx
+
+    def aod(scale):
+        aer2 = aer.copy(r_wet=aer.r_wet * scale)
+        _, d = term(state, {**diagnostics, "_jam_state": aer2}, None, None)
+        return jnp.sum(d["aerosol"].aod_sw_per_band[idx])
+    return aod
+
+
+def test_interpolated_derivative_changes_no_optics_value():
+    """The derivative switch leaves every published optics field bit for bit."""
+    spec, state, diagnostics, band = _spread_radius_setup()
+    outs = []
+    for flag in (True, False):
+        term = HamLutOpticsTerm(spec=spec, tables=default_ham_mie_tables(), interpolated_derivative=flag)
+        term.cache_band_config(band)
+        outs.append(jax.jit(lambda st, dg, t=term: t(st, dg, None, None)[1]["_jam_optics"])(state, diagnostics))
+    for a, b in zip(jax.tree_util.tree_leaves(outs[0]), jax.tree_util.tree_leaves(outs[1])):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    # The slope channels ride only on a term that differentiates through them.
+    assert all(lut.node_slopes is None for lut in term._ham_tables.values())
+
+
+def test_default_term_carries_the_slope_channels():
+    spec, *_ = _spread_radius_setup()
+    term = HamLutOpticsTerm(spec=spec, tables=default_ham_mie_tables())
+    assert all(lut.node_slopes is not None for lut in term._ham_tables.values())
+
+
+def test_aod_derivative_wrt_wet_radius_follows_the_finite_amplitude_slope():
+    """The optical depth's response to particle size: zero under the lookup's
+
+    exact derivative, and with the interpolated derivative (the default) the
+    slope that a finite change of the wet radius produces across the table's
+    bins, here over columns whose radii span many of them.
+    """
+    spec, state, diagnostics, band = _spread_radius_setup()
+    one = jnp.asarray(1.0)
+    exact_term = HamLutOpticsTerm(spec=spec, tables=default_ham_mie_tables(), interpolated_derivative=False)
+    exact_term.cache_band_config(band)
+    assert float(jax.jvp(_aod_of_radius_scale(exact_term, state, diagnostics), (one,), (one,))[1]) == 0.0
+    term = HamLutOpticsTerm(spec=spec, tables=default_ham_mie_tables(), interpolated_derivative=True)
+    term.cache_band_config(band)
+    aod = _aod_of_radius_scale(term, state, diagnostics)
+    tangent = float(jax.jvp(aod, (one,), (one,))[1])
+    h = 0.05
+    finite = float(aod(one + h) - aod(one - h)) / (2 * h)
+    assert tangent > 0.0
+    np.testing.assert_allclose(tangent, finite, rtol=0.1)

@@ -2751,7 +2751,8 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
         ValueError: if ``cfg.sensitivity`` is incomplete or names something the
             model does not have, or if ``acceptance.enforce`` is true and any
             objective/horizon pair is resolved but not informative or has a
-            non-finite tangent.
+            non-finite tangent (the median over the tangent members), or if ``sensitivity.tangent.members`` is not
+            between 1 and ``sensitivity.finite_difference.members``.
 
     """
     from jcm import sensitivity as S
@@ -2765,6 +2766,14 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
             "control: e.g. sensitivity=sst-offset (see jcm/config/sensitivity/), "
             "or set sensitivity.control.kind and sensitivity.objectives.")
     fd_cfg = scfg.get("finite_difference", {})
+    members = int(fd_cfg.get("members", 4))
+    tangent_members = int((scfg.get("tangent") or {}).get("members", 1))
+    if not 1 <= tangent_members <= members:
+        raise ValueError(
+            f"sensitivity.tangent.members must be between 1 and "
+            f"sensitivity.finite_difference.members ({members}), got "
+            f"{tangent_members}: each tangent member starts from the initial "
+            "state of one finite-difference member.")
     acc = scfg.get("acceptance", {})
     fixed = scfg.get("fixed_meteorology", {}) or {}
 
@@ -2784,7 +2793,9 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
     carry = init_kwargs.get("initial_physics_state", carry)
 
     grid = sc.grid_geometry(model.coords)
-    objective = sc.objectives_from_specs(model, grid, scfg.get("objectives") or [])
+    objective_specs = scfg.get("objectives") or []
+    objective = sc.objectives_from_specs(model, grid, objective_specs)
+    enforce_by_name, gap_by_name = sc.objective_enforcement(objective_specs)
     sc.validate_objective(objective, state, carry)
     binding = S.split_parameters(model.physics)
     control = sc.build_control(scfg["control"], grid, binding.values)
@@ -2793,7 +2804,9 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
     if fixed.get("keep_terms") is not None:
         physics, detach_state, detach_carry = S.fixed_meteorology(
             model, keep_terms=fixed["keep_terms"],
-            keep_tracers=fixed.get("keep_tracers") or ())
+            keep_tracers=fixed.get("keep_tracers") or (),
+            close_coupled_tracers=bool(
+                fixed.get("close_coupled_tracers", True)))
         rollout_kwargs = {"physics": physics, "detach_state": detach_state,
                           "detach_carry": detach_carry}
     sc.require_live_control(
@@ -2807,18 +2820,26 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
     result = sc.run_check(
         rollout, state, carry, control.theta, control.direction,
         horizons_steps=steps, fd_step=float(fd_cfg.get("step", 0.01)),
-        members=int(fd_cfg.get("members", 4)),
+        members=members, tangent_members=tangent_members,
         amplitude=float(fd_cfg.get("amplitude", 1e-6)),
         seed=int(fd_cfg.get("seed", 0)),
         factor=float(acc.get("factor", 2.0)),
-        noise_multiple=float(acc.get("noise_multiple", 3.0)))
+        noise_multiple=float(acc.get("noise_multiple", 3.0)),
+        enforce=enforce_by_name, known_gaps=gap_by_name)
 
     output_path = _sensitivity_output_path(cfg)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     result.to_dataset().to_netcdf(output_path)
     logger.info("sensitivity check (%s) written to %s\n%s",
                    control.description, output_path, result.summary())
+    # Only enforced objectives can fail the run; a known gap stays in the
+    # table and the log without blocking the use case it belongs to.
     failures = result.failures()
+    exempt = [f for f in result.failures(include_unenforced=True)
+              if f not in failures]
+    if acc.get("enforce", False) and exempt:
+        logger.info("sensitivity check: not enforced (known gap): %s",
+                    "; ".join(f"{name} at day {day:g}" for name, day in exempt))
     if acc.get("enforce", False) and failures:
         listing = "; ".join(f"{name} at day {day:g}" for name, day in failures)
         raise ValueError(

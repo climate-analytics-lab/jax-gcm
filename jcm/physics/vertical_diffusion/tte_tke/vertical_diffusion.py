@@ -36,6 +36,7 @@ from jcm.physics.surface.slim.slim_term import (
     column_properties as slim_column_properties,
     resolve_state as slim_resolve_state,
 )
+from jcm.guarded_math import scale_derivative_tree
 from .vertical_diffusion_types import (
     VDiffState, VDiffParameters, VDiffTendencies, VDiffDiagnostics,
     LandBalanceInputs, SurfaceTiles, InterfaceConductances, SlimColumnInputs,
@@ -218,6 +219,25 @@ def prepare_vertical_diffusion_state(
     )
 
 
+# Fields of ``VDiffState`` that stay differentiated through the live state in
+# the interior closure: inputs that carry a parameter's derivative (the
+# roughness lengths and wetness) or the surface boundary rather than the
+# interior trajectory state.
+_LIVE_CLOSURE_INPUTS = frozenset({
+    "roughness_length", "roughness_heat", "surface_wetness", "surface_fraction",
+    "surface_temperature", "ocean_u", "ocean_v"})
+
+
+def _scale_interior_state_derivative(state: VDiffState, scale: float) -> VDiffState:
+    """``state`` with the derivative of its interior fields weighted by ``scale``."""
+    if scale == 1.0:
+        return state
+    return state._replace(**{
+        name: scale_derivative_tree(value, scale)
+        for name, value in state._asdict().items()
+        if name not in _LIVE_CLOSURE_INPUTS and value is not None})
+
+
 @functools.partial(jax.jit, static_argnames=("couple_surface",))
 def vertical_diffusion_column(
     state: VDiffState,
@@ -254,6 +274,21 @@ def vertical_diffusion_column(
 
     """
     ncol, nlev = state.u.shape
+    # The interior closure is evaluated on the state it then diffuses, and a
+    # multi-step tangent through that feedback has a per-step gain above one,
+    # so derivatives of a long run grow although the forward model is stable.
+    # The closure therefore sees the trajectory state with its derivative
+    # weighted by ``closure_state_derivative_scale`` (0 by default: the closure
+    # is differentiated at the frozen state); its parameters keep their
+    # derivative, forward values are unchanged, and a scale of 1 is the exact
+    # derivative. ``live_state`` is restored after the closure, so the implicit
+    # solve and the surface exchange stay differentiated through the live state.
+    # The roughnesses and wetness (functions of parameters), the tile geometry
+    # and the surface and ocean-current inputs are not trajectory state of the
+    # interior and stay live.
+    live_state = state
+    state = _scale_interior_state_derivative(
+        state, params.closure_state_derivative_scale)
     # One moist, cloud-weighted interior buoyancy and squared shear per
     # interface, as ECHAM forms them (``zbuoy``/``zshear``, vdiff.f90
     # l.777-799): the Richardson number and the TKE source of the closure both
@@ -282,6 +317,7 @@ def vertical_diffusion_column(
         ri=ri.T, prev_tke=state.tke.T[:-1], prev_thv_variance=state.thv_variance.T[:-1],
         friction_velocity=u_star_prev, coriolis=coriolis, dt=dt, params=params,
     )
+    state = live_state
     zero_row = jnp.zeros((ncol, 1), state.u.dtype)
     km = jnp.concatenate([closure.km.T, zero_row], axis=1)
     kh = jnp.concatenate([closure.kh.T, zero_row], axis=1)

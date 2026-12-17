@@ -214,6 +214,53 @@ class TestEvaporationFactor:
             np.testing.assert_allclose(f[1:], 0.5)                     # enough water; dew
 
 
+class TestEvaporationCapDerivatives:
+    """The limiter's ``available/demand`` has no derivative blow-up as demand vanishes."""
+
+    @pytest.mark.parametrize("demand", [0.0, 1e-38, 1e-30, 1e-25, sl._EVAPORATION_DEMAND_HOLD, 1e-3])
+    @pytest.mark.parametrize("avail", [0.0, 1e-30, 1e-12, 0.5, float("inf")])
+    def test_derivatives_are_finite_and_values_unchanged(self, demand, avail):
+        factor = jnp.float32(0.5)
+        # ``rate * dt * factor = demand``.
+        rate = jnp.float32(demand / (0.5 * DT))
+        water = jnp.float32(avail)
+
+        f = jax.jit(lambda a, b, w: sl.cap_evaporation_factor(a, b, w, DT))
+        ones = (jnp.float32(1.0),) * 3
+        _, jv = jax.jvp(f, (factor, rate, water), ones)
+        g = jax.grad(f, argnums=(0, 1, 2))(factor, rate, water)
+        assert np.isfinite(float(jv))
+        # The derivative with respect to a bucket of infinite size is
+        # structurally zero; ``inf`` as a primal is not differentiated through.
+        assert all(np.isfinite(float(x)) for x in (g[0], g[1]))
+
+        def plain(a, b, w):
+            dem = a * b * DT
+            av = jnp.maximum(w, 0.0)
+            over = dem > av
+            return a * jnp.where(over, av / jnp.where(over, dem, 1.0), 1.0)
+        np.testing.assert_array_equal(np.asarray(f(factor, rate, water)),
+                                      np.asarray(jax.jit(plain)(factor, rate, water)))
+
+    def test_slope_with_respect_to_the_water_is_held_for_a_vanishing_demand(self):
+        factor, rate = jnp.float32(0.5), jnp.float32(1e-25 / (0.5 * DT))
+        f = lambda w: sl.cap_evaporation_factor(factor, rate, w, DT)  # noqa: E731
+        assert float(jax.grad(f)(jnp.float32(0.0))) == 0.0
+        # The bare quotient's slope is 1/demand, ~1e25 here, a factor that
+        # overflows float32 within an operation or two of the next layer.
+        def old(w):
+            dem = factor * rate * DT
+            return factor * w / dem
+        assert float(jax.grad(old)(jnp.float32(0.0))) > 1e20
+
+    def test_slope_is_the_true_one_above_the_hold(self):
+        factor, rate = jnp.float32(0.5), jnp.float32(1e-5)
+        dem = float(factor * rate * DT)
+        g = jax.grad(lambda w: sl.cap_evaporation_factor(factor, rate, w, DT))(
+            jnp.float32(0.5 * dem))
+        np.testing.assert_allclose(float(g), 0.5 / dem, rtol=1e-5)
+
+
 class TestMelt:
 
     def test_melt_returns_the_surface_to_the_freezing_point_within_the_snow(self):

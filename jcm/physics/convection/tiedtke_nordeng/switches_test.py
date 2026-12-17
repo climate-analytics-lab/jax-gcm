@@ -10,6 +10,8 @@ pinned against ECHAM's comparison, strict or inclusive, at the threshold
 itself.
 """
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -25,13 +27,22 @@ from jcm.physics.convection.tiedtke_nordeng.switches import (
     threshold_pair,
     threshold_switch,
 )
-from jcm.physics.convection.tiedtke_nordeng.types import ConvectionParameters
+from jcm.physics.convection.tiedtke_nordeng.types import (
+    SURROGATE_WIDTH_FIELDS,
+    ConvectionParameters,
+)
 from jcm.physics.surrogate_gradient import with_surrogate_gradient
 from jcm.testing import check_gradients, check_surrogate_gradient
 
 _DEFAULT = ConvectionParameters.default()
-_ASCENT_WIDTHS = (_DEFAULT.ascent_condensate_width,
-                  _DEFAULT.ascent_buoyancy_width,
+# These tests are of the logistic surrogates, so the plume on/off gates are
+# given their logistic widths explicitly: their default width is 0, the exact
+# step.
+_CONDENSATE_LOGISTIC_WIDTH = 1.0e-8
+_BUOYANCY_LOGISTIC_WIDTH = 0.01
+_EXCESS_LOGISTIC_WIDTH = 0.1
+_ASCENT_WIDTHS = (_CONDENSATE_LOGISTIC_WIDTH,
+                  _BUOYANCY_LOGISTIC_WIDTH,
                   _DEFAULT.ascent_mass_flux_width)
 
 
@@ -44,6 +55,32 @@ def _ascent_args(n=41, seed=0):
     mfub = jnp.asarray(rng.uniform(1e-3, 5e-2, n))
     mfu = mfub * jnp.asarray(rng.uniform(0.0, 0.03, n))
     return cond, zbuo, mfu, mfub
+
+
+def test_plume_gate_widths_default_to_the_reference_derivative():
+    """Every plume on/off gate defaults to width 0, and the widths are static."""
+    gates = ("ascent_condensate_width", "ascent_buoyancy_width",
+             "deep_convergence_width", "sub_cloud_supply_width",
+             "cloud_base_excess_width")
+    static = {f.name for f in dataclasses.fields(_DEFAULT)
+              if not f.metadata.get("pytree_node", True)}
+    for name in gates:
+        assert getattr(_DEFAULT, name) == 0.0, name
+        assert name in static and name in SURROGATE_WIDTH_FIELDS, name
+    assert len(jax.tree_util.tree_leaves(_DEFAULT)) == (
+        len(dataclasses.fields(_DEFAULT)) - len(static))
+
+
+def test_defaults_keep_the_reference_derivative_of_the_buoyancy_gate():
+    """Zero width and no cloud-base interpolation: the step's zero derivative."""
+    assert _DEFAULT.ascent_buoyancy_width == 0.0
+    assert _DEFAULT.cloud_base_interpolation is False
+    zbuo = jnp.asarray([-0.003, 0.002])
+    np.testing.assert_array_equal(
+        jax.vmap(jax.grad(lambda d: threshold_switch(
+            d, _DEFAULT.ascent_buoyancy_width)))(zbuo), 0.0)
+    _, surrogate = threshold_pair(_BUOYANCY_LOGISTIC_WIDTH)
+    assert np.all(np.asarray(jax.vmap(jax.grad(surrogate))(zbuo)) > 1.0)
 
 
 class TestThresholdSwitch:
@@ -93,7 +130,7 @@ class TestThresholdSwitch:
 
 
 class TestRelativeThresholdSwitch:
-    width = _DEFAULT.cloud_base_excess_width
+    width = _EXCESS_LOGISTIC_WIDTH
 
     def test_value_is_echams_strict_comparison(self):
         floor = jnp.asarray(2.0e-4)

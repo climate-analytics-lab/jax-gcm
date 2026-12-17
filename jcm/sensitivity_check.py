@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "Grid", "grid_geometry", "resolve_path", "carry_mean", "tracer_burden",
     "column_water_vapour", "precipitation_rate", "objectives_from_specs",
+    "objective_enforcement",
     "validate_objective", "perturb_initial_state", "Control", "build_control",
     "require_live_control",
     "Verdict", "verdict", "SensitivityCheckResult", "run_check",
@@ -412,6 +413,63 @@ def _need(spec: Mapping, key: str, kind: str):
     return spec[key]
 
 
+def _enforcement(spec: Mapping) -> tuple[bool, str]:
+    """``(enforce, known_gap)`` of an objective spec, validated.
+
+    An objective that is known not to be informative for a tracked reason stays
+    in the table so the gap stays visible, but must not fail an enforced run.
+    The two keys are therefore tied together: a gap that is still enforced
+    contradicts itself, and an exemption without a reason cannot be audited.
+    """
+    name = spec.get("name")
+    enforce = spec.get("enforce", True)
+    gap = spec.get("known_gap")
+    if not isinstance(enforce, (bool, np.bool_)):
+        raise ValueError(f"objective {name!r}: enforce must be true or false; "
+                         f"got {enforce!r}.")
+    if gap is not None and not isinstance(gap, str):
+        raise ValueError(f"objective {name!r}: known_gap must be a string; "
+                         f"got {gap!r}.")
+    gap = gap or ""
+    if gap.strip() and enforce:
+        raise ValueError(f"objective {name!r} has a known_gap but is still "
+                         "enforced; set enforce: false.")
+    if not enforce and not gap.strip():
+        raise ValueError(f"objective {name!r} is not enforced; an exemption "
+                         "needs a non-empty known_gap saying why.")
+    return bool(enforce), gap.strip()
+
+
+def objective_enforcement(specs: Sequence[Mapping]
+                          ) -> tuple[dict[str, bool], dict[str, str]]:
+    """Per-name ``enforce`` flags and ``known_gap`` texts of objective specs.
+
+    Keyed by name because the engine orders objectives by the key order of the
+    dict the objective returns (sorted), not by the order of the specs.
+
+    Parameters
+    ----------
+    specs : sequence of mapping
+        Objective specifications, as for :func:`objectives_from_specs`.
+
+    Returns
+    -------
+    enforce, known_gaps : dict
+        ``name -> bool`` (default True) and ``name -> str`` (default ``""``),
+        for :func:`run_check`.
+
+    Raises
+    ------
+    ValueError
+        If ``known_gap`` is given without ``enforce: false``, or
+        ``enforce: false`` without a non-empty ``known_gap``.
+
+    """
+    pairs = {spec.get("name"): _enforcement(spec) for spec in specs}
+    return ({n: e for n, (e, _) in pairs.items()},
+            {n: g for n, (_, g) in pairs.items()})
+
+
 #: Objective kinds accepted by :func:`objectives_from_specs`.
 OBJECTIVE_KINDS = ("carry_mean", "tracer_burden", "column_water_vapour",
                    "precipitation")
@@ -424,7 +482,9 @@ def objectives_from_specs(model, grid: Grid, specs: Sequence[Mapping]
     Each spec has ``name``, ``kind`` (one of :data:`OBJECTIVE_KINDS`) and the
     keys of the matching builder: ``carry_mean`` takes ``path``;
     ``tracer_burden`` takes ``tracers``; ``precipitation`` takes an optional
-    ``components`` list; all take optional ``box`` and ``scale``.
+    ``components`` list; all take optional ``box`` and ``scale``, and an
+    optional ``enforce`` (default true) with ``known_gap`` (see
+    :func:`objective_enforcement`).
 
     Parameters
     ----------
@@ -441,7 +501,8 @@ def objectives_from_specs(model, grid: Grid, specs: Sequence[Mapping]
     Raises
     ------
     ValueError
-        On an empty list, an unknown kind, a missing key or a duplicate name.
+        On an empty list, an unknown kind, a missing key, a duplicate name or
+        an inconsistent ``enforce``/``known_gap`` pair.
 
     """
     if not specs:
@@ -456,6 +517,7 @@ def objectives_from_specs(model, grid: Grid, specs: Sequence[Mapping]
         if kind not in OBJECTIVE_KINDS:
             raise ValueError(f"objective {name!r} has unknown kind {kind!r}; "
                              f"valid kinds: {list(OBJECTIVE_KINDS)}.")
+        _enforcement(spec)
         box, scale = spec.get("box"), spec.get("scale")
         if kind == "carry_mean":
             fn = carry_mean(grid, _need(spec, "path", kind), box=box,
@@ -804,7 +866,18 @@ class SensitivityCheckResult:
     value : numpy.ndarray
         Objective of the unperturbed member-0 run.
     tangent : numpy.ndarray
-        Tangent along ``direction`` (NaN at horizons the tangent did not reach).
+        Tangent along ``direction``: the median over the tangent members that
+        are finite at the horizon. NaN where fewer than ``ceil(n / 2)`` of the
+        ``n`` tangent members reached the horizon finite, so a median is never
+        formed from a minority.
+    tangent_by_member : numpy.ndarray
+        ``(objective, horizon, tangent_member)``: each tangent member's own
+        tangent, NaN where it did not reach the horizon.
+    single_informative : numpy.ndarray
+        ``(objective, horizon)`` integer count of the tangent members whose own
+        tangent passes the informative test of :func:`verdict` (same factor
+        band and sign, against the same ensemble-mean finite difference);
+        zero where the pair is not resolved.
     fd : numpy.ndarray
         Central finite difference of each member.
     twin : numpy.ndarray
@@ -816,15 +889,37 @@ class SensitivityCheckResult:
     resolved, informative : numpy.ndarray
         Boolean verdicts, see :func:`verdict`.
     first_nonfinite_step : int
-        First step at which the tangent state had a non-finite entry, or -1.
+        Earliest step, over the tangent members, at which a tangent state had
+        a non-finite entry, or -1.
     tangent_growth : numpy.ndarray
-        Per horizon, RMS of the dycore-state tangent (root of the summed
-        per-leaf mean squares) relative to the first horizon; NaN where the
-        tangent did not reach the horizon.
+        Per horizon, the median over the dycore-state leaves of
+        ``tangent_growth_by_leaf``; NaN where the tangent did not reach the
+        horizon.
+    state_leaves : tuple of str
+        Names of the dycore-state leaves, the rows of
+        ``tangent_growth_by_leaf``.
+    tangent_growth_by_leaf : numpy.ndarray
+        ``(state leaf, horizon)``: RMS of each state leaf's tangent relative
+        to that leaf's own RMS at the first horizon. The leaves have different
+        units (a number concentration per kilogram is ten or more decades
+        above a mixing ratio), so each is normalised by itself and no sum over
+        leaves is formed: an unscaled sum reports only the leaf with the
+        largest numbers. Each tangent member is normalised by its own first
+        horizon and the entry is the median over the members; NaN for a leaf
+        that no member has a growth for (zero at the first horizon, or the
+        horizon not reached).
     members : int
         Ensemble size.
+    tangent_members : int
+        Number of ensemble members a tangent was taken on.
     fd_step, factor, noise_multiple : float
         The settings used.
+    enforced : numpy.ndarray
+        Boolean, one per objective; ``failures`` lists only the pairs of
+        enforced objectives. All true when not given.
+    known_gaps : tuple of str
+        One per objective; the tracked reason an unenforced objective is
+        exempt, empty for an enforced one.
 
     """
 
@@ -833,6 +928,8 @@ class SensitivityCheckResult:
     dt_seconds: float
     value: np.ndarray
     tangent: np.ndarray
+    tangent_by_member: np.ndarray
+    single_informative: np.ndarray
     fd: np.ndarray
     twin: np.ndarray
     fd_mean: np.ndarray
@@ -843,10 +940,26 @@ class SensitivityCheckResult:
     informative: np.ndarray
     first_nonfinite_step: int
     tangent_growth: np.ndarray
+    state_leaves: tuple
+    tangent_growth_by_leaf: np.ndarray
     members: int
+    tangent_members: int
     fd_step: float
     factor: float
     noise_multiple: float
+    enforced: np.ndarray | None = None
+    known_gaps: tuple | None = None
+
+    def __post_init__(self):
+        """Default to every objective enforced, and check the lengths."""
+        n = len(self.objectives)
+        self.enforced = (np.ones(n, bool) if self.enforced is None
+                         else np.asarray(self.enforced, bool))
+        self.known_gaps = (("",) * n if self.known_gaps is None
+                           else tuple(self.known_gaps))
+        if self.enforced.shape != (n,) or len(self.known_gaps) != n:
+            raise ValueError("enforced and known_gaps need one entry per "
+                             f"objective ({n}).")
 
     @property
     def horizons_days(self) -> np.ndarray:
@@ -857,14 +970,18 @@ class SensitivityCheckResult:
         """``[objective, horizon]`` mask of tangents that are not finite."""
         return ~np.isfinite(self.tangent)
 
-    def failures(self) -> list[tuple[str, float]]:
+    def failures(self, *, include_unenforced: bool = False
+                 ) -> list[tuple[str, float]]:
         """``(objective, horizon in days)`` pairs that fail the check.
 
         A pair fails when its ensemble mean is resolved but the tangent is not
         informative, or when its tangent is not finite. Unresolved pairs do
-        not fail.
+        not fail. Objectives marked as not enforced (a known gap) are left out
+        unless ``include_unenforced`` is true.
         """
         bad = (self.resolved & ~self.informative) | self.tangent_nonfinite()
+        if not include_unenforced:
+            bad = bad & self.enforced[:, None]
         days = self.horizons_days
         return [(self.objectives[i], float(days[j]))
                 for i, j in zip(*np.nonzero(bad))]
@@ -873,38 +990,57 @@ class SensitivityCheckResult:
         """Return the result as an ``xarray.Dataset``.
 
         Dimensions ``objective``, ``horizon`` (steps, with the coordinate
-        ``horizon_days``) and ``member``; scalars are attributes.
+        ``horizon_days``), ``member`` and ``tangent_member``; scalars are
+        attributes.
         """
         oh, ohm = ("objective", "horizon"), ("objective", "horizon", "member")
         coords = {"objective": list(self.objectives),
                   "horizon": self.horizons_steps,
                   "horizon_days": ("horizon", self.horizons_days),
-                  "member": np.arange(self.members)}
+                  "member": np.arange(self.members),
+                  "tangent_member": np.arange(self.tangent_members)}
         data = {
             "value": (oh, self.value), "tangent": (oh, self.tangent),
+            "tangent_by_member": (("objective", "horizon", "tangent_member"),
+                                  self.tangent_by_member),
             "fd": (ohm, self.fd), "twin": (ohm, self.twin),
             "fd_mean": (oh, self.fd_mean), "fd_stderr": (oh, self.fd_stderr),
             "twin_spread": (oh, self.twin_spread), "ratio": (oh, self.ratio),
             # netCDF has no boolean type; the verdicts are stored as int8.
             "resolved": (oh, self.resolved.astype(np.int8)),
             "informative": (oh, self.informative.astype(np.int8)),
+            "single_informative": (oh, self.single_informative.astype(np.int8)),
+            "enforced": (("objective",), self.enforced.astype(np.int8)),
+            "known_gap": (("objective",),
+                          np.array(self.known_gaps, dtype=str)),
             "tangent_growth": (("horizon",), self.tangent_growth),
+            "tangent_growth_by_leaf": (("state_leaf", "horizon"),
+                                       self.tangent_growth_by_leaf),
         }
+        coords["state_leaf"] = list(self.state_leaves)
         return xr.Dataset(data, coords=coords, attrs={
             "first_nonfinite_step": int(self.first_nonfinite_step),
+            "tangent_members": int(self.tangent_members),
             "dt_seconds": float(self.dt_seconds),
             "fd_step": float(self.fd_step), "factor": float(self.factor),
             "noise_multiple": float(self.noise_multiple),
-            "description": ("tangent versus ensemble-mean central finite "
+            "description": ("tangent (median over tangent_members "
+                            "trajectories) versus ensemble-mean central finite "
                             "difference; informative = resolved, same sign, "
                             "ratio within factor"),
         })
 
     def summary(self) -> str:
         """Fixed-width table of every objective and horizon for the log."""
+        many = self.tangent_members > 1
         head = (f"{'objective':<28}{'day':>7}{'value':>13}{'tangent':>13}"
-                f"{'fd mean':>13}{'stderr':>12}{'ratio':>8}  verdict")
+                f"{'fd mean':>13}{'stderr':>12}{'ratio':>8}"
+                + (f"{'k/N':>6}" if many else "") + "  verdict")
         lines = [head, "-" * len(head)]
+        if many:
+            lines.insert(0, f"tangent: median over {self.tangent_members} "
+                            "ensemble members; k/N = members informative on "
+                            "their own")
         for i, name in enumerate(self.objectives):
             for j, day in enumerate(self.horizons_days):
                 if not np.isfinite(self.tangent[i, j]):
@@ -919,7 +1055,10 @@ class SensitivityCheckResult:
                     f"{name:<28}{day:>7.3f}{self.value[i, j]:>13.5g}"
                     f"{self.tangent[i, j]:>13.5g}{self.fd_mean[i, j]:>13.5g}"
                     f"{self.fd_stderr[i, j]:>12.3g}{self.ratio[i, j]:>8.2f}"
-                    f"  {word}")
+                    + (f"{f'{int(self.single_informative[i, j])}/{self.tangent_members}':>6}"
+                       if many else "")
+                    + f"  {word}"
+                    + ("" if self.enforced[i] else " (not enforced)"))
         n_res = int(self.resolved.sum())
         lines.append("-" * len(head))
         first = (self.first_nonfinite_step if self.first_nonfinite_step >= 0
@@ -931,7 +1070,19 @@ class SensitivityCheckResult:
             f"first non-finite tangent step: {first}")
         growth = ", ".join(f"{d:g} d: {g:.3g}" for d, g in
                            zip(self.horizons_days, self.tangent_growth))
-        lines.append(f"state tangent RMS growth vs first horizon: {growth}")
+        lines.append("state tangent RMS growth vs first horizon, median over "
+                     f"state leaves: {growth}")
+        by_leaf = self.tangent_growth_by_leaf
+        if by_leaf.size and np.isfinite(by_leaf[:, -1]).any():
+            # The leaf that grew most by the last horizon names where an
+            # amplifier acts, which the median is built not to show.
+            i = int(np.nanargmax(by_leaf[:, -1]))
+            worst = ", ".join(f"{d:g} d: {g:.3g}" for d, g in
+                              zip(self.horizons_days, by_leaf[i]))
+            lines.append(f"largest growth, {self.state_leaves[i]}: {worst}")
+        lines.extend(f"{name}: not enforced, {gap}" for name, gap, on in
+                     zip(self.objectives, self.known_gaps, self.enforced)
+                     if not on)
         return "\n".join(lines)
 
 
@@ -956,27 +1107,72 @@ def _shift(theta, direction, h: float):
         theta, direction)
 
 
-def _state_growth(res, horizons: np.ndarray) -> np.ndarray:
-    """State-tangent RMS at each horizon relative to the first, NaN if unreached."""
+def _state_growth(res, horizons: np.ndarray) -> tuple[tuple, np.ndarray]:
+    """Per state leaf, tangent RMS at each horizon relative to the first.
+
+    Returns the leaf names and a ``(leaf, horizon)`` array. Each leaf is
+    normalised by its own RMS at the first horizon, because the leaves carry
+    different units; the entry is NaN where the horizon was not reached or
+    the leaf's tangent is zero or non-finite at the first horizon.
+    """
     idx = [i for i, n in enumerate(res.leaf_names) if n.startswith("state")]
+    names = tuple(res.leaf_names[i] for i in idx)
+    out = np.full((len(idx), len(horizons)), np.nan)
     if not idx or res.monitor.shape[0] == 0:
-        return np.full(len(horizons), np.nan)
-    rms = np.sqrt((res.monitor[:, idx, 1].astype(float) ** 2).sum(axis=1))
-    g = _at(res.steps_run, rms, horizons)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return g / g[0] if np.isfinite(g[0]) else np.full(len(horizons), np.nan)
+        return names, out
+    for row, i in enumerate(idx):
+        g = _at(res.steps_run, res.monitor[:, i, 1].astype(float), horizons)
+        if np.isfinite(g[0]) and g[0] > 0:
+            out[row] = g / g[0]
+    return names, out
+
+
+def _median_growth(by_leaf: np.ndarray) -> np.ndarray:
+    """Median over leaves of the per-leaf growth, NaN where no leaf has one."""
+    out = np.full(by_leaf.shape[1], np.nan)
+    for j in range(by_leaf.shape[1]):
+        col = by_leaf[:, j]
+        col = col[np.isfinite(col)]
+        if col.size:
+            out[j] = np.median(col)
+    return out
+
+
+def _median_over_members(by_member: np.ndarray) -> np.ndarray:
+    """Median over the last axis of the finite members, NaN for a minority.
+
+    An entry is NaN unless at least ``ceil(n / 2)`` of the ``n`` members are
+    finite there, so that a median is never formed from a minority of the
+    members (a tangent that reached the horizon on one trajectory of six says
+    little about the typical one).
+    """
+    n = by_member.shape[-1]
+    finite = np.isfinite(by_member)
+    out = np.full(by_member.shape[:-1], np.nan)
+    for idx in np.ndindex(*out.shape):
+        col = by_member[idx][finite[idx]]
+        if col.size and col.size >= -(-n // 2):
+            out[idx] = np.median(col)
+    return out
 
 
 def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
               fd_step: float, members: int = 4, amplitude: float = 1e-6,
               seed: int = 0, factor: float = 2.0, noise_multiple: float = 3.0,
               start_time=None, start_step: int = 0,
-              perturb: Callable | None = None) -> SensitivityCheckResult:
+              perturb: Callable | None = None,
+              tangent_members: int = 1, enforce: Mapping | None = None,
+              known_gaps: Mapping | None = None) -> SensitivityCheckResult:
     """Compare a multi-step tangent with the ensemble finite difference.
 
-    One tangent rollout on member 0 along ``direction`` (it stops at its first
-    non-finite step, which is recorded; the finite differences carry on), and
-    for each member ``m`` two primal rollouts at ``theta +- fd_step * direction``
+    One tangent rollout along ``direction`` on each of the first
+    ``tangent_members`` members, from the initial state that member's finite
+    differences start from (each stops at its first non-finite step, which is
+    recorded; the finite differences carry on). The reported tangent is the
+    median over those members: the tangent of one trajectory can be dominated
+    by a single column for a few steps, at a time that differs between
+    trajectories that differ by round-off, and a median over trajectories
+    discards that where a mean does not. For each member ``m`` two primal rollouts at ``theta +- fd_step * direction``
     from the initial state of member ``m`` (member 0 unperturbed, the others
     with the initial-condition noise of :func:`perturb_initial_state`). The
     objective of the unperturbed run of each member (the noise twin) is the
@@ -1013,6 +1209,15 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
         ``perturb(state, member_seed) -> state`` replacing the default
         initial-condition perturbation (for a dycore whose state
         :func:`perturb_initial_state` does not support).
+    tangent_members : int
+        Number of members (the first ones) a tangent is taken on, from 1 to
+        ``members``; each costs one more tangent rollout.
+    enforce, known_gaps : mapping, optional
+        ``name -> bool`` and ``name -> str`` from
+        :func:`objective_enforcement`. Keyed by name because the result orders
+        objectives as the objective function returns them (sorted). Objectives
+        not named are enforced with no gap; a name the objective does not
+        return is an error.
 
     Returns
     -------
@@ -1021,11 +1226,16 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     Raises
     ------
     ValueError
-        If ``members < 1``, ``fd_step`` is zero or the horizons are invalid.
+        If ``members < 1``, ``tangent_members`` is outside ``1..members``,
+        ``fd_step`` is zero or the horizons are invalid.
 
     """
     if members < 1:
         raise ValueError("members must be at least 1.")
+    if not 1 <= tangent_members <= members:
+        raise ValueError(
+            f"tangent_members must be between 1 and members ({members}), "
+            f"got {tangent_members}.")
     if fd_step == 0:
         raise ValueError("fd_step must be non-zero.")
     horizons = np.unique(np.asarray(list(horizons_steps), dtype=int))
@@ -1038,25 +1248,57 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     kw = dict(n_steps=n_steps, record_steps=horizons, start_time=start_time,
               start_step=start_step)
 
-    logger.info("sensitivity check: tangent on member 0 (%d steps)", n_steps)
-    tan = rollout.tangent(state, carry, theta, dtheta=direction,
-                          stop_on_nonfinite=True, **kw)
-    names = tuple(tan.objective)
-    value = np.stack([_at(tan.steps, tan.objective[n], horizons) for n in names])
-    tangent = np.stack([_at(tan.steps, tan.d_objective[n], horizons)
-                        for n in names])
-    first_bad = tan.first_nonfinite_step()
-    growth = _state_growth(tan, horizons)
+    # Each member's initial state is built once, for both its tangent and its
+    # finite differences.
+    initial = {0: state}
+
+    def initial_state(m):
+        if m not in initial:
+            initial[m] = perturb(state, seed + m)
+        return initial[m]
+
+    names = None
+    by_member, firsts, growths = [], [], []
+    for m in range(tangent_members):
+        logger.info("sensitivity check: tangent, member %d of %d (%d steps)",
+                    m + 1, tangent_members, n_steps)
+        tan = rollout.tangent(initial_state(m), carry, theta, dtheta=direction,
+                              stop_on_nonfinite=True, **kw)
+        names = tuple(tan.objective)
+        if m == 0:
+            value = np.stack([_at(tan.steps, tan.objective[n], horizons)
+                              for n in names])
+        by_member.append(np.stack([_at(tan.steps, tan.d_objective[n], horizons)
+                                   for n in names]))
+        bad = tan.first_nonfinite_step()
+        if bad is not None:
+            firsts.append(int(bad))
+        state_leaves, growth = _state_growth(tan, horizons)
+        growths.append(growth)
+    tangent_by_member = np.stack(by_member, axis=2)
+    tangent = _median_over_members(tangent_by_member)
+    first_bad = min(firsts) if firsts else -1
+    growth_by_leaf = np.full_like(growths[0], np.nan)
+    for idx in np.ndindex(*growth_by_leaf.shape):
+        col = np.array([g[idx] for g in growths])
+        col = col[np.isfinite(col)]
+        if col.size:
+            growth_by_leaf[idx] = np.median(col)
 
     theta_p, theta_m = _shift(theta, direction, fd_step), \
         _shift(theta, direction, -fd_step)
     nO, nH = len(names), len(horizons)
+    enforce, known_gaps = dict(enforce or {}), dict(known_gaps or {})
+    unknown = (set(enforce) | set(known_gaps)) - set(names)
+    if unknown:
+        raise ValueError(f"enforce/known_gaps name objectives {sorted(unknown)} "
+                         f"that the objective does not return ({list(names)}).")
     fd = np.full((nO, nH, members), np.nan)
     twin = np.full((nO, nH, members), np.nan)
     for m in range(members):
         logger.info("sensitivity check: finite differences, member %d of %d",
                     m + 1, members)
-        x0 = state if m == 0 else perturb(state, seed + m)
+        x0 = initial_state(m)
         jp = rollout.primal(x0, carry, theta_p, **kw)
         jm = rollout.primal(x0, carry, theta_m, **kw)
         for i, n in enumerate(names):
@@ -1068,7 +1310,7 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
     twin_diff = None
     if members == 1:
         logger.info("sensitivity check: single member, extra twin rollout")
-        jt = rollout.primal(perturb(state, seed + 1), carry, theta, **kw)
+        jt = rollout.primal(initial_state(1), carry, theta, **kw)
         # Noise on a central difference is ~ |dJ| / (2 h) for a pair of runs
         # that differ by dJ at the same control.
         twin_diff = np.stack([
@@ -1076,13 +1318,26 @@ def run_check(rollout, state, carry, theta, direction, *, horizons_steps,
             for i, n in enumerate(names)])
     v = verdict(tangent, np.moveaxis(fd, 2, 0), factor=factor,
                 noise_multiple=noise_multiple, twin_diff=twin_diff)
+    fd_members = np.moveaxis(fd, 2, 0)
+    # Each member's own tangent through the same arithmetic as the median's.
+    single = np.zeros((nO, nH), dtype=int)
+    for k in range(tangent_members):
+        single += verdict(tangent_by_member[:, :, k], fd_members, factor=factor,
+                          noise_multiple=noise_multiple,
+                          twin_diff=twin_diff).informative
     with np.errstate(invalid="ignore"):
         spread = twin.std(axis=2, ddof=1) if members > 1 else np.zeros((nO, nH))
     return SensitivityCheckResult(
         objectives=names, horizons_steps=horizons,
-        dt_seconds=float(rollout._dt), value=value, tangent=tangent, fd=fd,
+        dt_seconds=float(rollout._dt), value=value, tangent=tangent,
+        tangent_by_member=tangent_by_member, single_informative=single, fd=fd,
         twin=twin, fd_mean=v.fd_mean, fd_stderr=v.noise, twin_spread=spread,
         ratio=v.ratio, resolved=v.resolved, informative=v.informative,
-        first_nonfinite_step=-1 if first_bad is None else int(first_bad),
-        tangent_growth=growth, members=members, fd_step=float(fd_step),
-        factor=float(factor), noise_multiple=float(noise_multiple))
+        first_nonfinite_step=first_bad,
+        tangent_growth=_median_growth(growth_by_leaf),
+        state_leaves=state_leaves, tangent_growth_by_leaf=growth_by_leaf,
+        members=members, tangent_members=tangent_members,
+        fd_step=float(fd_step),
+        factor=float(factor), noise_multiple=float(noise_multiple),
+        enforced=np.array([enforce.get(n, True) for n in names], bool),
+        known_gaps=tuple(known_gaps.get(n, "") for n in names))

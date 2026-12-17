@@ -73,6 +73,17 @@ it strongly typed, a different `jit` signature, and compile the step a second
 time for the recompute). The default segment length is
   the square root of the number of steps, which balances the recomputation
   against the stored states.
+  One step's reverse tape is the floor, and at T63L47 the radiation sets it:
+  of the 244 GiB that one step of `t63-echam-jam` asks for, 237 GiB is the
+  RRTMGP term's (per-g-point profiles of every column held at once) and every
+  other term together takes 18 GiB. `JCM_RRTMGP_COL_CHUNKS=8` in the
+  environment checkpoints the radiation in eight column blocks
+  ({doc}`rrtmgp_gpu_performance`); the adjoint then peaks at 42 GiB on an
+  80 GiB card and costs 2.2 s a step, against 0.39 s for the tangent, and
+  `grad · dθ` over six steps agrees with the tangent (optical depth to six
+  digits, sulfate burden to 0.2 %). On `t63-echam-2m` the same setting gives
+  a 32 GiB peak and 1.4 s a step, with `grad · dθ` of the cloud cover with
+  respect to `crt` within 0.2 % of the tangent.
 
 The clock advances as in `Model._run_from_state` and is not differentiated;
 integer and boolean leaves of the state and carry carry `float0` tangents.
@@ -100,6 +111,17 @@ without `jax.checkpoint`, since there is no reverse pass through it to bound;
 that also makes the detection of a pass-through diagnostic by object identity
 possible.
 
+A cut changes the stability of the linearisation as well as its content.
+Removing a term that damps a quantity leaves the tangent of that quantity
+undamped: on `t63-echam-jam`, detaching wet deposition and the aqueous sulfur
+chemistry makes the aerosol tangents about a thousand times those of the full
+derivative within 6 h and lets them grow roughly exponentially from there,
+through activation and the droplet number into the meteorology, by three to
+seven decades in 18 h depending on the trajectory. Such a derivative is finite but is no longer the
+response of anything; detach a term to remove an amplifier, check the growth
+monitor afterwards, and prefer [fixed meteorology](#fixed-meteorology), which
+keeps a chain with its sinks, for an aerosol response.
+
 Pass-through is decided by identity, not by value: a leaf counts as passed
 through only when the term returns the very array it received. A term that
 rebuilds a leaf it does not change is treated as producing it, so its derivative
@@ -120,21 +142,58 @@ the shipped physics:
 For a tracer-driven control such as an emission scale, the response of interest
 is the aerosol's, not the meteorology's. `fixed_meteorology(model, keep_terms,
 keep_tracers)` returns a physics with every term not in `keep_terms` detached,
-a `detach_state` that stop-gradients every dycore-state leaf except the named
+a `detach_state` that stop-gradients every dycore-state leaf except the kept
 tracers, and a `detach_carry` that does the same in the physics carry. The
 carry holds copies of the meteorology: the post-physics anchor (temperature,
 humidity and the tracers, written from the step-start state plus the physics
 tendencies, so a kept radiation or microphysics term puts a derivative into it)
 and the previous-step record. A cloud scheme differences the state against that
 anchor, so cutting only the state would leave one side of the difference
-differentiable. `Rollout` applies both cuts inside the step, so the forward,
-recompute, `jvp` and `vjp` programs all see them. The forward run is unchanged.
-The derivative flows only through the kept terms and the dycore's transport of
-the kept tracers, so the meteorology (winds, temperature, humidity, clouds) is a
-fixed background in the derivative. The tangent in this mode isolates the part
-that is the aerosol response from the part that is the growth of meteorological
-perturbations, which is what an aerosol-source control wants to read. A kept
-term still sees the meteorology through the forward values.
+differentiable. The forward run is unchanged. The derivative flows only through
+the kept terms and the dycore's transport of the kept tracers, so the
+meteorology (winds, temperature, humidity, clouds) is a fixed background in the
+derivative. The tangent in this mode isolates the part that is the aerosol
+response from the part that is the growth of meteorological perturbations,
+which is what an aerosol-source control wants to read. A kept term still sees
+the meteorology through the forward values.
+
+**The cut acts between steps.** `Rollout` differentiates the bare step and
+applies the two cuts in a small program of their own to the tangent between
+steps (in reverse mode to the cotangent of a step's output, the loss gradient
+at that step included). That is the derivative of the run whose every step ends
+in the cuts, and the differentiated step is the same compiled program with and
+without them. The alternative, the cuts inside the differentiated step, leaves
+part of the step's output tangent dead, and XLA's GPU compilation of that
+pruned program is not robust. Measured on an A100 at T63L47 with the modal
+aerosol: a tangent step took about 250 s with every aerosol tracer kept and
+twelve terms kept by name, and 80 s with a trilinear table derivative in the
+aerosol optics, against 0.4 s for the free-running tangent step; with the
+optics' node-slope derivative it stopped with `CUDA_ERROR_ILLEGAL_ADDRESS`.
+None of these happen on CPU or in the free-running step.
+
+**`keep_terms: all`.** With every term kept, only the cuts between steps fix
+the meteorology. Every one-step path is then exact: a kept tracer changes the
+optical depth, the radiative fluxes and the droplet number diagnosed in the
+same step, while the heating and the cloud water it changes do not reach the
+next step. This is the setting of the two aerosol configurations. A list of
+term names detaches the others whole and removes those one-step paths too.
+
+**Coupled tracer groups.** A term can declare groups of tracers it updates
+jointly (`PhysicsTerm.coupled_tracers()`), and with `close_coupled_tracers`
+(the default) a group one of whose members is kept is kept whole; the run log
+names the tracers added. A modal aerosol core declares its whole population,
+and M7 adds the sulfuric acid gas. The reason is that keeping part of a mode is
+not the derivative of any forward model. M7's redistribution between modes
+moves a fraction of every species of a mode together, so with the sulfate of a
+mode carried and its other species held, the transfer's tangent map has an
+eigenvalue above one. On `t63-echam-jam` with only the sulfur tracers kept, the
+tangent of the sulfate burden to an SO2 emission scale left the ensemble finite
+difference after day 1 (ratios 0.98 and -20 at days 1 and 3) and the
+nucleation-mode number tangent grew by 10^13 over a week; with the group
+closed the same ratios are 0.99 and 1.06 and the median growth of the state
+tangent over the week is 1.6. Cutting the insoluble modes instead, which the
+sulfur never enters as mass, is also wrong: the accumulation-mode number
+tangent is then three times the finite difference.
 
 ## The growth monitor
 
@@ -185,9 +244,24 @@ scored: the number of informative pairs, and the horizon at which they stop.
 `jcm.sensitivity_check.run_check` takes a `Rollout`, an initial state and
 carry, a base control value and a direction, and does the following.
 
-- One tangent rollout on the unperturbed member along the direction. If the
-  tangent goes non-finite the step is recorded and the tangent stops; the
-  finite differences carry on and fill every horizon.
+- One tangent rollout along the direction on each of the first
+  `tangent_members` members (default 1), each from the initial state that
+  member's finite differences start from. If a tangent goes non-finite the
+  step is recorded and that tangent stops; the finite differences carry on and
+  fill every horizon. The tangent of the check is the median over the
+  members' tangents. A tangent can be dominated by a single column for a few
+  steps, and the step at which that happens differs between trajectories that
+  differ by round-off, so one tangent is a noisy estimate of the derivative in
+  the same way one finite-difference pair is. A median over trajectories
+  discards a burst on a minority of them; a mean would be dragged by it. The
+  median is formed from the members that are finite at the horizon, and the
+  horizon is reported non-finite when fewer than `ceil(n / 2)` of the `n`
+  tangent members are finite there, so a median is never formed from a
+  minority. Every member's own tangent is kept (`tangent_by_member`), and
+  `single_informative` counts, per objective and horizon, the members whose own
+  tangent would pass the informative test; the summary shows it as `k/N`. Each
+  extra tangent member costs one more tangent rollout, about three forward
+  runs.
 - Two primal rollouts per member, at `theta +- h d`. Member 0 is unperturbed;
   member `m` adds nodal white noise of standard deviation `amplitude * 250 K`
   (default `amplitude = 1e-6`, 2.5e-4 K), spectrally truncated, to the
@@ -201,11 +275,18 @@ carry, a base control value and a direction, and does the following.
   members is measured, not assumed. With a single member, one extra rollout
   from a perturbed state supplies the twin that the resolution test needs.
 - The growth of the dycore-state tangent at each horizon relative to the first
-  horizon, and the first non-finite step.
+  horizon, and the first non-finite step. The growth is reported per state
+  leaf, each leaf's tangent RMS against its own value at the first horizon,
+  because the leaves carry different units: a number concentration per
+  kilogram sits ten or more decades above a mixing ratio, so an unscaled norm
+  over the whole state would report the number tracers alone. The summary
+  prints the median over leaves and names the leaf that grew most, which is
+  where an amplifier acts.
 
 The verdict arithmetic is a pure function of numbers (`verdict`), tested on
 hand-made values. The result is a dataclass with `to_dataset()`, an
-`xarray.Dataset` with dimensions `objective`, `horizon` and `member`, and a
+`xarray.Dataset` with dimensions `objective`, `horizon`, `member` and
+`tangent_member`, and a
 `summary()` table for the log.
 
 ### Objectives
@@ -245,17 +326,29 @@ run length.
 The control is `forcing_offset`, `forcing_scale` (optionally over a box, and
 over named entries of a dict-valued forcing) or `parameter` (optionally
 `relative`, so the finite difference is per fractional change, and over a box).
-Five named configurations ship: a uniform SST offset; the Tiedtke-Nordeng CAPE
-adjustment time; the Sundqvist critical relative humidity; the sea-salt
-emission scale over a stratocumulus box; and the anthropogenic SO2 emission
-scale over East Asia. The two aerosol files carry a commented
-`fixed_meteorology` block: the mode to enable when the aerosol response, rather
-than the full tangent, is the quantity wanted.
+Five named configurations ship: a uniform SST offset; the Tiedtke-Nordeng
+conversion coefficient of cloud water to precipitation; the Sundqvist critical
+relative humidity; the sea-salt emission scale over a stratocumulus box; and
+the anthropogenic SO2 emission scale over East Asia. The three two-moment
+configurations take the median over six tangent trajectories, and the two
+aerosol ones run at fixed meteorology with every term kept and take the median
+over three (see {doc}`bounded_multi_step_derivatives` for what each gives over
+a week and why).
 
 The mode writes the result dataset into the run directory and the summary to
 the log. With `acceptance.enforce: true` it then raises, after the dataset is
 written, listing the objective and horizon pairs that are resolved but not
-informative or whose tangent is not finite.
+informative or whose tangent, the median over the tangent members, is not
+finite. A tangent that goes non-finite on a minority of the members does not
+fail the run; the summary reports its first non-finite step.
+
+An objective spec may carry `enforce: false` together with a `known_gap` naming
+the tracked reason (for example the McICA cloud occurrence, which has no cover
+derivative). Such an objective stays in the table, the summary (marked
+`(not enforced)`) and the dataset (`enforced`, `known_gap`), but its pairs
+cannot fail an enforced run, so a use case with a known gap can still be
+enforced. The exemption must name its reason, and a `known_gap` on an enforced
+objective is an error.
 
 ### Reading the result
 

@@ -4,6 +4,7 @@ This module provides extensive testing of the vertical diffusion scheme,
 including individual components and integrated behavior.
 """
 
+import dataclasses
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -1517,7 +1518,10 @@ class TestColumnSolveGradients:
         """
         state = _make_marine_bl_state(
             ncol=ncol, nlev=18, wind=12.0, sst_offset=4.0, tke0=0.6)
-        f, state_f, params_f = self._tendency_fn(state, VDiffParameters.default())
+        # This test is of the exact derivative: scale 1.0 keeps the closure's
+        # own dependence on the state that the default freezes.
+        f, state_f, params_f = self._tendency_fn(
+            state, VDiffParameters.default(closure_state_derivative_scale=1.0))
         check_gradients(
             f, (state_f, params_f), reference="adjoint", adjoint_rtol=3e-3,
             # ``VDiffState`` is a NamedTuple, so JAX reports its children as
@@ -1542,7 +1546,9 @@ class TestColumnSolveGradients:
         """
         state = _make_marine_bl_state(
             ncol=3, nlev=18, wind=12.0, sst_offset=4.0, tke0=0.6)
-        f, state_f, params_f = self._tendency_fn(state, VDiffParameters.default())
+        # Exact derivative (scale 1.0), the one a difference quotient measures.
+        f, state_f, params_f = self._tendency_fn(
+            state, VDiffParameters.default(closure_state_derivative_scale=1.0))
         check_gradients(f, (state_f, params_f), rtol=1e-2)
 
     def test_gradients_are_finite_with_zero_tke(self):
@@ -2678,3 +2684,115 @@ class TestPblLevelIsPublishedTopFirst:
         seed = VerticalDiffusionData.zeros((3,), 10).pbl_level
         assert seed.dtype == jnp.int32
         np.testing.assert_array_equal(np.asarray(seed), 9)
+
+
+class TestClosureStateDerivativeScale:
+    """``closure_state_derivative_scale`` weights the closure's state derivative.
+
+    The scale selects a derivative rule: forward values must not depend on it,
+    the interior closure's dependence on the trajectory state is multiplied by
+    it, and everything else (the implicit solve, the surface exchange, every
+    parameter) keeps its exact derivative.
+    """
+
+    SCALES = (0.0, 0.5, 1.0)
+
+    @staticmethod
+    def _state():
+        return _make_marine_bl_state(
+            ncol=2, nlev=18, wind=12.0, sst_offset=4.0, tke0=0.6)
+
+    @staticmethod
+    def _params(scale, **kw):
+        return VDiffParameters.default(closure_state_derivative_scale=scale, **kw)
+
+    def test_default_is_the_frozen_closure_and_a_static_field(self):
+        params = VDiffParameters.default()
+        assert params.closure_state_derivative_scale == 0.0
+        # Static: not a pytree leaf (a gradient or optimiser never sees it) and
+        # preserved through flatten/unflatten and ``replace``.
+        rebuilt = jax.tree_util.tree_unflatten(
+            *reversed(jax.tree_util.tree_flatten(self._params(0.3))))
+        assert rebuilt.closure_state_derivative_scale == 0.3
+        assert len(jax.tree_util.tree_leaves(params)) == len(
+            [f for f in dataclasses.fields(params)
+             if f.name != "closure_state_derivative_scale"])
+        with pytest.raises(ValueError):
+            self._params(1.5)
+
+    def test_hydra_override_route_sets_the_static_field(self):
+        from jcm.physics.physics_term import with_field_overrides
+        over = with_field_overrides(
+            VDiffParameters.default(),
+            {"closure_state_derivative_scale": 1}, scheme="tte_tke")
+        assert over.closure_state_derivative_scale == 1.0
+        assert isinstance(over.closure_state_derivative_scale, float)
+        with pytest.raises(ValueError):
+            with_field_overrides(
+                VDiffParameters.default(),
+                {"closure_state_derivative_scale": 2.0}, scheme="tte_tke")
+
+    def test_forward_values_are_bit_identical_for_every_scale(self):
+        state = self._state()
+        outs = [jax.jit(vertical_diffusion_column)(
+                    state, self._params(s), 300.0)
+                for s in self.SCALES]
+        ref = jax.tree_util.tree_leaves(outs[0])
+        for out in outs[1:]:
+            leaves = jax.tree_util.tree_leaves(out)
+            assert len(leaves) == len(ref)
+            for a, b in zip(ref, leaves):
+                assert np.array_equal(np.asarray(a), np.asarray(b), equal_nan=True)
+
+    def _km_sum(self, temperature, state, params):
+        _, diag = vertical_diffusion_column(
+            state._replace(temperature=temperature), params, 300.0)
+        return jnp.sum(diag.exchange_coeff_momentum + diag.exchange_coeff_heat)
+
+    def test_closure_state_derivative_is_scaled(self):
+        state = self._state()
+        grads = {s: np.asarray(jax.grad(self._km_sum)(
+                     state.temperature, state, self._params(s)))
+                 for s in self.SCALES}
+        # Exact derivative is live; scale 0 cuts the closure's whole dependence
+        # on temperature; scale 0.5 is exactly half of the exact one.
+        assert np.max(np.abs(grads[1.0])) > 0.0
+        assert np.all(grads[0.0] == 0.0)
+        np.testing.assert_allclose(grads[0.5], 0.5 * grads[1.0], rtol=1e-5, atol=1e-12)
+
+    def test_exact_scale_matches_a_finite_difference_of_the_closure(self):
+        state = self._state()
+        params = self._params(1.0)
+        direction = jnp.ones_like(state.temperature)
+        ad = float(jnp.sum(jax.grad(self._km_sum)(state.temperature, state, params)
+                           * direction))
+        eps = 1e-2
+        fd = float(self._km_sum(state.temperature + eps * direction, state, params)
+                   - self._km_sum(state.temperature - eps * direction, state, params)
+                   ) / (2 * eps)
+        # float32 and a mixing-length level index make this a coarse check.
+        np.testing.assert_allclose(ad, fd, rtol=0.1)
+
+    def test_parameter_derivative_is_unchanged_by_the_scale(self):
+        state = self._state()
+
+        def km_sum(h1, scale):
+            params = self._params(scale)
+            params = params.replace(closure_h1=h1)
+            return self._km_sum(state.temperature, state, params)
+
+        g = [float(jax.grad(km_sum)(jnp.asarray(2.22), s)) for s in self.SCALES]
+        assert g[2] != 0.0
+        assert g[0] == g[1] == g[2]
+
+    def test_solve_stays_live_at_zero_scale(self):
+        state = self._state()
+        params = self._params(0.0)
+
+        def tendency_sum(temperature):
+            tend, _ = vertical_diffusion_column(
+                state._replace(temperature=temperature), params, 300.0)
+            return jnp.sum(tend.temperature_tendency ** 2)
+
+        g = np.asarray(jax.grad(tendency_sum)(state.temperature))
+        assert np.all(np.isfinite(g)) and np.max(np.abs(g)) > 0.0

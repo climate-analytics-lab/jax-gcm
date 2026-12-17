@@ -686,6 +686,22 @@ def _xfail_without_sulfate_arguments():
         pytest.xfail(f"step_all_soa has no {sorted(missing)} argument(s) yet")
 
 
+def _xfail_without_derivative_argument(name):
+    """Declare the test an expected failure on a core lacking ``name``.
+
+    The derivative settings of the adapter are arguments of ``step_all_soa``
+    that the pinned ``m7-jax`` may not have yet; the adapter then runs the
+    exact derivative. As for the sulfate arguments above, the absence is an
+    xfail, which the extras job allows and reports, not a skip.
+    """
+    import inspect
+
+    from m7_jax.model import step_all_soa
+
+    if name not in inspect.signature(step_all_soa).parameters:
+        pytest.xfail(f"step_all_soa has no {name} argument yet")
+
+
 def _run_core(**options):
     import jax
 
@@ -768,3 +784,152 @@ def test_sulfate_options_validate_and_name_a_missing_core_feature(monkeypatch):
     with pytest.raises(ValueError, match="sulfate_kappa"):
         mod.M7JaxMicrophysics(kappa_so4=0.5)
     mod.M7JaxMicrophysics()  # nothing set: nothing new is required of m7-jax
+
+
+def test_coupled_tracers_are_the_population_and_h2so4():
+    """The fixed-meteorology closure keeps the whole M7 population and its gas."""
+    from jcm.physics.aerosol.jam.microphysics.m7_jax import M7JaxMicrophysics
+    from jcm.physics.aerosol.jam.tracer_layout import gas_name
+
+    core = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1)
+    (group,) = core.coupled_tracers()
+    population = {s.name for s in core.required_tracers()}
+    assert set(group) == population | {gas_name("h2so4")}
+    assert len(group) == len(set(group))
+
+
+def test_resident_hold_share_changes_no_value_and_reaches_the_core():
+    """The derivative hold is invisible in the forward tendencies.
+
+    ``resident_hold_share`` only stop-gradients the step-start radius of a
+    trace nucleation-mode population; the tendencies of the default core
+    and of the exact-derivative core (share 0) are bitwise equal, and the
+    option reaches the core when the installed m7-jax accepts it.
+    """
+    import inspect
+
+    import jax
+    from m7_jax.model import step_all_soa
+
+    from jcm.physics.aerosol.jam.microphysics.m7_jax import (
+        RESIDENT_HOLD_SHARE, M7JaxMicrophysics)
+
+    coriolis = jax.numpy.asarray(2 * 7.292e-5 * np.sin([-0.5, 0.0, 0.8]))
+    held = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1)
+    exact = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1, resident_hold_share=0.0)
+    held._coriolis = exact._coriolis = coriolis
+    assert "resident_hold_share" not in exact._derivative_kwargs
+    if "resident_hold_share" in inspect.signature(step_all_soa).parameters:
+        assert held._derivative_kwargs["resident_hold_share"] == RESIDENT_HOLD_SHARE
+    state, diag = _column()
+    t_held, _ = held(state, diag, None, None)
+    t_exact, _ = exact(state, diag, None, None)
+    for k in t_exact.tracers:
+        np.testing.assert_array_equal(np.asarray(t_held.tracers[k]), np.asarray(t_exact.tracers[k]))
+    # The derivative stays finite with and without the hold.
+    def tend_of(core):
+        def f(tracers):
+            out, _ = core(state.copy(tracers=tracers), diag, None, None)
+            return out.tracers
+        return f
+    ones = {k: jax.numpy.ones_like(v) * v for k, v in state.tracers.items()}
+    jvps = [jax.jvp(tend_of(core), (dict(state.tracers),), (ones,))[1] for core in (held, exact)]
+    for dt in jvps:
+        assert all(np.all(np.isfinite(np.asarray(v))) for v in dt.values())
+    # This column's nucleation-mode residents are ordinary (~1e8 kg-1, far
+    # above a tenth of what nucleates in a step), so the hold does not act
+    # and the derivative is the exact one.
+    for k in jvps[1]:
+        np.testing.assert_array_equal(np.asarray(jvps[0][k]), np.asarray(jvps[1][k]))
+    with pytest.raises(ValueError):
+        M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1, resident_hold_share=1.0)
+
+
+def test_interpolated_growth_derivative_changes_no_value_and_restores_the_size_response():
+    """M7's kappa-table water uptake is a nearest-node lookup.
+
+    With ``interpolated_growth_derivative`` (default) the tendencies and the
+    published wet radii are bitwise those of the exact-derivative core, and
+    the wet radius of the accumulation mode responds in the derivative to
+    its sulfate (through kappa and dry size) more than the exact derivative,
+    which carries only the dry-size part.
+    """
+    import jax
+
+    from jcm.physics.aerosol.jam.microphysics.m7_jax import M7JaxMicrophysics
+    _xfail_without_derivative_argument("interpolated_growth_derivative")
+    coriolis = jax.numpy.asarray(2 * 7.292e-5 * np.sin([-0.5, 0.0, 0.8]))
+    smooth = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1)
+    exact = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1, interpolated_growth_derivative=False)
+    smooth._coriolis = exact._coriolis = coriolis
+    assert smooth._derivative_kwargs["interpolated_growth_derivative"] is True
+    assert "interpolated_growth_derivative" not in exact._derivative_kwargs
+    state, diag = _column()
+    outs = [core(state, diag, None, None) for core in (smooth, exact)]
+    for k in outs[1][0].tracers:
+        np.testing.assert_array_equal(np.asarray(outs[0][0].tracers[k]), np.asarray(outs[1][0].tracers[k]))
+    np.testing.assert_array_equal(np.asarray(outs[0][1]["_jam_state"].r_wet),
+                                  np.asarray(outs[1][1]["_jam_state"].r_wet))
+
+    def r_wet_acc(core):
+        def f(scale):
+            tr = dict(state.tracers)
+            tr["m_so4_as"] = tr["m_so4_as"] * scale
+            _, d = core(state.copy(tracers=tr), diag, None, None)
+            return jax.numpy.sum(d["_jam_state"].r_wet[2])
+        return f
+    one = jax.numpy.asarray(1.0, state.temperature.dtype)
+    d_smooth = float(jax.jvp(r_wet_acc(smooth), (one,), (one,))[1])
+    d_exact = float(jax.jvp(r_wet_acc(exact), (one,), (one,))[1])
+    assert np.isfinite(d_smooth) and d_smooth > d_exact
+
+
+def test_insoluble_residue_hold_changes_no_value_and_holds_an_emptied_coarse_mode():
+    """A coarse-insoluble mode of number without mass: radius a ratio of residues.
+
+    With ``insoluble_residue_hold`` (default) the tendencies and published
+    radii are bitwise those of the exact-derivative core. Where the CI mode's
+    dust is a residue (tens-of-nanometre mean particles), the n_ci tendency's
+    exact derivative with respect to that mass is large and the held one is
+    of ordinary size; in an ordinary column both agree.
+    """
+    import jax
+
+    from jcm.physics.aerosol.jam.microphysics.m7_jax import INSOLUBLE_RESIDUE_HOLD, M7JaxMicrophysics
+    _xfail_without_derivative_argument("insoluble_residue_hold")
+    coriolis = jax.numpy.asarray(2 * 7.292e-5 * np.sin([-0.5, 0.0, 0.8]))
+    held = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1)
+    exact = M7JaxMicrophysics(nucleation_scheme=1, organic_scheme=1, insoluble_residue_hold=0.0)
+    held._coriolis = exact._coriolis = coriolis
+    assert held._derivative_kwargs["insoluble_residue_hold"] == INSOLUBLE_RESIDUE_HOLD
+    assert "insoluble_residue_hold" not in exact._derivative_kwargs
+    with pytest.raises(ValueError, match="insoluble_residue_hold"):
+        M7JaxMicrophysics(insoluble_residue_hold=1.0)
+
+    state, diag = _column()
+    residue = dict(state.tracers)
+    residue["m_du_ci"] = residue["m_du_ci"] * 1e-5  # ~5e-14 kg/kg beside ~1e4 particles/kg: ~40 nm
+    for tracers in (state.tracers, residue):
+        st = state.copy(tracers=tracers)
+        outs = [core(st, diag, None, None) for core in (held, exact)]
+        for k in outs[1][0].tracers:
+            np.testing.assert_array_equal(np.asarray(outs[0][0].tracers[k]), np.asarray(outs[1][0].tracers[k]))
+        np.testing.assert_array_equal(np.asarray(outs[0][1]["_jam_state"].r_wet),
+                                      np.asarray(outs[1][1]["_jam_state"].r_wet))
+
+    def n_ci_tendency(core, tracers):
+        def f(scale):
+            tr = dict(tracers)
+            tr["m_du_ci"] = tr["m_du_ci"] * scale
+            t, _ = core(state.copy(tracers=tr), diag, None, None)
+            return jax.numpy.sum(jax.numpy.abs(t.tracers["n_ci"]))
+        return f
+    one = jax.numpy.asarray(1.0, state.temperature.dtype)
+    d = {(name, which): float(jax.jvp(n_ci_tendency(core, tr), (one,), (one,))[1])
+         for name, core in (("held", held), ("exact", exact))
+         for which, tr in (("ordinary", state.tracers), ("residue", residue))}
+    assert d[("held", "ordinary")] == d[("exact", "ordinary")]
+    # Exact: about 100x the ordinary column's response to the same relative change;
+    # held: the paths that do not go through the residue's radius (of the ordinary size).
+    assert abs(d[("exact", "residue")]) > 30 * abs(d[("exact", "ordinary")])
+    assert abs(d[("held", "residue")]) < 0.05 * abs(d[("exact", "residue")])

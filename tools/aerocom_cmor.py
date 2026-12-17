@@ -248,6 +248,9 @@ NAME_MAP: dict[str, tuple[str, str, str, float, float]] = {
     "aerocom_prcr": ("prcr", "kg m-2 s-1", "Surface", 1.0, 0.0),
     "aerocom_prcs": ("prcs", "kg m-2 s-1", "Surface", 1.0, 0.0),
     "aerocom_wbase": ("wbase", "m s-1", "Surface", 1.0, 0.0),
+    # The updraft the droplet activation integrates (#1266); conventions rename it
+    # (cmor/mmppe.yaml: wb_activ -> wb).
+    "aerocom_wb_activ": ("wb_activ", "m s-1", "Surface", 1.0, 0.0),
     "aerocom_ptp": ("ptp", "Pa", "Surface", 1.0, 0.0),
     # --- biomass-burning emission splits ---
     "emi_bb_so2": ("emi_bb_so2", "kg m-2 s-1", "Surface", 1.0, 0.0),

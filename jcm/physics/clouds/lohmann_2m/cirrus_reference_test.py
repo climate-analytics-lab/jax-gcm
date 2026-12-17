@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from jcm.physics.clouds.lohmann_2m import cirrus
 from jcm.physics.clouds.lohmann_2m.cirrus import xfrzmstr
 from jcm.physics.clouds.lohmann_2m_fortran_reference_test import (
     echam_constants, echam_params, precision,
@@ -109,6 +110,52 @@ def test_gradient_well_behaved_across_every_gate():
             susati, updraft_ms, apn_cm3, t, p_pa, dt)
     for g in grads:
         assert bool(jnp.all(jnp.isfinite(g))), g
+
+
+def _f32_tangents(fn, args):
+    """All-ones jvp and all-ones vjp of ``fn`` in float32 under ``jit``."""
+    args = tuple(jnp.asarray(a, jnp.float32) for a in args)
+    out, tan = jax.jit(lambda *a: jax.jvp(fn, a, tuple(jnp.ones_like(x) for x in a)))(*args)
+    _, vjp = jax.jit(lambda *a: jax.vjp(fn, *a))(*args)
+    cot = vjp(jnp.ones_like(out))
+    return out, tan, cot
+
+
+def test_xfrzmstr_float32_derivatives_finite_on_every_designed_cell():
+    """``jvp`` and ``vjp`` of ``xfrzmstr`` are finite on all designed cells, float32, jitted."""
+    z = load()
+    with echam_constants(), precision("float32"):
+        params = echam_params()
+
+        def fn(susati, updraft_ms, apn_cm3, t, p_pa):
+            ri, nicex = xfrzmstr(susati, updraft_ms, apn_cm3, t, p_pa,
+                                  jnp.float32(float(z["config/ztmst"])), params)
+            return ri * 1e4 + nicex * 1e-6
+
+        args = (z["in/susati"], z["in/verv_cms"] / 100.0, z["in/apn_cm3"],
+                z["in/t"], z["in/p_pa"])
+        _, tan, cot = _f32_tangents(fn, args)
+    assert bool(jnp.all(jnp.isfinite(tan)))
+    assert all(bool(jnp.all(jnp.isfinite(c))) for c in cot)
+
+
+def test_taug_inactive_branch_does_not_differentiate_the_pole_at_x0_one():
+    """``y <= x0`` returns 0 whatever ``x0``; an ``x0`` of 1 is the log's pole.
+
+    The discarded branch carries ``log(.../(1 - x0)**2)``; at ``x0 = 1`` its
+    derivative is ``nan`` unless the branch is evaluated at a regular ``x0``.
+    The value (0) and every derivative of the inactive cell are exactly 0.
+    """
+    f32 = jnp.float32
+    args = (f32(0.4), f32(0.3), f32(1.0))     # b, y <= x0, x0 at the pole
+    assert float(cirrus._taug(*args)) == 0.0
+    tangent = jax.jvp(cirrus._taug, args, (f32(1.0), f32(1.0), f32(1.0)))[1]
+    cotangent = jax.grad(cirrus._taug, (0, 1, 2))(*args)
+    assert float(tangent) == 0.0
+    assert [float(g) for g in cotangent] == [0.0, 0.0, 0.0]
+    # An active cell (y above x0) keeps its true derivative.
+    active = (f32(0.4), f32(1.5), f32(0.5))
+    assert float(jax.grad(cirrus._taug, 2)(*active)) < 0.0
 
 
 if __name__ == "__main__":

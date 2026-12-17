@@ -421,6 +421,55 @@ def test_fixed_meteorology_validates_names(setup):
         S.fixed_meteorology(m, keep_terms=(), keep_tracers=("nope",))
 
 
+def test_close_coupled_tracers_keeps_a_kept_terms_group_whole(caplog):
+    class Term:
+        def __init__(self, name, groups):
+            self.name, self._groups = name, groups
+
+        def coupled_tracers(self):
+            return self._groups
+
+    terms = [Term("micro", (("m_a", "m_b", "n_a", "g_x"),)),
+             Term("other", (("q_1", "q_2"),))]
+    state = {"m_a", "m_b", "n_a", "q_1", "q_2"}
+    # A kept member pulls in its group (g_x is not in the state: skipped).
+    with caplog.at_level("WARNING", logger="jcm.sensitivity"):
+        assert S._close_coupled_tracers(terms, ("micro",), ("m_a",), state) == (
+            "m_a", "m_b", "n_a")
+    assert "['m_b', 'n_a']" in caplog.text and "micro" in caplog.text
+    # A detached term's group, and a group with no kept member, add nothing.
+    assert S._close_coupled_tracers(terms, ("other",), ("m_a",), state) == ("m_a",)
+    assert S._close_coupled_tracers(terms, ("micro",), ("q_1",), state) == ("q_1",)
+    # Groups that overlap are kept together whatever their order: c pulls in
+    # b through the second group, and b pulls in a through the first.
+    chained = [Term("one", (("a", "b"),)), Term("two", (("b", "c"),))]
+    assert set(S._close_coupled_tracers(
+        chained, ("one", "two"), ("c",), {"a", "b", "c"})) == {"a", "b", "c"}
+    # Without a state to check against, every member is added ...
+    assert set(S._close_coupled_tracers(terms, ("micro",), ("m_a",), None)) == {
+        "m_a", "m_b", "n_a", "g_x"}
+
+
+def test_fixed_meteorology_close_switch_is_a_no_op_without_groups(setup):
+    m = setup["model"]
+    names = [t.name for t in m.physics.terms]
+    tracer = sorted(m.dycore_state.tracers)[0] if m.dycore_state.tracers else None
+    keep = (tracer,) if tracer else ()
+    detached = [S.fixed_meteorology(m, keep_terms=names[:1], keep_tracers=keep,
+                                    close_coupled_tracers=close)[0].detach_terms
+                for close in (True, False)]
+    assert detached[0] == detached[1]
+    assert set(detached[0]) == set(names[1:])
+
+
+def test_fixed_meteorology_keep_terms_all_detaches_nothing(setup):
+    m = setup["model"]
+    physics, _, _ = S.fixed_meteorology(m, keep_terms="all", keep_tracers=())
+    assert tuple(physics.detach_terms) == ()
+    with pytest.raises(ValueError, match="'all'"):
+        S.fixed_meteorology(m, keep_terms="everything", keep_tracers=())
+
+
 def test_bind_on_an_echam_composition_keeps_structure_and_caches():
     from jcm.physics.echam.echam_terms import echam_physics
     from jcm.physics.echam.echam_levels import get_echam_levels
@@ -543,6 +592,70 @@ def test_fixed_meteorology_keeps_the_kept_tracer_derivative(anchor_model):
     model, forcing, state, carry = anchor_model
     dx = _seed(state, toy_kept=True)
     assert _kept_tracer_tangent(model, forcing, state, carry, dx, fixed=True) > 0.0
+
+
+def _fixed_rollout(anchor_model, objective=None):
+    model, forcing, state, carry = anchor_model
+    physics, detach, detach_c = S.fixed_meteorology(
+        model, keep_terms=("toy_anchor_reader",), keep_tracers=("toy_kept",))
+    ro = S.Rollout(model, forcing, objective=objective, physics=physics,
+                   detach_state=detach, detach_carry=detach_c)
+    return ro, forcing, state, carry
+
+
+def _kept_plus_temperature(x, c):
+    return (jnp.sum(x.tracers["toy_kept"])
+            + 1e-3 * jnp.sum(x.temperature_variation))
+
+
+def test_cut_between_steps_is_the_derivative_of_the_cut_inside_the_step(anchor_model):
+    """The rollout differentiates the bare step and applies the cut to the
+
+    tangent between steps; that is the derivative of the run whose every step
+    ends in ``detach_state`` / ``detach_carry``, taken here in one ``jax.jvp``.
+    """
+    ro, forcing, state, carry = _fixed_rollout(
+        anchor_model, lambda x, c: {"l": _kept_plus_temperature(x, c)})
+    dx = _seed(state, toy_kept=True, temperature=True, toy_other=True)
+    dc = S._tangent_like(carry, None)
+    theta, start, n = ro._theta(None), ro._start(None), 3
+
+    def run(x, c):
+        for j in range(n):
+            clock, k = ro._clock(start, 0, j)
+            x, c = ro._cut(*ro._step(forcing, theta, x, c, clock, k))
+        return _kept_plus_temperature(x, c)
+
+    value, reference = jax.jvp(run, (state, carry), (dx, dc))
+    res = ro.tangent(state, carry, dstate=dx, n_steps=n)
+    assert abs(float(reference)) > 0.0
+    np.testing.assert_allclose(res.objective["l"][-1], float(value), rtol=1e-6)
+    np.testing.assert_allclose(res.d_objective["l"][-1], float(reference), rtol=1e-5)
+    # The cut leaves carry no tangent out of the last step; the kept one does.
+    assert float(jnp.abs(res.dstate.temperature_variation).max()) == 0.0
+    assert float(jnp.abs(res.dstate.tracers["toy_other"]).max()) == 0.0
+    assert float(jnp.abs(res.dstate.tracers["toy_kept"]).max()) > 0.0
+    # The monitor describes the tangent after the cut.
+    names = res.leaf_names
+    cut_rows = [i for i, nm in enumerate(names) if nm.endswith("temperature_variation")]
+    assert cut_rows and np.all(res.monitor[-1][cut_rows, 0] == 0.0)
+
+
+def test_adjoint_is_the_transpose_of_the_tangent_under_a_cut(anchor_model):
+    """A loss on a cut leaf and on a kept one, at two steps: the adjoint's
+
+    gradient against the tangent's directional derivative. The loss gradient
+    at a step goes through the cut like the cotangent from later steps.
+    """
+    ro, _, state, carry = _fixed_rollout(
+        anchor_model, lambda x, c: {"l": _kept_plus_temperature(x, c)})
+    dx = _seed(state, toy_kept=True, temperature=True, toy_other=True)
+    tan = ro.tangent(state, carry, dstate=dx, n_steps=4, record_steps=(2, 4))
+    directional = float(tan.d_objective["l"].sum())
+    adj = ro.adjoint(state, carry, n_steps=4, loss_steps=(2, 4), segment_steps=3,
+                     step_loss=lambda x, c, k: _kept_plus_temperature(x, c))
+    assert abs(directional) > 0.0
+    np.testing.assert_allclose(_vdot(adj.grad_state, dx), directional, rtol=1e-4)
 
 
 def test_detach_carry_cuts_every_float_leaf_but_the_kept_tracers(anchor_model):

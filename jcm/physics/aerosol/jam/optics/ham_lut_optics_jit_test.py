@@ -41,5 +41,6 @@ def test_lut_is_a_pytree_with_static_axes():
     term = HamLutOpticsTerm(tables=default_ham_mie_tables())
     lut = term._ham_tables["sw_coarse"]
     leaves = jax.tree_util.tree_leaves(lut)
-    assert len(leaves) == 3          # q_ext, ssa, g
-    assert all(leaf.shape == lut.q_ext.shape for leaf in leaves)
+    assert len(leaves) == 4          # q_ext, ssa, g, node_slopes
+    assert all(leaf.shape[:3] == lut.q_ext.shape for leaf in leaves)
+    assert lut.node_slopes.shape == lut.q_ext.shape + (12,)

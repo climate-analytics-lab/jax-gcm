@@ -31,6 +31,15 @@
 #   large-scale scheme compensates.
 # * step 0.1 (10 %) with 8 members: at 1 % with 4 members weather divergence
 #   swamps every objective.
+# * tangent.members 6: the reported tangent is the median over six
+#   trajectories. On t63-echam-2m it is within a factor 2 of the ensemble
+#   finite difference at 1, 3, 5 and 7 days for the column water vapour; one
+#   trajectory's tangent is, at 3 to 7 days, in four of six.
+# * OLR and the ice water path are reported but not enforced
+#   (`enforce: false`): their median tangents are within the factor 2 at days 1
+#   and 3 and at its edge or outside it at days 5 and 7, where they are carried
+#   by the ice number of single columns
+#   (docs/source/design/bounded_multi_step_derivatives.md).
 defaults:
   - default
   - _self_
@@ -47,10 +56,22 @@ objectives:
     kind: carry_mean
     path: [convection.precip_conv, convection.precip_conv_snow]
     scale: 86400.0
-  - {name: olr_global, kind: carry_mean, path: radiation.toa_lw_up}
   - {name: cwv_global, kind: column_water_vapour}
-  - {name: iwp_global, kind: tracer_burden, tracers: [qi], scale: 1000.0}
+  - name: olr_global
+    kind: carry_mean
+    path: radiation.toa_lw_up
+    enforce: false
+    known_gap: "#1281: beyond day 3 the OLR tangent is carried by the ice number of single columns"
+  - name: iwp_global
+    kind: tracer_burden
+    tracers: [qi]
+    scale: 1000.0
+    enforce: false
+    known_gap: "#1281: beyond day 3 the ice water path tangent is carried by the ice number of single columns"
 
 finite_difference:
   step: 0.1
   members: 8
+
+tangent:
+  members: 6

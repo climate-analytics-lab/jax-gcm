@@ -1020,3 +1020,50 @@ class TestHostEffectiveRadii:
             np.testing.assert_array_equal(
                 np.broadcast_to(np.asarray(a)[:, None], (2, ncols)),
                 np.asarray(b))
+
+
+class TestHeldDerivativesOfOpticallyEmptyLayers:
+    """The Moss/Foot ice radius and the tau-weighted ssa and g hold the derivative of a
+    layer with no ice crystals / no optical depth (``jcm.guarded_math``); float32, jit.
+    """
+
+    _AMOUNTS = np.array([0.0, 1e-38, 1e-30, 1e-25, 1e-15, 1e-10, 1e-8, 1e-4], np.float32)
+
+    def test_ice_radius(self):
+        iwc = jnp.asarray(self._AMOUNTS)
+        out, tan = jax.jit(lambda x: jax.jvp(effective_radius_ice, (x,), (jnp.ones_like(x),)))(iwc)
+        cot = jax.jit(lambda x: jax.vjp(effective_radius_ice, x)[1](jnp.ones_like(x)))(iwc)[0]
+        assert bool(jnp.all(jnp.isfinite(out))) and bool(jnp.all(jnp.isfinite(tan)))
+        assert bool(jnp.all(jnp.isfinite(cot)))
+        plain = jnp.where(iwc > 0.0, 83.8 * jnp.where(iwc > 0.0, iwc, 1.0) ** 0.216, 83.8)
+        np.testing.assert_array_equal(np.asarray(jax.jit(effective_radius_ice)(iwc)),
+                                      np.asarray(jax.jit(lambda x: jnp.where(
+                                          x > 0.0, 83.8 * jnp.where(x > 0.0, x, 1.0) ** 0.216,
+                                          83.8))(iwc)))
+        del plain
+        slope = np.asarray(jax.vmap(jax.grad(effective_radius_ice))(iwc))
+        np.testing.assert_array_equal(slope[:5], 0.0)       # at and below 1e-9 g/m3
+        assert slope[-1] > 0.0
+        # Negative control: the plain power's slope in a nearly empty cell.
+        plain_slope = jax.vmap(jax.grad(lambda x: 83.8 * x ** 0.216))(iwc[2:5])
+        assert float(plain_slope[1]) > 1e6
+
+    @pytest.mark.parametrize("amount", _AMOUNTS)
+    @pytest.mark.parametrize("which", ["liquid", "ice", "both"])
+    def test_cloud_optics_derivatives_finite_for_vanishing_paths(self, amount, which):
+        nlev = 6
+        wp = jnp.full(nlev, amount if which != "ice" else 0.0, jnp.float32)
+        ip = jnp.full(nlev, amount if which != "liquid" else 0.0, jnp.float32)
+        dz = jnp.full(nlev, 500.0, jnp.float32)
+        factor = jnp.float32(1.2)
+
+        def total(w, i, d, f):
+            sw, lw = cloud_optics(w, i, d, f)
+            return sum(jnp.sum(x) for x in jax.tree_util.tree_leaves((sw, lw)))
+
+        args = (wp, ip, dz, factor)
+        _, tan = jax.jit(lambda *a: jax.jvp(total, a, tuple(jnp.ones_like(x) for x in a)))(*args)
+        grads = jax.jit(jax.grad(total, argnums=(0, 1, 2, 3)))(*args)
+        assert bool(jnp.isfinite(tan))
+        for g in grads:
+            assert bool(jnp.all(jnp.isfinite(g)))

@@ -185,8 +185,9 @@ decides whether a surface plume may convect at all (ECHAM's ``zlo1`` gate,
 which also requires the cloud-base parcel to carry more than 1 % more water
 than the environment there) and sets the plume's first-guess cloud-base flux
 ``zdqpbl/(g·zqumqe)``. ECHAM has no CAPE trigger, and neither does jcm; each
-of these decisions is ECHAM's in the value and carries the derivative of a
-logistic surrogate (:doc:`science/convection`).
+of these decisions is ECHAM's in the value, and its derivative is the
+reference one (zero) unless the width of its logistic surrogate is set
+(:doc:`science/convection`).
 
 **Configurable Parameters** (:py:class:`ConvectionParameters`):
 
@@ -230,25 +231,27 @@ logistic surrogate (:doc:`science/convection`).
        ``ascent_condensate_width``
      - Widths of the surrogates of the ascent test's buoyancy (K), 1 %
        flux (fraction of the cloud-base flux) and condensation (kg/kg)
-       conditions. Static; derivative only
-     - 0.01, 2.0e-3, 1.0e-8
+       conditions. Static; derivative only. Buoyancy and condensation are
+       plume on/off gates: zero keeps the reference derivative
+     - 0.0, 2.0e-3, 0.0
    * - ``precip_onset_width``
      - Width of the surrogate of the ``zdnoprc`` precipitation onset (Pa).
        Static; derivative only
      - 2000.0
    * - ``deep_convergence_width``, ``sub_cloud_supply_width``
      - Widths of the surrogates of the deep/shallow test and of the
-       ``zdqpbl > 0`` gate (kg/m²/s). Static; derivative only. Zero keeps
-       the reference derivative; the deep/shallow surrogate is opt-in
-     - 0.0, 2.0e-7
+       ``zdqpbl > 0`` gate (kg/m²/s). Static; derivative only. Both are
+       plume on/off gates: zero keeps the reference derivative
+     - 0.0, 0.0
    * - ``cloud_base_excess_width``
      - Width of the surrogate of the ``zqumqe > zdqmin`` gate, as a fraction
-       of ``zdqmin``. Static; derivative only
-     - 0.1
+       of ``zdqmin``. Static; derivative only. A plume on/off gate: zero
+       keeps the reference derivative
+     - 0.0
    * - ``cloud_base_interpolation``
      - Interpolate complete neighboring plumes at the parcel saturation
        crossing for derivatives. Static; forward values stay exact
-     - True
+     - False
    * - ``lfs_interpolation``
      - Interpolate neighboring downdraft starts through closure and the final
        ledger for derivatives. Static; forward values stay exact

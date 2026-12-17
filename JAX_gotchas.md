@@ -48,33 +48,36 @@ ordinary operating point:
    (laminar layer, cold start, zero-initialised carry), so this fires.
 3. **Cone tip.** `jnp.sqrt(u**2 + v**2)` at `u = v = 0` (a calm column): no
    derivative exists there and AD returns `nan`.
-4. **Float32 range in the derivative, not the value.** A quotient's VJP is
-   `-num / den**2`. For `(h*c) / (k*T)` the denominator squared,
-   `(1.38e-23 * 250)**2 ~ 1e-41`, is below float32's smallest normal, so
-   `dB/dT` overflows to `inf` at *every* temperature. A floor such as
-   `jnp.maximum(den**2, 1e-30)` does not help: the VJP squares the floor too.
-   The same arithmetic sets a hard bound on **any** float32 denominator:
-   `den**-2` is `inf` for every `den` below `2**-63 ~ 1.08e-19` (XLA evaluates
-   it as `1/(den*den)` and flushes the subnormal square to zero), so a `where`
-   that makes a denominator merely *positive* has not made it safe to divide
-   by — a zero numerator over it still gives `0 * inf = nan`. A guard floor
-   sized in float64 (`1e-30`, `1e-154`) is therefore not a guard at all here.
-   Rounding noise reaches the band as readily as physics does. The dycore's
-   tracer mass fixer rescaled a tracer by `target / current` behind
-   `current > 1e-30`; a compiled XLA program left a ~1e-29 kg/kg/s residue in a
-   clear-cell ice tendency, whose global total, ~3e-21, sat in the unguarded
-   `1e-30 … 1e-19` band, and a zero cotangent times the `inf` was NaN over the
-   whole dynamical state. Eager and `jax_debug_nans`' de-optimised rerun round
-   the same tendency to exactly zero, so the mask was off there: the eager
-   gradient was finite, `jax.jit` of it was NaN, and the debugger found
-   nothing (#987). A gradient that is NaN under `jit` but finite eagerly, with
-   no NaN in the de-optimised rerun, is therefore a compiled-program rounding
-   difference, not a missing guard in the jaxpr; localise it by removing terms
-   from the jitted step and by `XLA_FLAGS=--xla_disable_hlo_passes=algsimp`
-   (or `fusion`). Where a denominator can be small, divide through
-   `jcm.filters.stable_quotient(n, d)` after the double `where`: its value is
-   `n / d` bit for bit and its derivative `(dn - (n / d) dd) / d` is the same
-   derivative without the square.
+4. **Float32 range in the derivative, not the value.** Before jax 0.12.1 a
+   quotient's tangent is formed as `-num * den**-2`. For `(h*c) / (k*T)` the
+   denominator squared, `(1.38e-23 * 250)**2 ~ 1e-41`, is below float32's
+   smallest normal, so `dB/dT` is `inf` at *every* temperature; the same
+   square is `inf` for a product of CGS constants near `1e36`. In general
+   `den**-2` leaves float32 for every `|den|` below `2**-63 ~ 1.08e-19` or
+   above `~1.8e19`, although `num / den` itself is an ordinary number, and a
+   zero numerator or cotangent meeting that `inf` is `nan`. `import jcm`
+   therefore registers jax 0.12.1's rule, `(dnum - q * dden) / den` with
+   `q = num / den`, on every older jax (`jcm/_jax_division_rule.py`), so a
+   division in jcm, or in any package differentiated through it, never forms
+   the square. Two things are left to the author:
+   - *Constants.* Fold products of physical constants in Python (float64) at
+     module level, so the traced expression only sees the O(1)-O(1e6)
+     physical variable (`HC_OVER_K / T`); a float32 product such as
+     `XWW**2 * HEAT**2` can overflow as a value, not just as a derivative.
+   - *Near-empty reservoirs.* `1 / den` is still as large as the denominator
+     is small. A ratio, radius or fraction of a reservoir that is all but
+     empty (a mode with no aerosol in it, a clear cell's cloud water, the
+     rain flux below an evaporated shaft) has a true derivative of
+     `1e20`-`1e38`, which means nothing physically and overflows a few
+     operations later. A floor sized in float64 (`1e-30`, `1e-154`) keeps the
+     value finite and does nothing for this.
+   Rounding noise reaches these bands as readily as physics does: a compiled
+   XLA program can leave a `~1e-29` residue where eager execution rounds to
+   exactly zero, so a mask on `x > 0` is on in one and off in the other. A
+   gradient that is NaN under `jit` but finite eagerly, with no NaN in
+   `jax_debug_nans`' de-optimised rerun, is a compiled-program rounding
+   difference; localise it by removing terms from the jitted step and by
+   `XLA_FLAGS=--xla_disable_hlo_passes=algsimp` (or `fusion`).
 
 The house idiom is the **double `where`**: make the *argument* safe before the
 singular operation, then mask the result, so the singular function is never
@@ -85,14 +88,31 @@ safe_x = jnp.where(x > 0.0, x, 1.0)                 # untaken branch is benign
 y = jnp.where(x > 0.0, jnp.sqrt(safe_x), 0.0)       # sqrt' is only ever taken at safe_x
 ```
 
-For (3) apply it to `r2 = u**2 + v**2` and mask the norm to zero; for (4) fold
-the constants so that the differentiated denominator is the O(1)–O(1000)
-physical variable itself (`HC_OVER_K / T`), or divide through by the largest
-exponential so every intermediate stays in `[0, 1]`. Where a small denominator
-is the physics rather than an artefact of the units — the liquid/ice split
-`qc / (qc + qi)` in `clouds/echam_1m.py` — put the `where`'s threshold above
-the `1.08e-19` bound instead, and justify it by the scheme's own physical
-floors rather than by the check it quiets.
+`jcm.guarded_math` packages it for the operations that need it, and adds the
+answer to the near-empty reservoir. Each function returns the value of the plain floored or
+masked expression, and a derivative that is the true derivative
+above a `hold` threshold and exactly zero at and below it:
+
+```python
+from jcm import guarded_math as gm
+
+kappa = gm.masked_divide(vol_kappa, tot_vol, floor=1e-40, hold=EMPTY_MODE_VOLUME)
+ssa   = gm.clamped_divide(scat, aod, floor=1e-30, hold=NEGLIGIBLE_AOD)
+speed = gm.guarded_hypot(u, v)                      # (3): zero slope at the cone tip
+tke_r = gm.guarded_sqrt(tke)                        # (2): zero slope at exactly 0
+# a cube root of a ratio, each factor held on its own reservoir
+# (``cloud_utils.safe_cbrt_quotient``, as ``lohmann_2m/precip.py`` calls it):
+r_mean = safe_cbrt_quotient(raw_numerator, number, valid,
+                            numerator_hold=NO_CONDENSATE, denominator_hold=NUMBER_PRESENT_HOLD)
+```
+
+`floor` (and `fill`) are the forward code's own guard, kept so that the value
+does not change. `hold` is a physical statement, "below this the reservoir is
+empty for the scheme's purposes", written as a named constant with its unit and
+its reason, and taken from the scheme's own scales (its cloud-present test, its
+minimum number, its negligible optical depth), never from the float format.
+Below it the intensive quantity is a constant in the derivative, which is what
+it is for everything downstream. See `docs/source/design/finite_derivatives.md`.
 
 Check with `jcm.testing.check_gradients(f, args, rtol=...)`. It compares
 `jvp` and `vjp` against a central difference whose step is *relative* to each

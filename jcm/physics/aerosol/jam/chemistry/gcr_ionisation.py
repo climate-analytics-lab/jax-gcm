@@ -294,11 +294,14 @@ def geo2mag(lat_deg, lon_deg, year, day_of_year):
     sq2 = xmag * xmag + ymag * ymag
     on_axis = sq2 == 0.0
     sq2_safe = jnp.where(on_axis, 1.0, sq2)
+    # arctan2 has no derivative at the origin, so on the axis it is evaluated
+    # at a stand-in point (the value there is replaced by 0 below).
+    y_safe = jnp.where(on_axis, 0.0, ymag)
+    x_safe = jnp.where(on_axis, 1.0, xmag)
+    azimuth = jnp.arctan2(y_safe, x_safe)
     mag_phi = jnp.where(
         on_axis, 0.0,
-        jnp.where(jnp.arctan2(ymag, xmag) < 0.0,
-                  jnp.arctan2(ymag, xmag) + 2.0 * jnp.pi,
-                  jnp.arctan2(ymag, xmag)),
+        jnp.where(azimuth < 0.0, azimuth + 2.0 * jnp.pi, azimuth),
     )
     mag_theta = jnp.where(
         on_axis, jnp.where(zmag < 0.0, jnp.pi, 0.0),

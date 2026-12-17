@@ -111,22 +111,107 @@ test fails, and a chain through it hands the tangent a reversed flux. A block
 like that is one surrogate whose smooth function evaluates each branch as the
 scheme does (`speedy_vdiff._pbl_moisture_flux`).
 
+## Holds
+
+Some derivatives are neither zero nor unbounded but are real only over a range
+smaller than any perturbation the model makes in a step: a ratio whose
+numerator is a rounding unit, a rate that depends on a trace of a species
+beside the flux that is about to overwhelm it. For these the derivative is
+cut, not replaced: a factor is wrapped in `jax.lax.stop_gradient` where it is
+unresolved, so the value is the reference's bit for bit and the remaining
+factors keep their exact derivatives. There is no surrogate function, and the
+rules above do not apply to it, except that
+
+- the **region** where the factor is held is a static threshold, a
+  `pytree_node=False` field of the scheme's parameters with the reference
+  derivative one override away, and the held factor is selected with
+  `jnp.where(unresolved, stop_gradient(x), x)`, so the derivative is exact
+  everywhere else;
+- the hold is **local to one factor of one expression**: the quantities it
+  multiplies (a mass flux, a layer depth) keep their derivatives, and the
+  tendency stays a function of every argument it had;
+- the page of the process in `docs/source/science/` records the threshold, the
+  size of the slope it removes and the finite-difference evidence that the
+  slope is not one the model follows.
+
+It is the device of [](finite_derivatives.md), where a quantity is held below a
+floor, applied to a factor whose value is large and whose slope is not meaningful.
+Why a multi-step derivative holds such a factor is in
+[](bounded_multi_step_derivatives.md).
+
 ## Where it is used
 
 | Site | Exact value | Surrogate | Width |
 |---|---|---|---|
-| Tiedtke ascent test, each interface (`convection/tiedtke_nordeng/switches.py::ascent_test`) | `cuasc`'s `pqu < zqold`, `zbuo > 0`, `pmfu ≥ 0.01·pmfub` (`mo_cuascent.f90:442-451`) | product of a rescaled logistic of the condensate and logistics of `zbuo` and of the flux fraction | `ascent_condensate_width` 1e-8 kg/kg, `ascent_buoyancy_width` 0.01 K, `ascent_mass_flux_width` 2e-3 |
+| Tiedtke ascent test, each interface (`convection/tiedtke_nordeng/switches.py::ascent_test`) | `cuasc`'s `pqu < zqold`, `zbuo > 0`, `pmfu ≥ 0.01·pmfub` (`mo_cuascent.f90:442-451`) | product of a rescaled logistic of the condensate and logistics of `zbuo` and of the flux fraction | `ascent_condensate_width` and `ascent_buoyancy_width` 0 by default (the step, zero derivative: plume on/off gates; positive widths in kg/kg and K select the logistic), `ascent_mass_flux_width` 2e-3 |
 | Tiedtke precipitation onset (`updraft.py`) | `zpbase − paphp1 ≥ zdnoprc` (l.454-455) | logistic of the depth excess | `precip_onset_width` 2000 Pa |
-| Tiedtke cloud-base level (`tiedtke_nordeng.py::_convection_surrogate`) | first reachable condensing, buoyant interface | complete neighboring columns interpolated at the dry parcel's saturation crossing | `cloud_base_interpolation=True`; no tunable width |
+| Tiedtke cloud-base level (`tiedtke_nordeng.py::_convection_surrogate`) | first reachable condensing, buoyant interface | complete neighboring columns interpolated at the dry parcel's saturation crossing | `cloud_base_interpolation=True` (off by default); no tunable width |
 | Tiedtke downdraft start (`downdraft.py::find_lfs`) | highest eligible negatively buoyant mixture | neighboring starts interpolated at zero mixture buoyancy, each carried through closure and the final ledger | `lfs_interpolation=True`; no tunable width |
 | CAPE/CIN diagnostic LFC and EL (`switches.py::cape_cin_window`) | first contiguous buoyant layer at or above cloud base | logistic first-layer window and softplus positive/negative work | `cape_buoyancy_width` 0.01 m/s²; diagnostic only |
 | Tiedtke deep/shallow type (`tiedtke_nordeng.py::_convection_surrogate`) | `zdqcv > zhelp` (`mo_cumastr.f90:571-574`) | logistic blend of complete shallow and deep columns, opt-in | `deep_convergence_width` 0 by default (reference derivative); positive widths in kg m⁻² s⁻¹ |
-| Tiedtke `zlo1` gate (`tiedtke_nordeng.py`) | `zdqpbl > 0` and `zqumqe > zdqmin` (l.563-566) | logistic, and logistic relative to `zdqmin` | `sub_cloud_supply_width` 2e-7 kg m⁻² s⁻¹, `cloud_base_excess_width` 0.1 |
+| Tiedtke `zlo1` gate (`tiedtke_nordeng.py`) | `zdqpbl > 0` and `zqumqe > zdqmin` (l.563-566) | logistic, and logistic relative to `zdqmin` | `sub_cloud_supply_width` (kg m⁻² s⁻¹) and `cloud_base_excess_width` (fraction of `zdqmin`), both 0 by default (plume on/off gates: the reference derivative) |
 | Tiedtke `ldcum` | the chain `zlo1` → first ascent → final ascent (`mo_cuascent.f90:541`) | the links' surrogates, chained as above; it weights the whole ledger and the published mass fluxes | – |
 | DeMott (2010) INP, `n_aer_coarse ** exponent` (`clouds/lohmann_2m/deposition_freezing.py::demott2010_inp`) | the fractional power, 0 at `n_aer_coarse <= 0` | `where(n_aer_coarse > 0, max(n_aer_coarse, floor) ** exponent, 0)` -- ONE function; at `n_aer_coarse <= 0` the value is identically 0 for every `exponent`, so both partials are exactly 0 there (not DeMott's own, since the fit does not apply); for `0 < n_aer_coarse`, including below the floor where the fit is itself undefined, both partials are this one surrogate's | `_DEMOTT_N_AER_FLOOR_CM3` 0.01 cm⁻³, the fit's own calibration floor |
 
 The cloud cover and the one-moment microphysics use it as recorded in their
 science pages.
+
+Three sites of the cloud and convection schemes hold a factor in the derivative (see "Holds" above); each is
+static configuration with the exact derivative one override away. On a
+term-list preset the Hydra keys are
+`+physics.terms.tiedtke_convection.params.<field>=...` and
+`+physics.terms.lohmann_2m_microphysics.params.<field>=...`.
+
+| Site | Exact value | Held factor | Region, default, exact derivative |
+|---|---|---|---|
+| Tiedtke organized-detrainment cap `zodmax` (`convection/tiedtke_nordeng/updraft.py::organized_detrainment_cap`) | `max((zhcbase − zmse)/znevn · Δp/ρ · pmfu, 0)` (`mo_cuascent.f90:375-382`) | the moist-static-energy ratio `(zhcbase − zmse)/znevn`, whose numerator is two energies of about 3e5 J/kg and can be one float32 rounding unit; the cap still scales with the mass flux and layer depth | where `\|zhcbase − zmse\| < organized_detrainment_hold_gap · \|zhcbase\|`, gap 1e-5 (3.5 J/kg); `organized_detrainment_cap_derivative=True` by default, `False` differentiates the ratio everywhere |
+| 2M ice sedimentation, speed of the incoming ice (`clouds/lohmann_2m/sedimentation_melt.py::sedimentation_ice`) | ECHAM's single fall speed per layer, from the mean crystal mass of the ice already there (`mo_cloud_micro_2m.f90:2206-2248`), applied to the ice falling in from above | that speed, as applied to the incoming ice: the hold-up of the incoming flux keeps its exact slope in the flux, the resident trace the slope of its own decay | where resident ice is under `sediment_inflow_hold_share` (1 %) of resident plus incoming ice of the step; `sediment_inflow_speed_held=True` by default, `False` is exact; not read when `sediment_inflow_at_own_speed` is on |
+| 2M snow collection (`clouds/lohmann_2m/precip.py::precip_formation_cold`) | riming and accretion rates proportional to `zxsp**0.8125` (`mo_cloud_micro_2m.f90:3253,3292`) | the snow mixing ratio `zxsp` inside those two rates | where `zxsp` is under `snow_collection_trace_hold`, 1e-8 kg/kg; 0 disables the hold |
+
+The modal aerosol (M7) holds two factors and differentiates two table lookups
+through a surrogate. All four are static, change no value, and are set on a
+factory preset with `++physics.jam_microphysics_options.<name>=...` (the
+microphysics) and `++physics.jam_optics_interpolated_derivative=...` (the
+optics). The microphysics ones live in the `m7-jax` core, in releases after
+0.2.0; with a core that lacks one the adapter warns and runs that derivative
+exact.
+
+| Site | Exact value | Held factor | Region, default, exact derivative |
+|---|---|---|---|
+| M7 nucleation-mode coagulation (`m7-jax` `step_all_soa`, `m7_dnum`; adapter `aerosol/jam/microphysics/m7_jax.py`) | residents and new particles coagulate together with kernels at the residents' radius `(mass/number)^(1/3)` | the residents' step-start radius and density | where the residents hold under `resident_hold_share` (0.1) of the mode after the step's nucleation: the survival of the new particles then has a slope of survivors over the trace with respect to the trace (4.4e6 for residents of 4e-6 cm⁻³ beside 500 new cm⁻³), real only for perturbations the size of the trace; 0 is exact |
+| M7 insoluble-mode radius (`m7-jax` `properties.py::_insoluble_geometry_soa`) | count-median radius and density of the Aitken, accumulation and coarse insoluble modes from their mass and number | that radius and density | where the radius is at or below `insoluble_residue_hold` (0.1) of the mode's lower size bound. The insoluble modes are never repartitioned, so settling and ageing can leave number with a residue of mass (a coarse mode of 232 kg⁻¹ at 2.3 nm); the ageing transfer, whose coating threshold goes as radius², then has a slope of 6.9e6 with respect to the residue, against 610 and 122 for perturbations of 10 % and 50 % of the tangent; 0 is exact |
+
+| Site | Exact value | Surrogate | Width |
+|---|---|---|---|
+| M7 water uptake (`m7-jax` `properties.py::_growth_lookup`, `m7_kappa`) | growth factor at the nearest node of the kappa table in temperature, humidity, dry radius and kappa: piecewise constant, exact derivative zero | the table's slope at the node read (central differences of the neighbouring nodes, precomputed with the table) times the derivative of the continuous index positions; equal to the slope of the multilinear interpolant averaged over the two cells around the node | none: `interpolated_growth_derivative=True` by default, `False` is exact |
+| HAM aerosol optics (`aerosol/jam/optics/ham_mie_tables.py::ham_rad_fitplus`, `mo_ham_rad.f90::ham_rad_fitplus`) | extinction, single-scattering albedo and asymmetry at the nearest node of the Mie table in size parameter and refractive index: piecewise constant, exact derivative zero | the same construction (`node_slope_table`; the extinction, a power of the size parameter, is differenced in its logarithm), read with one gather at the lookup's own indices | none: `jam_optics_interpolated_derivative=True` by default, `False` is exact |
+
+The two lookups share one argument. A finite change of the aerosol moves cells
+across table nodes and changes the optical depth in proportion (0.143 and
+0.149 per unit SO2 emission scale at steps of 10 % and 50 %), while inside a
+bin nothing changes, so a tangent through the lookups sees the particle number
+and nothing of the size or the water: 0.45 of the one-step optical-depth
+response. With the node slopes it is 1.00 to 1.05.
+
+The slope each hold removes is real only over a perturbation of the factor's
+own size, which no step supplies: the held ratio's slope exists over about
+1e-5 K; the sedimentation hold-up's slope is steep for perturbations below the
+resident mass and a hundredth of its size at a thousand times it; the snow
+rate's forward finite difference is 0.056 of the derivative at a relative step
+of 1e-4. The measurements are in {doc}`bounded_multi_step_derivatives` and in the
+science pages ({doc}`../science/convection`, {doc}`../science/clouds_microphysics`).
+
+
+The Tiedtke plume on/off gates (the ascent condensate and buoyancy tests, the
+deep/shallow type and the two `zlo1` terms) default to width 0, the reference
+derivative: a logistic of width w across a decision over a whole plume has
+slope (whole-plume tendency)/(4w), which nothing the step controls bounds, so
+it can give a multi-step tangent a per-step gain far above one
+({doc}`bounded_multi_step_derivatives`). A positive width selects the
+surrogate for single-step use. The surrogates that default on have a bounded
+slope: `ascent_mass_flux_width` acts where the plume flux is already about
+1 % of its base flux, `precip_onset_width` spans about one layer, and
+`lfs_interpolation` blends complete solutions at neighbouring levels.
 
 The COSP satellite simulators (`jcm.physics.diagnostics.cosp_cloudsat`, the
 optional `cosp` extra) follow the same convention inside `jax-cosp`, whose
@@ -222,8 +307,8 @@ parcel and saturation calculation are the same ones used by `cubase`.
 An absent or inhibited surface cloud base is not extrapolated, and the
 lowest testable interface has no lower candidate. These cases use the
 existing column. The forward calculation still uses the exact integer base.
-`cloud_base_interpolation=False` restores the derivative with that index held
-fixed. The mid-level trigger and other level selections are unchanged. Integer diagnostics still have
+The default `cloud_base_interpolation=False` holds that index fixed in the
+derivative; `True` selects the interpolation. The mid-level trigger and other level selections are unchanged. Integer diagnostics still have
 no tangent; downstream decisions made from them are not smoothed by this
 column surrogate.
 
@@ -308,13 +393,20 @@ column outputs. It does not make a narrow width well conditioned. The default
 `deep_convergence_width=0` gives no gradient through a change of type. The
 forward switch is still discontinuous at the boundary.
 
-Set `ConvectionParameters.default(deep_convergence_width=2e-7)` to opt into
-the complete-column logistic derivative, or use the Hydra override
-`+physics.terms.tiedtke_convection.params.deep_convergence_width=2e-7`.
-This is a choice of surrogate, not a validated width for sensitivity analysis.
+A positive width opts into the complete-column logistic derivative
+(`ConvectionParameters.default(deep_convergence_width=w)`, or the Hydra
+override `+physics.terms.tiedtke_convection.params.deep_convergence_width=w`).
+No width is recommended. The tested quantity moves by about 0.07 kg/m²/s for a
+unit relative change of humidity and by 10⁻⁵ to 10⁻⁴ kg/m²/s from step to
+step. At a width of 2×10⁻⁷ kg/m²/s, measured on every column of a T63L47 warm
+state over three steps, the term's humidity derivative is up to 2.7×10⁵ times
+the largest forward value in columns within a few widths of the test, and at
+two of four columns examined it has the opposite sign to the converged finite
+difference; with the width at 0 the derivative at the worst column equals
+the finite difference.
 The other running-scheme widths keep their defaults. To select reference derivatives for
 all Tiedtke decisions in Python, use
-`ConvectionParameters.default(cloud_base_interpolation=False, lfs_interpolation=False, **{name: 0.0 for name in SURROGATE_WIDTH_FIELDS})`,
+`ConvectionParameters.default(cloud_base_interpolation=False, lfs_interpolation=False, **{name: 0.0 for name in SURROGATE_WIDTH_FIELDS})` (`cloud_base_interpolation` is already off by default),
 with both names imported from `jcm.physics.convection.tiedtke_nordeng.types`.
 
 ## What a user has to know

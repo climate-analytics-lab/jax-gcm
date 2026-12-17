@@ -43,6 +43,23 @@ New capabilities
   noise makes multi-day tangents worse, so it is a short-horizon tool.
   Construction raises for another overlap rule or a solve that is not
   column-minor. See :doc:`design/mcica_score_gradient`.
+- **The sensitivity check can take its tangent on several ensemble members.**
+  ``sensitivity.tangent.members=N`` runs a tangent from the initial state of
+  each of the first N finite-difference members and reports the median, which a
+  burst in one trajectory's tangent does not move. The dataset carries every
+  member's tangent (``tangent_by_member``) and the number of members whose own
+  tangent is informative (``single_informative``). Each extra member costs one
+  more tangent rollout.
+- **An objective of the sensitivity check can be reported but not enforced.**
+  ``enforce: false`` with a ``known_gap`` naming the tracked reason keeps the
+  objective in the table and the dataset but excludes it from
+  ``acceptance.enforce``.
+- **The sensitivity check reports tangent growth per state variable.** The
+  state variables carry different units, so a single growth factor over the
+  whole state is not meaningful. Each variable's tangent is measured against
+  its own first horizon; the check reports the median over variables and names
+  the fastest-growing one, and the dataset carries every variable's growth as
+  ``tangent_growth_by_leaf``.
 - **SPEEDY can run the SLIM land.** ``physics.land_model=slim`` on a SPEEDY
   preset (``speedy_physics(land_model="slim")``) replaces the slab land with
   SLIM's soil-water and snow buckets and ten-layer soil column, under
@@ -370,6 +387,132 @@ New capabilities
   it converts ``geopotential`` to ``zg`` with the model's own ``c.grav``, and
   it no longer leaves a partly written file behind.
 
+- **Multi-step derivatives of the ECHAM column physics stay bounded.** The
+  closures and decisions whose linearisation amplifies a perturbation,
+  although the forward model is stable, are differentiated differently by
+  default: the TTE-TKE closure at the frozen trajectory state
+  (``VDiffParameters.closure_state_derivative_scale``, default 0); the
+  Sundqvist cover with its humidity and pressure dependence at half weight
+  and its temperature dependence exact
+  (``CloudParameters.state_derivative_scale``, default 0.5); and the five
+  Tiedtke decisions that switch a whole plume on or off, and the cloud base,
+  at their reference derivative (``sub_cloud_supply_width``,
+  ``cloud_base_excess_width``, ``deep_convergence_width``,
+  ``ascent_condensate_width`` and ``ascent_buoyancy_width`` 0,
+  ``cloud_base_interpolation`` off). Forward values are bitwise unchanged and
+  the two scales have a setting for the exact derivative. On ``t63-echam-2m``
+  the sensitivity check finds every resolved response of global-mean cloud
+  cover, water paths, column water vapour, outgoing longwave and
+  precipitation to a cloud parameter, an SST offset and a convection
+  parameter informative (right sign, within a factor of two of the ensemble
+  finite difference) at 12, 24 and 36 h, and all but two at 48 h; on
+  ``t63-echam-jam`` the cloud cover and liquid water path responses to the
+  cloud parameter are informative through 24 h. With the exact derivatives
+  and the plume surrogates the tangent of the liquid water path with respect
+  to the cloud parameter exceeds the finite-difference response a hundredfold
+  after 2 h. Beyond two days the derivative is limited by the two-moment
+  microphysics. The shortwave response to cloud cover is not covered: the
+  McICA sampling of cloud occurrence has no pathwise derivative.
+  ``jcm.guarded_math.scale_derivative`` is the helper. See
+  :doc:`design/bounded_multi_step_derivatives`.
+- **Three more derivatives hold a factor that no step resolves.** The value is
+  ECHAM's in each, and the held factor is cut from the derivative only where it
+  is unresolved: the moist-static-energy ratio of the Tiedtke organized-detrainment
+  cap ``zodmax`` where its numerator is under
+  ``organized_detrainment_hold_gap`` (1e-5) of the cloud-base energy
+  (``ConvectionParameters.organized_detrainment_cap_derivative``, default
+  true); the fall speed applied to the ice entering a layer in two-moment
+  sedimentation where the layer's own ice is under 1 % of resident plus
+  incoming ice (``CloudParams2M.sediment_inflow_speed_held`` and
+  ``sediment_inflow_hold_share``); and the snow mixing ratio in the riming and
+  accretion rates below ``CloudParams2M.snow_collection_trace_hold`` (1e-8
+  kg/kg). One-step column gains of 35 to 517 at the events that set them fall
+  to 0.8-1.2. ``organized_detrainment_cap_derivative=false``,
+  ``sediment_inflow_speed_held=false`` and ``snow_collection_trace_hold=0``
+  give the exact derivatives. See :doc:`design/surrogate_gradients` and
+  :doc:`design/bounded_multi_step_derivatives`.
+- **Fixed meteorology keeps coupled tracers together, can keep every term,
+  and is cut between steps.** A term declares the tracers it updates jointly
+  (``PhysicsTerm.coupled_tracers()``; the modal aerosol microphysics declares
+  its whole population), and ``fixed_meteorology`` keeps such a group whole
+  once one member is kept (``close_coupled_tracers``, default true; the run
+  log names the tracers added). Keeping part of an M7 mode is not the
+  derivative of any forward model: with only the sulfur tracers kept, the
+  sulfate response to an SO2 source left the finite difference after a day.
+  ``keep_terms: all`` keeps every term, so only the cut between steps fixes
+  the meteorology and the diagnostics of a step respond to that step's
+  aerosol. ``Rollout`` now applies ``detach_state`` and ``detach_carry`` to
+  the tangent (cotangent) in a program of their own between steps; the
+  derivative is the same, and the differentiated step is the same compiled
+  program with and without a cut, which removes a 250 s per step GPU slow
+  path. See :doc:`design/multi_step_differentiation`.
+- **Derivatives of the modal aerosol that follow finite changes.** Values are
+  unchanged. HAM's Mie lookup and M7's kappa growth-factor lookup read the
+  nearest table node, so their exact derivative with respect to particle size,
+  composition and humidity is zero; they are now differentiated through the
+  table's slope at the node read (``physics.jam_optics_interpolated_derivative``
+  and the M7 option ``interpolated_growth_derivative``, both default true).
+  The M7 adapter also holds, in the derivative only, the radius of the
+  nucleation mode's residents where they are a trace beside the step's new
+  particles (``resident_hold_share``, 0.1) and the radius of an insoluble
+  mode emptied of its mass (``insoluble_residue_hold``, 0.1). Over a week at
+  fixed meteorology the optical-depth tangent to an SO2 emission scale goes
+  from 0.4 to 0.89-1.29 of the ensemble finite difference, and the growth of
+  the state tangent from 8600 to 1.6. The M7 settings need an ``m7-jax``
+  later than 0.2.0; with that release the adapter warns and uses the exact
+  derivative for them, and the Mie derivative and the fixed-meteorology
+  changes still apply. See :doc:`design/surrogate_gradients`.
+- **The named sensitivity configurations state what they enforce.** The three
+  two-moment configurations take the median over six tangent trajectories and
+  the two aerosol ones run at fixed meteorology with every term kept, a
+  finite-difference step of 0.5 and the median over three. Objectives whose
+  tangent is not yet informative carry ``enforce: false`` with the reason.
+  :doc:`design/bounded_multi_step_derivatives` has the week-long scores.
+- **Two opt-in switches for two-moment ice sedimentation.**
+  ``CloudParams2M.sediment_inflow_at_own_speed`` relaxes the ice falling into a
+  layer at the fall speed of its own mean crystal mass, and
+  ``sediment_mean_mass_cover_floor`` takes the cover in the layer's mean
+  crystal mass no smaller than ``clc_min``. Both default to false, ECHAM's
+  single speed per layer, so values are unchanged. With both on, the largest
+  one-step spectral radius of the microphysics is about 8 instead of
+  252-1755; a 30-day January A/B moves the days 5-10 liquid water path by
+  +0.57 % and the top-of-atmosphere shortwave by +0.32 W m⁻², below the
+  threshold for changing the default. See :doc:`science/clouds_microphysics`.
+- **The cirrus homogeneous-freezing coefficient keeps float32 headroom in
+  its derivative.** ``XFRZHOM``'s ``A3`` is one double-precision coefficient
+  over ``p·T`` (``jcm/physics/clouds/lohmann_2m/cirrus.py``). Evaluated term
+  by term its cgs denominator reaches 4e37, and the tangent of a partial
+  product left the float32 range once a state tangent exceeded about a
+  hundred times the state: a multi-step derivative on ``t63-echam-jam`` with
+  the aerosol sinks detached turned non-finite after 15 h. The value agrees
+  with the term-by-term one to 3e-7 relative. See
+  :doc:`design/finite_derivatives`.
+- **Gradients through the column physics stay finite at empty reservoirs.** A
+  gradient through ECHAM-2M, JAM, RRTMGP-driven or COSP-diagnosed physics no
+  longer contains an ``inf`` or ``nan`` local derivative at a state with an
+  empty reservoir (an aerosol mode nothing has been emitted into, a clear cell,
+  a laminar layer, a calm column). The two terms not yet covered are the
+  external microphysics cores: the M7 core of ``t63-echam-jam``, whose
+  derivatives are held inside the ``m7-jax`` package from the release after the
+  pinned 0.2.0 (#1278), and the MAM4 core of ``t63-echam-jam-mam4``, whose
+  tangent becomes non-finite in near-empty cells a few steps into a cold start
+  (#1279). Every other term of both hosts is covered. An intensive property of a reservoir
+  below a named, physically motivated threshold (its single-scattering albedo,
+  its effective radius, its activated fraction, a plume's static energy) is a
+  constant in the derivative; the model's values are unchanged except where the
+  previous float32 value was itself wrong (HAM's rational ``erf⁻¹`` near zero,
+  the Hines ``q -> 0`` limit lane in float32, and a NaN turbulent kinetic
+  energy, which now propagates instead of being read as zero), and each
+  threshold is listed in the model description and in
+  ``docs/source/design/finite_derivatives.md``. ``import jcm`` also gives
+  ``x / y`` the derivative rule of jax 0.12.1 on every supported jax, which
+  removes the float32 overflow of the older rule below ``|y| = 1e-19``.
+  Scheme authors get the same guards as ``jcm.guarded_math``
+  (``clamped_divide``, ``masked_divide``, ``guarded_sqrt``, ``guarded_hypot``,
+  ``guarded_power``, ``guarded_log``), each returning the plain floored or
+  masked expression with a derivative that is the true one above its ``hold``
+  and zero at and below it.
+
 Bug fixes
 ^^^^^^^^^
 
@@ -381,10 +524,11 @@ Bug fixes
   each file on the first file's grid (``jcm.forcing.snap_to_grid``) when the
   coordinates agree to 1e-9; a different grid still raises.
 - **Tiedtke column transitions use complete plume calculations** (#665, #1223).
-  Cloud-base derivatives interpolate neighboring plume outputs at the dry
-  parcel's saturation crossing. This includes each candidate's moisture
-  budget, closure and heat/water ledger. The static option
-  ``cloud_base_interpolation=False`` restores the fixed-index derivative.
+  The static option ``cloud_base_interpolation=True`` makes cloud-base
+  derivatives interpolate neighboring plume outputs at the dry parcel's
+  saturation crossing, including each candidate's moisture budget, closure
+  and heat/water ledger; it is off by default, which holds the base index
+  fixed in the derivative.
   Downdraft-start interpolation likewise carries both candidate descents
   through their closures and final ledgers; ``lfs_interpolation=False``
   restores the fixed-start derivative. The separate CAPE/CIN diagnostic

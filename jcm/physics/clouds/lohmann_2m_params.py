@@ -4,12 +4,18 @@ Based on mo_echam_cloud_params + mo_cloud_utils from ECHAM6/ICON.
 
 ``CloudParams2M`` is a ``flax.struct.dataclass`` so every numeric tunable
 is a pytree leaf visible to ``jax.grad`` when the struct is threaded
-through the scheme (the term holds it in an ``nnx.Param``). The three
+through the scheme (the term holds it in an ``nnx.Param``). The
 genuinely *static* switches — ``nic_cirrus`` (cirrus-scheme selector),
-``ldyn_cdnc_min`` (dynamic-vs-fixed CDNC floor) and
-``aerosol_free_freezing`` (:class:`AerosolFreeFreezing`, #1149) — select
+``ldyn_cdnc_min`` (dynamic-vs-fixed CDNC floor), ``aerosol_free_freezing``
+(:class:`AerosolFreeFreezing`, #1149) and the two ice-sedimentation fall
+speed switches ``sediment_inflow_at_own_speed`` and
+``sediment_mean_mass_cover_floor`` and the derivative switch
+``sediment_inflow_speed_held`` — select
 code paths with ordinary Python ``if`` at trace time, so they are
 ``pytree_node=False`` aux data and must stay plain ``int``/``bool``/``enum``.
+The switch's threshold ``sediment_inflow_hold_share`` and the trace-snow
+threshold ``snow_collection_trace_hold`` are static too: they place
+derivative-only holds and are not tunables of the forward model.
 
 There is deliberately no module-level default instance: parameters reach
 the scheme only through the threaded struct, so overrides (and gradients
@@ -246,6 +252,74 @@ class CloudParams2M:
     # project's "faithful = science" default everywhere else in this scheme.
     aerosol_free_freezing: AerosolFreeFreezing = struct.field(
         pytree_node=False, default=AerosolFreeFreezing.LCCNCLIM)
+    # The fall speeds of ice sedimentation
+    # (``lohmann_2m/sedimentation_melt.py::sedimentation_ice``). ECHAM
+    # (mo_cloud_micro_2m.f90::sedimentation_ice) gives each layer one speed,
+    # from the mean crystal mass of the ice already in it, and relaxes both
+    # that ice and the ice falling in from above with it. Where the layer
+    # holds only a trace of ice with no crystals of its own (number at the
+    # ``icemin`` floor) or a cover far below ``clc_min``, that speed is set by
+    # a vanishing quantity, and the hold-up of a finite incoming flux, which
+    # the clear-sky part of the layer then sublimates, follows it: one step of
+    # such a column has a gain of 10^3 on its ice and of 7-17 through its
+    # cover (#1281).
+    #
+    # ``sediment_inflow_at_own_speed``: the incoming ice relaxes at the speed
+    # of its own mean crystal mass, pxiflux/pxifluxn, and the ice already in
+    # the layer at its own: the exact solution for two populations that do
+    # not exchange crystals within the step. ECHAM's form is the special case
+    # of equal crystals.
+    sediment_inflow_at_own_speed: bool = struct.field(
+        pytree_node=False, default=False)
+    # ``sediment_mean_mass_cover_floor``: the mean crystal mass of the ice in
+    # the layer, rho·qi/(picnc·paclc), takes the cover floored at
+    # ``clc_min``, the in-cloud convention the scheme uses for the same
+    # crystals' radius (mo_cloud_micro_2m.f90:2367) and for every in-cloud
+    # conversion of mass (DN/SF #473); ECHAM's sedimentation alone uses the
+    # raw cover there. The number bookkeeping of the routine is unchanged.
+    sediment_mean_mass_cover_floor: bool = struct.field(
+        pytree_node=False, default=False)
+    # ``sediment_inflow_speed_held`` (derivative only; read where
+    # ``sediment_inflow_at_own_speed`` is False): the value is ECHAM's. Where
+    # the ice already in the layer is less than ``sediment_inflow_hold_share``
+    # of that ice plus the ice entering it in one step (g*F*dt/dp), the
+    # derivative holds the speed at which the incoming ice relaxes. That speed
+    # comes from the layer's mean crystal mass rho*q/N, so v ~ q**beta and the
+    # hold-up of the incoming flux, F/(rho*v), has a slope of
+    # -beta*holdup/q with respect to the layer's ice q. The forward model has
+    # that slope only for perturbations smaller than q; a larger one releases
+    # the whole hold-up, so where q is a trace beside the inflow (1e-11 to
+    # 2e-8 kg/kg against 1e-6 to 5e-5 per step at the #1281 bursts and the
+    # census columns, with N at the icemin floor or up to ~700 crystals per
+    # m3) the map is a step of the hold-up's size and its local slope
+    # (one-step gains of 35-160, Jacobian spectral radii of 24-360) represents
+    # no finite perturbation. Held, the hold-up keeps its exact slope with
+    # respect to F and the trace keeps the slope of its own decay,
+    # q*exp(-a(v(q))); every other layer keeps the exact derivative. False is
+    # the exact derivative of ECHAM's form.
+    sediment_inflow_speed_held: bool = struct.field(
+        pytree_node=False, default=True)
+    # Resident share below which ``sediment_inflow_speed_held`` holds the
+    # speed. At 1 % it holds every layer whose hold-up set a #1281 burst or a
+    # census column's spectral radius (shares 1e-10 to 4.4e-3), and it leaves
+    # unchanged the one-step gains of the bursts driven through the crystal
+    # number, whose exact slopes the forward model follows over finite
+    # perturbations.
+    sediment_inflow_hold_share: float = struct.field(
+        pytree_node=False, default=0.01)
+    # Snow mass mixing ratio [kg/kg] below which the collection rates of
+    # ``precip_formation_cold`` (riming of droplets, accretion of crystals:
+    # ``cons4*zxsp**0.8125``, mo_cloud_micro_2m.f90 sections 4-5) hold the
+    # snow in the derivative; the value is ECHAM's. The collection
+    # coefficient has a relative slope 0.8125/zxsp, so for a trace of snow
+    # (4e-10 kg/kg below a snow onset in the #1281 events) it is a slope
+    # the forward model has only for perturbations of the trace's own size:
+    # one-step gains of ~100, and the forward moves 1/100 of the tangent at a
+    # 1e-3 relative humidity perturbation. Held below 1e-8 kg/kg the
+    # one-step gain is 0.8 and the derivative matches that finite slope;
+    # the snow keeps its own derivative everywhere else. 0 disables the hold.
+    snow_collection_trace_hold: float = struct.field(
+        pytree_node=False, default=1.0e-8)
 
     # The truncation whose resolution defaults the parameters were built from
     # (metadata for the host's grid check; not read by the scheme). ``None`` is

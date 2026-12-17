@@ -885,3 +885,58 @@ def test_cld_frac_min_override_changes_in_cloud_masking():
     # cloud zeroed, less is reflected, so the two runs cannot be identical.
     assert not np.allclose(
         np.array(diag_default.toa_sw_up), np.array(diag_raised.toa_sw_up))
+
+
+# ---------------------------------------------------------------------------
+# Derivative of the combined single-scattering albedo and asymmetry factor
+# ---------------------------------------------------------------------------
+
+def _combined(gas_tau, cloud_tau, cloud_ssa, cloud_g, aer_tau, aer_ssa, aer_g):
+    from jcm.physics.radiation.grey_two_stream.radiation_scheme import (
+        combine_optical_properties)
+    from jcm.physics.radiation.radiation_types import OpticalProperties
+    cloud = OpticalProperties(
+        optical_depth=cloud_tau, single_scatter_albedo=cloud_ssa,
+        asymmetry_factor=cloud_g)
+    out = combine_optical_properties(gas_tau, cloud, aer_tau, aer_ssa, aer_g)
+    return out.single_scatter_albedo, out.asymmetry_factor
+
+
+def _plain_combined(gas_tau, cloud_tau, cloud_ssa, cloud_g, aer_tau, aer_ssa, aer_g):
+    """Return the masked quotients as written without a derivative hold."""
+    tau = gas_tau + cloud_tau + aer_tau
+    cloud_scat = cloud_tau * cloud_ssa
+    aer_scat = aer_tau * aer_ssa
+    scat = cloud_scat + aer_scat
+    gw = cloud_scat * cloud_g + aer_scat * aer_g
+    safe_t = tau > 0
+    ssa = jnp.where(safe_t, scat / jnp.where(safe_t, tau, 1.0), 0.0)
+    safe_s = scat > 0
+    g = jnp.where(safe_s, gw / jnp.where(safe_s, scat, 1.0), 0.0)
+    return ssa, g
+
+
+@pytest.mark.parametrize("tau", [0.0, 1e-38, 1e-30, 1e-25, 1e-12, 1e-9, 1e-8, 1e-3, 0.5])
+def test_combined_optics_derivatives_finite_and_value_unchanged(tau):
+    import jax
+    f32 = jnp.float32
+    args = tuple(jnp.full((2, 3), v, f32) for v in
+                 (tau, tau, 0.9, 0.7, tau, 0.8, 0.6))
+    ones = tuple(jnp.ones_like(a) for a in args)
+    value = jax.jit(_combined)(*args)
+    expected = jax.jit(_plain_combined)(*args)
+    for got, want in zip(value, expected):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    _, tangent = jax.jit(lambda *a: jax.jvp(_combined, a, ones))(*args)
+    out, vjp = jax.vjp(_combined, *args)
+    cotangents = jax.jit(vjp)(tuple(jnp.ones_like(o) for o in out))
+    for t in tangent + tuple(cotangents):
+        assert np.isfinite(np.asarray(t)).all()
+    if 3 * tau <= 1e-8:  # gas + cloud + aerosol at ``tau`` each
+        # An empty layer's albedo and asymmetry are constants: the held
+        # derivative is exactly zero where the plain quotient carries 1/tau.
+        for t in tangent:
+            np.testing.assert_array_equal(np.asarray(t), 0.0)
+    if tau == 1e-30:
+        plain = jax.jvp(_plain_combined, args, ones)[1]
+        assert np.abs(np.asarray(plain[0])).max() > 1e20

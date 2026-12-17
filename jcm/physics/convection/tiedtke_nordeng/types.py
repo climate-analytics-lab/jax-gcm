@@ -21,6 +21,15 @@ import tree_math
 #: ``cevapcu_coefficient``, so the two cannot drift apart.
 ECHAM_CEVAPCU_COEFFICIENT = 1.93e-6
 
+#: Mass flux [kg m-2 s-1] at or below which a plume (or downdraft) is empty for
+#: the derivative of its intensive properties (static energy, humidity,
+#: condensate, wind), which are the plume's fluxes over its mass flux: 1e-8 is
+#: 1e-5 of the smallest cloud-base flux the closure sets (``cu_mfub1_min`` =
+#: 1e-3) and 1e-3 of the 1 % of the base flux below which the ascent test ends
+#: the plume (``switches.ASCENT_MIN_FLUX_FRACTION``). The values keep ECHAM's
+#: floor ``cmfcmin`` (1e-10); only their derivative is held.
+PLUME_FLUX_HOLD = 1.0e-8
+
 
 #: Fields of :class:`ConvectionParameters` that are static
 #: (``pytree_node=False``): the widths of the surrogates that define the
@@ -48,12 +57,34 @@ class ConvectionParameters:
     supports surrogate derivatives configured by these fields
     (:mod:`~jcm.physics.convection.tiedtke_nordeng.switches`,
     ``docs/source/design/surrogate_gradients.md``). A width of zero selects
-    the reference derivative; this is the default for the deep/shallow
-    choice. ``cloud_base_interpolation`` is a separate static switch: by
-    default, derivatives interpolate complete neighboring cloud-base plumes
-    at the dry parcel's saturation crossing. ``lfs_interpolation`` does the
-    same for the downdraft start and the closure it feeds. The diagnostic
-    LFC/EL window uses ``cape_buoyancy_width``. ECHAM has no CAPE trigger, and neither does
+    the reference derivative (the step, with zero derivative across the
+    decision).
+
+    The decisions split in two by what the surrogate's slope is bounded by.
+    Five are on/off decisions over a whole plume: whether the column
+    convects at all (``zlo1``'s sub-cloud moisture supply ``zdqpbl`` and
+    cloud-base excess, ``sub_cloud_supply_width`` and
+    ``cloud_base_excess_width``, mo_cumastr.f90), deep or shallow
+    (``deep_convergence_width``), and whether the updraft continues above a
+    level (the condensate test, ``ascent_condensate_width``, and the
+    cloud-top buoyancy gate, ``ascent_buoyancy_width``). A logistic of width
+    w across such a gate has slope (whole-plume tendency)/(4w); the widths
+    that keep the surrogate sharp are far smaller than the change one step
+    makes in the gated quantity, so nothing the step controls bounds the
+    slope, and a single column can carry a one-step gain of tens to hundreds
+    that ignites a multi-step tangent although the forward model is stable
+    (``docs/source/design/bounded_multi_step_derivatives.md``). These five
+    default to the reference derivative; the surrogate is one static setting
+    away for single-step use. The surrogates that stay on by default have a
+    slope bounded by construction: ``ascent_mass_flux_width`` acts where the
+    plume flux is already about 1 % of its base flux, ``precip_onset_width``
+    is about one layer thick so the slope is about the per-level change, and
+    ``lfs_interpolation`` blends complete solutions at neighbouring levels.
+    ``cloud_base_interpolation`` is a separate static switch: when True,
+    derivatives interpolate complete neighboring cloud-base plumes at the dry
+    parcel's saturation crossing (off by default, being an interpolant whose
+    base-level slope a multi-step tangent amplifies like the gates above).
+    The diagnostic LFC/EL window uses ``cape_buoyancy_width``. ECHAM has no CAPE trigger, and neither does
     this scheme: a surface plume convects when ``cubase`` finds a buoyant
     cloud base, the cloud-base moisture budget passes ``cumastr``'s ``zlo1``
     test and the ascents leave ``kctop`` above ``klevm1`` (a cloud base above
@@ -173,10 +204,14 @@ class ConvectionParameters:
     # Surrogate widths (static). Each is the width of the logistic whose
     # derivative one of ECHAM's hard decisions carries; see ``switches.py``.
     # The ascent test (mo_cuascent.f90:442-451), per factor:
+    # The condensate test and the cloud-top buoyancy gate ``zbuo > 0`` are
+    # plume on/off gates: the default 0 keeps ECHAM's step with its zero
+    # derivative (see the class docstring); a positive width selects the
+    # logistic, in kg/kg for the condensate and K for the buoyancy.
     ascent_condensate_width: float = struct.field(
-        pytree_node=False, default=1.0e-8)   # condensed vapour [kg/kg]
+        pytree_node=False, default=0.0)      # condensed vapour [kg/kg]
     ascent_buoyancy_width: float = struct.field(
-        pytree_node=False, default=0.01)     # ``zbuo`` [K]
+        pytree_node=False, default=0.0)      # ``zbuo`` [K]
     ascent_mass_flux_width: float = struct.field(
         pytree_node=False, default=2.0e-3)   # ``pmfu/pmfub - 0.01`` [-]
     # The precipitation onset ``zpbase - paphp1 >= zdnoprc``
@@ -185,12 +220,18 @@ class ConvectionParameters:
         pytree_node=False, default=2.0e3)
     # The deep/shallow test ``zdqcv > MAX(0, -1.1·pqhfla·g)``
     # (mo_cumastr.f90:571-574), per unit of ``g`` [kg/m²/s].
-    # Opt in: a narrow logistic amplifies the lagged humidity difference (#1223).
+    # A plume on/off gate: default 0 (see the class docstring). A positive
+    # width gives the scheme a humidity derivative of order 1e5 through the
+    # lagged dynamics tendency, with the sign of the type change rather than
+    # of the humidity response (docs/source/design/surrogate_gradients.md).
     deep_convergence_width: float = struct.field(
         pytree_node=False, default=0.0)
-    # Interpolate complete neighboring plumes at the parcel's saturation level.
+    # Interpolate complete neighboring plumes at the parcel's saturation level
+    # for derivatives only. Off by default: the interpolant gives the base
+    # level a slope that a multi-step tangent amplifies (see the class
+    # docstring); the forward value is exact either way.
     cloud_base_interpolation: bool = struct.field(
-        pytree_node=False, default=True)
+        pytree_node=False, default=False)
     # Blend complete closure/ledger calculations across a downdraft start level.
     lfs_interpolation: bool = struct.field(pytree_node=False, default=True)
     # Diagnostic LFC/EL transition, about 0.3 K of virtual-T excess at 300 K.
@@ -198,11 +239,12 @@ class ConvectionParameters:
         pytree_node=False, default=0.01)  # m/s²; diagnostic only
     # The ``zlo1`` gate of the cloud-base moisture budget
     # (mo_cumastr.f90:563-566): ``zdqpbl > 0`` per unit of ``g`` [kg/m²/s],
-    # and ``zqumqe > zdqmin`` as a fraction of ``zdqmin`` [-].
+    # and ``zqumqe > zdqmin`` as a fraction of ``zdqmin`` [-]. Plume on/off
+    # gates: default 0 (see the class docstring).
     sub_cloud_supply_width: float = struct.field(
-        pytree_node=False, default=2.0e-7)
+        pytree_node=False, default=0.0)
     cloud_base_excess_width: float = struct.field(
-        pytree_node=False, default=0.1)
+        pytree_node=False, default=0.0)
 
     # Downdraft rain-uptake treatment (jax-gcm#912). ``cumastr`` scales the
     # FIRST ascent's downdraft to the closed cloud-base flux and re-runs
@@ -228,6 +270,33 @@ class ConvectionParameters:
     conservative_downdraft_uptake: bool = struct.field(
         pytree_node=False, default=True)
 
+    # The derivative of the organized-detrainment cap ``zodmax``
+    # (mo_cuascent.f90:375-382): ``max((zhcbase − zmse)/znevn · Δp/ρ ·
+    # pmfu, 0)``. Near cloud base the plume's moist static energy ``zmse``
+    # equals the cloud-base value ``zhcbase`` to within the rounding of two
+    # ~3e5 J/kg numbers, and ``znevn = Δgeoh·(zmse − zhhatt)/g`` can be
+    # small, so the ratio is set by rounding there and its slope (of order
+    # 1/znevn) has no meaning at any finite perturbation: a single step of
+    # a T63 tangent was measured to gain a factor 300 in one column through
+    # it, while a 1e-3 K perturbation of the forward moves the column by
+    # 1/200 of that. ``True`` (the default) keeps ECHAM's value and holds
+    # the ratio in the derivative where its numerator is unresolved (below
+    # ``organized_detrainment_hold_gap``), so the cap there still scales
+    # with the plume flux and layer depth it multiplies; ``False``
+    # differentiates the ratio as written everywhere.
+    organized_detrainment_cap_derivative: bool = struct.field(
+        pytree_node=False, default=True)
+    # Relative numerator ``|zhcbase − zmse|/|zhcbase|`` below which the
+    # ratio is held: 1e-5 is 3.5 J/kg, the moist static energy a 3.5e-3 K
+    # perturbation moves. The bursts the hold is for have numerators of one
+    # f32 ulp of 3e5 J/kg (0.03 J/kg, relative 1e-7). Where the numerator
+    # is resolved (270-8800 J/kg in deep tropical plumes) the ratio is a
+    # physical quantity: holding it there was measured to make the
+    # detrained-ice derivative 2.4 times the forward model's own slope, which
+    # the exact derivative matches.
+    organized_detrainment_hold_gap: float = struct.field(
+        pytree_node=False, default=1.0e-5)
+
     @classmethod
     def default(cls, entrpen=1.0e-4, entrscv=3.0e-3, entrmid=1.0e-4,
                  cu_centrmax=3.0e-4,
@@ -242,16 +311,21 @@ class ConvectionParameters:
                  cu_midlev_ptop=30_000.0,
                  lmfdudv=True, cu_lmfmid=True,
                  conservative_downdraft_uptake=True,
-                 cloud_base_interpolation=True,
+                 cloud_base_interpolation=False,
                  lfs_interpolation=True,
+                 organized_detrainment_cap_derivative=True,
+                 organized_detrainment_hold_gap=1.0e-5,
                  **widths) -> 'ConvectionParameters':
         """Return default convection parameters.
 
         The numeric arguments become array leaves. ``widths`` may set any of
         the static surrogate widths (:data:`SURROGATE_WIDTH_FIELDS`), which
         stay Python floats. ``cloud_base_interpolation`` and
-        ``lfs_interpolation`` select neighboring-level derivatives and stay
-        Python bools.
+        ``lfs_interpolation`` select neighboring-level derivatives, and
+        ``organized_detrainment_cap_derivative`` the derivative of the
+        ``zodmax`` cap; all three stay Python bools.
+        ``organized_detrainment_hold_gap`` is that derivative's static
+        threshold, a Python float.
         """
         unknown = sorted(set(widths) - set(SURROGATE_WIDTH_FIELDS))
         if unknown:
@@ -288,6 +362,9 @@ class ConvectionParameters:
             conservative_downdraft_uptake=bool(conservative_downdraft_uptake),
             cloud_base_interpolation=bool(cloud_base_interpolation),
             lfs_interpolation=bool(lfs_interpolation),
+            organized_detrainment_cap_derivative=bool(
+                organized_detrainment_cap_derivative),
+            organized_detrainment_hold_gap=float(organized_detrainment_hold_gap),
             **{k: float(v) for k, v in widths.items()},
         )
         params.validate()

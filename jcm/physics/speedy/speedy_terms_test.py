@@ -331,3 +331,47 @@ class TestSpeedyForcingDiffusionCorrection(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSurfaceExchangeWindSpeedDerivative(unittest.TestCase):
+    """The published near-surface wind speed has a finite derivative at calm."""
+
+    def test_wind_speed_value_and_held_derivative(self):
+        from jcm.physics.speedy.physics_data import PhysicsData
+        from jcm.physics.speedy.speedy_coords import SpeedyCoords
+        from jcm.physics.speedy.speedy_terms import SpeedySurfaceFlux
+
+        coords = get_speedy_coords(layers=8, nodal_shape=(64, 32))
+        speedy_coords = SpeedyCoords.from_coordinate_system(coords)
+        xy = (64, 32)
+        data = PhysicsData.zeros(xy, 8, speedy_coords=speedy_coords)
+        state = PhysicsState.zeros((8,) + xy,
+                                   normalized_surface_pressure=jnp.ones(xy),
+                                   temperature=jnp.full((8,) + xy, 280.0))
+        term = SpeedySurfaceFlux()
+
+        def speed(u0, v0):
+            sf = data.surface_flux.copy(u0=u0, v0=v0)
+            out = term._publish_surface_exchange(
+                state, data.copy(surface_flux=sf), None, jnp.zeros(xy))
+            return out.wind_speed
+
+        # (u0, v0) = 0, 1e-20 (squared 1e-40: below the float32 normal range),
+        # 1e-7 (squared 1e-14, above the hold) and an ordinary wind.
+        for value in (0.0, 1e-20, 1e-7, 3.0):
+            u0 = jnp.full(xy, value, jnp.float32)
+            v0 = jnp.full(xy, 4.0 * value, jnp.float32)
+            ones = (jnp.ones(xy), jnp.ones(xy))
+            got = jax.jit(speed)(u0, v0)
+            np.testing.assert_array_equal(
+                np.asarray(got),
+                np.asarray(jnp.sqrt(u0 * u0 + v0 * v0)))
+            _, tangent = jax.jit(lambda a, b: jax.jvp(speed, (a, b), ones))(u0, v0)
+            out, vjp = jax.vjp(speed, u0, v0)
+            for leaf in (tangent, *vjp(jnp.ones_like(out))):
+                self.assertTrue(bool(jnp.isfinite(leaf).all()), value)
+            if value <= 1e-7:
+                self.assertEqual(float(jnp.abs(tangent).max()), 0.0, value)
+        plain = jax.jvp(lambda a, b: jnp.sqrt(a * a + b * b),
+                        (jnp.zeros(xy), jnp.zeros(xy)), (jnp.ones(xy), jnp.ones(xy)))[1]
+        self.assertFalse(bool(jnp.isfinite(plain).all()))

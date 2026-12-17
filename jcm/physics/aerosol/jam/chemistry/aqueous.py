@@ -49,6 +49,7 @@ import jax.numpy as jnp
 import tree_math
 from flax import nnx
 
+from jcm.guarded_math import clamped_divide
 from jcm.physics.aerosol.jam.cloud_borne_store import (
     CARRY_KEY,
     LIQUID_SHARE_KEY,
@@ -116,6 +117,11 @@ _NC_MIN = 1.0      # cloud-borne number [kg⁻¹] below which a mode hosts no dr
 # large enough that its square stays a normal float32, so the discarded
 # branch's division cotangent cannot form 0/0 (the double-where NaN class).
 _CB_SO4_MIN = 1.0e-18
+# Cloud-borne sulfate [kg/kg] below which the droplet-held share is a constant
+# in the derivative: 1e-15 kg/kg is a trillionth of a clean-air sulfate
+# loading, so the share's 1/total derivative factor (1e15 and above) has no
+# physical weight and would only overflow downstream.
+_CB_SO4_HOLD = 1.0e-15
 
 # Air density floor [kg/m^3] (#971, aqueous.py:219's scanned site, plus the
 # same root cause at ``_aqueous_so4``'s own two unguarded ``rho`` divisions:
@@ -404,7 +410,8 @@ class AqueousSulfur(PhysicsTerm):
             old = jnp.maximum(view.get(nm, zeros), 0.0)
             fresh = jnp.maximum(tracer_tends[nm], 0.0) * dt
             total = old + fresh
-            mixed = (share[nm] * old + fresh) / jnp.maximum(total, _CB_SO4_MIN)
+            mixed = clamped_divide(share[nm] * old + fresh, total,
+                                   floor=_CB_SO4_MIN, hold=_CB_SO4_HOLD)
             updated[nm] = jnp.where(total > _CB_SO4_MIN, mixed, share[nm])
         if not updated:
             return diagnostics

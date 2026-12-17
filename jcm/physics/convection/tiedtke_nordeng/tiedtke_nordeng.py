@@ -892,9 +892,12 @@ def _tiedtke_convection_toa_first(
     # sub-cloud layer must be gaining moisture, ``zdqpbl > 0``, and the parcel
     # must carry more water than the environment at cloud base,
     # ``zqumqe = pqu + plu − pqenh > zdqmin = MAX(0.01·pqenh, 1e-10)``.
-    # Both comparisons are ECHAM's in the value; their derivatives are
-    # logistic surrogates (``switches``), so the cloud-base flux of a column
-    # near either threshold responds to the quantity that decides it.
+    # Both comparisons are ECHAM's in the value. Their derivatives are those
+    # of the logistic surrogates in ``switches`` where
+    # ``sub_cloud_supply_width`` / ``cloud_base_excess_width`` are positive,
+    # so that the cloud-base flux of a column near either threshold responds
+    # to the quantity that decides it, and zero at the default width of 0
+    # (``ConvectionParameters``: these gates switch a whole plume).
     tu_cb, qu_cb, lu_cb = cubase_parcel(env, cloud_base_sfc)
     zqumqe = qu_cb + lu_cb - env.qenh[cloud_base_sfc]
     zdqmin = jnp.maximum(0.01 * env.qenh[cloud_base_sfc], 1.0e-10)

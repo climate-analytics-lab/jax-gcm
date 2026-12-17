@@ -664,7 +664,10 @@ the check compares the tangent with an ensemble finite difference.
 
 A parameter is a control through ``S.parameter_control(term, field)`` (or
 ``S.parameter_scale`` for a relative change); :meth:`~jcm.sensitivity.Rollout.adjoint`
-gives the reverse-mode gradient of a summed per-step loss.
+gives the reverse-mode gradient of a summed per-step loss. At T63L47 with
+RRTMGP radiation, set ``JCM_RRTMGP_COL_CHUNKS=8`` in the environment for the
+adjoint: the radiation's reverse pass does not fit on one 80 GiB card without
+it.
 
 From the command line, the sensitivity check is a run mode:
 
@@ -678,6 +681,8 @@ the tangent, the ensemble-mean finite difference and whether the tangent is
 informative, and writes the result as a netCDF file. The named files in
 ``jcm/config/sensitivity/`` cover an SST offset, convection and cloud
 parameters, and sea-salt and SO2 emission scales.
+``sensitivity.tangent.members=N`` takes the tangent on N ensemble members
+and reports the median.
 :doc:`design/multi_step_differentiation` defines "informative", explains why
 a single-trajectory finite difference is not a reference, and covers detached
 terms and fixed-meteorology runs.

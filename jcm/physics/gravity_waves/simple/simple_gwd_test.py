@@ -2,6 +2,7 @@
 
 import jax.numpy as jnp
 import jax
+import numpy as np
 from .simple_gwd import (
     SimpleGwdParameters, brunt_vaisala_frequency, orographic_source,
     simple_gwd,
@@ -525,3 +526,58 @@ class TestGradients:
             calm, calm, temperature, jnp.asarray(420.0))
         for g in grads:
             assert jnp.all(jnp.isfinite(g))
+
+    def test_gradients_are_finite_for_a_near_calm_surface_wind(self):
+        """The launch direction ``u / |U|`` is held below a millimetre per second.
+
+        Its derivative is ``1 / |U|``: a surface wind of 1e-12 m/s over a
+        strongly sheared column would otherwise pass 1e12 to every level's
+        projection. All-ones tangent and cotangent, float32, jitted.
+        """
+        from .simple_gwd import _LAUNCH_DIRECTION_HOLD
+        _, _, temperature, pressure, height, air_density = self._column()
+        strong = jnp.full_like(temperature, 30.0)
+        for surface in (0.0, 1e-38, 1e-30, 1e-15, 1e-12, 1e-10, 1e-6,
+                        _LAUNCH_DIRECTION_HOLD, 0.1, 5.0):
+            u = strong.at[-1].set(surface)
+            v = jnp.zeros_like(temperature).at[-1].set(surface)
+
+            def outputs(u, v, h_std):
+                tend, state = simple_gwd(
+                    u, v, temperature, pressure, height, air_density,
+                    h_std, 1800.0)
+                return self._outputs(tend, state)
+
+            args = (u, v, jnp.asarray(420.0))
+            out, tangent = jax.jit(lambda *a: jax.jvp(
+                outputs, a, tuple(jnp.ones_like(x) for x in a)))(*args)
+            _, pull = jax.jit(lambda *a: jax.vjp(outputs, *a))(*args)
+            cotangent = pull(jax.tree.map(jnp.ones_like, out))
+            for leaf in jax.tree.leaves((tangent, cotangent)):
+                assert jnp.all(jnp.isfinite(leaf)), surface
+
+    def test_launch_direction_holds_its_derivative_for_a_near_calm_surface(self):
+        """Value ``(u, v) / |U|``; derivative zero at and below ``_LAUNCH_DIRECTION_HOLD``.
+
+        With ``(u, v) = |U| (0.6, 0.8)`` the direction's slope is
+        ``d dir_x / du = v**2 / |U|**3`` and ``d dir_y / dv = u**2 / |U|**3``
+        above the hold.
+        """
+        from .simple_gwd import _LAUNCH_DIRECTION_HOLD, _launch_direction
+        for speed in (1e-12, 1e-10, 1e-6, _LAUNCH_DIRECTION_HOLD, 0.1, 5.0):
+            u, v = jnp.float32(0.6 * speed), jnp.float32(0.8 * speed)
+            direction = _launch_direction(u, v)
+            if speed > 1e-10:
+                np.testing.assert_allclose(
+                    [float(direction[0]), float(direction[1])], [0.6, 0.8], rtol=1e-5)
+            tangent = jax.jvp(_launch_direction, (u, v),
+                              (jnp.float32(1.0), jnp.float32(1.0)))[1]
+            grads = jax.grad(lambda a, b: _launch_direction(a, b)[0], (0, 1))(u, v)
+            if speed <= _LAUNCH_DIRECTION_HOLD:
+                assert float(tangent[0]) == 0.0 and float(tangent[1]) == 0.0, speed
+                assert float(grads[0]) == 0.0 and float(grads[1]) == 0.0, speed
+            else:
+                # d dir_x / du + d dir_x / dv = (v**2 - u v) / |U|**3 for (1, 1).
+                expected = (0.64 - 0.48) / speed
+                np.testing.assert_allclose(float(tangent[0]), expected, rtol=1e-4)
+                np.testing.assert_allclose(float(grads[0]), 0.64 / speed, rtol=1e-4)

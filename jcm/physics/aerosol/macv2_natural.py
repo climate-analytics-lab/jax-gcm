@@ -47,13 +47,21 @@ from typing import ClassVar
 import jax.numpy as jnp
 
 from jcm.physics.physics_term import PhysicsTerm
+from jcm.guarded_math import masked_divide
 from jcm.physics_interface import PhysicsTendency
 from jcm.terrain import TerrainData
 
 #: Optical depth below which a layer counts as aerosol-free in the completing
-#: divisions. As in ``macv2_sp``: the division's reverse-mode derivative forms
-#: ``num / den**2``, so the threshold's square must stay a normal float32.
+#: divisions (the forward floor; the threshold's square stays a normal float32).
 _TINY = 1e-15
+
+#: Optical depth [dimensionless] at and below which SSA and asymmetry hold
+#: their derivative; three orders below the smallest radiatively relevant AOD.
+_AOD_HOLD = 1.0e-8
+
+#: Profile weight [dimensionless] at and below which the layer fractions hold
+#: their derivative: the climatology's column has almost no overlap there.
+_PROFILE_HOLD = 1.0e-8
 
 #: Nominal wavelength [nm] of the band the 550 nm diagnostics are read from.
 _DIAGNOSTIC_NM = 550.0
@@ -105,8 +113,7 @@ def distribute_layer_fractions(fraction, layer_bottom, layer_top, height_half):
         profile = profile + fraction[j] * overlap / (layer_top[j]
                                                      - layer_bottom[j])
     total = jnp.sum(profile, axis=0)
-    has = total > _TINY
-    return jnp.where(has, profile / jnp.where(has, total, 1.0), 0.0)
+    return masked_divide(profile, total, floor=_TINY, hold=_PROFILE_HOLD)
 
 
 def natural_aerosol_optics(climatology, height_half, sw_centres_cm,
@@ -200,9 +207,8 @@ def add_to_aerosol(aerosol, optics):
     tau = aerosol.aod_sw_per_band + optics["tau_sw"]
     scat = old_scat + optics["scat_sw"]
     forward = old_scat * aerosol.asy_sw_per_band + optics["forward_sw"]
-    has_tau, has_scat = tau > tiny, scat > tiny
-    ssa = jnp.where(has_tau, scat / jnp.where(has_tau, tau, 1.0), 1.0)
-    asy = jnp.where(has_scat, forward / jnp.where(has_scat, scat, 1.0), 0.0)
+    ssa = masked_divide(scat, tau, floor=tiny, hold=_AOD_HOLD, fill=1.0)
+    asy = masked_divide(forward, scat, floor=tiny, hold=_AOD_HOLD, fill=0.0)
     # Cast to the slot's own dtype: the carry layout must not depend on
     # whether the forcing holds the climatology.
     natural_550 = (optics["od550_coarse"] + optics["od550_fine"]).astype(
@@ -214,10 +220,10 @@ def add_to_aerosol(aerosol, optics):
     if aerosol.aod_lw_per_band.shape[0]:
         old_scat_lw = aerosol.aod_lw_per_band * aerosol.ssa_lw_per_band
         tau_lw = aerosol.aod_lw_per_band + optics["absorption_lw"]
-        has_lw = tau_lw > tiny
         updates["aod_lw_per_band"] = tau_lw
         updates["ssa_lw_per_band"] = jnp.where(
-            has_lw, old_scat_lw / jnp.where(has_lw, tau_lw, 1.0),
+            tau_lw > tiny,
+            masked_divide(old_scat_lw, tau_lw, hold=_AOD_HOLD),
             aerosol.ssa_lw_per_band)
     return aerosol.copy(**updates)
 

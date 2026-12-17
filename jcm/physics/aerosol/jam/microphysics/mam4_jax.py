@@ -89,13 +89,18 @@ import numpy as np
 from flax import nnx
 
 from jcm.filters import stable_quotient
+from jcm.guarded_math import held_where
 from jcm.physics.aerosol.jam.cloud_borne_store import (
     CARRY_KEY,
     apply_updates,
     carry_mode,
 )
 from jcm.physics.aerosol.jam.gas_species import MAM4_GAS
-from jcm.physics.aerosol.jam.microphysics.base import ModalMicrophysicsTerm
+from jcm.physics.aerosol.jam.microphysics.base import (
+    _HOLD_NUM,
+    _HOLD_SIZE_VOL,
+    ModalMicrophysicsTerm,
+)
 from jcm.physics.aerosol.jam.microphysics.mam4_data import MAM4_SPEC
 from jcm.physics.aerosol.jam.population import ModalAerosolSpec
 from jcm.physics.aerosol.jam.tracer_layout import (
@@ -556,6 +561,12 @@ class Mam4JaxMicrophysics(ModalMicrophysicsTerm):
                 volume = sum(q_new[:, midx] / density for midx, density, _ in sp_list)
                 number = q_new[:, self._num_pcnst[i]]
                 live = (volume > _TINY_VOL) & (number > 0.0)
+                # Below the hold the diameter of the mode is a constant in
+                # the derivative: the cube root and the 1/number factor of
+                # a near-empty mode only overflow downstream.
+                held = ~((volume > _HOLD_SIZE_VOL) & (number > _HOLD_NUM))
+                volume = held_where(volume, held)
+                number = held_where(number, held)
                 v = jnp.where(live, volume, 1.0)
                 n = jnp.where(live, number, 1.0)
                 mode = self.spec.modes[i]

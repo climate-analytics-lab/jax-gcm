@@ -6,13 +6,18 @@ sublimation plus rain evaporation. Split out of the monolithic
 ``lohmann_2m.py`` module (pure move, no numerical change).
 """
 
+import jax
 import jax.numpy as jnp
 from math import pi
 
 import jcm.constants as c
+from jcm.guarded_math import clamped_divide
 
 from ..lohmann_2m_params import CloudParams2M
 from ..cloud_utils import (
+    FALLING_FLUX_HOLD,
+    LIQUID_PRESENT_HOLD,
+    NUMBER_PRESENT_HOLD,
     consistency_number_to_mass,
     ice_volume_mean_radius,
     gridbox_frac_falling_hydrometeor,
@@ -206,7 +211,12 @@ def sublimation_snow_and_ice_evaporation_rain(
     ice_sublim = jnp.where(ll_ice, ztmp3_i, 0.0)
 
     # number flux reduction due to sublimated mass
-    zsubin = ice_sublim * ice_flux_n / jnp.maximum(ice_flux, params.cqtmin)
+    # The number per unit mass of the falling ice is an intensive ratio: it is
+    # a constant in the derivative below ``FALLING_FLUX_HOLD``, where the
+    # quotient's slope (``n/m**2``) reaches 1e24.
+    zsubin = clamped_divide(
+        ice_sublim * ice_flux_n, ice_flux, floor=params.cqtmin,
+        hold=FALLING_FLUX_HOLD)
     zsubin = zcons2 * zsubin * pressure_thickness
     zsubin = jnp.where(ll_ice, zsubin, 0.0)
 
@@ -522,7 +532,13 @@ def riming_collection_efficiency(
     # a real (wrong) value, not a discarded one, since this cell IS in the
     # riming mask. Selecting on ``valid`` sends it to 0.0, which the
     # following floor then reads as "no discernible droplet", correctly.
-    zdw = jnp.where(valid, safe_cbrt_quotient(raw_numerator, denominator, valid), 0.0)
+    zdw = jnp.where(
+        valid,
+        safe_cbrt_quotient(
+            raw_numerator, denominator, valid,
+            numerator_hold=6.0 * params.pirho_rcp * air_density * LIQUID_PRESENT_HOLD,
+            denominator_hold=NUMBER_PRESENT_HOLD),
+        0.0)
     zdw = jnp.maximum(zdw, 1.0e-6)
 
     zudrop = 1.19e4 * 2500.0 * zdw**2 * (1.3 * inverse_air_density_rcp) ** 0.35
@@ -701,6 +717,14 @@ def precip_formation_cold(
 
     # total snow mass mixing ratio available (from above + newly formed)
     zxsp = snow_mass_mmr_from_above + zxsp2
+    # The collection rates below (riming, accretion of crystals) see a
+    # trace of snow through a held derivative; the value is unchanged
+    # (``CloudParams2M.snow_collection_trace_hold`` says why).
+    if params.snow_collection_trace_hold > 0.0:
+        zxsp_collect = jnp.where(zxsp < params.snow_collection_trace_hold,
+                                 jax.lax.stop_gradient(zxsp), zxsp)
+    else:
+        zxsp_collect = zxsp
 
     # ---------------------------------------------------------------------
     # 4) Riming: accretion of snow with cloud droplets (zsaclin, psacl, psacln)
@@ -724,7 +748,7 @@ def precip_formation_cold(
     # lambda_snow proxy and collection coefficient. Double-where guard on
     # the fractional power (zxsp can be 0 where ll2 is False; ztmp2 is
     # where-masked, so the safe base only changes the masked region).
-    zlamsm = params.cons4 * jnp.where(ll2, zxsp, 1.0) ** 0.8125
+    zlamsm = params.cons4 * jnp.where(ll2, zxsp_collect, 1.0) ** 0.8125
     ztmp2 = pi * params.cn0s * 3.078 * zlamsm * (inverse_air_density ** 0.5)
     ztmp2 = jnp.where(ll2, ztmp2, 0.0)
 
@@ -766,7 +790,7 @@ def precip_formation_cold(
 
     # Double-where guard on the fractional power (zsaci is where-masked on
     # ll2, so the safe base only changes the masked region).
-    zlamsm = params.cons4 * jnp.where(ll2, zxsp, 1.0) ** 0.8125
+    zlamsm = params.cons4 * jnp.where(ll2, zxsp_collect, 1.0) ** 0.8125
     ztmp1 = pi * params.cn0s * 3.078 * zlamsm * (inverse_air_density ** 0.5)
     survival = jnp.exp(-dt * ztmp1 * zcolleffi)
     zsaci = in_cloud_ice * (1.0 - survival)

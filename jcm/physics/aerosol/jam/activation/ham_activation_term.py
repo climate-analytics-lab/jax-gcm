@@ -27,6 +27,7 @@ import jax.numpy as jnp
 import tree_math
 from flax import nnx
 
+from jcm.guarded_math import masked_divide
 from jcm.physics.aerosol.jam.activation.arg_term import (
     UPDRAFT_MEAN_KEY,
     JamActivationData,
@@ -34,6 +35,8 @@ from jcm.physics.aerosol.jam.activation.arg_term import (
 from jcm.physics.aerosol.jam.activation.ham_activation import (
     LL_CRCUT_STRAT,
     PDF_DEFAULT_BINS,
+    PDF_WEIGHT_HOLD,
+    POPULATION_HOLD,
     W_SIGMA_MIN,
     ham_arg,
     ham_logtail,
@@ -279,7 +282,7 @@ class HamActivation(PhysicsTerm):
                 number_vol, can_activate, aer.r_wet, sigma_g, w[0],
             )
             n_total = jnp.sum(jnp.where(can_activate_col, number_vol, 0.0), axis=0)
-            ratio = jnp.where(na > 0.0, cdncact / jnp.where(na > 0.0, na, 1.0), 0.0)
+            ratio = masked_divide(cdncact, na, hold=POPULATION_HOLD)
             ln_sigma = mode_col(jnp.log(sigma_g), ndim_cell)
             cut_frac = ham_logtail(
                 aer.r_wet, jnp.full_like(aer.r_wet, LL_CRCUT_STRAT), ln_sigma,
@@ -330,10 +333,9 @@ class HamActivation(PhysicsTerm):
             fracn_mass = ham_logtail(r_dry_w, rc, ln_sigma, mass_factor=cmedr2mmedr)
             top = jnp.sum(fracn_mass * pwpdf[jnp.newaxis, ...], axis=1)
             bot = jnp.sum(pwpdf, axis=0)
-            bot_ok = bot > 0.0
             mass_frac = jnp.where(
                 can_activate_col,
-                jnp.where(bot_ok, top / jnp.where(bot_ok, bot, 1.0), 0.0),
+                masked_divide(top, bot, hold=PDF_WEIGHT_HOLD),
                 0.0,
             )
 
@@ -341,8 +343,7 @@ class HamActivation(PhysicsTerm):
         # published keys below and the fraction derived from it all read it.
         scale = params.aero_scale.astype(cdncact.dtype)
         cdncact = cdncact * scale
-        activated_fraction = jnp.where(
-            n_total > 0.0, cdncact / jnp.where(n_total > 0.0, n_total, 1.0), 0.0)
+        activated_fraction = masked_divide(cdncact, n_total, hold=POPULATION_HOLD)
 
         tendency = PhysicsTendency.zeros(state.temperature.shape)
         return tendency, {

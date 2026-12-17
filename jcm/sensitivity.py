@@ -54,6 +54,7 @@ Conventions
 from __future__ import annotations
 
 import dataclasses
+import logging
 from typing import Any, Callable, ClassVar
 
 import jax
@@ -64,6 +65,8 @@ from flax import nnx
 
 from jcm.date import DateData
 from jcm.physics_interface import POST_PHYSICS_STATE_KEY
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ParameterBinding", "split_parameters", "get_parameter", "set_parameter",
@@ -722,7 +725,10 @@ class Rollout:
     instance (on first use): ``theta``, state, carry, forcing and clock are
     traced arguments, so every call with a new ``theta`` reuses the compiled
     programs, and each trace builds its physics afresh from
-    :meth:`ParameterBinding.bind`.
+    :meth:`ParameterBinding.bind`. ``detach_state`` and ``detach_carry`` are
+    differentiated in a program of their own that acts on the tangent
+    (cotangent) between steps, so the differentiated step is the same program
+    with and without them.
 
     Parameters
     ----------
@@ -745,8 +751,8 @@ class Rollout:
         step; must be the identity on values (see :func:`fixed_meteorology`).
     detach_carry : callable, optional
         ``detach_carry(carry) -> carry`` applied to the physics carry after every
-        step, alongside ``detach_state`` (forward, recompute, ``jvp`` and ``vjp``
-        all see it); must be the identity on values. The carry holds copies of
+        step, alongside ``detach_state`` (the tangent, the cotangent and the
+        loss gradient at a step all see it); must be the identity on values. The carry holds copies of
         the meteorology (the post-physics anchor, the previous-step record) that
         a kept term differences against the state, so cutting only the state
         would leave one side of that difference differentiable.
@@ -767,6 +773,7 @@ class Rollout:
         self._objective = objective
         self._detach = detach_state
         self._detach_carry = detach_carry
+        self._has_cut = detach_state is not None or detach_carry is not None
         self._binding = split_parameters(
             physics if physics is not None else model.physics)
         self._dt = int(model.dt_si.m)
@@ -782,20 +789,44 @@ class Rollout:
             values, f = self._controls(theta, values, f)
         physics = self._binding.bind(values)
         step = self.model.step_function(f, physics=physics)
-        xn, cn = step(x, c, DateData(clock, k, self._dt))
+        return step(x, c, DateData(clock, k, self._dt))
+
+    def _cut(self, x, c):
+        """``detach_state`` and ``detach_carry`` applied to a step's output."""
         if self._detach is not None:
-            xn = self._detach(xn)
+            x = self._detach(x)
         if self._detach_carry is not None:
-            cn = self._detach_carry(cn)
-        return xn, cn
+            c = self._detach_carry(c)
+        return x, c
 
     def _program(self, name: str):
         """Return the jitted program ``name``, built on first use."""
         if name in self._programs:
             return self._programs[name]
 
+        # The step-boundary cut is a program of its own, applied to the tangent
+        # (cotangent) between steps, never part of the differentiated step:
+        # the ``jvp`` and ``vjp`` programs are then the same compiled programs
+        # with and without a cut. A step differentiated with the cut inside it
+        # has part of its output tangent dead, and XLA's GPU compilation of
+        # that pruned program is not robust: measured on an A100 at T63L47 it
+        # ran 200 to 700 times slower for some sets of kept tracers, and
+        # faulted (CUDA_ERROR_ILLEGAL_ADDRESS) with a table-lookup derivative
+        # surrogate in the aerosol optics.
         if name == "primal":
-            prog = jax.jit(self._step)
+            def primal_step(forcing, theta, x, c, clock, k):
+                return self._cut(*self._step(forcing, theta, x, c, clock, k))
+            prog = jax.jit(primal_step)
+        elif name == "cut_jvp":
+            def cut_jvp(x, c, dx, dc):
+                (xn, cn), (dxn, dcn) = jax.jvp(self._cut, (x, c), (dx, dc))
+                return xn, cn, dxn, dcn, _monitor((dxn, dcn))
+            prog = jax.jit(cut_jvp)
+        elif name == "cut_vjp":
+            def cut_vjp(x, c, ctx, ctc):
+                _, pull = jax.vjp(self._cut, x, c)
+                return pull((ctx, ctc))
+            prog = jax.jit(cut_vjp)
         elif name == "jvp":
             def jvp_step(forcing, theta, x, c, clock, k, dtheta, dx, dc):
                 f = lambda th, xx, cc: self._step(forcing, th, xx, cc, clock, k)  # noqa: E731
@@ -931,6 +962,7 @@ class Rollout:
         dx, dc = _tangent_like(state, dstate), _tangent_like(carry, dcarry)
         names = _leaf_names(state, "state") + _leaf_names(carry, "carry")
         step = self._program("jvp")
+        cut = self._program("cut_jvp") if self._has_cut else None
         x, c = state, carry
         mon, ran, rec_done = [], [], []
         vals: dict[str, list] = {}
@@ -939,6 +971,8 @@ class Rollout:
             clock, k = self._clock(start, start_step, j)
             x, c, dx, dc, st = step(self.forcing, theta, x, c, clock, k,
                                     dth, dx, dc)
+            if cut is not None:
+                x, c, dx, dc, st = cut(x, c, dx, dc)
             st = np.asarray(st)
             mon.append(st)
             ran.append(j + 1)
@@ -971,6 +1005,12 @@ class Rollout:
         gradient is accumulated over all steps. The cotangent of the carry is
         propagated like that of the state.
 
+        Device memory is one step's reverse tape plus one segment of states.
+        With RRTMGP radiation at T63L47 that tape is about 240 GiB unless the
+        environment sets ``JCM_RRTMGP_COL_CHUNKS`` (8 gives a 42 GiB peak on
+        ``t63-echam-jam``); see ``_maybe_chunked_vmap`` in
+        ``jcm/physics/radiation/rrtmgp.py``.
+
         Parameters
         ----------
         state, carry, theta, n_steps, start_time, start_step
@@ -999,6 +1039,7 @@ class Rollout:
         start = self._start(start_time)
         step = self._program("primal")
         vjp = self._program("vjp")
+        cut = self._program("cut_vjp") if self._has_cut else None
         add = self._program("add")
         loss_grad = self._loss_program(step_loss)
 
@@ -1044,6 +1085,10 @@ class Rollout:
                     val, gx, gc = loss_grad(*states[k - a], jnp.int32(k))
                     loss = loss + val
                     ctx, ctc = add(ctx, gx), add(ctc, gc)
+                if cut is not None:
+                    # The cotangent of step k's output, loss term included,
+                    # goes back through the cut before it enters the step.
+                    ctx, ctc = cut(*states[k - a], ctx, ctc)
                 states[k - a] = None
                 xk, ck = states[k - 1 - a]
                 clock, kk = self._clock(start, start_step, k - 1)
@@ -1062,7 +1107,37 @@ class Rollout:
 # ---------------------------------------------------------------------------
 
 
-def fixed_meteorology(model, *, keep_terms, keep_tracers):
+def _close_coupled_tracers(terms, keep_terms, keep_tracers, tracer_names):
+    """Return ``keep_tracers`` closed under the kept terms' coupled groups.
+
+    A group sharing a member with the kept set is added whole, repeatedly
+    until nothing is added, so groups that overlap (of one term or of several)
+    are kept together; members absent from the state are skipped.
+    """
+    kept = list(keep_tracers)
+    groups = [(term.name, tuple(group)) for term in terms
+              if term.name in keep_terms for group in term.coupled_tracers()]
+    grew = True
+    while grew:
+        grew = False
+        for name, group in groups:
+            if not set(group) & set(kept):
+                continue
+            added = [n for n in group if n not in kept
+                     and (tracer_names is None or n in tracer_names)]
+            if added:
+                logger.warning(
+                    "fixed_meteorology: term %s updates %s jointly with the "
+                    "kept tracers; keeping them differentiable as well "
+                    "(close_coupled_tracers=False keeps the list as given).",
+                    name, added)
+                kept.extend(added)
+                grew = True
+    return tuple(kept)
+
+
+def fixed_meteorology(model, *, keep_terms, keep_tracers,
+                       close_coupled_tracers=True):
     """Physics, ``detach_state`` and ``detach_carry`` that fix the meteorology.
 
     The forward run is unchanged; derivatives flow only through the terms in
@@ -1079,14 +1154,29 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers):
     the state against the anchor would otherwise see one side of the difference
     cut and the other not.
 
+    A kept term can declare groups of tracers it updates jointly
+    (:meth:`jcm.physics.physics_term.PhysicsTerm.coupled_tracers`; a modal
+    aerosol core declares its whole population). With
+    ``close_coupled_tracers`` (the default) a group one of whose members is
+    kept is kept whole, and the added names are logged: holding the
+    derivative of part of a group while the term moves all of it is not the
+    derivative of any forward model, and for the M7 mode transfer it is an
+    amplifying tangent map (``jcm.physics.aerosol.jam.microphysics.base``).
+    ``close_coupled_tracers=False`` keeps exactly ``keep_tracers``.
+
     Parameters
     ----------
     model : jcm.model.Model
         Model whose physics is a ``ComposablePhysics``.
-    keep_terms : sequence of str
-        Names of the terms that stay differentiable.
+    keep_terms : sequence of str or ``"all"``
+        Names of the terms that stay differentiable; ``"all"`` keeps every
+        term, so that only the step-boundary cuts of ``detach_state`` and
+        ``detach_carry`` fix the meteorology.
     keep_tracers : sequence of str
         Names of the dycore tracers whose transport stays differentiable.
+    close_coupled_tracers : bool
+        Keep every tracer of a kept term's coupled group when one member is
+        kept (default ``True``).
 
     Returns
     -------
@@ -1100,8 +1190,12 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers):
         If a kept term or tracer does not exist.
 
     """
-    keep_terms, keep_tracers = tuple(keep_terms), tuple(keep_tracers)
     names = [t.name for t in model.physics.terms]
+    if isinstance(keep_terms, str):
+        if keep_terms != "all":
+            raise ValueError(f"keep_terms is a list of term names or 'all', got {keep_terms!r}.")
+        keep_terms = names
+    keep_terms, keep_tracers = tuple(keep_terms), tuple(keep_tracers)
     missing = [n for n in keep_terms if n not in names]
     if missing:
         raise ValueError(f"Unknown terms {missing}; the composition has {names}.")
@@ -1114,6 +1208,10 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers):
         if bad:
             raise ValueError(f"Unknown tracers {bad}; the state has "
                              f"{sorted(tracer_names)}.")
+    given = keep_tracers
+    if close_coupled_tracers:
+        keep_tracers = _close_coupled_tracers(
+            model.physics.terms, keep_terms, keep_tracers, tracer_names)
 
     def stop(tree):
         return jax.tree_util.tree_map(
@@ -1123,7 +1221,10 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers):
         cut = stop(state)
         tracers = dict(cut.tracers)
         for n in keep_tracers:
-            tracers[n] = state.tracers[n]
+            # A name the caller gave must exist; one the closure added
+            # without a state to check it against is kept where present.
+            if n in given or n in state.tracers:
+                tracers[n] = state.tracers[n]
         return cut.replace(tracers=tracers)
 
     def detach_carry(carry):

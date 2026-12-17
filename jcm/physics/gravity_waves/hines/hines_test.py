@@ -392,6 +392,109 @@ class TestHinesReverseModeGuards:
         for name, grad in zip(("temperature", "u_wind", "v_wind", "density"),
                               grads):
             assert jnp.all(jnp.isfinite(grad)), f"d/d{name} is not finite"
+    def test_filtered_spectrum_root_is_finite_in_both_modes(self):
+        """A squared amplitude of 0 to 1e-12 m^2/s^2: the RMS wind's derivative is held.
+
+        The value is the plain root at every input. The plain root's slope
+        ``0.5 / sqrt(x)`` times an upstream tangent of 1e30 overflows below
+        1e-8, which is the negative control.
+        """
+        from jcm.physics.gravity_waves.hines.hines import (
+            _SPECTRUM_VARIANCE_HOLD, _sqrt_dead_spectrum)
+        values = jnp.asarray(
+            [0.0, 1e-38, 1e-30, 1e-25, 1e-15, _SPECTRUM_VARIANCE_HOLD,
+             1e-8, 1.0], jnp.float32)
+        for seed in (1.0, 1e30):
+            tangent = jnp.full_like(values, seed)
+            _, jvp = jax.jit(lambda x, t: jax.jvp(_sqrt_dead_spectrum, (x,), (t,)))(
+                values, tangent)
+            _, pull = jax.jit(lambda x: jax.vjp(_sqrt_dead_spectrum, x))(values)
+            (vjp,) = pull(tangent)
+            assert np.all(np.isfinite(np.asarray(jvp)))
+            assert np.all(np.isfinite(np.asarray(vjp)))
+        held = values <= _SPECTRUM_VARIANCE_HOLD
+        np.testing.assert_array_equal(np.asarray(jvp)[np.asarray(held)], 0.0)
+        np.testing.assert_array_equal(np.asarray(_sqrt_dead_spectrum(values)),
+                                      np.asarray(jnp.sqrt(values)))
+        # Negative control: the unguarded root overflows.
+        _, bare = jax.jvp(jnp.sqrt, (values,), (jnp.full_like(values, 1e30),))
+        assert not np.all(np.isfinite(np.asarray(bare)))
+
+    def test_integral_has_finite_derivatives_at_zero_projected_wind(self):
+        """``q = 0`` selects the Taylor limit; its discarded 1/q^2 form is not differentiated."""
+        bv_freq, m_min = jnp.float32(0.02), jnp.float32(1e-4)
+        cutoff = jnp.float32(3e-3)
+
+        def integral(wind, k):
+            return _hines_integral_slope1(wind, k, bv_freq, m_min)
+
+        for wind in (0.0, 1e-38, 1e-30, 1e-3, 0.5):
+            wind = jnp.float32(wind)
+            _, jvp = jax.jit(lambda w, k: jax.jvp(
+                integral, (w, k), (jnp.ones(()), jnp.ones(()))))(wind, cutoff)
+            grads = jax.jit(jax.grad(integral, argnums=(0, 1)))(wind, cutoff)
+            assert np.isfinite(float(jvp))
+            assert all(np.isfinite(float(g)) for g in grads)
+        np.testing.assert_allclose(
+            float(integral(jnp.float32(0.0), cutoff)),
+            0.5 * (float(cutoff) ** 2 - float(m_min) ** 2), rtol=1e-6)
+
+    @pytest.mark.parametrize("u_scale", [1e-3, 1e-2, 1e-1, 1.0, 8.0])
+    def test_diffusion_coefficient_gradient_is_finite_for_weak_heating(self, u_scale):
+        """``diffco`` is a cube root of the heating, which is tiny on a weakly forced column."""
+        column = _make_column(nlev=47, u_scale=u_scale, v_scale=u_scale)
+        column = {k: jnp.asarray(v, jnp.float32) for k, v in column.items()}
+        params = HinesParameters.default()
+
+        def diffco(u, v, temperature):
+            _, state = hines_gwd(
+                column["pressure_half"], column["pressure_full"],
+                column["height_half"], column["density"],
+                column["layer_mass"], temperature, u, v, params)
+            return state.diffco
+
+        args = (column["u_wind"], column["v_wind"], column["temperature"])
+        _, jvp = jax.jit(lambda *a: jax.jvp(
+            diffco, a, tuple(jnp.ones_like(x) for x in a)))(*args)
+        _, pull = jax.jit(lambda *a: jax.vjp(diffco, *a))(*args)
+        grads = pull(jnp.ones(47, jnp.float32))
+        assert np.all(np.isfinite(np.asarray(jvp)))
+        for g in grads:
+            assert np.all(np.isfinite(np.asarray(g)))
+
+    def test_heating_cube_root_holds_its_derivative_for_trace_heating(self):
+        """``cbrt(heating)`` keeps its value but holds its slope at and below ``_HEATING_HOLD``.
+
+        Above the hold the slope is ``1 / (3 heating**(2/3))``; on a level that
+        does not diffuse the root is of 1 and has no derivative.
+        """
+        from jcm.physics.gravity_waves.hines.hines import (
+            _HEATING_HOLD, _heating_cube_root)
+        heating = jnp.asarray(
+            [1e-30, 1e-20, 1e-14, _HEATING_HOLD, 1e-9, 1e-6, 1e-3], jnp.float32)
+        diffusing = jnp.ones(heating.shape, bool)
+
+        def root(h):
+            return _heating_cube_root(h, diffusing)
+
+        np.testing.assert_array_equal(np.asarray(root(heating)),
+                                      np.asarray(jnp.cbrt(heating)))
+        tangent = jax.jvp(root, (heating,), (jnp.ones_like(heating),))[1]
+        cotangent = jax.vjp(root, heating)[1](jnp.ones_like(heating))[0]
+        held = np.asarray(heating) <= _HEATING_HOLD
+        expected = 1.0 / (3.0 * np.asarray(heating, np.float64) ** (2.0 / 3.0))
+        for d in (tangent, cotangent):
+            np.testing.assert_array_equal(np.asarray(d)[held], 0.0)
+            np.testing.assert_allclose(np.asarray(d)[~held], expected[~held], rtol=1e-4)
+        # A level that does not diffuse: root of one, no derivative.
+        off = jnp.zeros(heating.shape, bool)
+        np.testing.assert_array_equal(
+            np.asarray(_heating_cube_root(heating, off)), 1.0)
+        np.testing.assert_array_equal(
+            np.asarray(jax.jvp(lambda h: _heating_cube_root(h, off), (heating,),
+                               (jnp.ones_like(heating),))[1]), 0.0)
+
+
 # ---------------------------------------------------------------------------
 # Launch level as a pressure
 # ---------------------------------------------------------------------------

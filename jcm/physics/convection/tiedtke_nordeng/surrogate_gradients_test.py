@@ -48,6 +48,12 @@ _INPUTS = ("temperature", "humidity", "pressure", "layer_thickness", "rho",
 _ZERO_WIDTHS = {name: 0.0 for name in SURROGATE_WIDTH_FIELDS}
 _ZERO_WIDTHS["cloud_base_interpolation"] = False
 _ZERO_WIDTHS["lfs_interpolation"] = False
+# Every surrogate selected, the ones that are off by default included.
+_ALL_SURROGATES = dict(
+    ascent_condensate_width=1e-8, ascent_buoyancy_width=0.01,
+    deep_convergence_width=2e-7, sub_cloud_supply_width=2e-7,
+    cloud_base_excess_width=0.1,
+    cloud_base_interpolation=True, lfs_interpolation=True)
 
 
 @functools.lru_cache(maxsize=1)
@@ -82,10 +88,14 @@ def test_forward_value_does_not_depend_on_the_widths(precision):
         args = _reference_columns(dtype)
         default = jax.jit(jax.vmap(_column_call(
             ConvectionParameters.default())))(*args)
+        surrogates = jax.jit(jax.vmap(_column_call(
+            ConvectionParameters.default(**_ALL_SURROGATES))))(*args)
         reference = jax.jit(jax.vmap(_column_call(
             ConvectionParameters.default(**_ZERO_WIDTHS))))(*args)
-    for got, want in zip(jax.tree.leaves(default), jax.tree.leaves(reference)):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    for values in (default, surrogates):
+        for got, want in zip(jax.tree.leaves(values),
+                             jax.tree.leaves(reference)):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     # The columns include ones that convect and ones that do not.
     ktype = np.asarray(default[1].ktype)
     assert np.any(ktype == 0) and np.any(ktype == 1) and np.any(ktype == 2)
@@ -161,10 +171,51 @@ def test_default_type_gradient_matches_lagged_humidity_response():
             np.testing.assert_allclose(forward, difference, rtol=1e-5, atol=1e-10)
             np.testing.assert_allclose(reverse, difference, rtol=1e-5, atol=1e-10)
 
-        # Opting into a surrogate changes derivatives only.
+        # Opting into a surrogate changes derivatives only: the two forward
+        # programs are compared like for like. The primal a tangent program
+        # returns is the same arithmetic compiled together with the tangent,
+        # which XLA may contract differently in the last bits.
         opt_in = jax.jit(lambda s: output(s, params.replace(
             deep_convergence_width=2e-7)))(one)
-        np.testing.assert_array_equal(value, opt_in)
+        np.testing.assert_array_equal(evaluate(one), opt_in)
+        np.testing.assert_allclose(value, opt_in, rtol=1e-12)
+
+
+def test_plume_gate_surrogates_differentiate_a_column_that_is_off():
+    """The derivative of a rejected column is the selected surrogates'.
+
+    A column ECHAM's decisions switch off has no humidity derivative at the
+    default widths, where every plume on/off gate carries the step's. With
+    the surrogates selected the same column carries the gate's derivative
+    applied to the ledger of the plume the scheme ran for it, which has to be
+    finite in every column and is non-zero in the ones near a threshold.
+    """
+    with jax.enable_x64(True):
+        args = _reference_columns(jnp.float64)
+        humidity = args[_INPUTS.index("humidity")]
+
+        def response(params):
+            call = jax.vmap(_column_call(params))
+
+            def heating(q):
+                a = list(args)
+                a[_INPUTS.index("humidity")] = q
+                tendencies, diagnostics = call(*a)
+                return tendencies.dtedt, diagnostics.ktype
+
+            # A 1 % relative humidity perturbation of every column.
+            return jax.jit(lambda q: jax.jvp(
+                heating, (q,), (0.01 * q,), has_aux=True))(humidity)
+
+        _, d_default, ktype = response(ConvectionParameters.default())
+        _, d_surrogate, _ = response(
+            ConvectionParameters.default(**_ALL_SURROGATES))
+    off = np.asarray(ktype) == 0
+    d_default, d_surrogate = np.asarray(d_default), np.asarray(d_surrogate)
+    assert np.all(np.isfinite(d_default)) and np.all(np.isfinite(d_surrogate))
+    assert off.sum() > 100
+    np.testing.assert_array_equal(d_default[off], 0.0)
+    assert np.any(d_surrogate[off] != 0.0, axis=1).sum() > 100
 
 
 def _grad_wrt(field, base=None):
@@ -197,8 +248,9 @@ class TestParameterGradients:
         """No NaN through any differentiable leaf of the parameters."""
         base = ConvectionParameters.default()
         leaves = {
-            k: getattr(base, k) for k in base.__dataclass_fields__
+            k: getattr(base, k) for k, f in base.__dataclass_fields__.items()
             if k not in SURROGATE_WIDTH_FIELDS
+            and f.metadata.get("pytree_node", True)
             and jnp.issubdtype(jnp.asarray(getattr(base, k)).dtype,
                                jnp.floating)}
 
@@ -287,9 +339,13 @@ class TestAcrossTheOnset:
             args = [jnp.asarray(ref[f"input_{k}"][rows], jnp.float64)
                     for k in _INPUTS]
             # Isolate the ascent gates; base interpolation has its own tests.
+            # The buoyancy gate's logistic (0.01 K) is selected explicitly:
+            # this test is of the surrogate derivative, and its default width
+            # is 0 (the step).
             heat, dheat, ktype, precip = self._heating_jvp(
                 ConvectionParameters.default(cloud_base_interpolation=False,
-                                             lfs_interpolation=False))(*args)
+                                             lfs_interpolation=False,
+                                             ascent_buoyancy_width=0.01))(*args)
             heat_r, dheat_r, ktype_r, precip_r = self._heating_jvp(
                 ConvectionParameters.default(**_ZERO_WIDTHS))(*args)
         heat, dheat = np.asarray(heat), np.asarray(dheat)

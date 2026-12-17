@@ -876,5 +876,64 @@ class ComposedColumnScavengingTest(unittest.TestCase):
                            f"soluble FT {so4:.2e} vs its BL {so4_bl:.2e}: "
                            "the interstitial share is being scavenged")
 
+class TestTracerDerivativesAtWeakPlumes(unittest.TestCase):
+    """Finite, held derivatives when the plume mass flux is vanishing.
+
+    The in-plume concentration divides by the plume flux; below ``_MF_HOLD``
+    that reciprocal is held in the derivative, with the floored value kept.
+    """
+
+    def test_derivatives_are_finite_for_every_plume_strength(self):
+        from jcm.physics.convection.tracer_transport import _MF_HOLD
+        nlev = 10
+        q = jnp.linspace(1e-9, 2e-9, 3)[:, None, None] * jnp.ones((3, nlev, 1))
+        rho = jnp.full((nlev, 1), 1.0)
+        dz = jnp.full((nlev, 1), 500.0)
+        mfd, e_dn = _downdraft(nlev=nlev)
+        q, mfd, e_dn = (x.astype(jnp.float32) for x in (q, mfd, e_dn))
+
+        def f(mf, q, mfd, e_dn):
+            mfu, entrain = _plume(nlev=nlev, mf=mf)
+            return convective_tracer_tendency(
+                q, mfu.astype(jnp.float32), entrain.astype(jnp.float32), rho,
+                dz, jnp.float32(900.0), mfd=mfd, entrain_down=e_dn)
+
+        # The plume flux is an argument, so one compiled forward and one
+        # compiled reverse program serve every strength.
+        fwd = jax.jit(lambda *a: jax.jvp(
+            f, a, tuple(jnp.ones_like(x) for x in a)))
+
+        def rev(*a):
+            out, pull = jax.vjp(f, *a)
+            return pull(jax.tree.map(jnp.ones_like, out))
+        rev = jax.jit(rev)
+        for mf in (0.0, 1e-38, 1e-30, 1e-25, 1e-15, 1e-10, _MF_HOLD, 1e-6, 0.05):
+            args = (jnp.float32(mf), q, mfd, e_dn)
+            _, tangent = fwd(*args)
+            cotangent = rev(*args)
+            for leaf in jax.tree.leaves((tangent, cotangent)):
+                self.assertTrue(np.all(np.isfinite(np.asarray(leaf))), mf)
+
+    def test_reciprocal_flux_holds_its_derivative_at_weak_fluxes(self):
+        from jcm.physics.convection.tracer_transport import (
+            _MF_FLOOR, _MF_HOLD, _reciprocal_flux)
+        m = jnp.array([0.0, 1e-38, 1e-12, _MF_FLOOR, 1e-9, _MF_HOLD, 1e-3, 5.0],
+                      jnp.float32)
+        # The value is the floored reciprocal everywhere.
+        np.testing.assert_array_equal(
+            np.asarray(_reciprocal_flux(m)),
+            np.asarray(1.0 / jnp.maximum(m, _MF_FLOOR)))
+        # The derivative is exactly zero at and below the hold, in both AD
+        # modes, and -1/m**2 above it.
+        weak = np.asarray(m) <= _MF_HOLD
+        tangent = jax.jvp(_reciprocal_flux, (m,), (jnp.ones_like(m),))[1]
+        cotangent = jax.vjp(_reciprocal_flux, m)[1](jnp.ones_like(m))[0]
+        for d in (tangent, cotangent):
+            np.testing.assert_array_equal(np.asarray(d)[weak], 0.0)
+            np.testing.assert_allclose(
+                np.asarray(d)[~weak], -1.0 / np.asarray(m)[~weak] ** 2,
+                rtol=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()

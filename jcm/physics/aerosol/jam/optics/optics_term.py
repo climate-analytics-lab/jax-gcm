@@ -35,6 +35,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from jcm.guarded_math import clamped_divide, masked_divide
 from jcm.physics.aerosol.jam.microphysics.mam4_data import MAM4_SPEC
 from jcm.physics.aerosol.jam.optics.mie_lut import default_mie_lut, interp_mie
 from jcm.physics.aerosol.jam.optics.refractive_index import refractive_index_at
@@ -44,6 +45,46 @@ from jcm.physics.aerosol.jam.tracer_layout import mass_name
 from jcm.physics.physics_term import PhysicsTendency, PhysicsTerm
 
 _TINY = 1.0e-30
+
+# Derivative holds. Below each, the intensive quantity formed from the
+# reservoir (single-scattering albedo, asymmetry, volume-mixed refractive
+# index, species volume fraction, growth ratio, Angstrom exponent) is a
+# constant in the derivative: the reservoir carries no optical weight, and the
+# 1/reservoir factor of the quotient derivative (1e18 and above) would only
+# overflow in the downstream chain.
+#: layer or column optical depth [-]; 1e-8 is radiatively nothing (the
+#: radiation scheme's own ``_AER_RAD_PMIN`` lid mask removes far more).
+_HOLD_TAU = 1.0e-8
+#: total mode volume [m^3 kg^-1]; 1e-18 is ~1.5e-15 kg/kg of material, six
+#: orders below a clean-air accumulation-mode loading.
+_HOLD_VOL = 1.0e-18
+#: k-weighted mode volume ``sum(V_s k_s)`` [m^3 kg^-1]; ``_HOLD_VOL`` times the
+#: smallest imaginary index (1e-8) carried by a weakly absorbing species.
+_HOLD_VOLK = 1.0e-26
+#: dry or wet radius [m]; 1e-10 m is the M7 existence radius (``CMINRAD`` =
+#: 1e-8 cm), below any particle a mode represents.
+_HOLD_RADIUS = 1.0e-10
+
+
+def _angstrom_exponent(od_a, od_b, log_wavelength_ratio, fill):
+    """``-log(od_a/od_b)/log(lambda_a/lambda_b)``, ``fill`` unless both are present.
+
+    Present means above ``_TINY`` (the value's own gate). The exponent is held
+    constant in the derivative unless both depths exceed ``_HOLD_TAU``: the log
+    of a ratio of two near-empty depths has a derivative of 1/depth. Both
+    quotient and log are evaluated on 1.0 where held, so neither AD mode forms
+    a singular term (the case no ``jcm.guarded_math`` function covers: a log of
+    a quotient of two reservoirs).
+    """
+    both = (od_a > _TINY) & (od_b > _TINY)
+    live = (od_a > _HOLD_TAU) & (od_b > _HOLD_TAU)
+    a_live = jnp.where(live, od_a, 1.0)
+    b_live = jnp.where(live, od_b, 1.0)
+    live_value = -jnp.log(a_live / b_live) / log_wavelength_ratio
+    ratio = (jnp.maximum(jax.lax.stop_gradient(od_a), _TINY)
+             / jnp.maximum(jax.lax.stop_gradient(od_b), _TINY))
+    held_value = jnp.where(both, -jnp.log(ratio) / log_wavelength_ratio, fill)
+    return jnp.where(live, live_value, held_value)
 
 #: Degeneracy floor [m] on the dry radius in the hygroscopic growth ratio
 #: ``(r_wet/r_dry)³``. Defensive only — neither in-repo core can reach it
@@ -490,10 +531,13 @@ class JamOpticsTerm(PhysicsTerm):
         # silently discards (or invents) aerosol mass in radiation. For a
         # consistent population this equals the number integral exactly.
         # Substitute before dividing so empty modes have finite gradients.
-        safe_radius = jnp.where(r_wet > _MIN_DRY_RADIUS, r_wet, 1.0)
-        area = (inputs.vol_total * inputs.col_factor * 3.0
-                / (4.0 * safe_radius * math.exp(4.5 * ln_sig**2)))
-        area = jnp.where(r_wet > _MIN_DRY_RADIUS, area, 0.0)
+        # The radius is held constant in the derivative below ``_HOLD_RADIUS``.
+        sig_moment = math.exp(4.5 * ln_sig**2)
+        area = masked_divide(
+            inputs.vol_total * inputs.col_factor * 3.0,
+            4.0 * r_wet * sig_moment,
+            floor=4.0 * _MIN_DRY_RADIUS * sig_moment,
+            hold=4.0 * _HOLD_RADIUS * sig_moment, fill=0.0)
         return area * sec, area * sec_scat, area * sec_gscat
 
     def _map_bands(self, one_band, lam_all, ri_j):
@@ -619,9 +663,10 @@ class JamOpticsTerm(PhysicsTerm):
                 # returns 1.0 — no growth, no water, and zero gradient — on a
                 # degenerate dry radius.
                 r_dry_i = aer.r_dry[i]
-                ratio = r_wet / jnp.maximum(r_dry_i, _MIN_DRY_RADIUS)
-                growth_cubed = jnp.where(
-                    r_dry_i > _MIN_DRY_RADIUS, ratio ** 3, 1.0)
+                ratio = masked_divide(
+                    r_wet, r_dry_i, floor=_MIN_DRY_RADIUS, hold=_HOLD_RADIUS,
+                    fill=1.0)
+                growth_cubed = ratio ** 3
                 # Clamped at zero so a core that reports r_wet < r_dry cannot
                 # put a negative volume into the mixing rule.
                 v_water = vol_dry * jnp.maximum(growth_cubed - 1.0, 0.0)
@@ -642,10 +687,10 @@ class JamOpticsTerm(PhysicsTerm):
                 # Substituting the denominator BEFORE the division keeps both
                 # arms finite, so clean columns contribute a zero gradient
                 # instead of poisoning the whole reverse pass.
-                ok = vol_tot > _TINY
-                safe = jnp.where(ok, vol_tot, 1.0)
-                m_n = jnp.where(ok, vol_n / safe, 1.5)
-                m_k = jnp.where(ok, vol_k / safe, 1.0e-8)
+                m_n = masked_divide(vol_n, vol_tot, floor=_TINY,
+                                    hold=_HOLD_VOL, fill=1.5)
+                m_k = masked_divide(vol_k, vol_tot, floor=_TINY,
+                                    hold=_HOLD_VOL, fill=1.0e-8)
                 # The optical question, and only it, is delegated to the
                 # backend hook: how much extinction, scattering and
                 # scattering-weighted asymmetry this mode's lognormal carries
@@ -712,19 +757,27 @@ class JamOpticsTerm(PhysicsTerm):
                 # added above, so the fractions sum to one over the mode's
                 # species plus water — no extinction is dropped or double
                 # counted.
-                # Same reverse-mode-safe substitution as ``safe`` above.
-                ok_k = vol_k > _TINY
-                inv_vol = jnp.where(ok, 1.0 / safe, 0.0)
-                inv_volk = jnp.where(ok_k, 1.0 / jnp.where(ok_k, vol_k, 1.0), 0.0)
+                # The volume and k-weighted-volume fractions are formed as
+                # one quotient each (not through a reciprocal), so the
+                # derivative carries 1/reservoir once rather than squared.
                 abs_gated = aod_gated - scat_gated
+
+                def vol_frac(v_s):
+                    return masked_divide(v_s, vol_tot, floor=_TINY,
+                                         hold=_HOLD_VOL, fill=0.0)
+
+                def abs_frac(v_s, k_s):
+                    return masked_divide(v_s * k_s, vol_k, floor=_TINY,
+                                         hold=_HOLD_VOLK, fill=0.0)
+
                 for sp, v_sp in vol_sp.items():
-                    sp_aod[sp] = sp_aod.get(sp, 0.0) + aod_gated * (v_sp * inv_vol)
-                    sp_abs[sp] = sp_abs.get(sp, 0.0) + abs_gated * (
-                        v_sp * ri_band[sp][1] * inv_volk)
+                    sp_aod[sp] = sp_aod.get(sp, 0.0) + aod_gated * vol_frac(v_sp)
+                    sp_abs[sp] = sp_abs.get(sp, 0.0) + abs_gated * abs_frac(
+                        v_sp, ri_band[sp][1])
                 # Aerosol water is itself an AeroCom component (TAU_COMP_WAT).
-                sp_aod["wat"] = sp_aod.get("wat", 0.0) + aod_gated * (v_water * inv_vol)
-                sp_abs["wat"] = sp_abs.get("wat", 0.0) + abs_gated * (
-                    v_water * k_w * inv_volk)
+                sp_aod["wat"] = sp_aod.get("wat", 0.0) + aod_gated * vol_frac(v_water)
+                sp_abs["wat"] = sp_abs.get("wat", 0.0) + abs_gated * abs_frac(
+                    v_water, k_w)
             # Clamp the extinction-/scattering-weighted SSA and asymmetry to
             # their physical [0, 1] range. With a non-negative per-mode AOD
             # (number floored at 0 in ``__call__``) these ratios are already
@@ -736,8 +789,10 @@ class JamOpticsTerm(PhysicsTerm):
             # parameter is [-1, 1] (negative g = back-scattering), so keep its
             # lower bound at -1 to preserve valid back-scattering aerosol
             # rather than only bounding overshoot.
-            ssa_b = jnp.clip(scat / jnp.maximum(aod, _TINY), 0.0, 1.0)
-            asy_b = jnp.clip(gscat / jnp.maximum(scat, _TINY), -1.0, 1.0)
+            ssa_b = jnp.clip(clamped_divide(scat, aod, floor=_TINY, hold=_HOLD_TAU),
+                             0.0, 1.0)
+            asy_b = jnp.clip(clamped_divide(gscat, scat, floor=_TINY, hold=_HOLD_TAU),
+                             -1.0, 1.0)
             if not want_decomposition:
                 return aod, ssa_b, asy_b
             return (aod, ssa_b, asy_b,
@@ -808,24 +863,20 @@ class JamOpticsTerm(PhysicsTerm):
         # Single-scattering albedo needs a non-zero optical depth to be
         # defined; report 1 (purely scattering) in aerosol-free columns
         # rather than 0/0, so a zonal mean is not dragged down by clean air.
-        out["ssa440aer"] = jnp.where(
-            od[_I440] > _TINY, 1.0 - absorp[_I440] / jnp.maximum(od[_I440], _TINY), 1.0)
+        out["ssa440aer"] = 1.0 - masked_divide(
+            absorp[_I440], od[_I440], floor=_TINY, hold=_HOLD_TAU, fill=0.0)
         # Angstrom exponent from the 440/865 nm pair (AeroCom's ang4487aer is
         # nominally 440/870; 865 nm is used here because it is a jax-rrtmgp
         # band centre, a 0.6% lever-arm difference). Undefined without
         # aerosol at BOTH wavelengths -> 0 (spectrally flat).
-        both = (od[_I440] > _TINY) & (od[_I865] > _TINY)
-        ratio = jnp.maximum(od[_I440], _TINY) / jnp.maximum(od[_I865], _TINY)
-        ang = jnp.where(both, -jnp.log(ratio) / math.log(440.0 / 865.0), 0.0)
+        ang = _angstrom_exponent(od[_I440], od[_I865], math.log(440.0 / 865.0), 0.0)
         out["ang4487aer"] = ang
         # ECHAM-HAM reports its Angstrom exponent over 550/865 nm
         # (ANG_550nm_865nm) rather than AeroCom's 440/870 pair, so publish
         # that one too — it is free here (both column AODs already exist)
         # and it is what a direct HAM intercomparison needs.
-        both58 = (od[_I550] > _TINY) & (od[_I865] > _TINY)
-        ratio58 = jnp.maximum(od[_I550], _TINY) / jnp.maximum(od[_I865], _TINY)
-        out["ang550865aer"] = jnp.where(
-            both58, -jnp.log(ratio58) / math.log(550.0 / 865.0), 0.0)
+        out["ang550865aer"] = _angstrom_exponent(
+            od[_I550], od[_I865], math.log(550.0 / 865.0), 0.0)
         # Aerosol index = AOD x Angstrom exponent: the CCN proxy that
         # correlates with number far better than AOD alone, because the
         # Angstrom factor discounts the coarse mode.
@@ -949,10 +1000,8 @@ class JamOpticsTerm(PhysicsTerm):
         if aod_sw.shape[0] and c.ang_band_idx != c.aod_band_idx:
             od_a = jnp.maximum(jnp.sum(aod_sw[c.aod_band_idx], axis=0), 0.0)
             od_b = jnp.maximum(jnp.sum(aod_sw[c.ang_band_idx], axis=0), 0.0)
-            both = (od_a > _TINY) & (od_b > _TINY)
-            ratio = jnp.maximum(od_a, _TINY) / jnp.maximum(od_b, _TINY)
             lam_ratio = math.log(c.aod_band_nm / c.ang_band_nm)
-            angstrom = jnp.where(both, -jnp.log(ratio) / lam_ratio, 1.5)
+            angstrom = _angstrom_exponent(od_a, od_b, lam_ratio, 1.5)
         else:
             angstrom = jnp.full_like(state.temperature[0], 1.5)
 

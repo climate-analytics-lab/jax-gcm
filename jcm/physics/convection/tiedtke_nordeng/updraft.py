@@ -17,12 +17,15 @@ bottom) to interface ``k`` (its top); the per-layer ledgers (``pdmfup``,
 ``plude``, ``dmfen``) belong to the layer the plume just crossed.
 """
 
+import jax
 import jax.numpy as jnp
 from jax import lax
 from typing import NamedTuple
 
 import jcm.constants as c
+from jcm.guarded_math import clamped_divide, masked_divide
 from .tiedtke_nordeng import ConvectionParameters
+from .types import PLUME_FLUX_HOLD
 from .half_levels import (
     HalfLevelEnvironment,
     cubase_seed_static_energy,
@@ -107,10 +110,11 @@ class UpdatedraftState(NamedTuple):
                          # ascent, ``kctop /= klevm1`` (mo_cuascent.f90:541),
                          # as 1.0/0.0. Where the first ascent test decides it
                          # (a ``cubase`` plume based at ``klevm1``) it is that
-                         # test's value and carries its surrogate derivative
-                         # (``switches.ascent_test``), so a column's
-                         # convection can be differentiated across its own
-                         # onset; elsewhere it is a constant.
+                         # test's value and carries the derivative of
+                         # ``switches.ascent_test`` (that of each gate whose
+                         # width is positive; zero for one at width 0), so a
+                         # column's convection can be differentiated across
+                         # its own onset; elsewhere it is a constant.
     peff: jnp.ndarray | None = None  # Fraction of the plume condensate
                          # converted to precipitation in layer k — HAMMOZ's
                          # convective ``peffwat``/``peffice`` combined over
@@ -300,6 +304,27 @@ def saturated_mse_hat(env: HalfLevelEnvironment) -> jnp.ndarray:
         (zzz + zgam * zzz) / (1.0 + zgam * zzz / zalvs)
         * jnp.maximum(env.qsenh - env.qenh, 0.0)
     )
+
+
+def organized_detrainment_cap(hcbase, zmse, znevn, dzg, mfu_b,
+                              hold_ratio: bool,
+                              hold_gap: float = 1.0e-5) -> jnp.ndarray:
+    """ECHAM ``zodmax``: the cap on organized detrainment below ``khmin``.
+
+    ``max((zhcbase − zmse)/znevn · zdprho · pmfu, 0)`` (mo_cuascent.f90:
+    375-382): the detrainment that leaves the plume's moist static energy
+    at its cloud-base value by cloud top. The value is ECHAM's. With
+    ``hold_ratio`` the moist-static-energy ratio ``(zhcbase − zmse)/znevn``
+    is held in the derivative where its numerator is below ``hold_gap`` of
+    ``zhcbase`` (``ConvectionParameters.organized_detrainment_cap_derivative``
+    says why): there the cap varies with the plume flux and layer depth
+    only. Where the numerator is resolved the ratio keeps its own slope.
+    """
+    ratio = (hcbase - zmse) / znevn
+    if hold_ratio:
+        unresolved = jnp.abs(hcbase - zmse) < hold_gap * jnp.abs(hcbase)
+        ratio = jnp.where(unresolved, jax.lax.stop_gradient(ratio), ratio)
+    return jnp.maximum(ratio * dzg * mfu_b, 0.0)
 
 
 def cloud_base_mse(env: HalfLevelEnvironment, kcbot, tu, qu) -> jnp.ndarray:
@@ -779,14 +804,15 @@ def calculate_updraft(
             znevn = ((env.geoh[kctop0] - env.geoh[b])
                      * (zmse - hhatt[b]) / c.grav)
             znevn = jnp.where(znevn <= 0.0, 1.0, znevn)
-            zodmax = jnp.maximum(
-                (hcbase - zmse) / znevn * dzg * mfu_b, 0.0)
+            zodmax = organized_detrainment_cap(
+                hcbase, zmse, znevn, dzg, mfu_b,
+                config.organized_detrainment_cap_derivative,
+                config.organized_detrainment_hold_gap)
             zodetr = jnp.where(
                 mixes & zodmax_on_k,
                 jnp.minimum(zodetr_raw, zodmax), zodetr_raw)
             zodetr = w_deep * jnp.minimum(zodetr, 0.75 * mfu_turb)
             mfu_new = mfu_turb + zoentr - zodetr
-            mfu_div = jnp.maximum(mfu_new, config.cmfcmin)
 
             # Flux-form mixing (lines 386-413): the flux arriving from below
             # plus the entrained half-level environment, minus the detrained
@@ -813,9 +839,13 @@ def calculate_updraft(
             l_flux = mfu_b * lu_b - (zdmfde + zodetr) * lu_b
             plude_mix = lu_b * (zdmfde + zodetr)
             t_mix = jnp.clip(
-                (s_flux / mfu_div - env.geoh[k]) / env.cpcu[k], 100.0, 400.0)
-            q_mix = q_flux / mfu_div
-            l_mix = l_flux / mfu_div
+                (clamped_divide(s_flux, mfu_new, floor=config.cmfcmin,
+                                hold=PLUME_FLUX_HOLD)
+                 - env.geoh[k]) / env.cpcu[k], 100.0, 400.0)
+            q_mix = clamped_divide(q_flux, mfu_new, floor=config.cmfcmin,
+                                   hold=PLUME_FLUX_HOLD)
+            l_mix = clamped_divide(l_flux, mfu_new, floor=config.cmfcmin,
+                                   hold=PLUME_FLUX_HOLD)
 
             # Condensation-only saturation adjustment at the interface
             # pressure (cuadjtq kcall = 1); the condensed vapour joins the
@@ -832,10 +862,12 @@ def calculate_updraft(
             # plume) — carries at least 1 % of the cloud-base flux, and lies
             # at or below the cloud-top bound ``kctop0``. The decision is
             # ECHAM's exactly: ``s`` is 1.0 or 0.0. Its derivative is that of
-            # the product of three smooth gates (``switches.ascent_test``),
-            # so the continuing flux, the overshoot and the column's
-            # convection respond to the buoyancy, flux and condensate that
-            # decide them.
+            # the product of three gates (``switches.ascent_test``), each
+            # smooth where its width is positive and a step (zero derivative)
+            # at width 0, so the continuing flux, the overshoot and the
+            # column's convection respond to those of the buoyancy, flux and
+            # condensate whose surrogate is selected. By default that is the
+            # flux alone (``ConvectionParameters``).
             first_mid_step = is_midlevel & (k == kbase)
             zbuo = (tu_new * (1.0 + c.vtmpc1 * qu_new - lu_new)
                     - tenh_k * (1.0 + c.vtmpc1 * qenh_k)
@@ -873,8 +905,9 @@ def calculate_updraft(
             ov = (1.0 - s) * cmfctop * mfu_b
             mfa_k = s * mfu_new
             mfu_k = mfa_k + ov
-            mfu_k_div = jnp.maximum(mfu_k, config.cmfcmin)
-            lu_pub = (mfa_k * lu_after + ov * lu_new) / mfu_k_div
+            lu_pub = clamped_divide(
+                mfa_k * lu_after + ov * lu_new, mfu_k, floor=config.cmfcmin,
+                hold=PLUME_FLUX_HOLD)
             # HAMMOZ's precipitation efficiency of the level, carried by the
             # flux that precipitates here: the continuing plume converts
             # ``(lu_new − lu_after)/lu_new`` of its condensate and the
@@ -883,8 +916,9 @@ def calculate_updraft(
             # limits of the ascent test.
             peff_k = jnp.where(
                 mfu_k > 0.0,
-                ham_precip_efficiency(lu_new, lu_after, tu_new)
-                * mfa_k / mfu_k_div,
+                clamped_divide(
+                    ham_precip_efficiency(lu_new, lu_after, tu_new) * mfa_k,
+                    mfu_k, floor=config.cmfcmin, hold=PLUME_FLUX_HOLD),
                 0.0,
             )
             plude_k = (s * plude_mix
@@ -905,12 +939,26 @@ def calculate_updraft(
             zdmfdu = jnp.minimum(zdmfde_m + zz * zdmfde_m, 0.75 * mfu_b)
             zmfuu_new = zmfuu + zdmfeu * env_u - zdmfdu * uu_b
             zmfuv_new = zmfuv + zdmfeu * env_v - zdmfdu * vu_b
-            uu_a = jnp.where(mfu_new > 0.0, zmfuu_new / mfu_div, uu_b)
-            vu_a = jnp.where(mfu_new > 0.0, zmfuv_new / mfu_div, vu_b)
+            uu_a = jnp.where(
+                mfu_new > 0.0,
+                clamped_divide(zmfuu_new, mfu_new, floor=config.cmfcmin,
+                               hold=PLUME_FLUX_HOLD),
+                uu_b)
+            vu_a = jnp.where(
+                mfu_new > 0.0,
+                clamped_divide(zmfuv_new, mfu_new, floor=config.cmfcmin,
+                               hold=PLUME_FLUX_HOLD),
+                vu_b)
             uu_pub = jnp.where(
-                mfu_k > 0.0, (mfa_k * uu_a + ov * uu_b) / mfu_k_div, uu_a)
+                mfu_k > 0.0,
+                clamped_divide(mfa_k * uu_a + ov * uu_b, mfu_k,
+                               floor=config.cmfcmin, hold=PLUME_FLUX_HOLD),
+                uu_a)
             vu_pub = jnp.where(
-                mfu_k > 0.0, (mfa_k * vu_a + ov * vu_b) / mfu_k_div, vu_a)
+                mfu_k > 0.0,
+                clamped_divide(mfa_k * vu_a + ov * vu_b, mfu_k,
+                               floor=config.cmfcmin, hold=PLUME_FLUX_HOLD),
+                vu_a)
 
             # ``zbuoyz`` of the continuing plume for the organized entrainment
             # of the next layer up (lines 516-518).
@@ -924,12 +972,22 @@ def calculate_updraft(
             # turbulent entrainment over ``dz_p``, the Nordeng organized
             # entrainment over the geometric ``dz_g`` — so each is bounded
             # by its own rate parameter.
+            # The rate is the entrained flux over the flux through the layer
+            # times its depth: an intensive property of the plume, whose
+            # derivative is held where that flux is empty.
             has_flux = mfu_b * dzp > 0.0
-            den_p = jnp.where(has_flux, mfu_b * dzp, 1.0)
             den_g = jnp.where(has_flux & (dzg > 0.0), mfu_b * dzg, 1.0)
-            entr_rate = jnp.where(has_flux, zdmfen / den_p + zoentr / den_g,
-                                  0.0)
-            detr_rate = jnp.where(has_flux, zdmfde_m / den_p, 0.0)
+            entr_rate = jnp.where(
+                has_flux,
+                masked_divide(zdmfen, mfu_b * dzp,
+                              hold=PLUME_FLUX_HOLD * dzp)
+                + masked_divide(zoentr, den_g, hold=PLUME_FLUX_HOLD * dzg),
+                0.0)
+            detr_rate = jnp.where(
+                has_flux,
+                masked_divide(zdmfde_m, mfu_b * dzp,
+                              hold=PLUME_FLUX_HOLD * dzp),
+                0.0)
 
             new_st = st_dep._replace(
                 tu=st.tu.at[k].set(tu_new),
