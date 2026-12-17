@@ -25,6 +25,11 @@ from .vertical_diffusion_types import (
 #: Tile order of the TTE-TKE surface: open water, sea ice, land.
 LAND_TILE = 2
 
+#: Matrix each solved variable uses: u and v share the momentum matrix and
+#: cloud water and ice the hydrometeor one; T, qv, TKE and the theta_v variance
+#: have their own.
+_VARIABLE_TO_MATRIX = (0, 0, 1, 2, 3, 3, 4, 5)
+
 
 def _surface_air_density(state: VDiffState) -> jnp.ndarray:
     """ρ_s = p_s / (R_d · T_v,K) — the surface layer's air density (ncol,).
@@ -146,14 +151,7 @@ def setup_matrix_system(
     matrix_bottom = jnp.zeros((ncol, 3, nsfc_type, 2))  # Only heat and moisture need surface BC
     rhs_surface = jnp.zeros((ncol, nsfc_type, 2))
 
-    variable_to_matrix = jnp.array([
-        0, 0,  # u, v -> momentum matrix
-        1,     # T -> heat matrix
-        2,     # qv -> moisture matrix
-        3, 3,  # qc, qi -> hydrometeor matrix
-        4,     # TKE -> TKE matrix
-        5      # thv_var -> thv_var matrix
-    ])
+    variable_to_matrix = jnp.array(_VARIABLE_TO_MATRIX)
 
     # Every full-level row — momentum, heat, moisture and hydrometeors — uses
     # the moist layer pressure thickness, ECHAM's one ``zqdp =
@@ -771,7 +769,7 @@ def vertical_diffusion_step(
     )
     mc = matrix_system.matrix_coeffs
     mc_vars = jnp.stack(
-        [mc[:, :, :, m] for m in (0, 0, 1, 2, 3, 3, 4, 5)],
+        [mc[:, :, :, m] for m in _VARIABLE_TO_MATRIX],
         axis=-1,
     )
     cp_all, dp_all, pv_all = forward_sweep(

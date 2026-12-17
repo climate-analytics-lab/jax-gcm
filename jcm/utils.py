@@ -887,12 +887,14 @@ def has_tracer(*trees) -> bool:
     starts reading another one. The fields of a dataclass that is not a pytree,
     which JAX treats as one leaf, are searched too.
     """
-    pending = list(trees)
+    pending, seen = list(trees), set()
     while pending:
         for leaf in jax.tree_util.tree_leaves(pending.pop()):
             if isinstance(leaf, jax.core.Tracer):
                 return True
-            if dataclasses.is_dataclass(leaf) and not isinstance(leaf, type):
+            if (dataclasses.is_dataclass(leaf) and not isinstance(leaf, type)
+                    and id(leaf) not in seen):
+                seen.add(id(leaf))
                 pending.extend(getattr(leaf, field.name)
                                for field in dataclasses.fields(leaf))
     return False

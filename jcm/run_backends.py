@@ -29,6 +29,7 @@ import logging
 from importlib import metadata
 from typing import Any, Protocol, runtime_checkable
 
+import jax.numpy as jnp
 from flax import nnx
 
 from jcm.utils import has_tracer
@@ -76,16 +77,24 @@ class RunRequest:
 class RunBackend(Protocol):
     """A run loop for one kind of machine.
 
-    ``prepare_chunk_io(model, predictions, run_state, *, checkpoint)`` is an
-    optional extra method. :func:`jcm.runners.run_chunked` calls it on the main
+    Two methods are optional.
+
+    ``run_facts(model)`` returns what an output file should say about the run
+    just made besides the backend's name, as a dict of provenance facts.
+
+    ``prepare_chunk_io(model, predictions, run_state, *, checkpoint)`` is for
+    chunked runs. :func:`jcm.runners.run_chunked` calls it on the main
     thread when a chunk has finished, before its output is converted and
     written on the I/O thread while the next chunk integrates. It returns
     ``(predictions, run_state, boundary_state)``: a backend whose device must
     not be used from two threads returns host copies, so that nothing is left
-    for the I/O thread to ask the device for. ``run_state`` is only read when
-    ``checkpoint`` is true. ``boundary_state`` is the chunk-end state the health
-    check reads (an object with ``u_wind``, ``v_wind``, ``temperature`` and
-    ``specific_humidity``), or ``None`` to have jcm derive it.
+    for the I/O thread to ask the device for. ``boundary_state`` is the
+    chunk-end state the health check reads: an object with ``u_wind``,
+    ``v_wind``, ``temperature`` and ``specific_humidity`` in the units and
+    layout of :class:`jcm.physics_interface.PhysicsState`. With ``None`` jcm
+    derives it from ``run_state.dynamics``, so ``run_state`` may be left
+    unconverted only when ``checkpoint`` is false *and* a boundary state is
+    returned.
     """
 
     name: str
@@ -94,8 +103,7 @@ class RunBackend(Protocol):
         """Return why this backend cannot run ``request``, or ``None`` if it can.
 
         Called on every run, so it should be cheap. The inputs are concrete:
-        a run inside ``jit``, ``grad`` or ``vmap`` always takes the built-in
-        loop and is not offered to backends.
+        a run inside a JAX transformation is never offered to a backend.
         """
         ...
 
@@ -143,9 +151,10 @@ def select_backend(model, request: RunRequest,
 
     Raises:
         ValueError: ``choice`` names a backend that is not installed.
-        RuntimeError: ``choice`` names a backend that cannot run ``request``.
-            Asking for a backend by name is asking for its speed, so falling
-            back quietly would hide the one thing the caller cares about.
+        RuntimeError: ``choice`` names a backend that cannot run ``request``,
+            or the run is inside a JAX transformation. Asking for a backend by
+            name is asking for its speed, so falling back quietly would hide
+            the one thing the caller cares about.
 
     """
     check_choice(choice)
@@ -157,8 +166,12 @@ def select_backend(model, request: RunRequest,
     if not candidates:
         return None
     # A derivative with respect to a physics parameter or the terrain leaves
-    # the request concrete: what is traced then is on the model.
-    traced = has_tracer(request, nnx.state(model.physics), model.terrain)
+    # the request concrete: what is traced then is on the model. Under ``jit``
+    # with everything closed over nothing is traced yet, but new arrays are.
+    physics = model.physics
+    traced = has_tracer(
+        jnp.zeros(()), request, model.terrain,
+        nnx.state(physics) if isinstance(physics, nnx.Module) else physics)
     for name, backend in candidates.items():
         reason = ("the run is inside a JAX transformation" if traced
                   else backend.unsupported_reason(model, request))

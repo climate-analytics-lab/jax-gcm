@@ -114,7 +114,8 @@ class ModelPredictions:
                  dycore=None, observations=None, observers=(),
                  observer_start_time=None, obs_dt_seconds=None,
                  snapshots=None, snapshot_variables=(),
-                 snapshot_times=None, params=None, output_selection=None):
+                 snapshot_times=None, params=None, output_selection=None,
+                 run_facts=None):
         self._predictions = predictions
         # What the run was asked to write (``output_keep``/``output_drop``).
         # The model has already pruned what it could before accumulating;
@@ -133,6 +134,7 @@ class ModelPredictions:
         self._snapshots = snapshots
         self._snapshot_variables = tuple(snapshot_variables)
         self._snapshot_times = snapshot_times
+        self._run_facts = dict(run_facts or {})
         # The parameters this trajectory was produced with (#732).
         #
         # ``params`` is the record captured at TRACE time by
@@ -187,6 +189,15 @@ class ModelPredictions:
         carries no physics.
         """
         return self._params
+
+    @property
+    def run_facts(self):
+        """Provenance facts about the loop that integrated this trajectory.
+
+        ``run_backend`` names it (:mod:`jcm.run_backends`), and a backend may
+        add facts of its own. Empty for predictions no model run returned.
+        """
+        return self._run_facts
 
     @property
     def dynamics(self):
@@ -282,6 +293,7 @@ class ModelPredictions:
             snapshot_variables=self._snapshot_variables,
             snapshot_times=self._snapshot_times,
             output_selection=self._output_selection,
+            run_facts=self._run_facts or primal._run_facts,
         )
         # This is a timing-only edit: __init__ above re-derives `_params`
         # from whichever physics it was just handed (live-read, no
@@ -511,6 +523,7 @@ class ModelPredictions:
             snapshot_variables=snapshot_variables,
             snapshot_times=snapshot_times,
             output_selection=output_selection,
+            run_facts=self._run_facts,
         )
         # ``__init__`` has just captured the live values. Label that record
         # after construction rather than passing it as ``params=``: the latter
@@ -554,6 +567,11 @@ class ModelPredictions:
                         "but the supplied coordinates require "
                         f"{horizontal_shape}.")
 
+    def _provenance_attrs(self) -> dict:
+        """Return the attributes that go on every Dataset made from this run."""
+        return {**provenance.params_attrs(self._params),
+                **provenance.fact_attrs(self._run_facts)}
+
     def snapshot_dataset(self):
         """Interval-instantaneous 2-D snapshots as one xarray Dataset.
 
@@ -586,7 +604,7 @@ class ModelPredictions:
             data,
             coords={"snap_time": t, "lon": lon, "lat": lat},
             attrs={"sampling": "instantaneous (post-step)",
-                   **provenance.params_attrs(self._params)},
+                   **self._provenance_attrs()},
         )
         return temporal_aggregation.set_cf_datetime_encoding(ds, "snap_time")
 
@@ -617,7 +635,7 @@ class ModelPredictions:
                 "record it; the raw samples are on `.observations` either "
                 "way.")
         samples_host = jax.device_get(self._observations)
-        stamp = provenance.params_attrs(self._params)
+        stamp = self._provenance_attrs()
         datasets = {}
         for obs, samples in zip(self._observers, samples_host):
             ds = obs.to_dataset(samples, self._observer_start_time,
@@ -734,7 +752,7 @@ class ModelPredictions:
                             item for item in (existing, cell_method) if item)
         temporal_aggregation.set_cf_datetime_encoding(
             ds, "time", "time_bounds")
-        ds.attrs.update(provenance.params_attrs(self._params))
+        ds.attrs.update(self._provenance_attrs())
         return ds
 
     def _raw_categorical_names(self) -> set[str]:

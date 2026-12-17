@@ -3402,7 +3402,7 @@ def run_chunked(
     chunk_idx = elapsed_seconds // chunk_seconds
     started_at_days = elapsed_sim_days
     bailed = False
-    last_params = None
+    last_params = last_facts = None
     # The model clock of the newest checkpoint on disk (the run's start
     # when there is none), and whether there is one. Only the I/O thread
     # changes them.
@@ -3420,7 +3420,14 @@ def run_chunked(
     # under it, and each probe is several git subprocesses per library.
     @provenance.code_probe_cache({})
     def process_chunk(job: _ChunkJob) -> bool:
-        """Do one integrated chunk's host work; return True to stop the run.
+        """Do one integrated chunk's host work; return True to stop the run."""
+        nonlocal last_facts
+        last_facts = getattr(job.preds, "run_facts", None)
+        with provenance.result_facts(last_facts):
+            return _process_chunk(job)
+
+    def _process_chunk(job: _ChunkJob) -> bool:
+        """Write, check and checkpoint one chunk; see :func:`process_chunk`.
 
         Runs on the I/O thread, one chunk at a time and in chunk order, so
         the monthly stream, the reports and the checkpoint sequence advance
@@ -3796,7 +3803,9 @@ def run_chunked(
             # same physics from the same config).
             final = _unwritten_months(final, output_prefix)
             last_params = _built_params(model)
-        _write_monthly(final, output_prefix, last_params, pressure_levels_hpa)
+        with provenance.result_facts(last_facts):
+            _write_monthly(final, output_prefix, last_params,
+                           pressure_levels_hpa)
 
     return reports
 
@@ -4197,6 +4206,13 @@ def save_predictions(predictions, output_path: Path,
             "aggregate save_predictions for %s", output_path,
         )
         return
+    with provenance.result_facts(getattr(predictions, "run_facts", None)):
+        _save_trajectory(predictions, output_path, pressure_levels_hpa)
+
+
+def _save_trajectory(predictions, output_path: Path,
+                     pressure_levels_hpa) -> None:
+    """Write one unchunked run's trajectory, snapshots and observations."""
     params = getattr(predictions, "params", None)
     ds = predictions.to_xarray()
     ds.attrs.update(provenance.attrs(params))

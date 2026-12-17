@@ -1733,21 +1733,23 @@ class Model:
         return (final_dycore_state, final_physics_state, final_time, final_step,
                 predictions, observations, snapshots)
 
-    def _integrate(self, request: run_backends.RunRequest) -> tuple:
+    def _integrate(self, request: run_backends.RunRequest) -> tuple[tuple, dict]:
         """Run one window on the loop :attr:`run_backend` selects.
 
-        A backend's name is recorded with the run's provenance, so an output
-        file says which loop produced it; a file without the fact came from
-        the built-in loop.
+        Returns what the loop returned and the provenance facts that say which
+        loop it was. The facts travel with the result, not through
+        :func:`jcm.provenance.record_fact`: a chunked run writes one chunk
+        while the next one, which may run on another loop, integrates.
         """
         backend = run_backends.select_backend(self, request, self.run_backend)
         self.last_run_backend = backend
         if backend is None:
-            if provenance.recorded_fact("run_backend") is not None:
-                provenance.record_fact("run_backend", run_backends.JAX)
-            return self._run_from_state(*request.run_args())
-        provenance.record_fact("run_backend", backend.name)
-        return backend.run(self, request)
+            return (self._run_from_state(*request.run_args()),
+                    {"run_backend": run_backends.JAX})
+        result = backend.run(self, request)
+        describe = getattr(backend, "run_facts", None)
+        return result, {"run_backend": backend.name,
+                        **(describe(self) if describe is not None else {})}
 
     def run_from_state(self,
                        initial_state,
@@ -2110,7 +2112,7 @@ class Model:
         # read the same way: this call IS one chunk as far as progress
         # reporting is concerned.
         with _progress.bar(1, desc="jcm chunks", enabled=progress) as b:
-            result = self._integrate(run_backends.RunRequest(
+            result, run_facts = self._integrate(run_backends.RunRequest(
                 initial_state, initial_physics_state, initial_time, initial_step,
                 forcing, save_interval, total_time, output_averages,
                 observer_xs, snapshot_stride, tuple(snapshot_variables),
@@ -2152,6 +2154,7 @@ class Model:
                 predictions, self.coords, self.physics,
                 dycore=self.dycore,
                 params=self._traced_params or {},
+                run_facts=run_facts,
                 observations=observations,
                 observers=self.observers,
                 observer_start_time=initial_time,

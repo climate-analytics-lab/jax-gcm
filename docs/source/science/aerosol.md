@@ -1885,7 +1885,9 @@ host↔core boundary this adapter reproduces).
   The levers were fitted in float64, and a 30-day ensemble A/B from the v3.1
   warm state puts float32 within weather noise of float64 in every
   global-mean burden, AOD, water path, precipitation and TOA flux, at 2–5×
-  the speed ({doc}`../design/jam_m7_configuration`, "Precision").
+  the speed ({doc}`../design/jam_m7_configuration`, "Precision"). On JAX's
+  ``mps`` backend, which has no float64, float32 is what an unset variable
+  means for both cores.
 
 **Status & known limitations.** The preset's reference configuration is
 ``nsnucl = 2`` (Kazil–Lovejoy ion-mediated nucleation, fed by GCR ionisation —

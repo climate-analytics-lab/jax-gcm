@@ -3,8 +3,8 @@
 `Model` integrates with one jitted `lax.scan` on every platform. On some machines the same
 physics can run many times faster with kernels written for the hardware, at the price of a
 second implementation of large parts of the model. `jcm.run_backends` is how such an
-implementation plugs in from its own package. jcm contains none of it and needs to know
-nothing about the machine.
+implementation plugs in from its own package, so that jcm holds one implementation of
+everything.
 
 [`jcm-metal`](https://github.com/climate-analytics-lab/jcm-metal), for Apple Silicon, is the
 first one and the working example.
@@ -18,8 +18,10 @@ python -m jcm.main ... run.backend=jax                 # never uses it
 python -m jcm.main ... run.backend=metal               # uses it or fails, saying why
 ```
 
-In Python the choice is `Model(..., run_backend="auto")`. The name of the backend that ran is
-recorded in the output's provenance (`run_backend`).
+In Python the choice is `Model(..., run_backend="auto")`. Every output file says which loop made
+it (`jcm_prov_run_backend`, `jax` for jcm's own). That fact travels with the run's result
+(`ModelPredictions.run_facts`), because a chunked run may be writing one loop's output while
+another integrates.
 
 ## Writing one
 
@@ -31,8 +33,9 @@ two methods (`jcm.run_backends.RunBackend`):
 - `run(model, request)` returns what `Model._run_from_state` returns, for the same arguments,
   which arrive as one `RunRequest`.
 
-A third method, `prepare_chunk_io`, is optional. Chunked runs write each chunk's output on a
-second thread while the next chunk integrates ([](chunked_run_io_overlap.md)); a backend whose
+Two more are optional. `run_facts` returns further facts for the output file, such as which
+kernels were in use. `prepare_chunk_io` is for chunked runs, which write each chunk's output on
+a second thread while the next chunk integrates ([](chunked_run_io_overlap.md)): a backend whose
 device cannot serve two threads uses it to hand over host copies instead.
 
 A backend can be as small as "replace these two terms with faster ones, then call
@@ -47,10 +50,20 @@ A backend can be as small as "replace these two terms with faster ones, then cal
 - **jcm keeps what surrounds the loop.** Argument checks, observers' tables, output
   conversion, health checks, checkpoints and provenance are the same code on every backend, so a
   backend cannot get them subtly wrong.
-- **Derivatives always use jcm's loop.** A run whose inputs are traced is never offered to a
-  backend, so `jax.grad` means the same thing everywhere.
+- **Derivatives are always of jcm's loop.** A run inside a JAX transformation is never offered to
+  a backend: with `auto` it uses jcm's loop, and with a backend asked for by name it stops with
+  an error that says so.
 - **A request is one object,** so adding an argument to the run does not break installed
   backends.
+
+## What jcm itself knows about a platform
+
+Little, and only so that its own code runs acceptably on every platform JAX supports. For
+`mps` that is three things: `jcm.utils.scan_unroll` unrolls short vertical scans, because each
+pass of a compiled loop is a round trip to the host there; McICA draws its random numbers through
+a path that platform compiles; and the aerosol cores default to float32, the only precision it
+has. A backend's kernels do not depend on them, but a term that has no kernel runs as jcm's code
+and does.
 
 ## Who guarantees that the results are the same
 

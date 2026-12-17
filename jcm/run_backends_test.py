@@ -9,9 +9,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import xarray as xr
 from flax import nnx
 
-from jcm import provenance, run_backends
+from jcm import run_backends
 from jcm.model import Model
 from jcm.physics.held_suarez.held_suarez_physics import held_suarez_physics
 from jcm.physics.held_suarez.utils import get_held_suarez_coords
@@ -31,6 +32,9 @@ class FakeBackend:
     def unsupported_reason(self, model, request):
         return self.reason
 
+    def run_facts(self, model):
+        return {"kernels": 3}
+
     def run(self, model, request):
         self.requests.append(request)
         return model._run_from_state(*request.run_args())
@@ -39,16 +43,21 @@ class FakeBackend:
 @pytest.fixture
 def install(monkeypatch):
     """Install backends as if their packages were, and forget them afterwards."""
+    real_entry_points = run_backends.metadata.entry_points
+
     def _install(*backends):
         entries = [
             SimpleNamespace(name=b.name, value=f"fake:{b.name}", load=lambda b=b: b)
             if not isinstance(b, SimpleNamespace) else b for b in backends]
-        monkeypatch.setattr(run_backends.metadata, "entry_points",
-                            lambda group: entries)
+        # Every other group (JAX looks up its plugins this way) stays real.
+        monkeypatch.setattr(
+            run_backends.metadata, "entry_points",
+            lambda *args, **kwargs: (
+                entries if kwargs == {"group": run_backends.ENTRY_POINT_GROUP}
+                else real_entry_points(*args, **kwargs)))
         run_backends.installed_backends.cache_clear()
     yield _install
     run_backends.installed_backends.cache_clear()
-    provenance._state["facts"].pop("run_backend", None)
 
 
 def _model(**kwargs):
@@ -70,13 +79,14 @@ def test_auto_uses_an_installed_backend_and_records_it(install):
     preds = model.run(**WINDOW)
     assert len(fake.requests) == 1
     assert model.last_run_backend is fake
-    assert provenance.collect()["facts"]["run_backend"] == "fake"
+    assert preds.run_facts == {"run_backend": "fake", "kernels": 3}
+    assert preds.to_xarray().attrs["jcm_prov_run_backend"] == "fake"
 
     model.run_backend = run_backends.JAX
     reference = model.run(**WINDOW)
     assert len(fake.requests) == 1
     assert model.last_run_backend is None
-    assert provenance.collect()["facts"]["run_backend"] == run_backends.JAX
+    assert reference.run_facts == {"run_backend": run_backends.JAX}
     np.testing.assert_array_equal(preds.dynamics.temperature,
                                   reference.dynamics.temperature)
 
@@ -139,7 +149,16 @@ def test_traced_run_keeps_the_built_in_loop(install):
     jax.grad(lambda x: choose(x, "auto"))(1.0)
     with pytest.raises(RuntimeError, match="JAX transformation"):
         jax.grad(lambda x: choose(x, "fake"))(1.0)
+    # Nothing handed over is traced, but the run would be.
+    jax.jit(lambda: choose(jnp.zeros(()), "auto"))()
     assert run_backends.select_backend(model, request, "auto") is fake
+
+
+def test_physics_need_not_be_an_nnx_module(install):
+    fake = FakeBackend()
+    install(fake)
+    stub = SimpleNamespace(physics=object(), terrain=None)
+    assert run_backends.select_backend(stub, None) is fake
 
 
 def test_traced_model_keeps_the_built_in_loop(install):
@@ -169,6 +188,34 @@ def test_chunk_io_defaults_to_handing_everything_over():
                   SimpleNamespace(last_run_backend=FakeBackend())):
         assert _prepare_chunk_io(model, "preds", "state", checkpoint=True) == (
             "preds", "state", None)
+
+
+def test_each_chunk_records_the_loop_that_made_it(install, tmp_path):
+    """The last chunk integrates on jcm's loop while the first is written."""
+    import json
+
+    from jcm.runners import run
+    from jcm.runners_test import _compose
+
+    class FirstOnly(FakeBackend):
+        def unsupported_reason(self, model, request):
+            return "it has run once" if self.requests else None
+
+    install(FirstOnly())
+    prefix = str(tmp_path / "chunk")
+    run(_compose(["physics=held_suarez", "grid=held_suarez_t31_l8",
+                  "run.time_step=90", "run.total_time=1.5",
+                  "run.save_interval=0.5", "run.chunk_days=1",
+                  f"run.output_prefix={prefix}"]))
+    loops = {}
+    for day in ("1", "1.5"):
+        path = tmp_path / f"chunk_day{day}.nc"
+        record = json.loads(
+            path.with_suffix(".nc.provenance.json").read_text())
+        loops[day] = record["facts"]["run_backend"]
+        with xr.open_dataset(path) as ds:
+            assert ds.attrs["jcm_prov_run_backend"] == loops[day]
+    assert loops == {"1": "fake", "1.5": run_backends.JAX}
 
 
 def test_chunked_run_lets_the_backend_prepare_each_chunk(install, tmp_path):

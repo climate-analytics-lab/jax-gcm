@@ -55,6 +55,7 @@ one that wrote the file need not be the one that ran last.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import getpass
 import hashlib
 import json
@@ -115,6 +116,9 @@ _PROBE_ERRORS = (OSError, ValueError, RuntimeError, KeyError,
 _DIRTY_SUFFIX = {True: "+dirty", "unknown": "+dirty?"}
 
 _state: dict = {"base": None, "inputs": {}, "facts": {}, "code_cache": None}
+#: Facts of the result being written, see :func:`result_facts`.
+_result_facts: contextvars.ContextVar[dict] = contextvars.ContextVar(
+    "jcm_result_facts", default={})
 
 
 def _probe_failed(exc: BaseException) -> str:
@@ -653,9 +657,24 @@ def record_fact(key: str, value) -> None:
     _state["facts"][key] = value
 
 
-def recorded_fact(key: str):
-    """Return the value recorded for ``key`` in this process, or ``None``."""
-    return _state["facts"].get(key)
+@contextlib.contextmanager
+def result_facts(facts: dict | None):
+    """Add ``facts`` to every record this thread collects inside the block.
+
+    For facts that belong to one result rather than to the process
+    (:attr:`jcm.predictions.ModelPredictions.run_facts`): the output of one
+    chunk is written while the next one integrates.
+    """
+    token = _result_facts.set(dict(facts or {}))
+    try:
+        yield
+    finally:
+        _result_facts.reset(token)
+
+
+def fact_attrs(facts: dict) -> dict:
+    """Return ``facts`` as netCDF global attributes."""
+    return {f"jcm_prov_{key}": str(value) for key, value in facts.items()}
 
 
 def collect(params: dict | None = None) -> dict:
@@ -674,7 +693,8 @@ def collect(params: dict | None = None) -> dict:
     prov["code"] = probe_code()
     prov["environment"] = probe_environment()
     prov["inputs"] = dict(_state["inputs"])
-    prov["facts"] = {**_mirror_revision_facts(), **_state["facts"]}
+    prov["facts"] = {**_mirror_revision_facts(), **_state["facts"],
+                     **_result_facts.get()}
     if params:
         prov["params"] = params
     hash_material = {
@@ -739,8 +759,7 @@ def attrs(params: dict | None = None) -> dict:
                                       default=str),
     }
     out.update(params_attrs(params))
-    for key, value in prov["facts"].items():
-        out[f"jcm_prov_{key}"] = str(value)
+    out.update(fact_attrs(prov["facts"]))
     if prov["config_yaml"] is not None:
         # The composed config is too large for attributes (it goes in the
         # sidecar); the hash makes "same config" checkable from attrs.
