@@ -1108,7 +1108,7 @@ def test_parameter_control_on_a_detached_term_is_refused():
 
 @pytest.fixture(scope="module")
 def pinned_setup(setup):
-    """The SPEEDY setup with the between-step cut and its pin (nothing kept).
+    """Return the SPEEDY setup with the between-step cut and its pin (nothing kept).
 
     With no tracer kept the SST reaches the objectives only through the
     within-step paths, which the cut tangent and the pinned difference share.
