@@ -50,7 +50,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from chunk_timing import analyse as analyse_chunks  # noqa: E402
 from chunk_timing import DEFAULT_TOL, parse_walls  # noqa: E402
-from gpu_util import describe as describe_gpu  # noqa: E402
+from gpu_util import apple_gpu_devices, describe as describe_gpu  # noqa: E402
 from gpu_util import free_indices, is_free, gpu_table  # noqa: E402
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -59,7 +59,14 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 # harness die instantly there. $JCM_PYTHON overrides when the model must run
 # under a different interpreter from the wrapper.
 DEFAULT_PY = os.environ.get("JCM_PYTHON") or sys.executable
-DEFAULT_OUTDIR = pathlib.Path("/scr/dwatsonparris/benchmarks")
+DEFAULT_OUTDIR = pathlib.Path(
+    os.environ.get(
+        "JCM_BENCH_OUTDIR",
+        "/scr/dwatsonparris/benchmarks"
+        if pathlib.Path("/scr").exists()
+        else str(pathlib.Path.home() / "benchmarks"),
+    )
+)
 # A benchmark only needs the timings, the telemetry and the health verdict --
 # all of which are read from the log while the run is happening. The netCDF it
 # produces is dead weight: a 30-day T63L47 run writes several GB per arm, and
@@ -548,23 +555,40 @@ def _preset_data_files(overrides: list[str],
 
 def _gpu_sampler(gpu: int, out_path: pathlib.Path, stop: threading.Event):
     """Sample memory/utilisation until ``stop`` is set."""
+    use_smi = bool(shutil.which("nvidia-smi"))
+    use_apple = not use_smi and sys.platform == "darwin"
+    sample_interval = (
+        min(GPU_SAMPLE_SECONDS, 2.0) if use_apple else GPU_SAMPLE_SECONDS
+    )
     query = ("--query-gpu=timestamp,memory.used,memory.total,"
              "utilization.gpu,utilization.memory,power.draw")
     with out_path.open("w") as fh:
         fh.write("timestamp,mem_used_mib,mem_total_mib,util_gpu_pct,"
                  "util_mem_pct,power_w\n")
         while not stop.is_set():
-            try:
-                out = subprocess.run(
-                    ["nvidia-smi", f"--id={gpu}", query,
-                     "--format=csv,noheader,nounits"],
-                    capture_output=True, text=True, timeout=20, check=False)
-                if out.stdout.strip():
-                    fh.write(out.stdout.strip() + "\n")
+            if use_apple:
+                devs = apple_gpu_devices()
+                dev = next((d for d in devs if d["index"] == gpu), None)
+                if dev is not None:
+                    ts = time.strftime("%Y/%m/%d %H:%M:%S")
+                    used = max(dev["mem_used_mib"], dev.get("mem_alloc_mib", 0.0))
+                    fh.write(
+                        f"{ts}, {used:.1f}, {dev['mem_total_mib']:.1f}, "
+                        f"{dev['util_pct']:.1f}, 0.0, 0.0\n"
+                    )
                     fh.flush()
-            except (OSError, subprocess.SubprocessError):
-                pass    # a transient nvidia-smi failure must not kill the run
-            stop.wait(GPU_SAMPLE_SECONDS)
+            else:
+                try:
+                    out = subprocess.run(
+                        ["nvidia-smi", f"--id={gpu}", query,
+                         "--format=csv,noheader,nounits"],
+                        capture_output=True, text=True, timeout=20, check=False)
+                    if out.stdout.strip():
+                        fh.write(out.stdout.strip() + "\n")
+                        fh.flush()
+                except (OSError, subprocess.SubprocessError):
+                    pass    # a transient nvidia-smi failure must not kill the run
+            stop.wait(sample_interval)
 
 
 def _summarize_gpu(csv_path: pathlib.Path) -> dict:
@@ -619,7 +643,7 @@ def _summarize_gpu(csv_path: pathlib.Path) -> dict:
 # Libraries whose version materially changes what a benchmark measures. All
 # are editable installs, so the working tree IS the running code -- a report
 # that does not say which tree it used cannot be reproduced or trusted.
-_PROVENANCE_MODULES = ("jcm", "rrtmgp", "dinosaur", "mam4_jax")
+_PROVENANCE_MODULES = ("jcm", "rrtmgp", "dinosaur", "mam4_jax", "m7_jax")
 
 
 def _abs_pythonpath(pythonpath: str | None) -> str | None:
@@ -1085,6 +1109,13 @@ def run(args) -> dict:
     for var in CORE_X64_VARS:
         env[var] = "0" if args.f32 else "1"
         env_note[var] = env[var]
+    if sys.platform == "darwin" and not shutil.which("nvidia-smi"):
+        env.setdefault("JAX_PLATFORMS", "mps")
+        env.setdefault("JAX_MPS_ASYNC_DISPATCH", "1")
+        env.setdefault("JAX_MPS_CACHE_LIMIT_BYTES", str(1024 * 1024 * 1024))
+        env_note["JAX_PLATFORMS"] = env["JAX_PLATFORMS"]
+        env_note["JAX_MPS_ASYNC_DISPATCH"] = env["JAX_MPS_ASYNC_DISPATCH"]
+        env_note["JAX_MPS_CACHE_LIMIT_BYTES"] = env["JAX_MPS_CACHE_LIMIT_BYTES"]
 
     log_path = outdir / "run.log"
     gpu_path = outdir / "gpu.csv"
@@ -1188,9 +1219,15 @@ def _gpu_name(idx: int) -> str:
             ["nvidia-smi", f"--id={idx}", "--query-gpu=name",
              "--format=csv,noheader"],
             capture_output=True, text=True, timeout=20, check=False)
-        return out.stdout.strip() or "unknown"
+        if out.stdout.strip():
+            return out.stdout.strip()
     except (OSError, subprocess.SubprocessError):
-        return "unknown"
+        pass
+    if sys.platform == "darwin":
+        for dev in apple_gpu_devices():
+            if dev["index"] == idx:
+                return str(dev["name"])
+    return "unknown"
 
 
 def _precision_label(env: dict) -> str:
@@ -1368,7 +1405,7 @@ def main(argv=None):
                    help="additional raw Hydra overrides")
     args = p.parse_args(argv)
 
-    if not shutil.which("nvidia-smi"):
+    if not shutil.which("nvidia-smi") and not apple_gpu_devices():
         print("warning: nvidia-smi not found; no GPU telemetry",
               file=sys.stderr)
     r = run(args)

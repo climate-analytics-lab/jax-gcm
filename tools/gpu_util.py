@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import plistlib
 import subprocess
 import sys
 import time
@@ -56,11 +57,74 @@ def _own_pids() -> set[str]:
     pids = {str(os.getpid())}
     try:
         out = subprocess.run(["ps", "-o", "pid=", "--ppid", str(os.getpid())],
-                             capture_output=True, text=True, timeout=20)
+                             capture_output=True, text=True, timeout=20,
+                             check=False)
+        if out.returncode != 0 and sys.platform == "darwin":
+            out = subprocess.run(["pgrep", "-P", str(os.getpid())],
+                                 capture_output=True, text=True, timeout=20,
+                                 check=False)
         pids |= {p.strip() for p in out.stdout.split() if p.strip()}
     except (OSError, subprocess.SubprocessError):
         pass
     return pids
+
+
+def apple_gpu_devices() -> list[dict]:
+    """Query Apple Silicon ``IOAccelerator`` telemetry via ``ioreg`` + ``sysctl``."""
+    if sys.platform != "darwin":
+        return []
+    try:
+        raw = subprocess.run(
+            ["ioreg", "-a", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"],
+            capture_output=True, timeout=10, check=False,
+        ).stdout
+        if not raw:
+            return []
+        entries = plistlib.loads(raw)
+    except Exception:  # noqa: BLE001
+        return []
+    if not isinstance(entries, list) or not entries:
+        return []
+
+    total_mib = 0.0
+    try:
+        mem_s = subprocess.run(
+            ["sysctl", "-n", "hw.memsize"],
+            capture_output=True, text=True, timeout=5, check=False,
+        ).stdout.strip()
+        if mem_s:
+            total_mib = int(mem_s) / (1024.0 * 1024.0)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+
+    rows: list[dict] = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        perf = entry.get("PerformanceStatistics") or {}
+        in_use_b = float(perf.get("In use system memory", 0) or 0)
+        alloc_b = float(perf.get("Alloc system memory", 0) or 0)
+        util = float(
+            perf.get(
+                "Device Utilization %",
+                perf.get("Renderer Utilization %", 0),
+            )
+            or 0
+        )
+        model = str(entry.get("model") or entry.get("IOClass") or "Apple GPU")
+        cores = entry.get("gpu-core-count")
+        name = f"{model} ({cores}-core GPU)" if cores else model
+        rows.append({
+            "index": idx,
+            "uuid": f"apple-gpu-{idx}",
+            "name": name,
+            "mem_used_mib": in_use_b / (1024.0 * 1024.0),
+            "mem_alloc_mib": alloc_b / (1024.0 * 1024.0),
+            "mem_total_mib": total_mib,
+            "util_pct": util,
+            "procs": [],
+        })
+    return rows
 
 
 def gpu_table() -> list[dict]:
@@ -95,6 +159,8 @@ def gpu_table() -> list[dict]:
             "mem_total_mib": float(total or 0),
             "util_pct": float(util or 0), "procs": procs,
         })
+    if not rows and sys.platform == "darwin":
+        return apple_gpu_devices()
     return rows
 
 

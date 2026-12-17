@@ -245,7 +245,7 @@ class TimeSeries:
     times: jdt.Datetime
     align_mode: jnp.ndarray   # int scalar, stored as a 0-d jnp array
     persist: Any = None       # int scalar (0-d jnp array); None = strict
-    anchors: Any = None       # int scalar (0-d jnp array); None reads as MID_MONTH
+    anchors: Any = None       # int scalar (0-d jnp array); None reads as MONTH_START
 
 
 def persist_code(persist, config_key: str = "persist") -> int:
