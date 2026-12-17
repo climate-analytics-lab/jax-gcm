@@ -996,3 +996,47 @@ def test_pinned_finite_difference_converges_to_the_cut_tangent(gain_setup):
     # order of magnitude above the pinned one.
     assert min(free_err.values()) > 5 * max(pinned_err.values())
     assert min(free_err.values()) > 2e-4
+
+
+def test_rollout_refuses_a_pin_that_is_not_the_forward_map_of_its_cut(gain_setup):
+    model = gain_setup["model"]
+    kw = dict(model=model, forcing=default_forcing(model.coords.horizontal))
+
+    def build(keep_terms="all", cut_tracers=("toy_kept",), pin_tracers=("toy_kept",),
+              cut=True, pin=True, pin_parts=(True, True)):
+        physics, d, dc = S.fixed_meteorology(
+            model, keep_terms=keep_terms, keep_tracers=cut_tracers)
+        p, pc = S.pin_meteorology(model, keep_tracers=pin_tracers)
+        args = dict(physics=physics)
+        if cut:
+            args.update(detach_state=d, detach_carry=dc)
+        if pin:
+            args.update(pin_state=p if pin_parts[0] else None,
+                        pin_carry=pc if pin_parts[1] else None)
+        return S.Rollout(kw["model"], kw["forcing"], **args)
+
+    build()  # matching tags pass
+    with pytest.raises(ValueError, match="both pin_state and pin_carry"):
+        build(pin_parts=(True, False))
+    with pytest.raises(ValueError, match="both pin_state and pin_carry"):
+        build(pin_parts=(False, True))
+    with pytest.raises(ValueError, match="detach_state and detach_carry"):
+        build(cut=False)
+    with pytest.raises(ValueError, match="detaches terms whole"):
+        build(keep_terms=["toy_gain"])
+    with pytest.raises(ValueError, match="different leaves"):
+        build(pin_tracers=())
+    # A list naming every term detaches none: accepted.
+    build(keep_terms=[t.name for t in model.physics.terms])
+    # Untagged, user-supplied functions pass unverified.
+    ident = lambda a, b: a  # noqa: E731
+    S.Rollout(model, kw["forcing"], detach_state=lambda x: x,
+              detach_carry=lambda c: c, pin_state=ident, pin_carry=ident)
+
+
+def test_the_closure_of_coupled_tracers_is_logged_once_per_cut_and_pin(caplog):
+    model, _, _ = _coupled_anchor_model()
+    with caplog.at_level("WARNING", logger="jcm.sensitivity"):
+        S.fixed_meteorology(model, keep_terms="all", keep_tracers=("toy_kept",))
+        S.pin_meteorology(model, keep_tracers=("toy_kept",))
+    assert caplog.text.count("updates ['toy_other']") == 1

@@ -762,7 +762,10 @@ class Rollout:
     pin_state, pin_carry : callable, optional
         ``pin_state(state, reference_state)`` and
         ``pin_carry(carry, reference_carry)`` from :func:`pin_meteorology`;
-        needed only by :meth:`primal_pinned`.
+        needed only by :meth:`primal_pinned`. Given together with a cut that
+        they do not match, a cut without them, a cut that detaches terms
+        whole, or only one of the two, the constructor raises ``ValueError``
+        (see :func:`pin_meteorology`).
 
     """
 
@@ -782,11 +785,46 @@ class Rollout:
         self._has_cut = detach_state is not None or detach_carry is not None
         self._pin_state = pin_state
         self._pin_carry = pin_carry
+        self._check_pin(detach_state, detach_carry)
         self._binding = split_parameters(
             physics if physics is not None else model.physics)
         self._dt = int(model.dt_si.m)
         self._programs: dict = {}
         self._loss_programs: dict = {}
+
+    def _check_pin(self, detach_state, detach_carry):
+        """Refuse a pin that is not the forward map of the cut.
+
+        The pin reproduces the between-step cut of a physics with no term
+        detached whole, selecting the same leaves. A tag
+        (``_cut_leaves = (all terms kept, kept tracers)``) on the functions of
+        :func:`fixed_meteorology` and :func:`pin_meteorology` makes that
+        checkable; functions without it are the caller's responsibility.
+        """
+        if self._pin_state is None and self._pin_carry is None:
+            return
+        if self._pin_state is None or self._pin_carry is None:
+            raise ValueError("A pin needs both pin_state and pin_carry: with "
+                             "one of them part of the cut is not reproduced.")
+        if not self._has_cut:
+            raise ValueError("A pin is the forward map of a cut: pass the "
+                             "detach_state and detach_carry it pins for.")
+        pin_tags = {getattr(f, "_cut_leaves", None)
+                    for f in (self._pin_state, self._pin_carry)} - {None}
+        cut_tags = {getattr(f, "_cut_leaves", None)
+                    for f in (detach_state, detach_carry)} - {None}
+        if any(not all_kept for all_kept, _ in cut_tags):
+            raise ValueError(
+                "The cut detaches terms whole (keep_terms a list that omits "
+                "a term), which also cuts inside the step; a step-boundary "
+                "pin does not reproduce that. Use keep_terms='all'.")
+        norm = lambda tags: {(a, frozenset(k)) for a, k in tags}  # noqa: E731
+        if len(norm(cut_tags)) > 1 or len(norm(pin_tags)) > 1 or (
+                cut_tags and pin_tags and norm(cut_tags) != norm(pin_tags)):
+            raise ValueError(
+                f"The pin and the cut select different leaves (cut {cut_tags}, "
+                f"pin {pin_tags}): build both with the same keep_tracers and "
+                "close_coupled_tracers.")
 
     # -- single step ------------------------------------------------------
 
@@ -958,8 +996,10 @@ class Rollout:
         step each perturbed run's pinned leaves (:func:`pin_meteorology`: all
         but the kept tracers and the carry entries the cut leaves alone) are
         overwritten with the reference's post-step values, so the runs differ
-        only through the kept tracers and share their meteorology exactly. The
-        reference is stepped once per step, however many ``thetas`` there are.
+        only through the kept tracers and the carry entries the cut leaves
+        alone (those ``detach_carry`` does not name, which stay each run's own
+        exactly as the cut leaves them differentiable). The reference is
+        stepped once per step, however many ``thetas`` there are.
 
         The objective is evaluated after the step and its pin, as
         :meth:`tangent` evaluates it after the step and its cut: the same
@@ -988,7 +1028,7 @@ class Rollout:
             If the Rollout was built without ``pin_state`` and ``pin_carry``.
 
         """
-        if self._pin_state is None and self._pin_carry is None:
+        if self._pin_state is None or self._pin_carry is None:
             raise ValueError(
                 "primal_pinned needs pin_state and pin_carry "
                 "(jcm.sensitivity.pin_meteorology).")
@@ -1197,12 +1237,14 @@ class Rollout:
 # ---------------------------------------------------------------------------
 
 
-def _close_coupled_tracers(terms, keep_terms, keep_tracers, tracer_names):
+def _close_coupled_tracers(terms, keep_terms, keep_tracers, tracer_names,
+                           quiet=False):
     """Return ``keep_tracers`` closed under the kept terms' coupled groups.
 
     A group sharing a member with the kept set is added whole, repeatedly
     until nothing is added, so groups that overlap (of one term or of several)
-    are kept together; members absent from the state are skipped.
+    are kept together; members absent from the state are skipped. The added
+    names are logged as a warning unless ``quiet``.
     """
     kept = list(keep_tracers)
     groups = [(term.name, tuple(group)) for term in terms
@@ -1216,7 +1258,7 @@ def _close_coupled_tracers(terms, keep_terms, keep_tracers, tracer_names):
             added = [n for n in group if n not in kept
                      and (tracer_names is None or n in tracer_names)]
             if added:
-                logger.warning(
+                (logger.debug if quiet else logger.warning)(
                     "fixed_meteorology: term %s updates %s jointly with the "
                     "kept tracers; keeping them differentiable as well "
                     "(close_coupled_tracers=False keeps the list as given).",
@@ -1226,7 +1268,8 @@ def _close_coupled_tracers(terms, keep_terms, keep_tracers, tracer_names):
     return tuple(kept)
 
 
-def _select_kept(model, keep_terms, keep_tracers, close_coupled_tracers):
+def _select_kept(model, keep_terms, keep_tracers, close_coupled_tracers,
+                 quiet=False):
     """Validate and resolve the kept terms and tracers of a fixed meteorology.
 
     Shared by :func:`fixed_meteorology` and :func:`pin_meteorology`, so the
@@ -1256,7 +1299,8 @@ def _select_kept(model, keep_terms, keep_tracers, close_coupled_tracers):
     given = keep_tracers
     if close_coupled_tracers:
         keep_tracers = _close_coupled_tracers(
-            model.physics.terms, keep_terms, keep_tracers, tracer_names)
+            model.physics.terms, keep_terms, keep_tracers, tracer_names,
+            quiet=quiet)
     return names, keep_terms, keep_tracers, given
 
 
@@ -1378,6 +1422,9 @@ def fixed_meteorology(model, *, keep_terms, keep_tracers,
         return blend_carry(carry, stop(carry) if isinstance(carry, dict)
                            else carry)
 
+    # What the cut selects, for ``Rollout`` to compare with a pin's.
+    tag = (set(keep_terms) == set(names), tuple(keep_tracers))
+    detach_state._cut_leaves = detach_carry._cut_leaves = tag
     return physics, detach_state, detach_carry
 
 
@@ -1401,9 +1448,14 @@ def pin_meteorology(model, *, keep_tracers, close_coupled_tracers=True):
     Integer leaves are never replaced.
 
     The pin reproduces only the step-boundary cut. With terms detached whole
-    (``keep_terms`` a list) the tangent is also cut inside the step, which a
-    step-boundary pin does not reproduce, so pinning is defined only for
-    ``keep_terms="all"``; the check refuses the other combination.
+    (``keep_terms`` a list that omits a term) the tangent is also cut inside
+    the step, which a step-boundary pin does not reproduce, so pinning is
+    defined only for ``keep_terms="all"``. The functions carry the leaves they
+    select as an attribute, as those of :func:`fixed_meteorology` do, and
+    :class:`Rollout` refuses a pin whose tag differs from the cut's or whose
+    cut detaches terms, and a pin without a cut or with only one of
+    ``pin_state`` and ``pin_carry``; the Hydra run mode builds both from one
+    set of keys. Cut functions without the tag are not verified.
 
     Parameters
     ----------
@@ -1412,7 +1464,8 @@ def pin_meteorology(model, *, keep_tracers, close_coupled_tracers=True):
     keep_tracers : sequence of str
         Names of the dycore tracers that keep the perturbed run's values.
     close_coupled_tracers : bool
-        As in :func:`fixed_meteorology` (all terms are kept here).
+        As in :func:`fixed_meteorology` (all terms are kept here). The names
+        the closure adds are logged by :func:`fixed_meteorology` only.
 
     Returns
     -------
@@ -1431,6 +1484,10 @@ def pin_meteorology(model, *, keep_tracers, close_coupled_tracers=True):
         If a kept tracer does not exist.
 
     """
+    # The closure is logged by ``fixed_meteorology``, which builds the cut the
+    # pin is compared with.
     _, _, keep_tracers, given = _select_kept(
-        model, "all", keep_tracers, close_coupled_tracers)
-    return _blenders(keep_tracers, given)
+        model, "all", keep_tracers, close_coupled_tracers, quiet=True)
+    pin_state, pin_carry = _blenders(keep_tracers, given)
+    pin_state._cut_leaves = pin_carry._cut_leaves = (True, tuple(keep_tracers))
+    return pin_state, pin_carry

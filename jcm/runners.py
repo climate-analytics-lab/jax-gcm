@@ -2781,18 +2781,36 @@ def _run_sensitivity(cfg: DictConfig, model: Model | None = None):
         raise ValueError(
             "sensitivity.finite_difference.meteorology must be one of "
             f"{sc.FD_METEOROLOGY}, got {fd_meteorology!r}.")
-    # The pinned reference reproduces the between-step cut only; terms
-    # detached whole also cut the derivative inside the step, which a
-    # step-boundary pin does not reproduce.
-    if fd_meteorology == "fixed" and fixed.get("keep_terms") != "all":
+    if fd_meteorology == "fixed" and members < 2:
         raise ValueError(
-            "sensitivity.finite_difference.meteorology=fixed pins the "
-            "meteorology of the between-step cut, so it needs "
-            "sensitivity.fixed_meteorology.keep_terms=all (got "
-            f"{fixed.get('keep_terms')!r}).")
+            "sensitivity.finite_difference.meteorology=fixed needs "
+            "sensitivity.finite_difference.members >= 2: with one member the "
+            "noise would come from a free-running twin, the weather noise "
+            f"the pinned difference does not have (got {members}).")
 
     if model is None:
         model = build_model(cfg)
+    if fd_meteorology == "fixed":
+        # The pinned reference reproduces the between-step cut only; terms
+        # detached whole also cut the derivative inside the step, which a
+        # step-boundary pin does not reproduce. A list naming every term
+        # detaches none, so it is the same as ``all``.
+        keep = fixed.get("keep_terms")
+        every = keep == "all" or (
+            isinstance(keep, (list, tuple)) and set(keep) == {
+                t.name for t in model.physics.terms})
+        if not every:
+            raise ValueError(
+                "sensitivity.finite_difference.meteorology=fixed pins the "
+                "meteorology of the between-step cut, so it needs "
+                "sensitivity.fixed_meteorology.keep_terms=all (or a list of "
+                f"every term); got {keep!r}.")
+        if not fixed.get("keep_tracers"):
+            raise ValueError(
+                "sensitivity.finite_difference.meteorology=fixed needs a "
+                "non-empty sensitivity.fixed_meteorology.keep_tracers: with "
+                "none every leaf is pinned and the difference is identically "
+                "zero.")
     dt = int(model.dt_si.m)
     steps = _sensitivity_steps(scfg.get("horizons_days"), dt)
     forcing = build_run_forcing(
