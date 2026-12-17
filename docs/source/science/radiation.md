@@ -476,6 +476,23 @@ cover it reports is the adjacent-layer Geleyn-Hollingsworth product
   rounding (6·10⁻⁸ to 3·10⁻⁷ K/s at the 1 and 4 Pa levels) does not shrink
   with the step as the response does. AD itself is unaffected: jvp and vjp
   agree to float32 reduction order, which is the check the harness applies.
+- `differentiability` — the McICA cloud masks are comparisons of a random
+  rank with the cover and are constants to automatic differentiation, so the
+  default derivative of an RRTMGP flux with respect to cloud cover is the
+  dilution of the in-cloud condensate alone and has the sign opposite to the
+  model's response. ``RRTMGPRadiation(mcica_score_gradient=True)``
+  (``physics.terms.rrtmgp_radiation.mcica_score_gradient`` /
+  ``physics.radiation_mcica_score_gradient``; off by default) adds the
+  likelihood-ratio term: each g-point's flux carries its departure from the
+  clear-sky flux times the score of its sampled cloud pattern under the
+  maximum-random law (``mcica.py::maximum_random_log_probability``), which
+  makes the gradient an estimate of the derivative of the flux expected over
+  cloud draws (Williams 1992; the baseline is the clear-sky flux where the
+  term solves it, ``compute_cre=True``, and zero otherwise). Forward values
+  are unchanged; a layer whose cover the float32 sampler cannot tell from 0
+  or 1 is held constant in the score; maximum-random overlap and the
+  column-minor solve only. See
+  [](../design/mcica_score_gradient.md).
 
 - `differentiability` — the optical-depth-weighted means of the cloud and
   aerosol optics (the combined single-scattering albedo and asymmetry factor,
@@ -491,6 +508,18 @@ cover it reports is the adjacent-layer Geleyn-Hollingsworth product
   below a particle radius of 1 µm (under the 2.5 µm the radiation clamps to).
 
 **Status & known limitations.**
+- **Fluxes have the wrong-signed derivative in cloud cover by default.** The
+  sampled masks carry no cover derivative (above), and the opt-in score
+  gradient that supplies it covers
+  maximum-random overlap only, and is a short-horizon tool: on
+  ``t63-echam-2m`` its tangent of the global-mean TOA shortwave to the
+  Sundqvist critical humidity is 0.91 of the ensemble response after an hour
+  and 0.53 after a day, and beyond a day its sampling noise, which enters the
+  heating rates, speeds the growth of the state tangent about tenfold over a
+  week. A covered-but-empty cell passes no flux
+  derivative with respect to its condensate under either setting (the
+  library's cloud-presence gate has zero slope at zero path). Both are
+  tracked in #1093.
 - **The packaged NN emulator was trained on exponential overlap.** Its training
   labels are RRTMGP fluxes under the exponential rule at 2 km, the default when
   they were generated, so under the maximum-random default its fluxes and its

@@ -3049,7 +3049,8 @@ class TestRRTMGPColumnMinor(_RRTMGPTermFixture):
         base_seed, compute_cre = args[21], args[22]
         prep = rrtmgp_module.column_minor_prep(
             *args[:21], *args[23:],
-            base_seed=base_seed, solve_geometry=kwargs["solve_geometry"])
+            base_seed=base_seed, solve_geometry=kwargs["solve_geometry"],
+            mcica_score_gradient=kwargs["mcica_score_gradient"])
         out = rrtmgp_module.column_minor_solve(
             prep.lib_in, compute_cre=compute_cre,
             lw_solver=kwargs["lw_solver"], gpt_chunk=kwargs["gpt_chunk"],
@@ -3071,6 +3072,28 @@ class TestRRTMGPColumnMinor(_RRTMGPTermFixture):
                             jax.tree_util.tree_leaves(want)):
                 np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
         assert float(jnp.abs(got_diag.toa_sw_up).max()) > 0.0
+
+        # ``mcica_score_gradient`` adds the two pattern log-probabilities
+        # and nothing else, so a backend whose solve does not take them is
+        # handed the same keys as before unless it asks for the option.
+        score_keys = {"cloud_log_probability_lw_per_gpt",
+                      "cloud_log_probability_sw_per_gpt"}
+        assert not kwargs["mcica_score_gradient"]
+        assert not score_keys & set(prep.lib_in)
+        scored = rrtmgp_module.column_minor_prep(
+            *args[:21], *args[23:],
+            base_seed=base_seed, solve_geometry=kwargs["solve_geometry"],
+            mcica_score_gradient=True)
+        assert set(scored.lib_in) == set(prep.lib_in) | score_keys
+        for band in ("lw", "sw"):
+            mask = scored.lib_in[f"cloud_mask_{band}_per_gpt"]
+            log_p = scored.lib_in[f"cloud_log_probability_{band}_per_gpt"]
+            # One value per g-point and column: ``(n_gpt, nc)`` against the
+            # mask's ``(nlev, n_gpt, nc)``.
+            assert log_p.shape == mask.shape[1:]
+            assert log_p.dtype == jnp.float32
+            assert np.all(np.isfinite(np.asarray(log_p)))
+            assert np.all(np.asarray(log_p) <= 0.0)
 
     def test_every_field_matches_the_per_column_solver(self):
         """Every published field, the aerosol-free twins included."""
@@ -3287,5 +3310,5 @@ def test_a_library_without_the_column_minor_solve_is_refused(monkeypatch):
 
     monkeypatch.setattr(rrtmgp_module, "_GLOBAL_RRTMGP_INSTANCE", None)
     monkeypatch.setattr(rrtmgp_module, "RRTMGP", _LibraryBeforeColumnMinor)
-    with pytest.raises(RuntimeError, match=re.escape("jax-rrtmgp>=0.8.0")):
+    with pytest.raises(RuntimeError, match=re.escape("jax-rrtmgp>=0.9.0")):
         rrtmgp_module._ensure_rrtmgp()

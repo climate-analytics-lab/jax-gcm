@@ -4141,6 +4141,14 @@ class TestRadiationLwSolverBuilderPath(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "radiation_column_block"):
             self._build(radiation_scheme="emulated", radiation_column_block=4)
 
+    def test_score_gradient_reaches_the_term_and_is_rejected_elsewhere(self):
+        self.assertFalse(self._rad_term(self._build())._mcica_score_gradient)
+        on = self._rad_term(self._build(radiation_mcica_score_gradient=True))
+        self.assertTrue(on._mcica_score_gradient)
+        with self.assertRaisesRegex(ValueError, "radiation_mcica_score_gradient"):
+            self._build(radiation_scheme="emulated",
+                        radiation_mcica_score_gradient=True)
+
 
 class TestRadiationLibraryOptionsThroughHydra(unittest.TestCase):
     """The documented command-line overrides of the RRTMGP solver options.
@@ -4178,6 +4186,10 @@ class TestRadiationLibraryOptionsThroughHydra(unittest.TestCase):
             "physics.radiation_column_block=4"])
         self.assertEqual(self._options(tuned),
                          ("noscat", "per_gpt", 8, False, 4))
+        self.assertFalse(self._term(base)._mcica_score_gradient)
+        self.assertTrue(self._term([
+            *base, "physics.radiation_mcica_score_gradient=true",
+        ])._mcica_score_gradient)
 
     def test_term_composed_preset_overrides_need_no_plus(self):
         base = ["physics=echam"]
@@ -4191,6 +4203,10 @@ class TestRadiationLibraryOptionsThroughHydra(unittest.TestCase):
             "physics.terms.rrtmgp_radiation.column_block=null"])
         self.assertEqual(self._options(tuned),
                          ("noscat", "per_gpt", 8, False, None))
+        self.assertFalse(self._term(base)._mcica_score_gradient)
+        self.assertTrue(self._term([
+            *base, "physics.terms.rrtmgp_radiation.mcica_score_gradient=true",
+        ])._mcica_score_gradient)
 
     def test_every_factory_preset_declares_the_options(self):
         # ``echam-jam`` and ``echam-jam-m7`` carry the same keys (their JAM
@@ -4199,8 +4215,16 @@ class TestRadiationLibraryOptionsThroughHydra(unittest.TestCase):
             cfg = _compose([*_NULL_EMISSIONS, f"physics={preset}"])
             for option in ("radiation_lw_solver", "radiation_gas_optics_mode",
                            "radiation_gpt_chunk", "radiation_use_scan",
-                           "radiation_column_block"):
+                           "radiation_column_block",
+                           "radiation_mcica_score_gradient"):
                 self.assertIn(option, cfg.physics, msg=f"{preset}: {option}")
+
+    def test_every_term_composed_rrtmgp_preset_declares_the_score_gradient(self):
+        for preset in ("echam", "echam-rrtmgp-2m", "echam-rrtmgp-2m-cosp"):
+            cfg = _compose([f"physics={preset}"])
+            self.assertIs(
+                cfg.physics.terms.rrtmgp_radiation.mcica_score_gradient, False,
+                msg=preset)
 
 
 class TestFactoryPresetParameterOverrides(unittest.TestCase):

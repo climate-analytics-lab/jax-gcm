@@ -34,6 +34,25 @@ New capabilities
   non-finite; named controls cover an SST offset, a convection and a cloud
   parameter, and sea-salt and SO2 emission scales. See
   :doc:`design/multi_step_differentiation`.
+- **RRTMGP fluxes can respond to cloud cover in a gradient.** The McICA cloud
+  masks are constants to automatic differentiation, so the derivative of a
+  flux with respect to cloud cover was the dilution of the in-cloud
+  condensate alone, with the sign opposite to the model's response.
+  ``RRTMGPRadiation(mcica_score_gradient=True)``
+  (``physics.terms.rrtmgp_radiation.mcica_score_gradient=true`` on a
+  term-list preset, ``physics.radiation_mcica_score_gradient=true`` on a
+  factory preset) adds the likelihood-ratio term of the maximum-random
+  sampling, per g-point with the clear-sky flux as baseline (``compute_cre``,
+  the default; without it the term warns of a noisier estimate), so the gradient
+  estimates the derivative of the flux expected over cloud draws. Forward
+  values are unchanged and the option is off by default. On ``t63-echam-2m``
+  the one-hour tangent of the global-mean TOA net shortwave and outgoing
+  longwave to the Sundqvist critical humidity is 0.91 and 0.95 of the
+  ensemble finite difference with it, and −0.60 and −0.41 without; after a
+  day the shortwave ratio is 0.53, and beyond a day the estimator's sampling
+  noise makes multi-day tangents worse, so it is a short-horizon tool.
+  Construction raises for another overlap rule or a solve that is not
+  column-minor. See :doc:`design/mcica_score_gradient`.
 - **The sensitivity check can take its tangent on several ensemble members.**
   ``sensitivity.tangent.members=N`` runs a tangent from the initial state of
   each of the first N finite-difference members and reports the median, which a
@@ -680,9 +699,16 @@ Dependencies
   no longer carries a GitHub commit for it.
   
 - **The radiation term calls jax-rrtmgp's column-minor entry point,**
-  ``RRTMGP.compute_heating_rate_zc``, which 0.8.0 (already the floor since
-  3.1.0) provides, and refuses to start on an older checkout with a message
-  that names the release.
+  ``RRTMGP.compute_heating_rate_zc`` (in the library since 0.8.0), and refuses
+  to start on an older checkout with a message that names the release to
+  install.
+
+- **jax-rrtmgp 0.9.0 is the floor** (0.8.0 before). It gives
+  ``compute_heating_rate_zc`` the cloud-pattern log-probability arguments
+  that ``mcica_score_gradient`` passes, and makes the library's lookup-table
+  cache safe for processes that start together. A call without those
+  arguments returns 0.8.0's fluxes bit for bit, so the release-matrix bands
+  drawn on 0.8.0 stand.
 
 - **jax 0.12.1 is allowed again** (``jax>=0.10``, #1226). The nine fast
   tests it failed were fragile tests, not model changes. Five controls relied

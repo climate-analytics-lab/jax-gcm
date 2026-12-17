@@ -246,7 +246,11 @@ def effective_cloud_fraction(
 # ``generate_subcolumns``'s per-g-point mask (``r < cloud_fraction``) has
 # its OWN, unconditional reason to carry no cover gradient at all --
 # comparisons carry no AD tangent in JAX, full stop -- documented in the
-# module docstring; also tracked in #1093 rather than attempted here.
+# module docstring and tracked in #1093. For the maximum-random rule
+# :func:`maximum_random_log_probability` gives the masks' log-probability,
+# from which ``RRTMGPRadiation(mcica_score_gradient=True)`` forms the
+# derivative of the *expected* flux with respect to cover; the masks
+# themselves stay constants, and it is off by default.
 
 
 def in_cloud_condensate_with_mask_gradient(
@@ -724,6 +728,92 @@ def generate_subcolumns_batch(
         step, u_top, (jnp.arange(1, nlev, dtype=jnp.uint32), cf[1:], alpha),
         unroll=unroll)
     return jnp.concatenate([(u_top < cf[0])[jnp.newaxis], rest], axis=0)
+
+
+# Spacing of the sampler's float32 uniforms (``_uniform_at``: 23 random
+# mantissa bits), the resolution at which a rank is compared with a cover.
+_RANK_SPACING = 2.0 ** -23
+
+
+def maximum_random_log_probability(cloud_fraction, masks):
+    """Log-probability of each sampled maximum-random cloud pattern.
+
+    The maximum-random sampler (:func:`generate_subcolumns_batch`) draws one
+    uniform rank per subcolumn and carries it up through contiguous cloudy
+    layers, redrawing it above a clear layer. Scanning the same way, the rank
+    of a subcolumn is uniform on an interval ``[low, high)`` fixed by the
+    decisions already made below: a cloudy layer of cover ``c`` keeps the part
+    below ``min(high, c)``, a clear layer keeps the part above
+    ``max(low, c)`` and resets the interval to ``[c, 1)`` for the next layer.
+    The probability of the pattern is the product of the kept fractions.
+
+    The masks are data here. Differentiating the result with respect to
+    ``cloud_fraction`` gives the score of the pattern, which is what a
+    likelihood-ratio estimator multiplies the sampled flux by to obtain the
+    response of the *expected* flux to cloud occurrence: the part the
+    pathwise derivative through the hard masks cannot see
+    (``docs/source/design/mcica_score_gradient.md``).
+
+    A layer whose cover the sampler cannot tell from 0 or 1 is held constant
+    in the derivative. The sampler compares float32 ranks, spaced
+    ``2**-23``, with the cover cast to float32, so a cover below that
+    spacing, or within it of 1 (in float64, any cover that rounds to 1), has
+    the same mask in every draw. The samples then carry no information about
+    a change of that cover, and the logarithm of the clipped interval would
+    return a large slope in its place whose mean over draws is not zero. The
+    response of the expectation to cloud appearing in a clear layer, or a
+    gap opening in an overcast one, is therefore not represented.
+
+    Parameters
+    ----------
+    cloud_fraction : jax.Array
+        Layer cloud cover, ``(nlev, ncols)``, as passed to the sampler.
+    masks : jax.Array
+        Boolean subcolumn cloud masks, ``(nlev, n_subcols, ncols)``, from the
+        sampler with ``overlap="maximum_random"``.
+
+    Returns
+    -------
+    jax.Array
+        ``(n_subcols, ncols)`` log-probabilities, in the floating dtype of
+        ``cloud_fraction``. A pattern the sampler cannot produce has a
+        finite, very negative value.
+
+    """
+    cf = jnp.asarray(cloud_fraction)
+    if not jnp.issubdtype(cf.dtype, jnp.floating):
+        cf = cf.astype(jnp.float32)
+    cf = cf[:, jnp.newaxis, :]
+    # Edge of the support, judged as the sampler sees the cover (float32,
+    # against ranks spaced 2**-23): see the docstring. The value is unchanged.
+    seen = cf.astype(jnp.float32)
+    edge = (seen < _RANK_SPACING) | (seen > 1.0 - _RANK_SPACING)
+    cf = jnp.where(edge, lax.stop_gradient(cf), cf)
+    shape = masks.shape[1:]
+    zero = jnp.zeros(shape, dtype=cf.dtype)
+    one = jnp.ones(shape, dtype=cf.dtype)
+    tiny = jnp.finfo(cf.dtype).tiny
+
+    def step(carry, inputs):
+        low, high, logp = carry
+        fraction, cloudy = inputs
+        # A pattern the sampler cannot produce can have a zero-width
+        # interval. Its probability is zero and nothing selects it; the
+        # floors only keep its arithmetic (and its cotangent) finite.
+        width = jnp.maximum(high - low, tiny)
+        upper = jnp.minimum(high, fraction)
+        selected = jnp.where(cloudy, upper - low,
+                             high - jnp.maximum(low, fraction))
+        selected = jnp.clip(selected, 0., width)
+        # log(selected) - log(width), not log(selected / width): the
+        # division's cotangent forms 1 / width**2, which overflows for the
+        # zero-width intervals above.
+        logp = logp + (jnp.log(jnp.maximum(selected, tiny)) - jnp.log(width))
+        return (jnp.where(cloudy, low, fraction),
+                jnp.where(cloudy, upper, one), logp), None
+
+    (_, _, logp), _ = lax.scan(step, (zero, one, zero), (cf, masks), reverse=True)
+    return logp
 
 
 def column_key(

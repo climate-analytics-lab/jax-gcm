@@ -246,6 +246,7 @@ def echam_physics(
     radiation_gpt_chunk: int = DEFAULT_GPT_CHUNK,
     radiation_use_scan: bool = DEFAULT_USE_SCAN,
     radiation_column_block: int | str | None = DEFAULT_COLUMN_BLOCK,
+    radiation_mcica_score_gradient: bool = False,
     cloud_scheme: str = "1m",
     aerosol_module: str = "macv2sp",
     natural_aerosol: bool | None = None,
@@ -536,6 +537,12 @@ def echam_physics(
             physics beyond float32 rounding; see
             :class:`~jcm.physics.radiation.rrtmgp.RRTMGPRadiation`. Rejected
             when set away from the default with any other radiation scheme.
+        radiation_mcica_score_gradient: RRTMGP only — add the
+            likelihood-ratio derivative of the maximum-random McICA cloud
+            sampling, so the fluxes respond to cloud cover in a gradient
+            (default ``False``; forward values are unchanged; see
+            :class:`~jcm.physics.radiation.rrtmgp.RRTMGPRadiation`). Rejected
+            when set with any other radiation scheme.
         cloud_scheme: ``"1m"`` (default, single-moment) or ``"2m"``
             (two-moment warm-rain).
         aerosol_module: ``"macv2sp"`` (default; prescribed simple plumes) or
@@ -949,6 +956,11 @@ def echam_physics(
             f"radiation_column_block={radiation_column_block!r} are RRTMGP "
             "options — radiation_scheme="
             f"{radiation_scheme!r} would ignore them.")
+    if radiation_scheme != "rrtmgp" and radiation_mcica_score_gradient:
+        raise ValueError(
+            "radiation_mcica_score_gradient=True needs radiation_scheme="
+            "'rrtmgp' — it is the score of that scheme's McICA cloud sampling, "
+            f"so radiation_scheme={radiation_scheme!r} would ignore it.")
 
     # Field-override mappings (see the docstring) are set aside here, so the
     # resolution below builds exactly the object this factory would use
@@ -1251,6 +1263,7 @@ def echam_physics(
             gpt_chunk=radiation_gpt_chunk,
             use_scan=radiation_use_scan,
             column_block=radiation_column_block,
+            mcica_score_gradient=radiation_mcica_score_gradient,
             **defaults_flag_kwargs(RRTMGPRadiation, radiation_are_defaults))
     elif radiation_scheme == "emulated":
         # "auto" (default) resolves the packaged trained checkpoint

@@ -29,7 +29,10 @@
 # * The TOA shortwave is reported but not enforced (`enforce: false`): the
 #   McICA sampling of cloud occurrence carries no derivative with respect to
 #   the cover, so the tangent holds only the response through the condensate
-#   and has the wrong sign at every horizon.
+#   and has the wrong sign at every horizon. The opt-in score gradient
+#   (physics.terms.rrtmgp_radiation.mcica_score_gradient=true) supplies that
+#   derivative over hours to a day, not over the days scored here: see
+#   docs/source/design/mcica_score_gradient.md.
 defaults:
   - default
   - _self_
