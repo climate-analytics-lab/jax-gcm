@@ -598,20 +598,41 @@ exact.
 
 - **The ice number of single columns, and with it the outgoing longwave
   flux.** What carries one trajectory's tangent away after two days is, in the
-  events examined, mostly a true sensitivity of the two-moment scheme and not
-  a derivative that a setting can repair. Ice detrained by convection into a
+  events examined, a slope of the two-moment scheme that is real but narrow,
+  next to a response that is genuine, and no setting found separates the two.
+  Ice detrained by convection into a
   layer that holds almost none sets that layer's crystal number, with a
   relative sensitivity of about 30 that the finite difference of the scheme
   reproduces; the crystal number sets the effective radius and the radius the
   longwave emission (removing the ice-number tangent for ten steps takes an
   outgoing-longwave tangent of −4.5 to −0.33, and across a 7-day run the r.m.s.
   ice-number tangent and the size of the longwave tangent have a logarithmic
-  correlation of 0.90). Two further slopes of this kind are equally those of
-  the forward scheme: ice falling into a nearly clear layer whose cover,
-  diagnosed just above the Sundqvist threshold, weights how much of it
-  sublimates (a one-step eigenvalue of 7), and deposition onto a seed of ice
-  in ice-supersaturated air (10⁻¹⁰ kg/kg deposits about a thousand times its
-  own mass within the step). Three kinks keep their reference derivative and
+  correlation of 0.90). About two thirds to four fifths of that excess passes
+  through the effective radius inside the radiation call and the rest through
+  the microphysics of later steps. The slope is narrow: at the column that
+  held 94 % of the squared ice-number tangent in one event, the forward model
+  follows the column's longwave tangent only below a 10⁻⁵ K change of SST
+  (finite difference over tangent 0.91 at 10⁻⁵ K, 0.19 at 10⁻³ K and 0.02 at
+  10⁻² K, where the tangent would cross the column's whole flux), and the
+  global finite-amplitude response between 0.01 and 1 K is a quarter to a
+  fifth of the tangent. The ice-number tangent is nonetheless needed: with it
+  zeroed after every step, or with the detrained crystal number held
+  everywhere, the global longwave tangent of one trajectory has the wrong
+  sign from 12 h to 36 h (+0.12 to +0.15 W m⁻² K⁻¹ against a finite-amplitude
+  −0.17 to −0.62), where the full tangent is 0.67 to 0.97 of the
+  finite-amplitude response. Holding the
+  detrained number only where the receiving layer is nearly empty (resident
+  crystals under 1 % of the sum, 0.2 % of cloudy cells) leaves the week-long
+  scores where they are (SST → longwave 0.62, −14, 0.31 and −4.6 at 1, 3, 5
+  and 7 d against 0.62, −15, 0.29 and −3.8; one `cprcon` pair gained and one
+  lost), so the code has no such hold. Two further slopes of this kind are
+  equally those of the forward scheme: ice falling into a nearly clear layer
+  whose cover, diagnosed just above the Sundqvist threshold, weights how much
+  of it sublimates (a one-step eigenvalue of 7; resolved at practical
+  amplitude in most such layers, a 1 K SST change being within the kernel's
+  linear range to 50 % for the median layer and outside it for about 3 %),
+  and deposition onto a seed of ice in ice-supersaturated air (10⁻¹⁰ kg/kg
+  deposits about a thousand times its own mass within the step). Three kinks keep their reference derivative and
   are met occasionally: the clip of the cover seen by falling ice (a one-step
   gain of 13.5 at the event examined), the floor of the riming efficiency
   (19), and melting pinned at the melting point (a factor of two per step over
@@ -623,7 +644,8 @@ exact.
   cover's humidity dependence at half weight the tangent overestimates the
   response of cover and liquid water path to SST by a factor of 2 at day 3 and
   3 to 5 at day 7, in every trajectory. A larger scale removes the
-  overestimate and loses the bound
+  overestimate and loses the bound, and the alternatives to a uniform weight
+  that were measured do worse
   ([the cover scale over a week](#how-the-defaults-were-chosen)). The response
   to the cover's own parameters is not affected: it keeps its direct
   derivative.
