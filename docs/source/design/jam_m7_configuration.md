@@ -246,7 +246,8 @@ scheme's diagnostics) work unchanged on the M7 population.
 on, so the extra does not need a newer jax. The core runs in
 float64 by default, as `mam4-jax` does, and that default reaches the whole
 model: building the core sets the process's `jax_enable_x64` from
-`M7_JAX_ENABLE_X64` (default `1`; `ModalMicrophysicsTerm.configure_core_execution`),
+`M7_JAX_ENABLE_X64` (default `1`, or `0` on the Apple `mps` backend, which has
+no float64; `ModalMicrophysicsTerm.configure_core_execution`),
 so the dynamical core and every other term run in float64 with it. The core
 reads only its own variable, never MAM4's `MAM4_JAX_ENABLE_X64`.
 `M7_JAX_ENABLE_X64=0` runs the whole model in float32. A

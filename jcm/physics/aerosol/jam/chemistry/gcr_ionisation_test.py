@@ -386,3 +386,21 @@ def test_live_parnuc_table_corners_match_committed_hamnucl2_reference():
                 corner, log_pfr[case],
                 err_msg=f"case {case}: live PARNUC corner excerpt no longer matches "
                         "the committed hamnucl2_chain.npz")
+
+
+def test_bracket_matches_searchsorted():
+    """The unrolled bisection brackets as ``searchsorted(side='right') - 1``, clamped."""
+    import jax.numpy as jnp
+
+    from jcm.physics.aerosol.jam.chemistry.gcr_ionisation import _bracket
+
+    axis = np.geomspace(0.01, 1100.0, 110).astype(np.float32)
+    rng = np.random.default_rng(1)
+    value = np.concatenate([
+        rng.uniform(axis[0], axis[-1], 4000).astype(np.float32), axis,
+        [axis[0], axis[-1]],
+    ]).astype(np.float32)
+    i0, i1 = _bracket(jnp.asarray(axis), jnp.asarray(value))
+    want = np.clip(np.searchsorted(axis, value, side="right") - 1, 0, len(axis) - 2)
+    np.testing.assert_array_equal(np.asarray(i0), want)
+    np.testing.assert_array_equal(np.asarray(i1), want + 1)

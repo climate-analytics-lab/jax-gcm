@@ -54,6 +54,8 @@ one that wrote the file need not be the one that ran last.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import getpass
 import hashlib
 import json
@@ -113,7 +115,10 @@ _PROBE_ERRORS = (OSError, ValueError, RuntimeError, KeyError,
 #: status failed) is neither clean nor dirty, and the log line says so.
 _DIRTY_SUFFIX = {True: "+dirty", "unknown": "+dirty?"}
 
-_state: dict = {"base": None, "inputs": {}, "facts": {}}
+_state: dict = {"base": None, "inputs": {}, "facts": {}, "code_cache": None}
+#: Facts of the result being written, see :func:`result_facts`.
+_result_facts: contextvars.ContextVar[dict] = contextvars.ContextVar(
+    "jcm_result_facts", default={})
 
 
 def _probe_failed(exc: BaseException) -> str:
@@ -209,7 +214,22 @@ def probe_code() -> dict:
 
     Never raises for an environmental failure: a library whose probe fails
     is recorded as ``{"probe_error": "<probe failed: ...>"}``.
+
+    Inside :func:`code_probe_cache` the result is reused for as long as
+    the same libraries are imported from the same files, since the code a
+    process has loaded cannot change under it; a library imported later
+    changes the key and triggers a fresh probe.
     """
+    cache = _state.get("code_cache")
+    present_key = tuple(
+        (name, getattr(sys.modules.get(name), "__file__", None))
+        for name in _EDITABLE_LIBS
+        if sys.modules.get(name) is not None
+        and getattr(sys.modules.get(name), "__file__", None)
+    )
+    if cache is not None and cache.get("key") == present_key:
+        return dict(cache["value"])
+
     code: dict = {}
     for name in _EDITABLE_LIBS:
         mod = sys.modules.get(name)
@@ -223,6 +243,9 @@ def probe_code() -> dict:
         version = _dist_version(name)
         if version is not None:
             code[name] = {"version": version}
+    if cache is not None:
+        cache["key"] = present_key
+        cache["value"] = dict(code)
     return code
 
 
@@ -526,6 +549,26 @@ def start_run(cfg=None) -> None:
     _state["base"] = _new_base(cfg)
     _state["inputs"] = {}
     _state["facts"] = {}
+    _state["code_cache"] = None
+
+
+@contextlib.contextmanager
+def code_probe_cache(cache: dict):
+    """Reuse :func:`probe_code`'s result, held in *cache*, inside this context.
+
+    :func:`jcm.runners.run_chunked` wraps each chunk's writes in one cache for
+    the whole run, so a run probes git once rather than once per chunk and
+    output file. Every chunk therefore records the code state found at its
+    run's first write, dirty flag and diff hash included: an edit to the
+    checkout during the run does not show in later chunks, whose code is what
+    was loaded when the run started.
+    """
+    previous = _state.get("code_cache")
+    _state["code_cache"] = cache
+    try:
+        yield
+    finally:
+        _state["code_cache"] = previous
 
 
 def _new_base(cfg=None) -> dict:
@@ -614,12 +657,33 @@ def record_fact(key: str, value) -> None:
     _state["facts"][key] = value
 
 
+@contextlib.contextmanager
+def result_facts(facts: dict | None):
+    """Add ``facts`` to every record this thread collects inside the block.
+
+    For facts that belong to one result rather than to the process
+    (:attr:`jcm.predictions.ModelPredictions.run_facts`): the output of one
+    chunk is written while the next one integrates.
+    """
+    token = _result_facts.set(dict(facts or {}))
+    try:
+        yield
+    finally:
+        _result_facts.reset(token)
+
+
+def fact_attrs(facts: dict) -> dict:
+    """Return ``facts`` as netCDF global attributes."""
+    return {f"jcm_prov_{key}": str(value) for key, value in facts.items()}
+
+
 def collect(params: dict | None = None) -> dict:
     """Return the full provenance record.
 
-    Code and environment are probed fresh each call (a handful of git
-    subprocesses — negligible next to a netCDF write), so libraries the
-    model build imported lazily and any post-start x64 flip are captured.
+    The environment is probed fresh each call, so a post-start x64 flip is
+    captured. The code is probed fresh too, except inside a chunked run,
+    whose :func:`code_probe_cache` reuses the first probe until another
+    library is imported (see :func:`probe_code`).
 
     *params* is the record from :func:`describe_params`, carried by the
     predictions object rather than by this module's registry.
@@ -629,7 +693,8 @@ def collect(params: dict | None = None) -> dict:
     prov["code"] = probe_code()
     prov["environment"] = probe_environment()
     prov["inputs"] = dict(_state["inputs"])
-    prov["facts"] = {**_mirror_revision_facts(), **_state["facts"]}
+    prov["facts"] = {**_mirror_revision_facts(), **_state["facts"],
+                     **_result_facts.get()}
     if params:
         prov["params"] = params
     hash_material = {
@@ -694,8 +759,7 @@ def attrs(params: dict | None = None) -> dict:
                                       default=str),
     }
     out.update(params_attrs(params))
-    for key, value in prov["facts"].items():
-        out[f"jcm_prov_{key}"] = str(value)
+    out.update(fact_attrs(prov["facts"]))
     if prov["config_yaml"] is not None:
         # The composed config is too large for attributes (it goes in the
         # sidecar); the hash makes "same config" checkable from attrs.

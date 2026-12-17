@@ -27,13 +27,11 @@ from flax import nnx
 from jcm.physics.aerosol.jam.drydep.resistances import deposition_velocity
 from jcm.physics.aerosol.jam.cloud_borne_store import (
     CARRY_KEY,
-    apply_updates,
     carry_mode,
     mirror_names,
 )
 from jcm.physics.aerosol.jam.microphysics.mam4_data import MAM4_SPEC
 from jcm.physics.aerosol.jam.population import ModalAerosolSpec
-from jcm.physics.aerosol.jam.removal_split import split_view
 from jcm.physics.aerosol.jam.sedimentation.sedi_term import stokes_velocity
 from jcm.physics.aerosol.jam.tracer_layout import mass_name, number_name
 from jcm.physics.physics_term import PhysicsTerm
@@ -79,8 +77,13 @@ class SlinnDryDeposition(PhysicsTerm):
     # step's TTE-TKE friction velocity -- this term runs in the pre-cloud
     # aerosol block, upstream of ``TteTkeVerticalDiffusion`` in the default
     # ``echam_physics`` order; falls back to a neutral-drag estimate when
-    # absent (``_u_star``'s ``else`` branch).
-    optional_requires: ClassVar[tuple[str, ...]] = ("vertical_diffusion",)
+    # absent (``_u_star``'s ``else`` branch). The cloud-borne carry
+    # (``CARRY_KEY``) is read only when the population carries a cloud-borne
+    # phase; ``__init__`` then adds it to the instance's ``requires``, which
+    # ``_validate_ordering`` enforces.
+    optional_requires: ClassVar[tuple[str, ...]] = (
+        "vertical_diffusion", CARRY_KEY,
+    )
 
     def __init__(
         self,
@@ -138,9 +141,50 @@ class SlinnDryDeposition(PhysicsTerm):
         # structural probe; fall back to zeros there (real runs have every
         # declared tracer seeded).
         zeros = jnp.zeros_like(state.temperature)
+        zero_sfc = jnp.zeros_like(t_sfc)
+        dm_sfc = rho_sfc * dz_sfc
+        is_carry = carry_mode(self._spec)
+        cb_set = frozenset(mirror_names(self._spec)) if is_carry else frozenset()
+        cb_carry = dict(diagnostics.get(CARRY_KEY) or {}) if is_carry else {}
+        run = diagnostics.get("_tendency_run")
+        run_tr = (run.get("tracers") or {}) if isinstance(run, dict) else {}
+
         # Operator splitting: deposit what sedimentation left, not the
-        # step-start state (see ``removal_split``).
-        view = split_view(self._spec, state, diagnostics)
+        # step-start state (see ``removal_split``). Deposition acts on the
+        # bottom layer only, so only the working value of ``q[-1]`` is formed
+        # (the value ``split_view`` gives for that layer), and the flux
+        # integrals reduce to that one layer: no 3-D view or 3-D column sums.
+        #  * Interstitial tracers: the step-start value plus ``dt`` times the
+        #    running tendency of the terms already run this step
+        #    (``_tendency_run``).
+        #  * Cloud-borne tracers (``CARRY_KEY``): the removal terms integrate
+        #    them sequentially in the carry, so the carry already holds what the
+        #    earlier terms left and no tendency is added.
+        # Both are floored at 0: removal on a negative (ringing) value would
+        # inject mass (see the wetdep note).
+        def _q_sfc_and_dtype(nm: str):
+            if is_carry and nm in cb_set:
+                base = cb_carry.get(nm)
+                if base is None:
+                    return zero_sfc, temperature.dtype
+                return jnp.maximum(base[-1], 0.0), base.dtype
+            base = state.tracers.get(nm)
+            base_sfc = zero_sfc if base is None else base[-1]
+            q_dt = temperature.dtype if base is None else base.dtype
+            r_tr = run_tr.get(nm)
+            # A scalar leaf is a structural-probe placeholder, not a tendency
+            # (``working_tracers`` skips it the same way).
+            if base is not None and r_tr is not None and jnp.ndim(r_tr) == jnp.ndim(base):
+                base_sfc = base_sfc + dt * r_tr[-1]
+            return jnp.maximum(base_sfc, 0.0), q_dt
+
+        from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
+            DEPOSITED_SPECIES,
+            SPLIT_SPECIES,
+            _species_of,
+        )
+        sp_totals: dict[str, jnp.ndarray] = {}
+        turb_dry_du = jnp.zeros_like(air_density[0])
         tracer_tends: dict[str, jnp.ndarray] = {}
         for i, mode in enumerate(self._spec.modes):
             r_sfc = aer.r_wet[i, -1]
@@ -188,29 +232,46 @@ class SlinnDryDeposition(PhysicsTerm):
                     for sp in mode.species
                 ]
             for moment, nm in named_moments:
-                # Floored at 0: removal on a negative (ringing) value
-                # would inject mass (see the wetdep note).
-                q = jnp.maximum(view.get(nm, zeros), 0.0)
+                q_sfc, q_dtype = _q_sfc_and_dtype(nm)
                 # The removed fraction carries the float64 parameters under
-                # x64 (pySES runs float32 physics there), so the value is
+                # x64 (pySES runs float32 physics there), so the tendency is
                 # pinned to the tracer's dtype before the scatter (#770).
-                tracer_tends[nm] = jnp.zeros_like(q).at[-1].set(
-                    (-(removed_frac_by_moment[moment] * q[-1]) / dt
-                     ).astype(q.dtype)
-                )
+                tend_sfc = (-(removed_frac_by_moment[moment] * q_sfc) / dt).astype(q_dtype)
+                # AeroCom deposition fluxes (jax-gcm#581): turbulent/Brownian
+                # dry removal belongs in ``dry_*`` alongside gravitational
+                # settling. The flux is the column integral of the removal
+                # tendency, which for a bottom-layer-only sink is
+                # ``-tend * rho * dz`` of that layer. Cloud-borne removals go
+                # into the carry rather than the tendency, so they are
+                # accumulated here explicitly.
+                flx_sfc = -(tend_sfc * dm_sfc)
+                sp = _species_of(nm)
+                if sp is not None and sp in DEPOSITED_SPECIES:
+                    sp_totals[sp] = (
+                        sp_totals[sp] + flx_sfc if sp in sp_totals else flx_sfc
+                    )
+                # Separate the dust dry sinks so lifetime changes can be
+                # attributed to settling versus surface collection rather than
+                # to their sum.
+                if nm.startswith(("m_du_", "mc_du_")):
+                    turb_dry_du = turb_dry_du + flx_sfc
 
-        if carry_mode(self._spec):
-            cb_updates = {
-                nm: tracer_tends.pop(nm)
-                for nm in mirror_names(self._spec) if nm in tracer_tends
-            }
-            diagnostics, passthrough = apply_updates(
-                self._spec, diagnostics, cb_updates, dt,
-            )
-            tracer_tends.update(passthrough)
-            flux_tends = {**tracer_tends, **cb_updates}
-        else:
-            flux_tends = tracer_tends
+                # Cloud-borne removals are integrated into the carry (rate *
+                # dt, as ``cloud_borne_store.apply_updates`` does); only
+                # interstitial removals leave as a tendency.
+                if is_carry and nm in cb_set:
+                    prev_cb = cb_carry.get(nm)
+                    if prev_cb is None:
+                        prev_cb = jnp.zeros_like(zeros, dtype=q_dtype)
+                    cb_carry[nm] = prev_cb.at[-1].add(dt * tend_sfc)
+                else:
+                    tracer_tends[nm] = jnp.zeros_like(zeros, dtype=q_dtype).at[-1].set(
+                        tend_sfc
+                    )
+
+        out_diag = dict(diagnostics)
+        if is_carry:
+            out_diag[CARRY_KEY] = cb_carry
 
         tendency = PhysicsTendency(
             u_wind=jnp.zeros_like(state.u_wind),
@@ -219,29 +280,22 @@ class SlinnDryDeposition(PhysicsTerm):
             specific_humidity=jnp.zeros_like(state.specific_humidity),
             tracers=tracer_tends,
         )
-        # AeroCom deposition fluxes (jax-gcm#581): turbulent/Brownian dry
-        # removal belongs in ``dry_*`` alongside gravitational settling.
-        # Cloud-borne removals go into the carry, so they are folded in
-        # explicitly.
-        from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
-            accumulate_deposition_fluxes)
-        diagnostics = accumulate_deposition_fluxes(
-            diagnostics, flux_tends,
-            diagnostics["air_density"], diagnostics["layer_thickness"],
-            kind="dry")
+        zero_2d = jnp.zeros_like(air_density[0])
+        for sp in DEPOSITED_SPECIES:
+            dkey = f"dry_{sp}"
+            prev = out_diag.get(dkey)
+            if prev is None:
+                prev = zero_2d
+            out_diag[dkey] = prev + sp_totals.get(sp, zero_2d)
         if self._split_fluxes:
-            diagnostics = accumulate_deposition_fluxes(
-                diagnostics, flux_tends,
-                diagnostics["air_density"], diagnostics["layer_thickness"],
-                kind="turb_dry")
-        # Separate the dust dry sinks so lifetime changes can be attributed
-        # to settling versus surface collection rather than to their sum.
-        diagnostics = {**diagnostics, "turb_dry_du": -sum([
-            jnp.sum(tend * air_density * dz, axis=0)
-            for name, tend in flux_tends.items()
-            if name.startswith(("m_du_", "mc_du_"))
-        ], jnp.zeros_like(air_density[0]))}
-        return tendency, diagnostics
+            for sp in SPLIT_SPECIES:
+                tkey = f"turb_dry_{sp}"
+                prev = out_diag.get(tkey)
+                if prev is None:
+                    prev = zero_2d
+                out_diag[tkey] = prev + sp_totals.get(sp, zero_2d)
+        out_diag["turb_dry_du"] = turb_dry_du
+        return tendency, out_diag
 
 
 class CAMDryDeposition(SlinnDryDeposition):

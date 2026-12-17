@@ -22,6 +22,12 @@ end_time: null            # exclusive absolute endpoint, e.g. 2001-01-01
 # state axis, which carries no date.
 start_time: null
 
+# Which run loop integrates the model (jcm.run_backends): ``auto`` uses an
+# installed machine-specific backend that supports the run (e.g. ``jcm-metal``
+# on Apple Silicon) and the built-in JAX loop otherwise; ``jax`` always uses
+# the built-in loop; a backend's name requires it and fails if it cannot run.
+backend: auto
+
 output_averages: false
 output: model_state.nc
 

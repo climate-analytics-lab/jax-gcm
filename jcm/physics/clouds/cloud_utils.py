@@ -8,6 +8,7 @@ import jax.numpy as jnp
 
 import jcm.constants as c
 from jcm.guarded_math import guarded_power, guarded_sqrt
+from jcm.utils import scan_unroll
 from .lohmann_2m_params import CloudParams2M
 
 # Presence thresholds below which a reservoir is empty for the radius laws, so
@@ -545,7 +546,8 @@ def cloud_base_search(
 
     init_carry = -jnp.ones(cloud_fraction.shape[1:], dtype=jnp.int32)
     _, base_level_index = jax.lax.scan(
-        _step, init_carry, (is_cloudy, is_base, levels), reverse=True)
+        _step, init_carry, (is_cloudy, is_base, levels), reverse=True,
+        unroll=scan_unroll(nlev))
 
     above_base_mask = is_cloudy & ~is_base
     return is_base, base_level_index, above_base_mask

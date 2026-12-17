@@ -205,6 +205,26 @@ class SedimentationTermTest(unittest.TestCase):
         # Top layer should be losing aerosol (negative tendency).
         self.assertLessEqual(float(tend.tracers[key][0, 0]), 0.0)
 
+    def test_flux_keys_are_the_column_integral_of_the_tendencies(self):
+        """``dry_*`` / ``sed_*`` / ``sed_du`` equal the column integral of the
+        emitted tendencies (the flux out of the lowest layer).
+        """
+        from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
+            accumulate_deposition_fluxes)
+
+        state, diagnostics = self._setup(nlev=6)
+        tend, out = StokesSedimentation(split_fluxes=True)(
+            state, diagnostics, None, None)
+        args = (tend.tracers, diagnostics["air_density"],
+                diagnostics["layer_thickness"])
+        want = {**accumulate_deposition_fluxes({}, *args, kind="dry"),
+                **accumulate_deposition_fluxes({}, *args, kind="sed")}
+        self.assertTrue(any(float(jnp.max(v)) > 0.0 for v in want.values()))
+        for key, val in want.items():
+            np.testing.assert_allclose(
+                np.asarray(out[key]), np.asarray(val), rtol=2e-4, atol=1e-30,
+                err_msg=key)
+
     def test_cfl_cap_keeps_tendency_stable_for_extreme_velocity(self):
         # Coarse-mode sea-salt-like extreme: huge wet radius + thin layers +
         # a long step would give a Courant number ≫ 1 and an unstable explicit

@@ -222,7 +222,18 @@ def check_health(ds, chunk_idx: int, elapsed_days: float, *,
         is_bootstrap_chunk = chunk_idx == 0
     report: dict = {"chunk": chunk_idx, "elapsed_days": elapsed_days}
 
-    nan_vars = [v for v in ds.data_vars if ds[v].isnull().any()]
+    nan_vars = []
+    for v, da in ds.data_vars.items():
+        arr = da.data
+        if isinstance(arr, np.ndarray) and arr.dtype.kind == "f":
+            # A float field holds a NaN only if its sum is non-finite, and a
+            # sum is one cheap pass where ``isnull`` builds a full boolean
+            # mask of the chunk's largest fields; ``isnan`` then tells a NaN
+            # from an inf or an overflowed sum.
+            if not np.isfinite(arr.sum()) and bool(np.isnan(arr).any()):
+                nan_vars.append(v)
+        elif da.isnull().any():
+            nan_vars.append(v)
     report["n_nan_vars"] = len(nan_vars)
     report["n_total_vars"] = len(ds.data_vars)
 

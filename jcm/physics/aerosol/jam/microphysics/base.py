@@ -119,7 +119,8 @@ class ModalMicrophysicsTerm(PhysicsTerm):
 
         Mirrors the established JAM core precision contract:
           * ``enable_x64`` sets global precision at construction (defaulting to
-            ``<env_prefix>_ENABLE_X64``, default ``"1"``).
+            ``<env_prefix>_ENABLE_X64``; unset, it is ``"1"`` except on the
+            Apple ``mps`` backend, which has no float64, where it is ``"0"``).
           * ``core_dtype`` selects ``"float32"`` or ``"float64"`` for this core
             (defaulting to ``<env_prefix>_CORE_DTYPE``, default ``"float64"``).
           * ``chunk_size`` optionally tiles grid cells into ``(n_chunks, chunk_size)``
@@ -127,14 +128,26 @@ class ModalMicrophysicsTerm(PhysicsTerm):
             ``JAM_MICROPHYSICS_CHUNK_SIZE`` when unset).
         """
         if enable_x64 is None:
-            want_x64 = os.environ.get(f"{env_prefix}_ENABLE_X64", "1") != "0"
+            raw_x64 = os.environ.get(f"{env_prefix}_ENABLE_X64")
+            if raw_x64 is not None:
+                want_x64 = raw_x64 != "0"
+            elif (
+                os.environ.get("JAX_PLATFORMS", "").strip().lower() == "mps"
+                or jax.default_backend() == "mps"
+            ):
+                # Apple Metal has no float64, so an unset variable means float32
+                # there; an explicit setting still wins.
+                want_x64 = False
+            else:
+                want_x64 = True
         else:
             want_x64 = bool(enable_x64)
         jax.config.update("jax_enable_x64", want_x64)
         self._enable_x64 = want_x64
 
         if core_dtype is None:
-            core_dtype = os.environ.get(f"{env_prefix}_CORE_DTYPE", "float64")
+            default_dtype = "float32" if not want_x64 else "float64"
+            core_dtype = os.environ.get(f"{env_prefix}_CORE_DTYPE", default_dtype)
         if core_dtype not in ("float32", "float64"):
             raise ValueError(
                 f"core_dtype must be 'float32' or 'float64', got {core_dtype!r}"

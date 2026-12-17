@@ -23,6 +23,7 @@ from jax import lax
 from typing import NamedTuple
 
 import jcm.constants as c
+from jcm.utils import scan_unroll
 from jcm.guarded_math import clamped_divide, masked_divide
 from .tiedtke_nordeng import ConvectionParameters
 from .types import PLUME_FLUX_HOLD
@@ -690,73 +691,86 @@ def calculate_updraft(
     # ``zodmax`` limits it below ``khmin`` (lines 371-383).
     zodmax_on = levels <= khmin
 
+    geoh_kctop0 = env.geoh[kctop0]
+    cp_plume_b = cp_plume[kp1]
+    tenh_b_arr = env.tenh[kp1]
+    qsenh_b_arr = env.qsenh[kp1]
+    qenh_b_arr = env.qenh[kp1]
+    geoh_b_arr = env.geoh[kp1]
+    cpcu_b_arr = env.cpcu[kp1]
+    hhatt_b_arr = hhatt[kp1]
+
     level_inputs = (
-        levels, env.tenh, env.qenh, paph_k,
+        levels, env.tenh, env.qenh, paph_k, env.geoh, env.cpcu,
+        cp_plume_b, tenh_b_arr, qsenh_b_arr, qenh_b_arr, geoh_b_arr,
+        cpcu_b_arr, hhatt_b_arr,
         dz_p, dz_g, zdrodz, zdz_full, mfmax,
         u_wind, v_wind, entr_gate, zentest_on, zentest_rate, zrrho,
         org_detr_rate, zodmax_on,
+        tu_init, qu_init, lu_init, mfu_init, buoy_init, uu_init, vu_init,
     )
     entr_base_blend = jnp.maximum(
         w_deep * config.entrpen + w_shallow * config.entrscv
         + w_mid * config.entrmid, 0.0)
     cmfctop = config.cu_cmfctop
+    zero_s = jnp.zeros((), dtype)
 
-    zero = jnp.zeros(nlev, dtype)
-    updraft_init = UpdatedraftState(
-        tu=tu_init, qu=qu_init, lu=lu_init,
-        mfu=mfu_init, entr=zero, detr=zero,
-        buoy=buoy_init, pdmfup=zero, plude=zero,
-        uu=uu_init, vu=vu_init, dmfen=zero, peff=zero,
-    )
-    # Carry: the published profiles, the CONTINUING plume's flux, condensate
-    # and winds (which differ from the published ones where part of the plume
-    # overshoots), the Nordeng integrated buoyancy ``zbuoy``, the running
-    # plume momentum fluxes, the condensate the last overshoot leaves for
-    # the layer above it, the realized cloud top ``kctop`` (the highest
-    # interface where the plume passed the ascent test, which starts at
-    # ECHAM's ``klevm1`` — or, for a cubase plume, at its cloud base, whose
-    # test in cuasc repeats cubase's), whether the plume is still alive at
-    # the interface below (ECHAM's ``klab(jk+1) > 0``: the first failed test
-    # ends the ascent, mo_cuascent.f90:294), and the value of the first
-    # ascent test (the step that decides ``ldcum`` for a plume based at
-    # ``klevm1``).
+    # Scalar carry across the bottom-to-top scan. Each step receives the
+    # state of the interface BELOW it (k+1) and emits the profiles of
+    # interface k as scan outputs, so no step indexes a level dynamically.
+    # The carry holds: the CONTINUING plume's temperature, humidity, flux,
+    # condensate and winds at the interface below (tu_b, qu_b, mfu_b, lu_b,
+    # uu_b, vu_b), which differ from the published profiles where part of the
+    # plume overshoots (the published flux, condensate and winds include the
+    # overshooting part, the continuing ones only the part that passed the
+    # ascent test); the plume buoyancy of the interface below (buoy_b), from
+    # which the Nordeng organized entrainment is formed; the integrated
+    # buoyancy ``zbuoy``; the running plume momentum fluxes (zmfuu, zmfuv);
+    # the condensate the last overshoot leaves for the layer above it
+    # (ov_cond); the realized cloud top ``kctop`` (the highest interface where
+    # the plume passed the ascent test, which starts at ECHAM's ``klevm1`` --
+    # or, for a cubase plume, at its cloud base, whose test in cuasc repeats
+    # cubase's); whether the plume is still alive at the interface below
+    # (ECHAM's ``klab(jk+1) > 0``: the first failed test ends the ascent,
+    # mo_cuascent.f90:294); and the value of the first ascent test, the step
+    # that decides ``ldcum`` for a plume based at ``klevm1``.
     kctop_init = jnp.where(is_midlevel, nlev - 2, kbase).astype(jnp.int32)
     initial = (
-        updraft_init, mfu_init, lu_init, uu_init, vu_init,
+        tu_init[-1], qu_init[-1], mfu_init[-1], lu_init[-1],
+        uu_init[-1], vu_init[-1], buoy_init[-1],
         jnp.asarray(zbuoy_init, dtype),
         jnp.asarray(mass_flux_base * uu_seed, dtype),
         jnp.asarray(mass_flux_base * vu_seed, dtype),
-        jnp.zeros((), dtype),
+        zero_s,
         kctop_init,
         jnp.asarray(True),
-        jnp.zeros((), dtype),
+        zero_s,
     )
 
     def updraft_step(carry_tuple, inputs):
-        (st, mfa, lua, uua, vua, zbuoy_accum, zmfuu, zmfuv,
+        (tu_b, qu_b, mfu_b, lu_b, uu_b, vu_b, buoy_b,
+         zbuoy_accum, zmfuu, zmfuv,
          ov_cond, kctop_c, alive, first_test) = carry_tuple
-        (k, tenh_k, qenh_k, paph_k_, dzp, dzg, zdrodz_k, zdz_k, mfmax_k,
+        (k, tenh_k, qenh_k, paph_k_, geoh_k, cpcu_k,
+         cp_plume_bk, tenh_b, qsenh_b, qenh_b, geoh_b, cpcu_b, hhatt_b,
+         dzp, dzg, zdrodz_k, zdz_k, mfmax_k,
          env_u, env_v, gate_k, zentest_on_k, zentest_rate_k, zrrho_k,
-         org_rate_k, zodmax_on_k) = inputs
+         org_rate_k, zodmax_on_k,
+         tu_ik, qu_ik, lu_ik, mfu_ik, buoy_ik, uu_ik, vu_ik) = inputs
 
-        # The condensate of an overshoot that ended at the interface below
-        # is detrained in this layer (``plude(jk−1) = pmful(jk)``,
-        # mo_cuascent.f90:557-559).
-        st_dep = st._replace(plude=st.plude.at[k].add(ov_cond))
         # ``cuasc`` carries on only from an interface whose test passed
         # (``IF (klab(jk+1) == 0) klab(jk) = 0``): once the plume has failed,
         # no layer above it is visited and the plume there keeps ``cuini``'s
-        # environment and no flux.
+        # environment and no flux. The condensate of an overshoot that ended
+        # at the interface below (``ov_cond``) is detrained in this layer
+        # (``plude(jk-1) = pmful(jk)``, mo_cuascent.f90:557-559); the
+        # ``plude`` output adds it in both branches.
         should_compute = (k >= 1) & (k < kseed) & alive
 
         def compute_updraft():
-            b = jnp.minimum(k + 1, nlev - 1)          # interface below (k+1)
-            mfu_b = mfa[b]
-            tu_b, qu_b, lu_b = st.tu[b], st.qu[b], lua[b]
-            uu_b, vu_b = uua[b], vua[b]
-            s_b = cp_plume[b] * tu_b + env.geoh[b]
-            s_e = env.cpcu[b] * env.tenh[b] + env.geoh[b]
-            q_e = env.qenh[b]
+            s_b = cp_plume_bk * tu_b + geoh_b
+            s_e = cpcu_b * tenh_b + geoh_b
+            q_e = qenh_b
             # cuentr acts only above cloud base (``kk < kcbot``): the first
             # step of a mid-level plume crosses layer kcbot unmixed.
             mixes = k < kbase
@@ -785,7 +799,7 @@ def calculate_updraft(
             # below over one plus the integrated buoyancy, plus the
             # density-scale-height gradient, clamped to [0, centrmax], over
             # the geometric depth and limited by ``zmfmax`` in turn.
-            zbuoyz = jnp.maximum(st.buoy[b], 0.0)
+            zbuoyz = jnp.maximum(buoy_b, 0.0)
             zbuoy_new = zbuoy_accum + zbuoyz * zdz_k
             zoentr_frac = jnp.clip(
                 zbuoyz * 0.5 / (1.0 + zbuoy_new) + zdrodz_k,
@@ -800,9 +814,8 @@ def calculate_updraft(
             # detrainment may not exceed what leaves the plume's moist static
             # energy at the cloud-base value by cloud top.
             zalvs_u = jnp.where(tu_b > c.tmelt, c.alhc, c.alhs)
-            zmse = env.cpcu[b] * tu_b + zalvs_u * qu_b + env.geoh[b]
-            znevn = ((env.geoh[kctop0] - env.geoh[b])
-                     * (zmse - hhatt[b]) / c.grav)
+            zmse = cpcu_b * tu_b + zalvs_u * qu_b + geoh_b
+            znevn = (geoh_kctop0 - geoh_b) * (zmse - hhatt_b) / c.grav
             znevn = jnp.where(znevn <= 0.0, 1.0, znevn)
             zodmax = organized_detrainment_cap(
                 hcbase, zmse, znevn, dzg, mfu_b,
@@ -825,13 +838,12 @@ def calculate_updraft(
             # Both detrain the plume's condensate. Dry static energy
             # ``pcpcu·T + pgeoh`` is what is conserved; vapour and condensate
             # are carried separately, exactly as ``pmfuq``/``pmful``.
-            tenh_b, qsenh_b, qenh_b = env.tenh[b], env.qsenh[b], env.qenh[b]
             zalvs_e = jnp.where(tenh_b > c.tmelt, c.alhc, c.alhs)
             zga = zalvs_e * qsenh_b / (c.rv * tenh_b ** 2)
             zdt = ((lu_b - c.vtmpc1 * (qsenh_b - qenh_b))
                    / (1.0 / tenh_b + c.vtmpc1 * zga))
             zscod = jnp.maximum(
-                env.cpcu[b] * tenh_b + env.geoh[b] + env.cpcu[b] * zdt, 0.0)
+                cpcu_b * tenh_b + geoh_b + cpcu_b * zdt, 0.0)
             zqcod = jnp.maximum(qsenh_b + zga * zdt, 0.0)
             ent = zdmfen + zoentr
             s_flux = mfu_b * s_b + ent * s_e - zdmfde * s_b - zodetr * zscod
@@ -841,7 +853,7 @@ def calculate_updraft(
             t_mix = jnp.clip(
                 (clamped_divide(s_flux, mfu_new, floor=config.cmfcmin,
                                 hold=PLUME_FLUX_HOLD)
-                 - env.geoh[k]) / env.cpcu[k], 100.0, 400.0)
+                 - geoh_k) / cpcu_k, 100.0, 400.0)
             q_mix = clamped_divide(q_flux, mfu_new, floor=config.cmfcmin,
                                    hold=PLUME_FLUX_HOLD)
             l_mix = clamped_divide(l_flux, mfu_new, floor=config.cmfcmin,
@@ -849,8 +861,15 @@ def calculate_updraft(
 
             # Condensation-only saturation adjustment at the interface
             # pressure (cuadjtq kcall = 1); the condensed vapour joins the
-            # condensate the plume already carries.
-            tu_new, qu_new, cond = saturation_adjustment(t_mix, q_mix, paph_k_)
+            # condensate the plume already carries. The floor on ``paph_k_``
+            # changes no value: the only interface with zero pressure is the
+            # model top (k = 0), which ``should_compute`` never selects, so
+            # the lane it affects is one ``lax.cond`` discards. Under ``vmap``
+            # the ``cond`` becomes a ``select`` that evaluates BOTH branches,
+            # and without the floor the discarded branch's division by zero
+            # pressure would put NaN into reverse-mode gradients.
+            paph_safe = jnp.maximum(paph_k_, 1.0)
+            tu_new, qu_new, cond = saturation_adjustment(t_mix, q_mix, paph_safe)
             lu_new = l_mix + cond
 
             # The ascent test (lines 442-465). The plume continues through
@@ -901,7 +920,8 @@ def calculate_updraft(
             # below carries on to this interface with its properties here
             # (condensed but not precipitated), the rest detrains in this
             # layer with the condensate of the plume that entered it, and the
-            # overshooting condensate detrains in the layer above.
+            # overshooting condensate (``ov * lu_new``) detrains in the layer
+            # above, via ``ov_cond`` of the next step.
             ov = (1.0 - s) * cmfctop * mfu_b
             mfa_k = s * mfu_new
             mfu_k = mfa_k + ov
@@ -989,48 +1009,57 @@ def calculate_updraft(
                               hold=PLUME_FLUX_HOLD * dzp),
                 0.0)
 
-            new_st = st_dep._replace(
-                tu=st.tu.at[k].set(tu_new),
-                qu=st.qu.at[k].set(qu_new),
-                lu=st.lu.at[k].set(lu_pub),
-                mfu=st.mfu.at[k].set(mfu_k),
-                entr=st.entr.at[k].set(entr_rate),
-                detr=st.detr.at[k].set(detr_rate),
-                buoy=st.buoy.at[k].set(zbuoyz_here),
-                pdmfup=st.pdmfup.at[k].set(pdmfup),
-                peff=st.peff.at[k].set(peff_k),
-                plude=st_dep.plude.at[k].add(plude_k),
-                uu=st.uu.at[k].set(uu_pub),
-                vu=st.vu.at[k].set(vu_pub),
-                # The whole entrainment of the layer, also where the plume
-                # terminates: the overshoot carries the mixed air (cuasc
-                # forms ``pxtu`` before the ascent test and section 5 moves
-                # it up), so the tracer ledger must see the environmental
-                # air that went into it.
-                dmfen=st.dmfen.at[k].set(ent),
-            )
             # The continuing plume carries on; its momentum flux scales with
             # the continuing fraction. A passed test makes this interface the
             # cloud top so far; a failed one ends the ascent.
             passed = s > 0.5
             kctop_new = jnp.where(passed, k, kctop_c).astype(jnp.int32)
             first_new = jnp.where(k == kseed - 1, s, first_test)
-            return (new_st, mfa.at[k].set(mfa_k), lua.at[k].set(lu_after),
-                    uua.at[k].set(uu_a), vua.at[k].set(vu_a),
-                    zbuoy_new, zmfuu_new * s, zmfuv_new * s, ov * lu_new,
-                    kctop_new, passed, first_new)
+            next_carry = (
+                tu_new, qu_new, mfa_k, lu_after, uu_a, vu_a, zbuoyz_here,
+                zbuoy_new, zmfuu_new * s, zmfuv_new * s, ov * lu_new,
+                kctop_new, passed, first_new,
+            )
+            level_out = (
+                tu_new, qu_new, lu_pub, mfu_k, entr_rate, detr_rate,
+                zbuoyz_here, pdmfup, ov_cond + plude_k,
+                # ``dmfen`` records the whole entrainment of the layer (``ent``),
+                # also where the plume terminates: the overshoot carries the
+                # mixed air (cuasc forms ``pxtu`` before the ascent test and
+                # section 5 moves it up), so the tracer ledger must see the
+                # environmental air that went into it.
+                uu_pub, vu_pub, ent, peff_k,
+            )
+            return next_carry, level_out
 
-        updated = lax.cond(
-            should_compute,
-            compute_updraft,
-            lambda: (st_dep, mfa, lua, uua, vua, zbuoy_accum, zmfuu, zmfuv,
-                     jnp.zeros((), dtype), kctop_c, alive, first_test),
-        )
-        return updated, None
+        def skip_updraft():
+            next_carry = (
+                tu_ik, qu_ik, mfu_ik, lu_ik, uu_ik, vu_ik, buoy_ik,
+                zbuoy_accum, zmfuu, zmfuv, zero_s,
+                kctop_c, alive, first_test,
+            )
+            level_out = (
+                tu_ik, qu_ik, lu_ik, mfu_ik, zero_s, zero_s,
+                buoy_ik, zero_s, ov_cond,
+                uu_ik, vu_ik, zero_s, zero_s,
+            )
+            return next_carry, level_out
+
+        return lax.cond(should_compute, compute_updraft, skip_updraft)
 
     # Scan bottom to top.
-    (final_state, *_rest, kctop, _alive, first_test), _ = lax.scan(
+    (*_rest, kctop, _alive, first_test), scan_outs = lax.scan(
         updraft_step, initial, level_inputs, reverse=True,
+        unroll=scan_unroll(nlev),
+    )
+    (tu_out, qu_out, lu_out, mfu_out, entr_out, detr_out,
+     buoy_out, pdmfup_out, plude_out,
+     uu_out, vu_out, dmfen_out, peff_out) = scan_outs
+    final_state = UpdatedraftState(
+        tu=tu_out, qu=qu_out, lu=lu_out, mfu=mfu_out,
+        entr=entr_out, detr=detr_out, buoy=buoy_out,
+        pdmfup=pdmfup_out, plude=plude_out,
+        uu=uu_out, vu=vu_out, dmfen=dmfen_out, peff=peff_out,
     )
     # Without a passing interface ``kctop`` stays ECHAM's ``klevm1``, which
     # marks the column non-convective (``IF (kctop == klevm1) ldcum =

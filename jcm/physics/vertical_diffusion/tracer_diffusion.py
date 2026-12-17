@@ -34,6 +34,7 @@ from flax import nnx
 
 from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics_interface import PhysicsTendency, working_tracers
+from jcm.utils import scan_unroll
 
 #: Physical floor on the layer mass [kg/m²] in divisions (a 1e-3 kg/m²
 #: layer is far thinner than any real grid); keeps the guarded-division
@@ -105,6 +106,7 @@ def diffuse_tracers_implicit(
         forward,
         (jnp.zeros_like(a[0]), jnp.zeros_like(d0[0])),
         (a, b, c, d0),
+        unroll=scan_unroll(a.shape[0]),
     )
 
     def backward(x_next, xs):
@@ -117,6 +119,7 @@ def diffuse_tracers_implicit(
         jnp.zeros_like(d0[0]),
         (c_mod, d_mod),
         reverse=True,
+        unroll=scan_unroll(a.shape[0]),
     )
     return jnp.moveaxis(x_rev, 0, 1)                      # (K, nlev, ncols)
 

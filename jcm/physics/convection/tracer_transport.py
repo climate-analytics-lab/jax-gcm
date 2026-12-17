@@ -108,6 +108,7 @@ from jcm.guarded_math import clamped_divide
 from jcm.physics.convection import record as convection_record
 from jcm.physics.physics_term import PhysicsTerm
 from jcm.physics_interface import PhysicsTendency, working_tracers
+from jcm.utils import scan_unroll
 
 #: Physical floor on plume mass flux [kg/m²/s] in divisions: below this
 #: the plume carries nothing worth budgeting (~1e-4 mm/day of air), and a
@@ -189,6 +190,7 @@ def release_scavenged(removed: jnp.ndarray, evap_fraction: jnp.ndarray
     surface, released = jax.lax.scan(
         fall, jnp.zeros_like(removed[:, 0]),
         (jnp.moveaxis(removed, 1, 0), e),
+        unroll=scan_unroll(removed.shape[1]),
     )
     return jnp.moveaxis(released, 0, 1), surface
 
@@ -384,12 +386,14 @@ def convective_tracer_tendency(
         return (act, inact, fresh), (det_k, r_k)
 
     q_lev = jnp.moveaxis(q, 1, 0)                     # (nlev, K, ncols)
+    unroll = scan_unroll(q_lev.shape[0])
     zero_pool = jnp.zeros_like(q_lev[-1])
     _, (det_rev, r_rev) = jax.lax.scan(
         ascend,
         (zero_pool, zero_pool, q_lev[-1]),            # seeded, overwritten at base
         (mfu_below, entrain_eff, detrain, mfu, q_lev, base_frac, cloudy),
         reverse=True,
+        unroll=unroll,
     )
     det_up = jnp.moveaxis(det_rev, 0, 1)              # (K, nlev, ncols)
     removed = jnp.moveaxis(r_rev, 0, 1)               # (K, nlev, ncols)
@@ -425,6 +429,7 @@ def convective_tracer_tendency(
         descend,
         q_lev[0],                                     # seeded, overwritten at LFS
         (md_in, entrain_dn, detrain_dn, md_out, q_lev),
+        unroll=unroll,
     )
     det_dn = jnp.moveaxis(det_dn_lev, 0, 1)           # (K, nlev, ncols)
 

@@ -1358,6 +1358,7 @@ def build_model(cfg: DictConfig) -> Model:
         time_step=time_step,
         start_time=_resolve_start_time(cfg),
         observers=observers,
+        run_backend=cfg.run.get("backend", "auto"),
     )
 
 
@@ -1445,7 +1446,8 @@ def _build_pyses_model(cfg: DictConfig) -> Model:
             configured_time_step,
         )
     return Model(dycore=dycore, physics=physics,
-                 start_time=_resolve_start_time(cfg), observers=observers)
+                 start_time=_resolve_start_time(cfg), observers=observers,
+                 run_backend=cfg.run.get("backend", "auto"))
 
 
 def _pyses_default_bc(filename: str) -> str:
@@ -3167,6 +3169,22 @@ class _ChunkJob:
     chunk_wall: float
     total_wall: float
     days_this_invocation: float
+    #: Chunk-end state for the health check when the run backend supplied one.
+    boundary_state: Any = None
+
+
+def _prepare_chunk_io(model, preds, run_state, *, checkpoint: bool) -> tuple:
+    """Return ``(preds, run_state, boundary_state)`` for the I/O thread.
+
+    The built-in loop's outputs go over as they are, device arrays included.
+    A run backend whose device must not be used from two threads provides
+    ``prepare_chunk_io`` and returns host copies (:mod:`jcm.run_backends`).
+    """
+    prepare = getattr(getattr(model, "last_run_backend", None),
+                      "prepare_chunk_io", None)
+    if prepare is None:
+        return preds, run_state, None
+    return prepare(model, preds, run_state, checkpoint=checkpoint)
 
 
 def _apply_pressure_levels(ds, levels_hpa):
@@ -3384,7 +3402,7 @@ def run_chunked(
     chunk_idx = elapsed_seconds // chunk_seconds
     started_at_days = elapsed_sim_days
     bailed = False
-    last_params = None
+    last_params = last_facts = None
     # The model clock of the newest checkpoint on disk (the run's start
     # when there is none), and whether there is one. Only the I/O thread
     # changes them.
@@ -3398,8 +3416,18 @@ def run_chunked(
     n_chunks_remaining = math.ceil(
         (total_seconds - elapsed_seconds) / chunk_seconds)
 
+    # One probe of the code per run: what the process has loaded cannot change
+    # under it, and each probe is several git subprocesses per library.
+    @provenance.code_probe_cache({})
     def process_chunk(job: _ChunkJob) -> bool:
-        """Do one integrated chunk's host work; return True to stop the run.
+        """Do one integrated chunk's host work; return True to stop the run."""
+        nonlocal last_facts
+        last_facts = getattr(job.preds, "run_facts", None)
+        with provenance.result_facts(last_facts):
+            return _process_chunk(job)
+
+    def _process_chunk(job: _ChunkJob) -> bool:
+        """Write, check and checkpoint one chunk; see :func:`process_chunk`.
 
         Runs on the I/O thread, one chunk at a time and in chunk order, so
         the monthly stream, the reports and the checkpoint sequence advance
@@ -3446,10 +3474,10 @@ def run_chunked(
         # have no ``dycore``/``dynamics`` to convert; a real run always
         # has both.
         dycore = getattr(model, "dycore", None)
-        boundary_state = (
-            dycore.to_physics_state(job.run_state.dynamics)
-            if dycore is not None and hasattr(job.run_state, "dynamics")
-            else None)
+        boundary_state = job.boundary_state
+        if (boundary_state is None and dycore is not None
+                and hasattr(job.run_state, "dynamics")):
+            boundary_state = dycore.to_physics_state(job.run_state.dynamics)
         ok, report = check_health(ds_full, job.chunk_idx, elapsed_sim_days,
                                   is_bootstrap_chunk=is_bootstrap_chunk,
                                   max_wind_speed=max_wind_speed,
@@ -3724,13 +3752,6 @@ def run_chunked(
                 total_wall += chunk_wall
                 elapsed_seconds = _elapsed_seconds()
                 elapsed_sim_days = elapsed_seconds / 86400.0
-                job = _ChunkJob(
-                    preds=preds, run_state=model.run_state, chunk_idx=chunk_idx,
-                    elapsed_seconds=elapsed_seconds,
-                    cur_chunk_seconds=cur_chunk_seconds, chunk_wall=chunk_wall,
-                    total_wall=total_wall,
-                    days_this_invocation=elapsed_sim_days - started_at_days)
-                del preds
 
                 # This chunk's host work (output conversion, health check, netCDF and
                 # checkpoint writes) runs on the I/O thread while the next chunk
@@ -3743,7 +3764,19 @@ def run_chunked(
                     bailed = True
                     pending = None
                     break
+                io_preds, io_run_state, boundary_state = _prepare_chunk_io(
+                    model, preds, model.run_state, checkpoint=bool(ckpt_path))
+                job = _ChunkJob(
+                    preds=io_preds, run_state=io_run_state, chunk_idx=chunk_idx,
+                    elapsed_seconds=elapsed_seconds,
+                    cur_chunk_seconds=cur_chunk_seconds, chunk_wall=chunk_wall,
+                    total_wall=total_wall,
+                    days_this_invocation=elapsed_sim_days - started_at_days,
+                    boundary_state=boundary_state)
                 pending = io_pool.submit(process_chunk, job)
+                # The I/O thread is now the chunk's only holder, so its fields
+                # are freed when its host work ends, not a chunk later.
+                del preds, io_preds, io_run_state, boundary_state, job
                 chunk_idx += 1
                 chunk_bar.update(1)
 
@@ -3770,7 +3803,9 @@ def run_chunked(
             # same physics from the same config).
             final = _unwritten_months(final, output_prefix)
             last_params = _built_params(model)
-        _write_monthly(final, output_prefix, last_params, pressure_levels_hpa)
+        with provenance.result_facts(last_facts):
+            _write_monthly(final, output_prefix, last_params,
+                           pressure_levels_hpa)
 
     return reports
 
@@ -4171,6 +4206,13 @@ def save_predictions(predictions, output_path: Path,
             "aggregate save_predictions for %s", output_path,
         )
         return
+    with provenance.result_facts(getattr(predictions, "run_facts", None)):
+        _save_trajectory(predictions, output_path, pressure_levels_hpa)
+
+
+def _save_trajectory(predictions, output_path: Path,
+                     pressure_levels_hpa) -> None:
+    """Write one unchunked run's trajectory, snapshots and observations."""
     params = getattr(predictions, "params", None)
     ds = predictions.to_xarray()
     ds.attrs.update(provenance.attrs(params))
