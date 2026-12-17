@@ -573,7 +573,10 @@ to the tangent and not to the reference.
   derivative.
 - **The response of the shortwave flux to cloud cover** has the wrong sign
   from the first step, for a reason unrelated to growth: the McICA sampling of
-  cloud occurrence has no pathwise derivative (#1093).
+  cloud occurrence has no pathwise derivative (#1093). The opt-in score
+  gradient ([](mcica_score_gradient.md)) supplies it over the first hours to
+  a day; it is not a remedy at the horizons scored here, because beyond a day
+  its sampling noise speeds the growth of the state tangent.
 - **The early SST → cloud response.** The finite-amplitude response of cover
   and liquid water path to SST changes sign between 2 h and 6 h and is still
   small at 6 h; the tangent has the later sign and size throughout, which
