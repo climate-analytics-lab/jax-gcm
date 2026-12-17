@@ -15,7 +15,7 @@ replacement for the grey ``radiation_scheme``.
 """
 
 from pathlib import Path
-from typing import Tuple, Optional
+from typing import NamedTuple, Optional, Tuple
 import functools
 import warnings
 
@@ -1499,75 +1499,86 @@ def _column_vector_rrtmgp(value: jnp.ndarray, ncols: int) -> jnp.ndarray:
 
 
 
-def _radiation_col_minor_rrtmgp(
-    temperature: jnp.ndarray,
-    specific_humidity: jnp.ndarray,
-    pressure_levels: jnp.ndarray,
-    pressure_interfaces: jnp.ndarray,
-    layer_thickness: jnp.ndarray,
-    air_density: jnp.ndarray,
-    cloud_water: jnp.ndarray,
-    cloud_ice: jnp.ndarray,
-    cloud_fraction: jnp.ndarray,
-    surface_temperature: jnp.ndarray,
-    surface_albedo_vis: jnp.ndarray,
-    surface_albedo_nir: jnp.ndarray,
-    surface_emissivity: jnp.ndarray,
-    solar,
-    latitude: jnp.ndarray,
-    longitude: jnp.ndarray,
-    parameters: RadiationParameters,
-    aerosol_sw: Optional[dict[str, jnp.ndarray]],
-    aerosol_lw: Optional[dict[str, jnp.ndarray]],
-    column_index: jnp.ndarray,
-    model_step: jnp.ndarray,
-    base_seed: int,
-    compute_cre: bool,
-    ozone_vmr: jnp.ndarray,
-    co2_vmr: jnp.ndarray,
-    ch4_vmr: jnp.ndarray,
-    n2o_vmr: jnp.ndarray,
-    r_eff_liq_um: jnp.ndarray,
-    r_eff_ice_um: jnp.ndarray,
-    convection_type: jnp.ndarray,
-    cloud_fraction_raw: Optional[jnp.ndarray],
-    surface_albedo_vis_dir: Optional[jnp.ndarray],
-    surface_albedo_vis_dif: Optional[jnp.ndarray],
-    surface_albedo_nir_dir: Optional[jnp.ndarray],
-    surface_albedo_nir_dif: Optional[jnp.ndarray],
-    *,
-    lw_solver: str = "two_stream",
-    gpt_chunk: int = DEFAULT_GPT_CHUNK,
-    solve_geometry: bool = False,
-    aerosol_free: bool = False,
-) -> Tuple[RadiationTendencies, RadiationData]:
-    """All columns at once, in the host's own ``(nlev, nc)`` layout.
+class ColumnMinorPrep(NamedTuple):
+    """What :func:`column_minor_prep` hands to a solve and to :func:`column_minor_post`.
 
-    The same physics as :func:`radiation_scheme_rrtmgp` mapped over columns --
-    identical McICA draws, cloud inputs, orientation handling and published
-    diagnostics; the fluxes agree to float32 rounding
-    (``rrtmgp_test.py::TestRRTMGPColumnMinor``) -- through the library's
-    column-minor entry point ``RRTMGP.compute_heating_rate_zc``. Profiles are
-    ``(nlev, nc)``, per-band aerosol ``(n_bnd, nlev, nc)``, surface fields
-    ``(nc,)``; nothing is transposed to a column-leading layout and no
-    ``(1, 1, nlev + 2)`` halo box is built per column.
+    Attributes
+    ----------
+    lib_in : dict
+        Keyword arguments of ``RRTMGP.compute_heating_rate_zc`` (float32
+        leaves, library orientation), including the McICA masks
+        ``cloud_mask_{lw,sw}_per_gpt``.
+    needs_rev : jnp.ndarray
+        ``(nc,)`` bool, True where the host's levels were flipped into the
+        library's TOA-first order; :func:`column_minor_post` flips them back.
+    cos_zenith : jnp.ndarray
+        ``(nc,)`` cosine of the solar zenith angle published as a diagnostic.
+    total_cloud_cover, total_cloud_cover_tau : jnp.ndarray
+        ``(nc,)`` McICA cloud-cover diagnostics.
 
-    Why a second entry point rather than a ``vmap`` of the first: keeping the
-    column axis contiguous and last is what lets the vertical recurrences and
-    table lookups vectorise across columns (the minor axis is the SIMD / TPU
-    lane axis), and the McICA masks stay 1-byte booleans the library applies
-    to band-level cloud optics instead of four float ``(n_gpt, nlev)`` tensors
-    per column. Measured in ``docs/source/design/rrtmgp_gpu_performance.md``.
-
-    The library solves this layout with the gas optics ahead of a scanned
-    spectral loop only, so the term uses it for ``gas_optics_mode="all_gpts"``
-    with ``use_scan=True`` and falls back to the per-column scheme otherwise.
-    The two functions must be changed together: a physics change made in one
-    and not the other is caught by that equivalence test.
     """
-    nlev, nc = temperature.shape
-    halo = 1
 
+    lib_in: dict
+    needs_rev: jnp.ndarray
+    cos_zenith: jnp.ndarray
+    total_cloud_cover: jnp.ndarray
+    total_cloud_cover_tau: jnp.ndarray
+
+
+def column_minor_prep(
+    temperature,
+    specific_humidity,
+    pressure_levels,
+    pressure_interfaces,
+    layer_thickness,
+    air_density,
+    cloud_water,
+    cloud_ice,
+    cloud_fraction,
+    surface_temperature,
+    surface_albedo_vis,
+    surface_albedo_nir,
+    surface_emissivity,
+    solar,
+    latitude,
+    longitude,
+    parameters: RadiationParameters,
+    aerosol_sw,
+    aerosol_lw,
+    column_index,
+    model_step,
+    ozone_vmr,
+    co2_vmr,
+    ch4_vmr,
+    n2o_vmr,
+    r_eff_liq_um,
+    r_eff_ice_um,
+    convection_type,
+    cloud_fraction_raw,
+    surface_albedo_vis_dir,
+    surface_albedo_vis_dif,
+    surface_albedo_nir_dir,
+    surface_albedo_nir_dif,
+    *,
+    base_seed: int,
+    solve_geometry: bool = False,
+) -> ColumnMinorPrep:
+    """Everything before the column-minor solve: inputs in library layout.
+
+    Gas volume mixing ratios, in-cloud condensate and cloud optical depth,
+    the McICA masks (identical draws to :func:`radiation_scheme_rrtmgp`),
+    surface optics, the zenith angle, and the flip to the library's TOA-first
+    order. Arguments are those of :func:`_radiation_col_minor_rrtmgp` that the
+    solve does not own (``compute_cre``, ``lw_solver``, ``gpt_chunk`` and
+    ``aerosol_free`` belong to the solve and to :func:`column_minor_post`).
+
+    Semi-public: a run backend may call this, then its own solver on
+    ``prep.lib_in``, then :func:`column_minor_post`, and so reuse the
+    preparation and the packaging while swapping only the solve.
+    """
+    nc = temperature.shape[1]
+    halo = 1
+    overlap_str = cloud_overlap_name(int(parameters.cloud_overlap))
     orbital_time = OrbitalTime(
         orbital_phase=solar.orbital_phase,
         synodic_phase=solar.synodic_phase,
@@ -1628,7 +1639,6 @@ def _radiation_col_minor_rrtmgp(
     split_keys = jax.vmap(jax.random.split)(col_keys)
     keys_lw, keys_sw = split_keys[:, 0], split_keys[:, 1]
 
-    overlap_str = cloud_overlap_name(int(parameters.cloud_overlap))
     decorrelation_km = parameters.cloud_decorrelation_km
 
     # Boolean masks, ``(nlev, n_gpt, nc)`` and TOA-first: the library applies
@@ -1812,11 +1822,64 @@ def _radiation_col_minor_rrtmgp(
         **rrtmgp_input,
     ))
 
+    return ColumnMinorPrep(
+        lib_in, needs_rev, cos_zenith, total_cloud_cover, total_cloud_cover_tau,
+    )
+
+
+def column_minor_solve(
+    lib_in: dict,
+    *,
+    compute_cre: bool,
+    lw_solver: str = "two_stream",
+    gpt_chunk: int = DEFAULT_GPT_CHUNK,
+    aerosol_free: bool = False,
+) -> dict:
+    """Solve :func:`column_minor_prep`'s ``lib_in`` with the library's column-minor entry.
+
+    Runs in float32 whatever the ambient precision (``enable_x64(False)``):
+    the library tables and recurrences are float32.
+    """
     with jax.enable_x64(False):
-        rrtmgp_output = rrtmgp_instance.compute_heating_rate_zc(
+        return _ensure_rrtmgp().compute_heating_rate_zc(
             **lib_in, clear_sky_fluxes=compute_cre, lw_solver=lw_solver,
             gpt_chunk=gpt_chunk, aerosol_free_fluxes=aerosol_free,
         )
+
+
+def column_minor_post(
+    rrtmgp_output: dict,
+    prep: ColumnMinorPrep,
+    surface_albedo_vis,
+    surface_albedo_nir,
+    surface_emissivity,
+    surface_albedo_vis_dir,
+    surface_albedo_vis_dif,
+    surface_albedo_nir_dir,
+    surface_albedo_nir_dif,
+    r_eff_liq_um,
+    r_eff_ice_um,
+    *,
+    compute_cre: bool,
+    aerosol_free: bool = False,
+) -> Tuple[RadiationTendencies, RadiationData]:
+    """Package a column-minor solve's output as tendencies and diagnostics.
+
+    Flips profiles back to the host's level order, selects the clear-sky and
+    aerosol-free fields that were solved, and fills :class:`RadiationData`.
+    ``rrtmgp_output`` is the dict ``RRTMGP.compute_heating_rate_zc`` returns
+    (or one with the same keys from another solver). Semi-public, like
+    :func:`column_minor_prep`.
+    """
+    needs_rev = prep.needs_rev
+    cos_zenith = prep.cos_zenith
+    total_cloud_cover = prep.total_cloud_cover
+    total_cloud_cover_tau = prep.total_cloud_cover_tau
+    nlev, nc = r_eff_liq_um.shape
+    halo = 1
+
+    def _orient_zc(arr: jnp.ndarray) -> jnp.ndarray:
+        return jnp.where(needs_rev[jnp.newaxis, :], arr[::-1, :], arr)
 
     def _zc_flux_profiles(sky: str = ""):
         return tuple(
@@ -1942,6 +2005,123 @@ def _radiation_col_minor_rrtmgp(
         step=jnp.zeros((nc,), dtype=jnp.int32),
     )
     return tendencies, diagnostics
+
+
+def _radiation_col_minor_rrtmgp(
+    temperature: jnp.ndarray,
+    specific_humidity: jnp.ndarray,
+    pressure_levels: jnp.ndarray,
+    pressure_interfaces: jnp.ndarray,
+    layer_thickness: jnp.ndarray,
+    air_density: jnp.ndarray,
+    cloud_water: jnp.ndarray,
+    cloud_ice: jnp.ndarray,
+    cloud_fraction: jnp.ndarray,
+    surface_temperature: jnp.ndarray,
+    surface_albedo_vis: jnp.ndarray,
+    surface_albedo_nir: jnp.ndarray,
+    surface_emissivity: jnp.ndarray,
+    solar,
+    latitude: jnp.ndarray,
+    longitude: jnp.ndarray,
+    parameters: RadiationParameters,
+    aerosol_sw: Optional[dict[str, jnp.ndarray]],
+    aerosol_lw: Optional[dict[str, jnp.ndarray]],
+    column_index: jnp.ndarray,
+    model_step: jnp.ndarray,
+    base_seed: int,
+    compute_cre: bool,
+    ozone_vmr: jnp.ndarray,
+    co2_vmr: jnp.ndarray,
+    ch4_vmr: jnp.ndarray,
+    n2o_vmr: jnp.ndarray,
+    r_eff_liq_um: jnp.ndarray,
+    r_eff_ice_um: jnp.ndarray,
+    convection_type: jnp.ndarray,
+    cloud_fraction_raw: Optional[jnp.ndarray],
+    surface_albedo_vis_dir: Optional[jnp.ndarray],
+    surface_albedo_vis_dif: Optional[jnp.ndarray],
+    surface_albedo_nir_dir: Optional[jnp.ndarray],
+    surface_albedo_nir_dif: Optional[jnp.ndarray],
+    *,
+    lw_solver: str = "two_stream",
+    gpt_chunk: int = DEFAULT_GPT_CHUNK,
+    solve_geometry: bool = False,
+    aerosol_free: bool = False,
+) -> Tuple[RadiationTendencies, RadiationData]:
+    """All columns at once, in the host's own ``(nlev, nc)`` layout.
+
+    The same physics as :func:`radiation_scheme_rrtmgp` mapped over columns --
+    identical McICA draws, cloud inputs, orientation handling and published
+    diagnostics; the fluxes agree to float32 rounding
+    (``rrtmgp_test.py::TestRRTMGPColumnMinor``) -- through the library's
+    column-minor entry point ``RRTMGP.compute_heating_rate_zc``. Profiles are
+    ``(nlev, nc)``, per-band aerosol ``(n_bnd, nlev, nc)``, surface fields
+    ``(nc,)``; nothing is transposed to a column-leading layout and no
+    ``(1, 1, nlev + 2)`` halo box is built per column.
+
+    Why a second entry point rather than a ``vmap`` of the first: keeping the
+    column axis contiguous and last is what lets the vertical recurrences and
+    table lookups vectorise across columns (the minor axis is the SIMD / TPU
+    lane axis), and the McICA masks stay 1-byte booleans the library applies
+    to band-level cloud optics instead of four float ``(n_gpt, nlev)`` tensors
+    per column. Measured in ``docs/source/design/rrtmgp_gpu_performance.md``.
+
+    The library solves this layout with the gas optics ahead of a scanned
+    spectral loop only, so the term uses it for ``gas_optics_mode="all_gpts"``
+    with ``use_scan=True`` and falls back to the per-column scheme otherwise.
+    The two functions must be changed together: a physics change made in one
+    and not the other is caught by that equivalence test.
+    """
+    prep = column_minor_prep(
+        temperature,
+        specific_humidity,
+        pressure_levels,
+        pressure_interfaces,
+        layer_thickness,
+        air_density,
+        cloud_water,
+        cloud_ice,
+        cloud_fraction,
+        surface_temperature,
+        surface_albedo_vis,
+        surface_albedo_nir,
+        surface_emissivity,
+        solar,
+        latitude,
+        longitude,
+        parameters,
+        aerosol_sw,
+        aerosol_lw,
+        column_index,
+        model_step,
+        ozone_vmr,
+        co2_vmr,
+        ch4_vmr,
+        n2o_vmr,
+        r_eff_liq_um,
+        r_eff_ice_um,
+        convection_type,
+        cloud_fraction_raw,
+        surface_albedo_vis_dir,
+        surface_albedo_vis_dif,
+        surface_albedo_nir_dir,
+        surface_albedo_nir_dif,
+        base_seed=base_seed, solve_geometry=solve_geometry,
+    )
+    rrtmgp_output = column_minor_solve(
+        prep.lib_in, compute_cre=compute_cre, lw_solver=lw_solver,
+        gpt_chunk=gpt_chunk, aerosol_free=aerosol_free,
+    )
+    return column_minor_post(
+        rrtmgp_output, prep,
+        surface_albedo_vis, surface_albedo_nir, surface_emissivity,
+        surface_albedo_vis_dir, surface_albedo_vis_dif,
+        surface_albedo_nir_dir, surface_albedo_nir_dif,
+        r_eff_liq_um, r_eff_ice_um,
+        compute_cre=compute_cre, aerosol_free=aerosol_free,
+    )
+
 
 
 #: Columns per device per scan step that ``column_block="auto"`` uses on CPU

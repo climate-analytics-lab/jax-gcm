@@ -58,6 +58,7 @@ import jax.numpy as jnp
 
 from jcm.physics import thermodynamics
 from jcm.physics.surrogate_gradient import with_surrogate_gradient
+from jcm.utils import scan_unroll
 
 
 _OverlapRule = Literal["random", "maximum_random", "exponential"]
@@ -550,6 +551,21 @@ _THREEFRY_ROTATIONS = (
 )
 
 
+# On ``mps`` the rounds below are bound as JAX's own ``threefry2x32_p``
+# primitive instead, which jax-mps lowers to one fused Metal kernel (the
+# unrolled rounds become ~100 separate graph ops per level of the McICA scan).
+# The primitive returns the same words bit for bit
+# (``mcica_test.py::test_threefry_rounds_match_the_jax_primitive``).
+# Everywhere else the hand-written rounds stay: jax 0.10 lowers the primitive
+# on CPU as a rolled ``fori_loop`` that cannot fuse into the scan step, which
+# made the McICA draw ~14x and the whole radiation solve ~65% slower there,
+# and on CUDA/TPU it buys nothing over the inline rounds XLA already fuses.
+try:
+    from jax.extend.random import threefry2x32_p as _THREEFRY2X32_P
+except ImportError:  # pragma: no cover - older JAX without jax.extend.random
+    _THREEFRY2X32_P = None
+
+
 def _rotl32(x: jnp.ndarray, shift: int) -> jnp.ndarray:
     """Rotate 32-bit unsigned integer array ``x`` left by ``shift`` bits."""
     return lax.bitwise_or(
@@ -565,6 +581,10 @@ def _threefry2x32(
     c1: jnp.ndarray,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Threefry-2x32 (20 rounds; Salmon et al. 2011) of counter ``(c0, c1)``."""
+    if _THREEFRY2X32_P is not None and jax.default_backend() == "mps":
+        shape = jnp.broadcast_shapes(k0.shape, k1.shape, c0.shape, c1.shape)
+        k0, k1, c0, c1 = (jnp.broadcast_to(w, shape) for w in (k0, k1, c0, c1))
+        return tuple(_THREEFRY2X32_P.bind(k0, k1, c0, c1))
     ks = (k0, k1, lax.bitwise_xor(lax.bitwise_xor(k0, k1), jnp.uint32(0x1BD11BDA)))
     x0 = c0 + ks[0]
     x1 = c1 + ks[1]
@@ -672,6 +692,9 @@ def generate_subcolumns_batch(
     # The rank rules of ``_maximum_random_ranks`` / ``_rank_chain``, with each
     # level's uniforms drawn inside the scan step: a ``(n_subcols, ncols)``
     # slice at a time, never the full ``(nlev, n_subcols, ncols)`` field.
+    # The scans are unrolled where a while-loop iteration is a host dispatch
+    # (``scan_unroll``); the per-level memory stays one slice either way.
+    unroll = scan_unroll(nlev - 1)
     if overlap == "maximum_random":
         u_bottom = _uniform_at(*u_key, nlev - 1)
 
@@ -685,7 +708,7 @@ def generate_subcolumns_batch(
         _, upper = lax.scan(
             step, u_bottom,
             (jnp.arange(nlev - 1, dtype=jnp.uint32), cf[:-1], cf[1:]),
-            reverse=True)
+            reverse=True, unroll=unroll)
         return jnp.concatenate([upper, (u_bottom < cf[-1])[jnp.newaxis]], axis=0)
 
     u_top = _uniform_at(*u_key, 0)
@@ -698,7 +721,8 @@ def generate_subcolumns_batch(
         return r_k, r_k < cf_k
 
     _, rest = lax.scan(
-        step, u_top, (jnp.arange(1, nlev, dtype=jnp.uint32), cf[1:], alpha))
+        step, u_top, (jnp.arange(1, nlev, dtype=jnp.uint32), cf[1:], alpha),
+        unroll=unroll)
     return jnp.concatenate([(u_top < cf[0])[jnp.newaxis], rest], axis=0)
 
 
