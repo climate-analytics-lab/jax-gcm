@@ -427,13 +427,13 @@ soluble-aerosol number from a CCN climatology with a floor of 10⁷ kg⁻¹.
   keeps its reference derivative (that of the branch in use). Widths of zero
   select the reference derivatives.
 - Cover, `differentiability` over many steps — the cover is diagnosed from
-  the relative humidity and sets the condensation that changes it; the
-  linearisation of that loop through the humidity has a gain above one per
-  step, so a multi-step derivative with the exact cover grows without bound
-  within hours although the cover itself is bounded. By default the
+  the relative humidity and sets the condensation that changes it; with the
+  exact cover a multi-step derivative of the coupled model grows without
+  bound within hours although the cover itself is bounded. By default the
   derivative of the cover with respect to humidity, cloud ice, pressure,
   surface pressure and geopotential is weighted by one half
-  (``CloudParameters.state_derivative_scale = 0.5``), which bounds the loop;
+  (``CloudParameters.state_derivative_scale = 0.5``), an empirical setting
+  that bounds the tangent for a week;
   its derivative with respect to temperature, which is stable and carries the
   response to a warming, and with respect to its parameters is exact. Values
   are the same for every setting and 1.0 is the exact derivative

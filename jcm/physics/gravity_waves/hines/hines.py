@@ -84,6 +84,7 @@ import tree_math
 
 import jcm.constants as c
 from jcm.guarded_math import guarded_sqrt
+from jcm.utils import scan_unroll
 
 # 8-azimuth case uses cos(45°) projections; precompute as a Python float
 # so it folds into XLA constants. ``math`` rather than ``jnp``: a jnp op at
@@ -458,15 +459,18 @@ def _vertical_smoother(
     ``bottom_index`` keep their original values, and indices outside
     ``[top_index, bottom_index]`` are not touched. Index 0 = top.
     """
+    if bottom_index <= top_index + 1:
+        return arr
     sum_wts = centre_weight + 2.0
-    interior = jnp.arange(top_index + 1, bottom_index)
 
     def one_pass(a):
-        prev_vals = a[interior - 1]
-        cur_vals = a[interior]
-        next_vals = a[interior + 1]
+        prev_vals = a[top_index:bottom_index - 1]
+        cur_vals = a[top_index + 1:bottom_index]
+        next_vals = a[top_index + 2:bottom_index + 1]
         smoothed = (prev_vals + centre_weight * cur_vals + next_vals) / sum_wts
-        return a.at[interior].set(smoothed)
+        return jnp.concatenate(
+            [a[:top_index + 1], smoothed, a[bottom_index:]], axis=0,
+        )
 
     def body(_, a):
         return one_pass(a)
@@ -505,14 +509,17 @@ def _brunt_vaisala(temperature: jnp.ndarray, pressure_full: jnp.ndarray,
     bvfreq = jnp.concatenate([bvfreq_inner[:1], bvfreq_inner])
 
     # Single-pass log-sigma smoother (lines 304-309 of the reference).
-    def smooth_step(carry, k):
-        prev = carry
-        ratio = 5.0 * jnp.log(sigma[k] / sigma[k - 1])
-        cur = (prev + ratio * bvfreq[k]) / (1.0 + ratio)
+    ratios = 5.0 * jnp.log(sigma[1:] / sigma[:-1])
+
+    def smooth_step(prev, rb):
+        ratio, bvf_k = rb
+        cur = (prev + ratio * bvf_k) / (1.0 + ratio)
         return cur, cur
 
-    _, smoothed = lax.scan(smooth_step, bvfreq[0],
-                           jnp.arange(1, bvfreq.shape[0]))
+    _unroll = scan_unroll(bvfreq.shape[0] - 1)
+    _, smoothed = lax.scan(
+        smooth_step, bvfreq[0], (ratios, bvfreq[1:]), unroll=_unroll,
+    )
     return jnp.concatenate([bvfreq[:1], smoothed])
 
 
@@ -592,45 +599,33 @@ def _hines_extro_column(
         2.0 * sqamp_launch / (m_alpha_launch ** 2 - m_min_sq))
     m_alpha_min_running_launch = m_alpha_launch                    # (8,)
 
-    # Initialise full column buffers, indexed top..bottom. The fill dtype
-    # follows the computed launch values (not ``m_min``'s) so the buffer is
-    # float-structure agnostic and the scatter below doesn't down/up-cast.
-    m_alpha = jnp.full((nlev, num_azimuths), m_min, dtype=m_alpha_launch.dtype)
-    m_alpha = m_alpha.at[launch_idx].set(m_alpha_launch)
-    sigma_alpha = jnp.zeros((nlev, num_azimuths))
-    sigma_alpha = sigma_alpha.at[launch_idx].set(sigma_a_launch)
-    sqamp = jnp.zeros((nlev, num_azimuths))
-    sqamp = sqamp.at[launch_idx].set(sqamp_launch)
-    sigma_t = jnp.zeros((nlev,))
-    sigma_t = sigma_t.at[launch_idx].set(sigma_t_launch)
-
     # --- Sweep upward from launch_idx-1 down to index 0 ------------------
     # At each iteration, level l is processed using sigma_t and
-    # sigma_alpha at the level immediately below (already filled by the
-    # previous step or by the launch initialisation).
+    # sigma_alpha at the level immediately below (carried as scalars from
+    # the previous iteration or launch initialisation).
 
-    def step(carry, level):
-        m_alpha, sigma_t, sigma_alpha, sqamp, m_alpha_min_running, do_alpha = carry
-        below = level + 1
+    def step(carry, xs):
+        sigma_t_below, sigma_a_below, m_alpha_min_running, do_alpha = carry
+        mol_visc_l, bv_freq_l, az_wind_l, density_l = xs
 
         # n_over_m: with the orographic-wave coupling switched off, the
         # ECHAM ``f2mfac`` correction vanishes and this reduces to
         # f_width * sigma_t at the level below.
-        n_over_m_turb = f_width * sigma_t[below]
+        n_over_m_turb = f_width * sigma_t_below
         # Molecular-viscosity-limited cutoff:
-        visc = jnp.maximum(mol_visc[level], visc_min)
-        n_over_m_mol = jnp.cbrt(bv_freq[level] * k_horiz / visc) / f_mol
+        visc = jnp.maximum(mol_visc_l, visc_min)
+        n_over_m_mol = jnp.cbrt(bv_freq_l * k_horiz / visc) / f_mol
         # Take the smaller cutoff (turbulence-limited or molecular-limited).
         n_over_m = jnp.where(
-            bv_freq[level] / n_over_m_turb >= n_over_m_mol,
-            bv_freq[level] / n_over_m_mol,
+            bv_freq_l / n_over_m_turb >= n_over_m_mol,
+            bv_freq_l / n_over_m_mol,
             n_over_m_turb,
         )
 
         # Trial cutoff wavenumber at this level:
         m_trial = _trial_cutoff_wavenumber(
             bv_freq_launch,
-            f_amp * sigma_alpha[below] + n_over_m + azimuth_wind[level],
+            f_amp * sigma_a_below + n_over_m + az_wind_l,
             m_alpha_min_running)
         m_trial = jnp.maximum(m_trial, m_min)
         m_alpha_l = jnp.where(do_alpha, m_trial, m_min)
@@ -638,29 +633,66 @@ def _hines_extro_column(
 
         # Hines integral, then update per-azimuth amplitude and RMS winds.
         integral = _hines_integral_slope1(
-            azimuth_wind[level], m_alpha_l, bv_freq_launch, m_min)
+            az_wind_l, m_alpha_l, bv_freq_launch, m_min)
         do_alpha_new = do_alpha & (m_alpha_l > m_min)
 
-        sigfac = ((density_launch / density[level])
-                  * (bv_freq[level] / bv_freq_launch))
+        sigfac = ((density_launch / density_l)
+                  * (bv_freq_l / bv_freq_launch))
         sqamp_new = sigfac * spectral_amplitude * integral
         sigma_t_new, sigma_a_new = _rms_total_and_per_azimuth_8(sqamp_new)
 
-        m_alpha = m_alpha.at[level].set(m_alpha_l)
-        sqamp = sqamp.at[level].set(sqamp_new)
-        sigma_t = sigma_t.at[level].set(sigma_t_new)
-        sigma_alpha = sigma_alpha.at[level].set(sigma_a_new)
-
-        new_carry = (m_alpha, sigma_t, sigma_alpha, sqamp,
+        new_carry = (sigma_t_new, sigma_a_new,
                      m_alpha_min_running_new, do_alpha_new)
-        return new_carry, None
+        level_out = (m_alpha_l, sigma_t_new, sigma_a_new)
+        return new_carry, level_out
 
-    init_do_alpha = jnp.full((num_azimuths,), True)
-    indices = jnp.arange(launch_idx - 1, -1, -1)
-    init = (m_alpha, sigma_t, sigma_alpha, sqamp,
-            m_alpha_min_running_launch, init_do_alpha)
-    (m_alpha, sigma_t, sigma_alpha, sqamp, _, _), _ = lax.scan(
-        step, init, indices)
+    # The launch level is written into full column buffers (indexed
+    # top..bottom). The fill dtype follows the computed launch values (not
+    # ``m_min``'s) so the buffers are float-structure agnostic and the
+    # scatter / concatenation does not down- or up-cast. Levels below the
+    # launch level keep the ``m_min`` / zero fill.
+    if launch_idx < 0:
+        m_alpha = jnp.full(
+            (nlev, num_azimuths), m_min, dtype=m_alpha_launch.dtype,
+        ).at[launch_idx].set(m_alpha_launch)
+        sigma_alpha = jnp.zeros(
+            (nlev, num_azimuths), dtype=sigma_a_launch.dtype,
+        ).at[launch_idx].set(sigma_a_launch)
+        sigma_t = jnp.zeros(
+            (nlev,), dtype=sigma_t_launch.dtype,
+        ).at[launch_idx].set(sigma_t_launch)
+    else:
+        init_do_alpha = jnp.full((num_azimuths,), True)
+        init = (sigma_t_launch, sigma_a_launch,
+                m_alpha_min_running_launch, init_do_alpha)
+        level_xs = (
+            mol_visc[:launch_idx],
+            bv_freq[:launch_idx],
+            azimuth_wind[:launch_idx],
+            density[:launch_idx],
+        )
+        # Scan from the level just above launch up to index 0 (reverse=True
+        # walks the xs bottom-to-top).
+        _, (top_m_alpha, top_sigma_t, top_sigma_a) = lax.scan(
+            step, init, level_xs, reverse=True,
+            unroll=scan_unroll(launch_idx),
+        )
+        n_below = nlev - launch_idx - 1
+        m_alpha = jnp.concatenate(
+            [top_m_alpha, m_alpha_launch[None, :],
+             jnp.full((n_below, num_azimuths), m_min, dtype=m_alpha_launch.dtype)],
+            axis=0,
+        )
+        sigma_alpha = jnp.concatenate(
+            [top_sigma_a, sigma_a_launch[None, :],
+             jnp.zeros((n_below, num_azimuths), dtype=sigma_a_launch.dtype)],
+            axis=0,
+        )
+        sigma_t = jnp.concatenate(
+            [top_sigma_t, sigma_t_launch[None],
+             jnp.zeros((n_below,), dtype=sigma_t_launch.dtype)],
+            axis=0,
+        )
 
     # Per-column "is the spectrum still alive at this level?" mask.
     spectrum_alive = sigma_t > 1e-30
@@ -670,12 +702,8 @@ def _hines_extro_column(
     # smoothed; boundaries stay fixed.
     smoothing_coeff = config.smoothing_coeff
     if smoothing_passes > 0:
-        m_alpha = jnp.stack(
-            [_vertical_smoother(m_alpha[:, n], smoothing_coeff,
-                                smoothing_passes, 0, launch_idx)
-             for n in range(num_azimuths)],
-            axis=-1,
-        )
+        m_alpha = _vertical_smoother(
+            m_alpha, smoothing_coeff, smoothing_passes, 0, launch_idx)
         sigma_t = _vertical_smoother(sigma_t, smoothing_coeff,
                                      smoothing_passes, 0, launch_idx)
 

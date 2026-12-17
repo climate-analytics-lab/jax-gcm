@@ -944,7 +944,7 @@ class RunPythonpathPreflightTest(unittest.TestCase):
             try:
                 os.chdir(d)
                 args = self._args(d, "jcm-worktree")   # relative
-                expected_abs = os.path.join(d, "jcm-worktree")
+                expected_abs = os.path.join(os.path.realpath(d), "jcm-worktree")
 
                 def fake_run(cmd, cwd, env, stdout, stderr, check):
                     return subprocess.CompletedProcess(cmd, 0)

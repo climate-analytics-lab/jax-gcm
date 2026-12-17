@@ -129,24 +129,27 @@ outgoing longwave response at 12 h has the wrong sign, and over a week the
 state tangent grows by a factor of 10⁴ where the default grows by tens, which
 is why 0 is the default.
 
-### Cloud cover: the humidity loop at half gain
+### Cloud cover: the state dependence at half weight
 
-The Sundqvist cover is a function of relative humidity, and the two-moment
-scheme condenses towards the cover it is handed. Cover up, condensation up,
-humidity down, cover down: a negative feedback through the humidity whose
-linear gain per 12-minute step is above one wherever the cover ramp is steep.
-The same loop exists through temperature (condensation warms, saturation
-rises, relative humidity falls) and is weaker.
+The Sundqvist cover is rediagnosed from the relative humidity every step, and
+the two-moment scheme condenses towards the cover it is handed. With the exact
+derivative of the cover the tangent of the coupled model grows without bound
+from 6 to 8 h, although the forward model, whose cover is bounded, is stable.
 
-The code therefore treats the inputs of the cover differently:
+The code treats the inputs of the cover differently:
 
 - **Temperature keeps its exact derivative.** It is stable on its own, and it
   carries the response of the cover to a warming.
-- **Humidity and the pressure fields are weighted by 0.5.** Halving the gain
-  of the humidity loop is enough to bound it. Removing it altogether (scale 0)
-  is also stable, but then the cover has no response to the moistening that
+- **Humidity, cloud ice and the pressure fields are weighted by 0.5.** That
+  bounds the tangent for a week. Removing the dependence altogether (scale 0)
+  is also bounded, but then the cover has no response to the moistening that
   accompanies a warming, and its response to SST is too large.
 - **The cover parameters keep their direct derivative** for every setting.
+
+The half weight is an empirical setting: it is a value at which the ensemble
+scores of the coupled model are bounded, and no local property of a cell or a
+column has been found that predicts where the exact derivative could be kept
+([what the growth is not](#the-cover-growth-is-a-property-of-the-coupled-model)).
 
 The measurements behind this choice are in the table of
 [the next section](#how-the-defaults-were-chosen).
@@ -440,7 +443,7 @@ ensemble table):
 
 The fully exact cover (scale 1), measured on the `crt` control, grows from
 6 h. The table is why temperature is treated separately: the humidity
-dependence is the unstable loop, and the response of the cover to a warming is
+dependence is what grows, and the response of the cover to a warming is
 a near-cancellation between its temperature and humidity dependences that a
 single weight on both cannot keep.
 
@@ -458,9 +461,9 @@ from each of two start dates, median tangent, the cover's humidity scale at
 (The SST pairs are water vapour, precipitation, cover, liquid water path and
 longwave on two start dates; the `crt` pairs are cover and liquid water path.)
 At 0.75 the cover response to SST is 1.04, 1.03, 1.14 and 1.69 of the
-finite-amplitude one at 1, 2, 3 and 5 days on one start date, where the
+finite-amplitude one at 1, 2, 3 and 5 days on the 2010-01-01 start, where the
 default gives 1.79, 2.09, 2.00 and 3.00: the overestimate of the default is the
-price of the half gain. But at 0.75 the loop is not bounded for every control
+price of the half weight. But at 0.75 the tangent is not bounded for every control
 and trajectory. The cover response to `crt` on the three trajectories of the
 other start date is −1.4, −10 and +3.2 of the finite-amplitude one at day 1
 and in the hundreds at day 7, where the default gives 0.72, 0.71 and 0.70 at
@@ -468,6 +471,66 @@ day 1; the SST control on that start date loses its water vapour response by
 day 5. The finite-amplitude response itself is linear in the SST offset
 between 0.25 and 3 K at every horizon to 7 days, so the overestimate belongs
 to the tangent and not to the reference.
+
+(the-cover-growth-is-a-property-of-the-coupled-model)=
+**The cover growth is a property of the coupled model.** Three local pictures
+of it were measured on the January state and none predicts the coupled
+behaviour:
+
+- *Not a negative feedback with a gain above one.* The loop "cover up,
+  condensation up, humidity down, cover down", linearised over one step with
+  the exact cover, has a gain above one in 11 of 108,288 cells (2304 columns,
+  one in eight; median gain 0.02 where the cover is between 0.6 and 0.95).
+- *A slow positive loop in single columns.* The one-step map of a column with
+  the exact cover has a leading eigenvalue above 1.03 that is due to the cover
+  in 85 of the 2304 columns (1.03 to 1.76 per step, with a positive Rayleigh
+  quotient in 84). The cells that carry it are mostly upper-tropospheric ice
+  cloud (weighted median 270 hPa and 220 K, about half of the weight between
+  110 and 400 hPa, a fifth of it liquid): more cover, more sublimation
+  weighted by it, a moister cell, more cover. In 11 of the 85 the forward
+  column has the same growth at three amplitudes (finite differences along
+  the mode give 1.140, 1.142 and 1.131 against a derivative of 1.140 in one,
+  and are within 0.5 % in two others); in most of the rest the forward map
+  along the mode is too narrow to compare at those amplitudes. One of the
+  three sits on a shallow part of the ramp, so the steepness of the ramp is
+  not what sets it.
+- *The number of such columns does not rank the settings.* Columns with a
+  leading eigenvalue above 1.03: 175 at scale 1, 118 at the default 0.5, 93 at
+  scale 0, and 90 with the exact derivative everywhere except the cells inside
+  that positive loop. The default is bounded for a week in the coupled model;
+  the last setting, with fewer unstable columns, is not bounded for a day
+  (below).
+
+A single column forced in its boundary layer also gets the price of the half
+weight the other way round from the coupled model. Where its tangent is
+bounded and its response linear, the exact cover gives 0.92 and 0.88 of the
+finite-amplitude cover response at 24 and 60 h (liquid water path 0.90 and
+0.75) and the default 0.32 and 0.41 (0.61 and 0.46): an underestimate, where
+the coupled model's response to SST is overestimated. Under an SST change the
+temperature part of the cover tangent and the rest have opposite signs and
+nearly cancel (summed over the partly cloudy cells of SST-forced columns
+along the default tangent, −153 and +154 at 6 h, together +0.7, and within 5
+to 15 % of each other from 1 h to 24 h), so weighting the second by one half
+leaves a remainder of half the size of either (−76).
+
+**Alternatives to a uniform weight** on the SST control of the 2000-12-31
+start over a week (six tangent trajectories, six finite-difference members;
+19 objective-horizon pairs are resolved). The first two rows keep the
+temperature derivative exact everywhere; the third holds the whole state
+derivative of the cover, temperature included, in the held cells:
+
+| Cover derivative | Pairs informative of 19 | SST → cover at 1, 3, 5, 7 d | Median state-tangent growth at 7 d |
+|---|---|---|---|
+| uniform weight 0.5 (default) | 11 | 1.63, 2.14, 3.06, 5.00 | 33 |
+| exact, relaxed in time towards the carried derivative (memory 0.9) | 9 | 0.32, 0.03, −0.26, −0.40 | 75 |
+| exact, held in the cells whose cover loop is positive (3.3 % of cloudy cells) | 0 | 4.9·10⁵ at day 1; non-finite from 1.8 d | unbounded within day 1 |
+
+A cap on the slope of the cover ramp was measured on the columns only, and
+not taken to the coupled model: a cap on dC/dRH of 10 leaves 77 of the 85
+columns unstable and changes 8 % of cloudy cells, and a cap of 1 leaves 7 and
+changes 88 %, at which point the single-column cover response is 0.17 of the
+finite-amplitude one. No cap stabilises the columns while keeping most cells
+exact.
 
 
 ## What a user has to know
@@ -542,20 +605,49 @@ to the tangent and not to the reference.
 
 - **The ice number of single columns, and with it the outgoing longwave
   flux.** What carries one trajectory's tangent away after two days is, in the
-  events examined, mostly a true sensitivity of the two-moment scheme and not
-  a derivative that a setting can repair. Ice detrained by convection into a
+  events examined, a slope of the two-moment scheme that is real but narrow,
+  next to a response that is genuine, and no setting found separates the two.
+  Ice detrained by convection into a
   layer that holds almost none sets that layer's crystal number, with a
   relative sensitivity of about 30 that the finite difference of the scheme
   reproduces; the crystal number sets the effective radius and the radius the
   longwave emission (removing the ice-number tangent for ten steps takes an
   outgoing-longwave tangent of −4.5 to −0.33, and across a 7-day run the r.m.s.
   ice-number tangent and the size of the longwave tangent have a logarithmic
-  correlation of 0.90). Two further slopes of this kind are equally those of
-  the forward scheme: ice falling into a nearly clear layer whose cover,
-  diagnosed just above the Sundqvist threshold, weights how much of it
-  sublimates (a one-step eigenvalue of 7), and deposition onto a seed of ice
-  in ice-supersaturated air (10⁻¹⁰ kg/kg deposits about a thousand times its
-  own mass within the step). Three kinks keep their reference derivative and
+  correlation of 0.90). About two thirds to four fifths of that excess passes
+  through the effective radius inside the radiation call and the rest through
+  the microphysics of later steps. The slope is narrow: at the column that
+  held 94 % of the squared ice-number tangent in one event, the forward model
+  follows the column's longwave tangent only at about a 10⁻⁵ K change of SST
+  (finite difference over tangent 0.91 at 10⁻⁵ K, 0.19 at 10⁻³ K and 0.02 at
+  10⁻² K, where the tangent would cross the column's whole flux; smaller
+  steps are at single-precision noise), and the global finite-amplitude
+  response between 0.01 and 1 K is a quarter to a fifth of the tangent. That
+  event is one trajectory whose tangent was carried for its first 45 h under
+  an earlier set of derivative settings; carried under the defaults from the
+  start, the same trajectory's longwave tangent at that step is −0.91, not
+  −4.5, and what loses the week-long longwave score under the defaults has
+  not been attributed. The ice-number tangent is nonetheless
+  needed: with it zeroed after every step, or with the detrained crystal
+  number held everywhere, the global longwave tangent of one trajectory has
+  the wrong sign at 12 h and 24 h (+0.12 to +0.15 W m⁻² K⁻¹ against −0.17 and
+  −0.62 from a single pair of runs at ±1 K, and −0.65 from the six-member
+  ensemble at day 1), where the full tangent is 0.85 and 0.67 of that pair.
+  Holding the
+  detrained number only where the receiving layer is nearly empty (resident
+  crystals under 1 % of the sum, 0.2 % of cloudy cells) leaves the week-long
+  scores where they are (SST → longwave 0.62, −14, 0.31 and −4.6 at 1, 3, 5
+  and 7 d against 0.62, −15, 0.29 and −3.8; one `cprcon` pair gained and one
+  lost), so the code has no such hold. Two further slopes of this kind are
+  equally those of the forward scheme: ice falling into a nearly clear layer
+  whose cover, diagnosed just above the Sundqvist threshold, weights how much
+  of it sublimates (a one-step eigenvalue of 7; from the amplitude scan of
+  one such layer applied to the relative cover tangents of all of them, a 1 K
+  SST change is within the kernel's linear range to 50 % for the median
+  layer, at its edge or outside it for about a third of them and off by a
+  factor of five for about 3 %),
+  and deposition onto a seed of ice in ice-supersaturated air (10⁻¹⁰ kg/kg
+  deposits about a thousand times its own mass within the step). Three kinks keep their reference derivative and
   are met occasionally: the clip of the cover seen by falling ice (a one-step
   gain of 13.5 at the event examined), the floor of the riming efficiency
   (19), and melting pinned at the melting point (a factor of two per step over
@@ -564,10 +656,11 @@ to the tangent and not to the reference.
   an SST control or beyond day 3 for `cprcon`. Tracked in #1281; the forward
   formulations behind these slopes are catalogued in #1284.
 - **The cloud response to a state perturbation after the first day.** With the
-  cover's humidity dependence at half gain the tangent overestimates the
+  cover's humidity dependence at half weight the tangent overestimates the
   response of cover and liquid water path to SST by a factor of 2 at day 3 and
   3 to 5 at day 7, in every trajectory. A larger scale removes the
-  overestimate and loses the bound
+  overestimate and loses the bound, and the alternatives to a uniform weight
+  that were measured do worse
   ([the cover scale over a week](#how-the-defaults-were-chosen)). The response
   to the cover's own parameters is not affected: it keeps its direct
   derivative.

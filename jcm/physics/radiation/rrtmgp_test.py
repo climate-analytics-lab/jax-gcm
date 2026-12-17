@@ -6,6 +6,7 @@ to verify structural correctness and reasonable agreement.
 Date: 2025-08-01
 """
 
+import inspect
 import pytest
 import jax
 import numpy as np
@@ -3017,6 +3018,82 @@ class TestRRTMGPColumnMinor(_RRTMGPTermFixture):
         seen, _ = self._solver_used(
             monkeypatch, self._per_column(term), state, diagnostics, forcing)
         assert seen == {"compute_heating_rate"}
+
+    def test_prep_solve_post_composed_by_hand_equals_the_entry_point(
+            self, monkeypatch):
+        """``column_minor_prep`` -> ``column_minor_solve`` -> ``column_minor_post``.
+
+        A run backend swaps only the solve and reuses the other two, so the
+        three must compose to exactly what ``_radiation_col_minor_rrtmgp``
+        returns, on the arguments the term itself passes it.
+        """
+        from jcm.physics.radiation import rrtmgp as rrtmgp_module
+
+        real = rrtmgp_module._radiation_col_minor_rrtmgp
+        calls = []
+
+        def spy(*args, **kwargs):
+            calls.append((args, kwargs))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(rrtmgp_module, "_radiation_col_minor_rrtmgp", spy)
+        term, state, diagnostics, forcing = self._inputs()
+        with jax.disable_jit():
+            term(state, diagnostics, forcing, None)
+        assert calls
+        args, kwargs = calls[0]
+        want_tend, want_diag = real(*args, **kwargs)
+
+        # Positions of ``base_seed`` (21) and ``compute_cre`` (22) in the
+        # entry point's signature; the rest are the preparation's arguments.
+        base_seed, compute_cre = args[21], args[22]
+        prep = rrtmgp_module.column_minor_prep(
+            *args[:21], *args[23:],
+            base_seed=base_seed, solve_geometry=kwargs["solve_geometry"],
+            mcica_score_gradient=kwargs["mcica_score_gradient"])
+        out = rrtmgp_module.column_minor_solve(
+            prep.lib_in, compute_cre=compute_cre,
+            lw_solver=kwargs["lw_solver"], gpt_chunk=kwargs["gpt_chunk"],
+            aerosol_free=kwargs.get("aerosol_free", False))
+        # Post's surface/effective-radius arguments, by the entry point's names.
+        names = list(inspect.signature(real).parameters)
+        by_name = dict(zip(names, args))
+        got_tend, got_diag = rrtmgp_module.column_minor_post(
+            out, prep,
+            *(by_name[k] for k in (
+                "surface_albedo_vis", "surface_albedo_nir",
+                "surface_emissivity", "surface_albedo_vis_dir",
+                "surface_albedo_vis_dif", "surface_albedo_nir_dir",
+                "surface_albedo_nir_dif", "r_eff_liq_um", "r_eff_ice_um")),
+            compute_cre=compute_cre,
+            aerosol_free=kwargs.get("aerosol_free", False))
+        for got, want in ((got_tend, want_tend), (got_diag, want_diag)):
+            for a, b in zip(jax.tree_util.tree_leaves(got),
+                            jax.tree_util.tree_leaves(want)):
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+        assert float(jnp.abs(got_diag.toa_sw_up).max()) > 0.0
+
+        # ``mcica_score_gradient`` adds the two pattern log-probabilities
+        # and nothing else, so a backend whose solve does not take them is
+        # handed the same keys as before unless it asks for the option.
+        score_keys = {"cloud_log_probability_lw_per_gpt",
+                      "cloud_log_probability_sw_per_gpt"}
+        assert not kwargs["mcica_score_gradient"]
+        assert not score_keys & set(prep.lib_in)
+        scored = rrtmgp_module.column_minor_prep(
+            *args[:21], *args[23:],
+            base_seed=base_seed, solve_geometry=kwargs["solve_geometry"],
+            mcica_score_gradient=True)
+        assert set(scored.lib_in) == set(prep.lib_in) | score_keys
+        for band in ("lw", "sw"):
+            mask = scored.lib_in[f"cloud_mask_{band}_per_gpt"]
+            log_p = scored.lib_in[f"cloud_log_probability_{band}_per_gpt"]
+            # One value per g-point and column: ``(n_gpt, nc)`` against the
+            # mask's ``(nlev, n_gpt, nc)``.
+            assert log_p.shape == mask.shape[1:]
+            assert log_p.dtype == jnp.float32
+            assert np.all(np.isfinite(np.asarray(log_p)))
+            assert np.all(np.asarray(log_p) <= 0.0)
 
     def test_every_field_matches_the_per_column_solver(self):
         """Every published field, the aerosol-free twins included."""

@@ -401,6 +401,16 @@ and applies unchanged to any backend. The contract an override must satisfy
 extinction, no Python branching on traced values) is in
 :doc:`design/jam_optics_mode_seam`.
 
+Running on machine-specific kernels
+-----------------------------------
+
+Reach for this if jcm is too slow on your machine and a package of kernels for
+it exists. Installing one is enough: ``Model`` uses it when it supports the
+model. For Apple Silicon there is `jcm-metal
+<https://github.com/climate-analytics-lab/jcm-metal>`_ (a prototype).
+``run.backend=jax`` (``Model(run_backend="jax")``) goes back to the built-in
+loop. To write such a package, see :doc:`design/run_backends`.
+
 Changing a physics parameter between runs
 -----------------------------------------
 

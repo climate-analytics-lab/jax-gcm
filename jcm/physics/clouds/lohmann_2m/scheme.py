@@ -30,6 +30,7 @@ from jcm.physics.diagnostics.moist_air_state import advance_thermo_run
 from jcm.physics.physics_term import PhysicsTerm, TracerSpec
 from jcm.physics_interface import PhysicsState, PhysicsTendency
 from jcm.terrain import TerrainData
+from jcm.utils import scan_unroll
 
 from ..lohmann_2m_params import AerosolFreeFreezing, CloudParams2M
 from ..cloud_utils import (
@@ -1422,6 +1423,7 @@ def cloud_microphysics_2m(
 
     _final_carry, scan_outs = jax.lax.scan(
         _column_level_step, init_carry, scan_inputs,
+        unroll=scan_unroll(cloud_fraction.shape[0]),
     )
     (condensation_rate, deposition_rate, freezing_rate,
      rain_formation, snow_accretion, snow_formation,

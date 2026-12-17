@@ -526,5 +526,42 @@ def test_m7_jam_package_traces_under_x64_without_mixed_dtype_scatters():
         assert jnp.asarray(core_f32._kappa_growth_flat_np).dtype == jnp.float32
 
 
+@pytest.mark.parametrize(
+    "platform, env_x64, want_x64",
+    [
+        ("cpu", None, True),     # unset: float64, as on every backend with it
+        ("mps", None, False),    # unset on Apple Metal, which has no float64
+        ("mps", "1", True),      # an explicit setting always wins
+        ("cpu", "0", False),
+    ],
+)
+def test_core_precision_default_follows_the_backend(
+        monkeypatch, platform, env_x64, want_x64):
+    """An unset ``<PREFIX>_ENABLE_X64`` is float64 except on ``mps``."""
+    import jax
+    import jax.numpy as jnp
+
+    from jcm.physics.aerosol.jam.microphysics.base import ModalMicrophysicsTerm
+
+    monkeypatch.setenv("JAX_PLATFORMS", platform)
+    monkeypatch.delenv("JAM_TEST_ENABLE_X64", raising=False)
+    monkeypatch.delenv("JAM_TEST_CORE_DTYPE", raising=False)
+    if env_x64 is not None:
+        monkeypatch.setenv("JAM_TEST_ENABLE_X64", env_x64)
+    before = bool(jax.config.read("jax_enable_x64"))
+    try:
+        class _Core(ModalMicrophysicsTerm):
+            name = "precision_probe"
+
+            def __init__(self):
+                self.configure_core_execution(env_prefix="JAM_TEST")
+
+        term = _Core()
+        assert term._enable_x64 == want_x64
+        assert (term.working_dtype == jnp.float32) == (not want_x64)
+    finally:
+        jax.config.update("jax_enable_x64", before)
+
+
 if __name__ == "__main__":
     unittest.main()

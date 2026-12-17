@@ -35,10 +35,9 @@ from jcm.physics.aerosol.jam.activation.arg_term import (
 from jcm.physics.aerosol.jam.activation.ham_activation import (
     LL_CRCUT_STRAT,
     PDF_DEFAULT_BINS,
-    PDF_WEIGHT_HOLD,
     POPULATION_HOLD,
     W_SIGMA_MIN,
-    ham_arg,
+    ham_arg_fractions,
     ham_logtail,
     ham_updraft,
     ham_updraft_mean,
@@ -160,6 +159,16 @@ class HamActivation(PhysicsTerm):
         self._nactivpdf = int(nactivpdf)
         self._sigma_g = tuple(m.geom_std_dev for m in spec.modes)
         self._can_activate = tuple(bool(m.can_activate) for m in spec.modes)
+        self._active_indices = tuple(
+            i for i, flag in enumerate(self._can_activate) if flag
+        )
+        # Köhler B reads only activating modes' mass, so only those tracers
+        # are reconstructed from the operator-split view.
+        self._activating_mass_names = tuple(
+            mass_name(sp, m.short)
+            for m in spec.modes if m.can_activate
+            for sp in m.species
+        )
         # mo_ham_m7ctl.f90:419: the count-to-mass-median-radius ratio, used
         # below only to give ARG a per-mode MASS-activated fraction (see
         # __call__'s docstring note) -- ham_activ_abdulrazzak_ghan itself
@@ -227,9 +236,13 @@ class HamActivation(PhysicsTerm):
         from ``_jam_state``, the M7 core's own per-step output -- the same
         source ``ArgActivation`` reads them from.)
         """
-        view = split_view(self._spec, state, diagnostics)
+        view = split_view(
+            self._spec, state, diagnostics, names=self._activating_mass_names
+        )
         mass = {}
         for mode in self._spec.modes:
+            if not mode.can_activate:
+                continue
             for sp in mode.species:
                 key = mass_name(sp, mode.short)
                 if key in view:
@@ -311,33 +324,25 @@ class HamActivation(PhysicsTerm):
                                     w_sigma_min=params.w_sigma_min,
                                     w_scale=params.w_scale)
             esw = saturation_vapor_pressure(state.temperature, phase="water")
-            cdncact, number_frac, _activated_number, _sm, _smax, rc = ham_arg(
-                aer.r_dry, number_vol, a_coef, b_coef, can_activate, sigma_g,
-                w, pwpdf, state.temperature, pressure, state.specific_humidity, esw,
-            )
-            n_total = jnp.sum(jnp.where(can_activate_col, number_vol, 0.0), axis=0)
             # ham_activ_abdulrazzak_ghan never computes a mass-activated
             # fraction itself (ll_numb = .TRUE. throughout), but giving the
             # term the same MASS fraction ArgActivation publishes re-runs
             # ham_logtail's MASS branch (mass_factor = cmedr2mmedr) at the
-            # SAME critical radius rc -- HAM's own technique for turning a
+            # SAME critical radius -- HAM's own technique for turning a
             # number-tail fraction into a mass-tail one at a critical
             # radius, exactly as ``ic_scav_nuc`` (mo_ham_wetdep.f90:684-795)
             # already does for in-cloud nucleation scavenging: it calls
             # ham_m7_logtail twice at the SAME rcritrad, once with
             # ll_trac_phase = .TRUE. (number) and once .FALSE. (mass).
-            cmedr2mmedr = mode_col(jnp.asarray(self._cmedr2mmedr), ndim_cell)[
-                :, jnp.newaxis, ...]
-            ln_sigma = mode_col(jnp.log(sigma_g), ndim_cell)[:, jnp.newaxis, ...]
-            r_dry_w = aer.r_dry[:, jnp.newaxis, ...]
-            fracn_mass = ham_logtail(r_dry_w, rc, ln_sigma, mass_factor=cmedr2mmedr)
-            top = jnp.sum(fracn_mass * pwpdf[jnp.newaxis, ...], axis=1)
-            bot = jnp.sum(pwpdf, axis=0)
-            mass_frac = jnp.where(
-                can_activate_col,
-                masked_divide(top, bot, hold=PDF_WEIGHT_HOLD),
-                0.0,
+            # ``ham_arg_fractions`` evaluates both per activating mode.
+            cdncact, number_frac, mass_frac = ham_arg_fractions(
+                aer.r_dry, number_vol, a_coef, b_coef, self._active_indices,
+                self._sigma_g, self._cmedr2mmedr, w, pwpdf, state.temperature,
+                pressure, state.specific_humidity, esw,
             )
+            n_total = jnp.zeros_like(cdncact)
+            for idx in self._active_indices:
+                n_total = n_total + number_vol[idx]
 
         # ``aero_scale``: the one place the activated number is scaled; the
         # published keys below and the fraction derived from it all read it.

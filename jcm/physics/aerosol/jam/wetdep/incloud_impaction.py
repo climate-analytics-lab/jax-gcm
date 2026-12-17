@@ -67,6 +67,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from jcm.physics.aerosol.jam.wetdep.ham_below_cloud import searchsorted_floor
 from jcm.physics.aerosol.jam.wetdep.incloud_impaction_tables import (
     CAERORAD_UM,
     CDROPRAD_UM,
@@ -141,7 +142,7 @@ def _aerosol_nodes(mr_um, variant):
     mr = jax.lax.stop_gradient(mr_um)
     live = mr > _ZEPS
     if variant != "ham_r7492":
-        lower = jnp.searchsorted(jnp.asarray(CAERORAD_UM), mr, side="right") - 1
+        lower = searchsorted_floor(jnp.asarray(CAERORAD_UM), mr)
         i1 = jnp.where(live, jnp.clip(lower, 0, 59), 0).astype(jnp.int32)
         return i1, jnp.where(live, i1 + 1, 0).astype(jnp.int32)
     z = jnp.floor(3.0 * (jnp.log(1.0e4 * jnp.where(live, mr, 1.0))

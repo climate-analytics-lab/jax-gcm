@@ -192,6 +192,25 @@ def cmedr2mmedr(geom_std_dev: float) -> float:
     return math.exp(3.0 * math.log(geom_std_dev) ** 2)
 
 
+def searchsorted_floor(nodes: jnp.ndarray, x: jnp.ndarray) -> jnp.ndarray:
+    """``jnp.searchsorted(nodes, x, side='right') - 1`` as an unrolled bisection.
+
+    The ``ceil(log2(len(nodes) + 1))`` steps are plain elementwise
+    compare-and-select, which XLA fuses into one kernel; ``jnp.searchsorted``
+    instead runs a per-element loop that is several times slower on the table
+    sizes used here. The indices are identical for any ascending 1-D ``nodes``.
+    """
+    n = int(nodes.shape[0])
+    lo = jnp.full(x.shape, -1, dtype=jnp.int32)
+    hi = jnp.full(x.shape, n, dtype=jnp.int32)
+    for _ in range(n.bit_length()):
+        mid = jnp.clip((lo + hi) >> 1, 0, n - 1)
+        ge = x >= nodes[mid]
+        lo = jnp.where(ge, mid, lo)
+        hi = jnp.where(ge, hi, mid)
+    return lo
+
+
 def aerosol_radius_bin(mr_m: jnp.ndarray, caerorad=None, variant: str = "ham"
                        ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Aerosol wet-radius bin pair (``mo_ham_wetdep.f90:264-284``).
@@ -212,7 +231,7 @@ def aerosol_radius_bin(mr_m: jnp.ndarray, caerorad=None, variant: str = "ham"
     if variant == "ham":
         if caerorad is None:
             caerorad = default_croft_tables().caerorad
-        lower = jnp.searchsorted(caerorad, mr_um, side="right") - 1
+        lower = searchsorted_floor(jnp.asarray(caerorad), mr_um)
         idx1 = jnp.where(live, jnp.clip(lower, 0, 59), 0).astype(jnp.int32)
         idx2 = jnp.where(live, idx1 + 1, 0).astype(jnp.int32)
         return idx1, idx2

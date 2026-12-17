@@ -16,6 +16,7 @@ from jax import lax
 from typing import Tuple
 
 import jcm.constants as c
+from jcm.utils import scan_unroll
 from jcm.guarded_math import clamped_divide, guarded_sqrt, held_below, masked_divide
 from jcm.physics.thermodynamics import moist_isobaric_heat_capacity
 from .tiedtke_nordeng import ConvectionParameters, ConvectionTendencies
@@ -391,11 +392,14 @@ def convective_precip_fluxes(
         zrfl = zrfl + zsnmlt
         return (zrfl, zsfl), (zsnmlt, zrfl, zsfl)
 
+    _unroll = scan_unroll(nlev)
+
     def run_partition(dn):
         gen = pdmfup + dn
         return lax.scan(
             partition_step, (jnp.zeros(()), jnp.zeros(())),
             (gen, temperature, humidity, dp_lev),
+            unroll=_unroll,
         )
 
     # ECHAM's own (unclipped) trajectory: whether the column needs any
@@ -436,7 +440,9 @@ def convective_precip_fluxes(
             def step(remaining, a):
                 take = jnp.minimum(remaining, a)
                 return remaining - take, take
-            _, forgiven = lax.scan(step, deficit, jnp.flip(avail, axis=0))
+            _, forgiven = lax.scan(
+                step, deficit, jnp.flip(avail, axis=0), unroll=_unroll,
+            )
             return jnp.flip(forgiven, axis=0)
 
         forgive = allocate(avail_rain, deficit_rain) + allocate(
@@ -541,6 +547,7 @@ def convective_precip_fluxes(
     zpsubcl_final, (zdrfl_per_level, zpsubcl_sav) = lax.scan(
         evap_step, prfl + psfl,
         (k_idx, qs_env, humidity, dp_lev, cevapcu, zcucov_lev),
+        unroll=_unroll,
     )
     pdmfup_adj = pdmfup + zdrfl_per_level  # negative increments (cuflx 437)
 
