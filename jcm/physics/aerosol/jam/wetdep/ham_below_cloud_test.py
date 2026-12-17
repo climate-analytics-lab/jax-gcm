@@ -222,3 +222,19 @@ def test_aerosol_radius_bin_defaults_to_the_packaged_axis():
         explicit = aerosol_radius_bin(mr, load_croft_tables().caerorad)
         for a, b in zip(default, explicit):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_searchsorted_floor_matches_jnp_searchsorted():
+    """The unrolled bisection gives ``searchsorted(side='right') - 1`` exactly."""
+    from jcm.physics.aerosol.jam.wetdep.ham_below_cloud import searchsorted_floor
+
+    nodes = np.asarray(load_croft_tables().caerorad, dtype=np.float32)
+    rng = np.random.default_rng(0)
+    x = np.concatenate([
+        rng.uniform(0.0, 1.2 * nodes[-1], 5000).astype(np.float32),
+        nodes, np.nextafter(nodes, np.float32(0.0)), np.nextafter(nodes, np.float32(1e9)),
+        [-1.0, 0.0, nodes[0] * 0.5, nodes[-1] * 10.0],
+    ]).astype(np.float32)
+    want = np.searchsorted(nodes, x, side="right") - 1
+    got = np.asarray(searchsorted_floor(jax.numpy.asarray(nodes), jax.numpy.asarray(x)))
+    np.testing.assert_array_equal(got, want)

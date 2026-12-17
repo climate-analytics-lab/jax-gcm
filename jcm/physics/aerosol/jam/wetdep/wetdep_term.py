@@ -139,6 +139,7 @@ from jcm.physics.aerosol.jam.wetdep.stratiform_fractions import (
 from jcm.physics.convection import record as convection_record
 from jcm.physics.convection.tracer_transport import release_scavenged
 from jcm.physics.physics_term import PhysicsTendency, PhysicsTerm
+from jcm.utils import scan_unroll
 
 # In-updraft condensate [kg/kg] at and below which the convective in-cloud
 # scavenging rate is zero (an updraft carrying no condensate), and below which
@@ -679,7 +680,7 @@ def reinjection_budget(
         carried = incoming - released + s_form_k
         return carried, released
 
-    k, _, ncols = scavenged_below.shape
+    k, nlev, ncols = scavenged_below.shape
     surface, released = jax.lax.scan(
         step,
         jnp.zeros((k, ncols), scavenged_below.dtype),
@@ -688,6 +689,7 @@ def reinjection_budget(
             jnp.moveaxis(scavenged_formed, 1, 0),
             evap_fraction,
         ),
+        unroll=scan_unroll(nlev),
     )
     return jnp.moveaxis(released, 0, 1), surface
 
@@ -715,12 +717,13 @@ class WetScavenging(PhysicsTerm):
     # post-cloud block, only when the population prognoses a cloud-borne
     # phase (jax-gcm#673). The HAM schemes' stratiform inputs
     # (``precip_cover``/``pfrain``/``pfsnow``, and ``activated_cdnc`` for
-    # ``nucleation_activation="ham_arg"``) are read only by the
+    # ``nucleation_activation="ham_arg"``) and the 2M in-cloud radii
+    # (``reffl``/``reffi``, for in-cloud impaction) are read only by the
     # configurations that need them; ``__init__`` adds each to the
     # instance's ``requires``, so ``_validate_ordering`` enforces them there.
     optional_requires: ClassVar[tuple[str, ...]] = (
         "convection", "_jam_activation", "_conv_scav_flux", LIQUID_SHARE_KEY,
-        "precip_cover", "pfrain", "pfsnow", "activated_cdnc",
+        "precip_cover", "pfrain", "pfsnow", "activated_cdnc", "reffl", "reffi",
     )
 
     def __init__(

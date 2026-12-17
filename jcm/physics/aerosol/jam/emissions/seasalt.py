@@ -406,6 +406,29 @@ class SeaSaltEmissions(PhysicsTerm):
             # flattening treats it as data, not a static attribute (unlike
             # Gong's self._fac, which holds only plain Python floats).
             self._long = nnx.data(long_bin_geometry(density))
+            # The bin sums that do not depend on SST are reduced once here:
+            # the SST correction is linear in the per-bin band coefficients,
+            # so ``sum_bin size_factor·coef·{1, particle_mass}`` over each
+            # mode's bins (``as_mask`` / ``cs_mask``) is a (4, 3, 2) table
+            # [number_as, number_cs, mass_as, mass_cs] x band x anchor, and
+            # the per-column work is three band evaluations on that table.
+            g0 = self._long
+            sf = np.asarray(g0.size_factor, dtype=np.float64)
+            pm = np.asarray(g0.particle_mass, dtype=np.float64)
+            bc = np.asarray(g0.band_coeffs, dtype=np.float64)
+            am = np.asarray(g0.as_mask, dtype=bool)
+            cm = np.asarray(g0.cs_mask, dtype=bool)
+            sf_bc = sf[None, None, :] * bc  # (3, 2, nbin)
+            bsums = np.stack(
+                [
+                    np.sum(np.where(am, sf_bc, 0.0), axis=-1),
+                    np.sum(np.where(cm, sf_bc, 0.0), axis=-1),
+                    np.sum(np.where(am, sf_bc * pm, 0.0), axis=-1),
+                    np.sum(np.where(cm, sf_bc * pm, 0.0), axis=-1),
+                ],
+                axis=0,
+            )  # (4, 3, 2)
+            self._long_band_sums = nnx.data(jnp.asarray(bsums))
         else:
             raise ValueError(
                 f"Unknown sea-salt scheme {scheme!r}; choose 'gong' or 'long'.")
@@ -436,42 +459,44 @@ class SeaSaltEmissions(PhysicsTerm):
         ``(nbin, ncols)`` array built here, not a precomputed per-class
         constant; see :func:`long_bin_geometry`.
         """
-        g = self._long
         p = self.params.get_value()
         wind_factor = _LONG_P0 * u10 ** p.wind_exponent_long          # (ncols,)
-        size_wind = g.size_factor[:, None] * wind_factor[None, :]     # (nbin, ncols)
-
-        sst_b = sst[None, :]                                          # (1, ncols)
+        bs = jnp.asarray(self._long_band_sums, dtype=sst.dtype)       # (4, 3, 2)
         t1, t2, t3, t4 = _LONG_SST_ANCHORS
-        corr1_a, corr2_a = g.band_coeffs[0, 0][:, None], g.band_coeffs[0, 1][:, None]
-        corr1_b, corr2_b = g.band_coeffs[1, 0][:, None], g.band_coeffs[1, 1][:, None]
-        corr1_c, corr2_c = g.band_coeffs[2, 0][:, None], g.band_coeffs[2, 1][:, None]
         # The native divisors are the independent literals 7./1.e1/1.e1 (both
         # exact in float32, mo_ham_m7_emi_seasalt.f90:1009/1025/1042), NOT
-        # (t2-t1) etc. computed from the now-float32-rounded anchors above --
+        # (t2-t1) etc. computed from the float32-rounded anchors above --
         # those two differ by ~1e-8 relative, since e.g. float32(278.15) -
         # float32(271.15) is not exactly 7.0.
-        band1 = (corr1_a * (t2 - sst_b) + corr2_a * (sst_b - t1)) / 7.0
-        band2 = (corr1_b * (t3 - sst_b) + corr2_b * (sst_b - t2)) / 10.0
-        band3 = (corr1_c * (t4 - sst_b) + corr2_c * (sst_b - t3)) / 10.0
+        b1 = (
+            bs[:, 0, 0:1] * (t2 - sst[None, :])
+            + bs[:, 0, 1:2] * (sst[None, :] - t1)
+        ) / 7.0
+        b2 = (
+            bs[:, 1, 0:1] * (t3 - sst[None, :])
+            + bs[:, 1, 1:2] * (sst[None, :] - t2)
+        ) / 10.0
+        b3 = (
+            bs[:, 2, 0:1] * (t4 - sst[None, :])
+            + bs[:, 2, 1:2] * (sst[None, :] - t3)
+        ) / 10.0
         # Exactly one band applies per column (its own MERGE in the Fortran);
         # summing the three masked terms reproduces that selection.
-        sst_corr = (jnp.where(sst_b <= t2, band1, 0.0)
-                    + jnp.where((sst_b > t2) & (sst_b <= t3), band2, 0.0)
-                    + jnp.where(sst_b > t3, band3, 0.0))
-
+        m1 = (sst <= t2)[None, :]
+        m2 = ((sst > t2) & (sst <= t3))[None, :]
+        m3 = (sst > t3)[None, :]
         # The native routine multiplies each bin's `fi` by `zseafrac` inside
         # the per-bin accumulation (mo_ham_m7_emi_seasalt.f90:1062-1075);
         # since zseafrac does not vary across bins, applying it once after
-        # the bin sum is the same sum in exact arithmetic and differs only
-        # by ~300-term floating-point reassociation (operation order).
-        fi = size_wind * sst_corr                                     # (nbin, ncols)
-        as_fi = jnp.where(g.as_mask[:, None], fi, 0.0)
-        cs_fi = jnp.where(g.cs_mask[:, None], fi, 0.0)
-        number_as = jnp.sum(as_fi, axis=0) * seafrac
-        number_cs = jnp.sum(cs_fi, axis=0) * seafrac
-        mass_as = jnp.sum(as_fi * g.particle_mass[:, None], axis=0) * seafrac
-        mass_cs = jnp.sum(cs_fi * g.particle_mass[:, None], axis=0) * seafrac
+        # the bin sum (here folded into the column factor with the wind
+        # term) is the same sum in exact arithmetic and differs only by
+        # floating-point reassociation (operation order).
+        tot = (
+            jnp.where(m1, b1, 0.0)
+            + jnp.where(m2, b2, 0.0)
+            + jnp.where(m3, b3, 0.0)
+        ) * (wind_factor * seafrac)[None, :]
+        number_as, number_cs, mass_as, mass_cs = tot[0], tot[1], tot[2], tot[3]
         return mass_as, mass_cs, number_as, number_cs
 
     def __call__(self, state, diagnostics, forcing, terrain):

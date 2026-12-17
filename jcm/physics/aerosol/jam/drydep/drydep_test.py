@@ -152,6 +152,44 @@ class DryDepTermTest(unittest.TestCase):
             np.asarray(diagnostics[CARRY_KEY][cb_key]),
         )
 
+    def test_flux_keys_are_the_column_integral_of_the_removal(self):
+        """``dry_*`` / ``turb_dry_du`` equal the column integral of what the
+        term removes (tendency plus the cloud-borne carry change), and the
+        removal acts on the working value left by the running tendency.
+        """
+        from jcm.physics.aerosol.jam.cloud_borne_store import CARRY_KEY, mirror_names
+        from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
+            accumulate_deposition_fluxes)
+
+        state, diagnostics, spec, mass_name = self._setup()
+        dt = 1800.0
+        run = {nm: jnp.full_like(v, -2.0e-13) for nm, v in state.tracers.items()}
+        diagnostics = {**diagnostics, "_dt_seconds": dt,
+                       "_tendency_run": {"tracers": run}}
+        tend, out = SlinnDryDeposition(split_fluxes=True)(
+            state, diagnostics, None, None)
+        removal = dict(tend.tracers)
+        for nm in mirror_names(spec):
+            removal[nm] = (out[CARRY_KEY][nm] - diagnostics[CARRY_KEY][nm]) / dt
+        want = accumulate_deposition_fluxes(
+            {}, removal, diagnostics["air_density"], diagnostics["layer_thickness"],
+            kind="dry")
+        want_turb = accumulate_deposition_fluxes(
+            {}, removal, diagnostics["air_density"], diagnostics["layer_thickness"],
+            kind="turb_dry")
+        for key, val in {**want, **want_turb}.items():
+            np.testing.assert_allclose(
+                np.asarray(out[key]), np.asarray(val), rtol=2e-5, atol=1e-30,
+                err_msg=key)
+        # The working value is the step-start value plus dt * the running tendency.
+        key = mass_name(spec.modes[0].species[0], spec.modes[0].short)
+        base = diagnostics["_dt_seconds"] * run[key][-1] + state.tracers[key][-1]
+        no_run = {k: v for k, v in diagnostics.items() if k != "_tendency_run"}
+        tend0, _ = SlinnDryDeposition()(state, no_run, None, None)
+        np.testing.assert_allclose(
+            np.asarray(tend.tracers[key][-1] / tend0.tracers[key][-1]),
+            np.asarray(base / state.tracers[key][-1]), rtol=1e-5)
+
     def test_uses_vertical_diffusion_ustar_when_present(self):
         from jcm.physics.vertical_diffusion.tte_tke.vertical_diffusion_types import (
             VerticalDiffusionData,

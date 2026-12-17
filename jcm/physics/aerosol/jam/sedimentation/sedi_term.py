@@ -249,7 +249,7 @@ class StokesSedimentation(PhysicsTerm):
 
         q_stack = jnp.stack(q_list)            # (K, nlev, ncols)
         v_stack = jnp.stack(v_list)            # (K, nlev, ncols)
-        dq_stack, _ = jax.vmap(
+        dq_stack, surf_flux = jax.vmap(
             sediment_column, in_axes=(0, 0, None, None),
         )(q_stack, v_stack, air_density, dz)
         tracer_tends = {nm: dq_stack[k] for k, nm in enumerate(names)}
@@ -261,24 +261,44 @@ class StokesSedimentation(PhysicsTerm):
             specific_humidity=jnp.zeros_like(state.specific_humidity),
             tracers=tracer_tends,
         )
-        # AeroCom deposition fluxes (jax-gcm#581): this term's removal,
-        # column-integrated, accumulated onto the per-step-reset keys.
+        # AeroCom deposition fluxes (jax-gcm#581): the column integral of the
+        # removal tendency, accumulated onto the per-step-reset keys. The donor
+        # cell telescopes (what leaves a layer enters the one below), so that
+        # integral is exactly the flux out of the lowest layer,
+        # ``surf_flux[k] == -sum_lev(dq_dt * rho * dz)``, without 3-D column sums.
         from jcm.physics.aerosol.jam.emissions.flux_diagnostic import (
-            accumulate_deposition_fluxes)
-        diagnostics = accumulate_deposition_fluxes(
-            diagnostics, tracer_tends,
-            diagnostics["air_density"], diagnostics["layer_thickness"],
-            kind="dry")
-        if self._split_fluxes:
-            diagnostics = accumulate_deposition_fluxes(
-                diagnostics, tracer_tends,
-                diagnostics["air_density"], diagnostics["layer_thickness"],
-                kind="sed")
+            DEPOSITED_SPECIES,
+            SPLIT_SPECIES,
+            _species_of,
+        )
+        horiz = air_density.shape[1:]
+        f_dtype = air_density.dtype
+        zero_2d = jnp.zeros(horiz, dtype=f_dtype)
+        sp_totals: dict[str, jnp.ndarray] = {}
         # Separate the dust dry sinks so lifetime changes can be attributed
         # to settling versus surface collection rather than to their sum.
-        diagnostics = {**diagnostics, "sed_du": -sum([
-            jnp.sum(tend * air_density * dz, axis=0)
-            for name, tend in tracer_tends.items()
-            if name.startswith(("m_du_", "mc_du_"))
-        ], jnp.zeros_like(air_density[0]))}
-        return tendency, diagnostics
+        sed_du = zero_2d
+        for k, nm in enumerate(names):
+            sf_k = surf_flux[k]
+            sp = _species_of(nm)
+            if sp is not None and sp in DEPOSITED_SPECIES:
+                sp_totals[sp] = sp_totals[sp] + sf_k if sp in sp_totals else sf_k
+            if nm.startswith(("m_du_", "mc_du_")):
+                sed_du = sed_du + sf_k
+
+        out_diag = dict(diagnostics)
+        for sp in DEPOSITED_SPECIES:
+            dkey = f"dry_{sp}"
+            prev = out_diag.get(dkey)
+            if prev is None:
+                prev = zero_2d
+            out_diag[dkey] = prev + sp_totals.get(sp, zero_2d)
+        if self._split_fluxes:
+            for sp in SPLIT_SPECIES:
+                skey = f"sed_{sp}"
+                prev = out_diag.get(skey)
+                if prev is None:
+                    prev = zero_2d
+                out_diag[skey] = prev + sp_totals.get(sp, zero_2d)
+        out_diag["sed_du"] = sed_du
+        return tendency, out_diag

@@ -18,6 +18,7 @@ from jcm.physics.aerosol.jam.activation.ham_activation import (
     _CN_THRSH,
     _m7_cumulative_normal,
     ham_arg,
+    ham_arg_fractions,
     ham_logtail,
     ham_updraft,
     koehler_ab,
@@ -305,6 +306,80 @@ class HamArgTest(unittest.TestCase):
                         tile(jnp.asarray([5.0e-3]), 3), tile(jnp.asarray([1000.0]), 3))
         for i in range(3):
             np.testing.assert_allclose(np.asarray(out3[0][i:i + 1]), np.asarray(out1[0]))
+
+
+class HamArgFractionsTest(unittest.TestCase):
+    """``ham_arg_fractions`` (production) is ``ham_arg`` plus the mass tail.
+
+    ``HamActivation`` evaluates only the activating modes, one at a time, to
+    keep the ``(n_modes, n_w, *cell)`` critical radius out of memory; the
+    result must be what ``ham_arg`` and ``ham_logtail``'s mass branch at the
+    same critical radius give.
+    """
+
+    sigma_g = (1.59, 1.59, 2.0)
+    cmedr2mmedr = (1.4, 1.5, 2.1)
+    can_activate = (True, True, False)
+
+    def _inputs(self):
+        rng = np.random.default_rng(3)
+        n = 12
+        r_dry = jnp.asarray(rng.uniform(0.02e-6, 0.5e-6, (3, n)), jnp.float32)
+        number_vol = jnp.asarray(rng.uniform(1.0e6, 5.0e8, (3, n)), jnp.float32)
+        a = jnp.asarray(rng.uniform(0.5e-9, 2.0e-9, (3, n)), jnp.float32)
+        b = jnp.asarray(rng.uniform(0.1, 0.9, (3, n)), jnp.float32)
+        # Two cells below cthomi (238.15 K), where activation is off.
+        t = jnp.asarray(np.r_[rng.uniform(250.0, 300.0, n - 2), 230.0, 235.0], jnp.float32)
+        p = jnp.asarray(rng.uniform(5.0e4, 1.0e5, n), jnp.float32)
+        q = jnp.asarray(rng.uniform(1.0e-3, 1.5e-2, n), jnp.float32)
+        esw = jnp.asarray(611.2 * np.exp(17.62 * (np.asarray(t) - 273.15)
+                                         / (np.asarray(t) - 30.03)), jnp.float32)
+        w, pwpdf = ham_updraft(
+            jnp.asarray(rng.uniform(0.0, 1.0, n), jnp.float32),
+            jnp.asarray(rng.uniform(-10.0, 10.0, n), jnp.float32),
+            jnp.ones((n,), jnp.float32), 0.0, 0.7, n_pdf_bins=4)
+        return r_dry, number_vol, a, b, w, pwpdf, t, p, q, esw
+
+    def _reference(self, r_dry, number_vol, a, b, w, pwpdf, t, p, q, esw):
+        can = jnp.asarray(self.can_activate)
+        cdncact, number_frac, _, _, _, rc = ham_arg(
+            r_dry, number_vol, a, b, can, jnp.asarray(self.sigma_g), w, pwpdf,
+            t, p, q, esw)
+        ln_sigma = jnp.log(jnp.asarray(self.sigma_g))[:, None, None]
+        mass_tail = ham_logtail(r_dry[:, None], rc, ln_sigma,
+                                mass_factor=jnp.asarray(self.cmedr2mmedr)[:, None, None])
+        bot = jnp.sum(pwpdf, axis=0)
+        mass_frac = jnp.where(
+            can[:, None],
+            jnp.where(bot > 0.0, jnp.sum(mass_tail * pwpdf[None], axis=1)
+                      / jnp.where(bot > 0.0, bot, 1.0), 0.0),
+            0.0)
+        return cdncact, number_frac, mass_frac
+
+    def _fractions(self, r_dry, number_vol, a, b, w, pwpdf, t, p, q, esw):
+        active = tuple(i for i, c in enumerate(self.can_activate) if c)
+        return ham_arg_fractions(r_dry, number_vol, a, b, active, self.sigma_g,
+                                 self.cmedr2mmedr, w, pwpdf, t, p, q, esw)
+
+    def test_matches_ham_arg_and_the_mass_tail(self):
+        args = self._inputs()
+        ref = self._reference(*args)
+        got = self._fractions(*args)
+        self.assertGreater(float(jnp.max(ref[0])), 0.0)
+        for want, have in zip(ref, got):
+            np.testing.assert_allclose(np.asarray(have), np.asarray(want),
+                                       rtol=2e-5, atol=1e-6 * float(jnp.max(want) or 1.0))
+        np.testing.assert_array_equal(np.asarray(got[1][2]), 0.0)
+
+    def test_gradients(self):
+        from jcm.testing import check_gradients
+
+        r_dry, number_vol, a, b, w, pwpdf, t, p, q, esw = self._inputs()
+
+        def f(number_vol, r_dry, w):
+            return self._fractions(r_dry, number_vol, a, b, w, pwpdf, t, p, q, esw)
+
+        check_gradients(f, (number_vol, r_dry, w), rtol=5e-2)
 
 
 class LinLeaitchTest(unittest.TestCase):
