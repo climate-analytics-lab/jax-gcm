@@ -740,3 +740,259 @@ def test_monitor_examines_each_leaf_in_its_own_precision():
     assert m.dtype == np.float64
     np.testing.assert_allclose(m[0], [3.0e40, np.sqrt(5.0e80), 1.0], rtol=1e-12)
     np.testing.assert_allclose(m[1], [2.0, 2.0, 1.0], rtol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# pin_meteorology and Rollout.primal_pinned: the forward map of the cut
+# ---------------------------------------------------------------------------
+
+
+def _float0_or(tree, fn):
+    """``fn(leaf)`` on float leaves and ``float0`` zeros on the others."""
+    return jax.tree_util.tree_map(
+        lambda a: fn(a) if S._is_float(a)
+        else np.zeros(np.shape(a), jax.dtypes.float0), tree)
+
+
+def _random_tangent(tree, seed):
+    rng = np.random.default_rng(seed)
+    return _float0_or(tree, lambda a: jnp.asarray(
+        rng.standard_normal(np.shape(a)), jnp.asarray(a).dtype))
+
+
+def _float_leaves(tree):
+    return [x for x in jax.tree_util.tree_leaves(tree) if S._is_float(x)]
+
+
+def _coupled_anchor_model():
+    """Build the anchor toy with its two tracers declared one coupled group."""
+    class Coupled(type(_anchor_toy_term())):
+        def coupled_tracers(self):
+            return (("toy_kept", "toy_other"),)
+
+    model = Model(coords=_coords(), physics=speedy_physics() + Coupled())
+    return model, *model.bootstrap_state()
+
+
+def _pin_cut_pairs(model, keep_tracers, close):
+    _, detach, detach_c = S.fixed_meteorology(
+        model, keep_terms="all", keep_tracers=keep_tracers,
+        close_coupled_tracers=close)
+    pin, pin_c = S.pin_meteorology(
+        model, keep_tracers=keep_tracers, close_coupled_tracers=close)
+    return detach, detach_c, pin, pin_c
+
+
+@pytest.mark.parametrize("coupled, close", [(False, True), (True, True),
+                                            (True, False)])
+def test_pin_and_cut_select_the_same_leaves(anchor_model, coupled, close):
+    """Derivative of the pin: its own argument is the cut, the reference the rest.
+
+    On random tangents of the state and of the carry (the closure of a
+    coupled group included, and switched off), the own-argument derivative of
+    the pin equals the cut's, and the two derivatives of the pin add up to the
+    identity map on every float leaf.
+    """
+    if coupled:
+        model, x, c = _coupled_anchor_model()
+    else:
+        model, _, x, c = anchor_model
+    detach, detach_c, pin, pin_c = _pin_cut_pairs(model, ("toy_kept",), close)
+    ref_x = jax.tree_util.tree_map(lambda a: a * 1.5 if S._is_float(a) else a, x)
+    ref_c = jax.tree_util.tree_map(lambda a: a * 1.5 if S._is_float(a) else a, c)
+    for own, ref, cut, pinned in ((x, ref_x, detach, pin), (c, ref_c, detach_c, pin_c)):
+        t_own = _random_tangent(own, 1)
+        _, d_cut = jax.jvp(cut, (own,), (t_own,))
+        _, d_own = jax.jvp(lambda a: pinned(a, ref), (own,), (t_own,))
+        _, d_ref = jax.jvp(lambda r: pinned(own, r), (ref,), (t_own,))
+        for a, b in zip(_float_leaves(d_cut), _float_leaves(d_own)):
+            np.testing.assert_array_equal(a, b)
+        for a, b, t in zip(_float_leaves(d_own), _float_leaves(d_ref),
+                           _float_leaves(t_own)):
+            np.testing.assert_array_equal(a + b, t)
+        assert any(float(jnp.abs(a).max()) > 0 for a in _float_leaves(d_own))
+        assert any(float(jnp.abs(a).max()) > 0 for a in _float_leaves(d_ref))
+        # Values: the cut leaves are the reference's, the rest the run's own.
+        out = pinned(own, ref)
+        assert jax.tree_util.tree_structure(out) == jax.tree_util.tree_structure(own)
+    if coupled:
+        # The coupled group is kept whole by the pin exactly when the cut keeps it.
+        kept_by_pin = float(jnp.abs(jax.jvp(
+            lambda a: pin(a, ref_x), (x,), (_random_tangent(x, 3),))[1]
+            .tracers["toy_other"]).max()) > 0
+        assert kept_by_pin is close
+
+
+def test_pin_carry_replaces_only_the_cut_entries(anchor_model):
+    from jcm.physics_interface import POST_PHYSICS_STATE_KEY
+
+    model, _, _, carry = anchor_model
+    _, pin_c = S.pin_meteorology(model, keep_tracers=("toy_kept",))
+    ref = jax.tree_util.tree_map(
+        lambda a: a + 1 if S._is_float(a) else a, carry)
+    out = pin_c(carry, ref)
+    assert _same(out["_prev_step"], ref["_prev_step"])
+    anchor, ref_anchor = out[POST_PHYSICS_STATE_KEY], ref[POST_PHYSICS_STATE_KEY]
+    assert _same(anchor["temperature"], ref_anchor["temperature"])
+    assert _same(anchor["tracers"]["toy_other"], ref_anchor["tracers"]["toy_other"])
+    assert _same(anchor["tracers"]["toy_kept"],
+                 carry[POST_PHYSICS_STATE_KEY]["tracers"]["toy_kept"])
+    # Every other entry is the run's own.
+    others = [k for k in carry if k not in ("_prev_step", POST_PHYSICS_STATE_KEY)]
+    assert others
+    assert all(_same(out[k], carry[k]) for k in others)
+    assert pin_c("not a dict", ref) == "not a dict"
+    with pytest.raises(ValueError, match="Unknown tracers"):
+        S.pin_meteorology(model, keep_tracers=("nope",))
+
+
+@pytest.fixture(scope="module")
+def gain_setup():
+    """SPEEDY plus a kept tracer whose tendency is ``gain`` times the
+    temperature anomaly (of the state and of the carried anchor).
+
+    The control is ``(gain, SST offset)``: ``gain`` acts on the kept tracer
+    within a step, and the SST offset only through the meteorology, which a
+    fixed-meteorology tangent leaves out and a free finite difference contains.
+    """
+    from typing import ClassVar
+
+    from flax import struct
+
+    from jcm.physics.physics_term import PhysicsTerm, TracerSpec
+    from jcm.physics_interface import POST_PHYSICS_STATE_KEY, PhysicsTendency
+
+    @struct.dataclass
+    class GainParameters:
+        gain: jnp.ndarray = 1.0
+
+    class GainTerm(PhysicsTerm):
+        name: ClassVar[str] = "toy_gain"
+        category: ClassVar[str] = "toy_gain"
+        requires: ClassVar[tuple[str, ...]] = ()
+        provides: ClassVar[tuple[str, ...]] = ()
+        requires_post_physics_fields: ClassVar[tuple[str, ...]] = (
+            "temperature", "toy_kept")
+
+        def __init__(self):
+            self.params = nnx.Param(GainParameters())
+
+        @classmethod
+        def required_tracers(cls):
+            return (TracerSpec("toy_kept"),)
+
+        def __call__(self, state, diagnostics, forcing, terrain):
+            anchor = diagnostics.get(POST_PHYSICS_STATE_KEY)
+            if anchor is None:  # the structural probe that builds the carry
+                zeros = jnp.zeros_like(state.temperature)
+                anchor = {"temperature": zeros, "tracers": {"toy_kept": zeros}}
+            anomaly = (state.temperature - 250.0) + (anchor["temperature"] - 250.0)
+            tend = PhysicsTendency.zeros(
+                state.temperature.shape,
+                tracers={k: jnp.zeros_like(v) for k, v in state.tracers.items()})
+            tracers = dict(tend.tracers)
+            tracers["toy_kept"] = self.params.get_value().gain * 1e-9 * anomaly
+            return tend.copy(tracers=tracers), diagnostics
+
+    model = Model(coords=_coords(), physics=speedy_physics() + GainTerm())
+    forcing = default_forcing(model.coords.horizontal)
+    state, carry = model.bootstrap_state()
+    physics, detach, detach_c = S.fixed_meteorology(
+        model, keep_terms="all", keep_tracers=("toy_kept",))
+    pin, pin_c = S.pin_meteorology(model, keep_tracers=("toy_kept",))
+    rollout = S.Rollout(
+        model, forcing,
+        controls=S.combine_controls(S.parameter_control("toy_gain", "gain"),
+                                    S.forcing_offset(SST)),
+        objective=lambda x, c: {"J": jnp.sum(x.tracers["toy_kept"])},
+        physics=physics, detach_state=detach, detach_carry=detach_c,
+        pin_state=pin, pin_carry=pin_c)
+    return dict(model=model, state=state, carry=carry, rollout=rollout,
+                theta=(jnp.float32(1.0), jnp.float32(0.0)))
+
+
+def test_primal_pinned_reproduces_the_free_run_when_nothing_differs(gain_setup):
+    g = gain_setup
+    ro, theta = g["rollout"], g["theta"]
+    free = ro.primal(g["state"], g["carry"], theta, n_steps=3, record_steps=(1, 2, 3))
+    ref, same = ro.primal_pinned(g["state"], g["carry"], (theta,), theta,
+                                 n_steps=3, record_steps=(1, 2, 3))
+    # A perturbed run equal to the reference is pinned to itself, and the pin
+    # is the identity on values, so both runs are the free run, bit for bit.
+    for run in (ref, same):
+        np.testing.assert_array_equal(run.objective["J"], free.objective["J"])
+        assert _same(run.state, free.state) and _same(run.carry, free.carry)
+    assert list(ref.steps) == [1, 2, 3]
+
+
+def test_primal_pinned_shares_the_meteorology_and_frees_the_kept_tracer(gain_setup):
+    g = gain_setup
+    ro, theta = g["rollout"], g["theta"]
+    pert = (jnp.float32(2.0), jnp.float32(3.0))
+    # After one step the kept tracer has had no pin yet: the perturbed run's
+    # kept-tracer objective is the free run's, bit for bit.
+    ref, run = ro.primal_pinned(g["state"], g["carry"], (pert,), theta, n_steps=1)
+    free = ro.primal(g["state"], g["carry"], pert, n_steps=1)
+    np.testing.assert_array_equal(run.objective["J"], free.objective["J"])
+    assert run.objective["J"] != ref.objective["J"]
+    # Over several steps every leaf the cut touches is the reference's (the
+    # kept tracer is the only difference), whereas the free run's meteorology
+    # has moved with the SST.
+    ref, run = ro.primal_pinned(g["state"], g["carry"], (pert,), theta, n_steps=4)
+    free = ro.primal(g["state"], g["carry"], pert, n_steps=4)
+    assert float(jnp.abs(run.state.temperature_variation
+                         - ref.state.temperature_variation).max()) == 0.0
+    assert float(jnp.abs(free.state.temperature_variation
+                         - ref.state.temperature_variation).max()) > 0.0
+    assert float(jnp.abs(run.state.tracers["toy_kept"]
+                         - ref.state.tracers["toy_kept"]).max()) > 0.0
+    # The reference does not depend on how many perturbed runs ride with it.
+    ref2, *_ = ro.primal_pinned(g["state"], g["carry"], (pert, theta, pert),
+                                theta, n_steps=4)
+    assert _same(ref2.state, ref.state)
+
+
+def test_primal_pinned_needs_pin_functions(setup):
+    ro = S.Rollout(setup["model"], setup["forcing"], controls=lambda t, v, f: (v, f),
+                   objective=lambda x, c: {"a": jnp.sum(x.temperature_variation)})
+    with pytest.raises(ValueError, match="pin_meteorology"):
+        ro.primal_pinned(setup["state"], setup["carry"], (0.0,), 0.0, n_steps=1)
+
+
+def test_pinned_finite_difference_converges_to_the_cut_tangent(gain_setup):
+    """The cut tangent is the derivative of the pinned map, not of the free one.
+
+    Along ``(gain, SST)`` the tangent has only the gain path; the SST reaches
+    the kept tracer only through the meteorology, which the cut removes. The
+    central difference of ``primal_pinned`` converges to the tangent as the
+    step shrinks; the free finite difference of the same control does not,
+    because it contains the response through the meteorology.
+    """
+    g = gain_setup
+    ro, theta, n = g["rollout"], g["theta"], 6
+    direction = (jnp.float32(1.0), jnp.float32(10.0))
+    tan = float(ro.tangent(g["state"], g["carry"], theta, dtheta=direction,
+                           n_steps=n).d_objective["J"][-1])
+
+    def shifted(h):
+        return tuple(t + s * h * d for s in (1, -1) for t, d in zip(theta, direction))
+
+    def central(runs):
+        return (runs[0].objective["J"][-1] - runs[1].objective["J"][-1]) / (2 * h)
+
+    results = {}
+    for h in (0.5, 0.1):
+        plus, minus = shifted(h)[:2], shifted(h)[2:]
+        _, jp, jm = ro.primal_pinned(g["state"], g["carry"], (plus, minus), theta,
+                                     n_steps=n)
+        fp = ro.primal(g["state"], g["carry"], plus, n_steps=n)
+        fm = ro.primal(g["state"], g["carry"], minus, n_steps=n)
+        results[h] = (central((jp, jm)), central((fp, fm)))
+    pinned_err = {h: abs(v[0] - tan) / abs(tan) for h, v in results.items()}
+    free_err = {h: abs(v[1] - tan) / abs(tan) for h, v in results.items()}
+    # Float32 sets the floor of the pinned difference (1e-5 relative).
+    assert max(pinned_err.values()) < 2e-5
+    # The free difference carries the SST response at every step size, an
+    # order of magnitude above the pinned one.
+    assert min(free_err.values()) > 5 * max(pinned_err.values())
+    assert min(free_err.values()) > 2e-4
