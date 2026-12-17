@@ -246,7 +246,14 @@ ratio is.
 **Step size.** The reference run is the run at the unperturbed control that a
 free difference lacks. `fd_nonlinearity` is the median over members of
 `|J+ - 2 J0 + J-| / |J+ - J-|`, 0 for a response linear over the step; the
-summary shows it in fixed mode.
+summary shows it in fixed mode. At 1 or above the two one-sided differences
+have opposite signs in the median member, and the central difference is then
+not an estimate of a derivative whatever the ratio reads. A smaller step helps
+only where the difference between the plus and minus runs shrinks with it,
+which the pin does not guarantee: the kept tracers and the carry entries
+that stay the run's own still decorrelate (the liquid water path of the
+sea-salt control in {doc}`bounded_multi_step_derivatives` is the measured
+case).
 
 When to use which. `free` is the default and measures the full response,
 meteorology included. `fixed` is the like-for-like reference for a
@@ -400,8 +407,9 @@ relative humidity; the sea-salt emission scale over a stratocumulus box; and
 the anthropogenic SO2 emission scale over East Asia. The three two-moment
 configurations take the median over six tangent trajectories, and the two
 aerosol ones run at fixed meteorology with every term kept and take the median
-over three (see {doc}`bounded_multi_step_derivatives` for what each gives over
-a week and why).
+over three; the sea-salt one scores it against sixteen free-running members,
+which its cloud objectives need (see {doc}`bounded_multi_step_derivatives` for
+what each gives over a week and why).
 
 The mode writes the result dataset into the run directory and the summary to
 the log. With `acceptance.enforce: true` it then raises, after the dataset is

@@ -20,9 +20,16 @@
 #   sea-salt column burden (accumulation + coarse, kg m-2, scaled to mg m-2),
 #   cloud droplet number burden (qnc x air density x thickness, m-2, scaled
 #   to 1e10 m-2) and liquid water path (g m-2).
-# * step 0.5 (a halving and a 50 % increase of the regional source): the
-#   reflected shortwave of the box responds by a few W m-2 to a change of
-#   this size, which four members resolve from day 3.
+# * step 0.5 (a halving and a 50 % increase of the regional source) with 16
+#   members: the reflected shortwave of the box responds by a few W m-2 and
+#   its liquid water path by a few g m-2 to a change of this size, and the
+#   cloud of the box decorrelates between the plus and minus runs within
+#   days. Sixteen members resolve the droplet number and the reflected
+#   shortwave from day 3 to day 7 and the liquid water path at days 3 and 5.
+#   Four are not enough: the four quartets of the sixteen put the day-5
+#   shortwave ratio at 0.58, 1.48 and 0.69 with one unresolved, and one of
+#   them resolves the day-5 liquid water path. The cost is 32 week-long
+#   forward runs (about 4 minutes of A100 per member).
 # * fixed_meteorology: the derivative wanted from an emission control is the
 #   aerosol's response, not the growth of the meteorological perturbation the
 #   aerosol also seeds. The forward run is unchanged; between steps the
@@ -38,16 +45,21 @@
 #     modes while the sea salt moves makes M7's mode transfer overstate the
 #     coarse-number response many times over.
 # * tangent.members 3: the median over three trajectories.
-# * enforce: false on the three cloud objectives (#1285). Four members do not
-#   resolve the liquid water path at any horizon and the droplet number at
-#   one in four, and the reflected-shortwave tangent is half of the response
-#   after day 3; whether that is the response through the meteorology, which
-#   fixed meteorology leaves out and the reference contains, is not settled.
+# * Every objective is enforced against the free-running reference. The
+#   finite difference that pins the meteorology
+#   (`sensitivity.finite_difference.meteorology=fixed`, four members) is the
+#   cheaper like-for-like check of the aerosol part of the chain: burden
+#   0.99 / 1.13 / 1.12 / 1.09 and droplet number 1.05 / 1.03 at days 3 and 5.
+#   It is not a test of the liquid water path here: the pinned response to
+#   +-50 % is not linear (the second difference exceeds the first), and at
+#   +-5 % the plus and minus runs differ by as much as at +-50 %.
 #
 # With these settings the tangent over the finite-amplitude response at
-# 1 / 3 / 5 / 7 days is 1.02 / 1.04 / 1.04 / 1.05 for the sea-salt burden and
-# unresolved / 1.03 / 0.58 / 0.45 for the reflected shortwave (January warm
-# state, A100, float32).
+# 1 / 3 / 5 / 7 days is 1.00 / 1.03 / 1.02 / 0.99 for the sea-salt burden,
+# unresolved / 1.14 / 1.00 / 0.71 for the reflected shortwave,
+# unresolved / 1.25 / 1.02 / 1.63 for the droplet number and
+# unresolved / 0.90 / 0.76 / unresolved for the liquid water path (January
+# warm state, A100, float32).
 defaults:
   - default
   - _self_
@@ -61,29 +73,13 @@ control:
 
 objectives:
   - {name: seasalt_burden_box, kind: tracer_burden, tracers: [m_ss_as, m_ss_cs], box: [-30, -10, -100, -75], scale: 1.0e6}
-  - name: toa_sw_up_box
-    kind: carry_mean
-    path: radiation.toa_sw_up
-    box: [-30, -10, -100, -75]
-    enforce: false
-    known_gap: "#1285: the reflected-shortwave tangent at fixed meteorology is about half of the full response after day 3"
-  - name: droplet_number_box
-    kind: tracer_burden
-    tracers: [qnc]
-    box: [-30, -10, -100, -75]
-    scale: 1.0e-10
-    enforce: false
-    known_gap: "#1285: four members resolve the droplet-number response of the box at one horizon in four"
-  - name: lwp_box
-    kind: tracer_burden
-    tracers: [qc]
-    box: [-30, -10, -100, -75]
-    scale: 1000.0
-    enforce: false
-    known_gap: "#1285: four members do not resolve the liquid-water-path response of the box"
+  - {name: toa_sw_up_box, kind: carry_mean, path: radiation.toa_sw_up, box: [-30, -10, -100, -75]}
+  - {name: droplet_number_box, kind: tracer_burden, tracers: [qnc], box: [-30, -10, -100, -75], scale: 1.0e-10}
+  - {name: lwp_box, kind: tracer_burden, tracers: [qc], box: [-30, -10, -100, -75], scale: 1000.0}
 
 finite_difference:
   step: 0.5
+  members: 16
 
 tangent:
   members: 3

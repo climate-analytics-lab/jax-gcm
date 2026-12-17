@@ -397,17 +397,18 @@ configuration when it is missing:
   zero, which leaves the optical-depth tangent at 0.4 of the response.
 
 Tangent over the ensemble finite-amplitude response at 1, 3, 5 and 7 days
-(emission ±50 % in the box, four members, median of three tangents, January):
+(emission ±50 % in the box, median of three tangents, January; four
+free-running members for the SO2 control and sixteen for the sea-salt one):
 
 | Control → objective | 1 d | 3 d | 5 d | 7 d |
 |---|---|---|---|---|
 | SO2 emission → SO2 burden | 1.00 | 0.99 | 1.01 | 1.01 |
 | SO2 emission → sulfate burden | 0.99 | 1.06 | 1.31 | 1.05 |
 | SO2 emission → optical depth | 0.89 | 1.09 | 1.29 | 0.99 |
-| sea-salt emission → sea-salt burden | 1.02 | 1.04 | 1.04 | 1.05 |
-| sea-salt emission → reflected shortwave | unresolved | 1.03 | 0.58 | 0.45 |
-| sea-salt emission → droplet number | unresolved | unresolved | 0.63 | unresolved |
-| sea-salt emission → liquid water path | unresolved | unresolved | unresolved | unresolved |
+| sea-salt emission → sea-salt burden | 1.00 | 1.03 | 1.02 | 0.99 |
+| sea-salt emission → reflected shortwave | unresolved | 1.14 | 1.00 | 0.71 |
+| sea-salt emission → droplet number | unresolved | 1.25 | 1.02 | 1.63 |
+| sea-salt emission → liquid water path | unresolved | 0.90 | 0.76 | unresolved |
 
 Every one of the three tangents is informative on its own wherever the median
 is. The median growth of the state tangent over the week is 1.6 for the SO2
@@ -416,11 +417,42 @@ lookups it is 8600 and 4200, and the optical-depth row reads 0.42, 0.40, 0.53
 and 0.30. The free-running tangent of the same SO2 control follows the burdens
 for three days (sulfate 1.00 and 1.02 at days 1 and 3) and is lost by day 5 to
 the growth of the meteorological perturbation, which is the reason for fixed
-meteorology. The cloud rows of the sea-salt control are open (#1285): four
-members do not resolve the liquid water path, and the reflected-shortwave
-tangent is half of the response after day 3, where the response through the
-meteorology, which the reference contains and fixed meteorology leaves out,
-has not been separated from a derivative that is too small.
+meteorology.
+
+The cloud rows of the sea-salt control need the sixteen members. The cloud of
+the box decorrelates between the plus and minus runs within days: the four
+quartets of the sixteen put the day-5 shortwave ratio at 0.58, 1.48 and 0.69
+with one unresolved, and one of them resolves the day-5 liquid water path.
+
+The same tangents over the finite difference that pins the meteorology
+({doc}`multi_step_differentiation`), the forward map the fixed-meteorology
+tangent is the derivative of (four members, the same step, each tangent over
+its own member's difference):
+
+| Control → objective | 1 d | 3 d | 5 d | 7 d |
+|---|---|---|---|---|
+| SO2 emission → SO2 burden | 1.00 | 1.00 | 0.99 | 1.00 |
+| SO2 emission → sulfate burden | 0.99 | 1.02 | 0.99 | 0.98 |
+| SO2 emission → optical depth | 0.96 | 0.98 | 1.04 | 0.96 |
+| sea-salt emission → sea-salt burden | 0.99 | 1.13 | 1.12 | 1.09 |
+| sea-salt emission → droplet number | 0.57 | 1.05 | 1.03 | unresolved |
+| sea-salt emission → reflected shortwave | unresolved | 0.75 | 0.58 | 1.47 |
+| sea-salt emission → liquid water path | 0.74 | 0.42 | 0.18 | unresolved |
+
+The SO2 response is linear over the step (`fd_nonlinearity` at most 0.12) and
+the pinned reference tightens every row. For the sea-salt control it tests the
+aerosol and the droplet number, and it is not a test of the liquid water path:
+the two one-sided differences of the pinned response to ±50 % have opposite
+signs in the median member (`fd_nonlinearity` 1.2, 1.1 and 1.6 at days 1, 3
+and 5), so their central difference, about 2.5 and 5.5 times the tangent at days 3
+and 5, is not an estimate of a derivative; the reflected shortwave of the same
+runs contains that cloud-water response. A smaller step does not find a linear
+range. At ±5 % the plus and minus runs of a member differ by as much as at
+±50 % (standard deviation over members 2.4 g m⁻² at day 3 at both steps, on a
+box mean of 31 g m⁻²), and four members resolve one cloud pair of twelve.
+Pinning the meteorology removes the weather from the reference but not this
+scatter of the cloud water itself, which only averaging over members reduces;
+the free-running ensemble above is the reference for the cloud water.
 
 **The alternatives for the cover**, with the closure frozen and the buoyancy
 test and cloud base at their reference derivative, on the SST control and
@@ -579,10 +611,12 @@ to the tangent and not to the reference.
   small at 6 h; the tangent has the later sign and size throughout, which
   makes it seven (cover) and three (liquid water path) times too large at 6 h
   and its cover response about twice too large at 12 h.
-- **The cloud response to an aerosol source.** On `t63-echam-jam` the
-  tangents of droplet number, liquid water path and, after day 3, reflected
-  shortwave to a sea-salt source are not established against the ensemble
-  (#1285).
+- **The cloud response to an aerosol source** is scored on one cloud deck in
+  one month (the sea-salt control over the south-east Pacific in January,
+  within 0.71 to 1.63 of a sixteen-member free-running response from day 3 to
+  day 7). Its liquid-water part has no like-for-like reference at fixed
+  meteorology: the pinned finite difference is not linear at ±50 % and
+  unresolved at ±5 %.
 - **Reverse mode over a week.** The scores above are forward-mode tangents.
   `Rollout.adjoint` is the transpose of the same linearisation (tested on
   small grids, and at T63L47 over six steps of both hosts), so a
