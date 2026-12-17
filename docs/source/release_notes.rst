@@ -542,6 +542,24 @@ New capabilities
 Bug fixes
 ^^^^^^^^^
 
+- **dinosaur's float32 GPU matmuls stay at ``Precision.HIGHEST`` on every
+  jaxlib.** ``jcm.dycore.dinosaur.dot_precision`` applied that override only
+  below jaxlib 0.11.2, which fixed the A100 defect it was written for
+  (neuralgcm/dinosaur#147). On Hopper and newer GPUs (H100, Blackwell) a second
+  XLA defect, present in every jaxlib tested from 0.10.2 to 0.12.1, makes
+  dinosaur's ``BF16_BF16_F32_X6`` default wrong for single-level fields: XLA
+  rounds the partial products to bf16 (openxla/xla#52822), leaving ~2e-3
+  relative error in the inverse transform of log surface pressure. With the
+  override lifted, a ``t63-echam-1m`` warm start on an RTX PRO 6000 Blackwell
+  fell below 100 K with winds over 400 m/s within a simulated day, and was NaN
+  by the second. Whether X6 is correct depends on the GPU as well as on the XLA
+  release, and jcm cannot inspect the GPU at import (#859), so the override no
+  longer depends on the jaxlib version. **Runs made on an H100 or newer GPU
+  with jaxlib 0.11.2 or later should be repeated.** Runs on jaxlib 0.10.2 to
+  0.11.1, which includes CI and every Python 3.11 install, are unchanged, and
+  the A100 is not affected by the second defect.
+  ``single_level_transform_error`` in ``dot_precision_test.py`` measures X6 on
+  a given GPU.
 - **Yearly forcing files built apart join without NaN padding.** Files of
   one product whose grid coordinates differ in the last bit (a newer
   library's Gaussian latitudes) were outer-joined by
