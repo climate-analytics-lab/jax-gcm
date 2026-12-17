@@ -134,6 +134,20 @@ def test_named_backend_that_declines_raises(install):
         _model(run_backend="fake").run(**WINDOW)
 
 
+@pytest.mark.parametrize("window, message", [
+    (dict(save_interval="31 seconds", total_time="62 seconds"), "model timestep"),
+    (dict(save_interval="3600 seconds", total_time="5400 seconds"),
+     "by save_interval"),
+])
+def test_a_window_that_does_not_divide_never_reaches_a_backend(
+        install, window, message):
+    fake = FakeBackend()
+    install(fake)
+    with pytest.raises(ValueError, match=message):
+        _model().run(**window)
+    assert not fake.requests
+
+
 def test_unknown_backend_raises_at_construction(install):
     install(FakeBackend())
     with pytest.raises(ValueError, match="'auto', 'jax', 'fake'"):

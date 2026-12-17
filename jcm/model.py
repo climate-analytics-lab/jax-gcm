@@ -1602,6 +1602,27 @@ class Model:
             "(e.g. speedy_physics(parameters=...)) and a new Model from it.",
             UserWarning, stacklevel=_outside_jcm_stacklevel())
 
+    def _window_steps(self, save_interval, total_time) -> tuple[int, int]:
+        """Return the steps per save and the saves in a window.
+
+        Raises ``ValueError`` if the window does not divide into them evenly.
+        """
+        dt_seconds = int(self.dt_si.m)
+        save_seconds = parse_duration_seconds(save_interval)
+        total_seconds = parse_duration_seconds(total_time)
+        # The values are named because the timestep is not always the
+        # caller's: a delegating config (``run.time_step: null``) adopts the
+        # dycore's own ``dt_seconds``.
+        if save_seconds % dt_seconds:
+            raise ValueError(
+                f"save_interval ({save_seconds} s) must be exactly divisible "
+                f"by the model timestep ({dt_seconds} s).")
+        if total_seconds % save_seconds:
+            raise ValueError(
+                f"total_time ({total_seconds} s) must be exactly divisible "
+                f"by save_interval ({save_seconds} s).")
+        return save_seconds // dt_seconds, total_seconds // save_seconds
+
     @partial(jax.jit, static_argnums=(0, 6, 7, 8, 10, 11, 12))
     def _run_from_state(self,
                         initial_state,
@@ -1638,22 +1659,7 @@ class Model:
         :mod:`jcm.progress`: progress is host-only now, reported by the
         caller around this whole call, never from inside it.
         """
-        dt_seconds = int(self.dt_si.m)
-        save_seconds = parse_duration_seconds(save_interval)
-        total_seconds = parse_duration_seconds(total_time)
-        # The values are named because the timestep is not always the
-        # caller's: a delegating config (``run.time_step: null``) adopts the
-        # dycore's own ``dt_seconds``.
-        if save_seconds % dt_seconds:
-            raise ValueError(
-                f"save_interval ({save_seconds} s) must be exactly divisible "
-                f"by the model timestep ({dt_seconds} s).")
-        if total_seconds % save_seconds:
-            raise ValueError(
-                f"total_time ({total_seconds} s) must be exactly divisible "
-                f"by save_interval ({save_seconds} s).")
-        inner_steps = save_seconds // dt_seconds
-        outer_steps = total_seconds // save_seconds
+        inner_steps, outer_steps = self._window_steps(save_interval, total_time)
         # Op-split saves end-of-step states (snapshot mode) or post-step
         # running means (averaged mode), so the first saved frame is at
         # ``initial_state.sim_time + save_interval``, not ``+ 0``. Index by
@@ -2042,7 +2048,9 @@ class Model:
                 "run_from_state_with_carry requires initial_time and "
                 "initial_step; pass a complete RunState clock.")
         self._warn_on_changed_parameters()
-        parse_duration_seconds(save_interval)
+        # Here as well as in the built-in loop, so that a run backend is never
+        # handed a window that does not divide into whole steps and saves.
+        self._window_steps(save_interval, total_time)
         total_seconds = parse_duration_seconds(total_time)
         # Fail loudly on the CONCRETE run forcing before compiling — the
         # single choke point EVERY public entry point funnels through (``run``
