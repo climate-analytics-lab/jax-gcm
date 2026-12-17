@@ -497,9 +497,7 @@ cover it reports is the adjacent-layer Geleyn-Hollingsworth product
 **Status & known limitations.**
 - **Fluxes have the wrong-signed derivative in cloud cover by default.** The
   sampled masks carry no cover derivative (above), and the opt-in score
-  gradient that supplies it needs a ``jax-rrtmgp`` that takes the pattern
-  log-probabilities (no release does yet; the library change is an open
-  jax-rrtmgp pull request), covers
+  gradient that supplies it covers
   maximum-random overlap only, and is a short-horizon tool: on
   ``t63-echam-2m`` its tangent of the global-mean TOA shortwave to the
   Sundqvist critical humidity is 0.91 of the ensemble response after an hour

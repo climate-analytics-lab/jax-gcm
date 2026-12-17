@@ -40,12 +40,9 @@ New capabilities
   longwave to the Sundqvist critical humidity is 0.91 and 0.95 of the
   ensemble finite difference with it, and −0.60 and −0.41 without; after a
   day the shortwave ratio is 0.53, and beyond a day the estimator's sampling
-  noise makes multi-day tangents worse, so it is a short-horizon tool. It needs a
-  ``jax-rrtmgp`` that takes the pattern log-probabilities: no release does
-  yet (the library change is jax-rrtmgp pull request 50), and construction
-  raises without it, as it does for another overlap rule or a solve that is
-  not column-minor. See
-  :doc:`design/mcica_score_gradient`.
+  noise makes multi-day tangents worse, so it is a short-horizon tool.
+  Construction raises for another overlap rule or a solve that is not
+  column-minor. See :doc:`design/mcica_score_gradient`.
 - **SPEEDY can run the SLIM land.** ``physics.land_model=slim`` on a SPEEDY
   preset (``speedy_physics(land_model="slim")``) replaces the slab land with
   SLIM's soil-water and snow buckets and ten-layer soil column, under
@@ -532,9 +529,16 @@ Dependencies
   no longer carries a GitHub commit for it.
   
 - **The radiation term calls jax-rrtmgp's column-minor entry point,**
-  ``RRTMGP.compute_heating_rate_zc``, which 0.8.0 (already the floor since
-  3.1.0) provides, and refuses to start on an older checkout with a message
-  that names the release.
+  ``RRTMGP.compute_heating_rate_zc`` (in the library since 0.8.0), and refuses
+  to start on an older checkout with a message that names the release to
+  install.
+
+- **jax-rrtmgp 0.9.0 is the floor** (0.8.0 before). It gives
+  ``compute_heating_rate_zc`` the cloud-pattern log-probability arguments
+  that ``mcica_score_gradient`` passes, and makes the library's lookup-table
+  cache safe for processes that start together. A call without those
+  arguments returns 0.8.0's fluxes bit for bit, so the release-matrix bands
+  drawn on 0.8.0 stand.
 
 - **jax 0.12.1 is allowed again** (``jax>=0.10``, #1226). The nine fast
   tests it failed were fragile tests, not model changes. Five controls relied
