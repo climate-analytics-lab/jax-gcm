@@ -12,7 +12,8 @@ New capabilities
   automatically where it supports the model and the machine;
   ``run.backend=jax`` (``Model(run_backend="jax")``) keeps the built-in loop
   and ``run.backend=<name>`` requires that one. The output's provenance
-  names the backend that ran, and derivatives always use the built-in loop.
+  names the backend that ran. A run inside ``jax.grad`` or ``jax.jit`` uses
+  the built-in loop, and raises if it requires another.
   The first is `jcm-metal
   <https://github.com/climate-analytics-lab/jcm-metal>`_, for Apple Silicon.
   See :doc:`design/run_backends`.
