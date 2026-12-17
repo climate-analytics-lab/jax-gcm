@@ -1,3 +1,4 @@
+import dataclasses
 import jax
 import jax.numpy as jnp
 import logging
@@ -875,3 +876,34 @@ def create_initial_tracers(
         else:
             tracers[name] = jnp.zeros(shape)
     return tracers
+
+
+def has_tracer(*trees) -> bool:
+    """Whether any leaf of ``trees`` is a JAX tracer.
+
+    Code that copies its inputs to the host, or chooses what to do from their
+    values, can only run on concrete arrays. Pass such code's whole input tree,
+    not a list of the fields it reads today, so the check stays right when it
+    starts reading another one. The fields of a dataclass that is not a pytree,
+    which JAX treats as one leaf, are searched too.
+    """
+    pending = list(trees)
+    while pending:
+        for leaf in jax.tree_util.tree_leaves(pending.pop()):
+            if isinstance(leaf, jax.core.Tracer):
+                return True
+            if dataclasses.is_dataclass(leaf) and not isinstance(leaf, type):
+                pending.extend(getattr(leaf, field.name)
+                               for field in dataclasses.fields(leaf))
+    return False
+
+
+def scan_unroll(n: int) -> int:
+    """``unroll`` for a ``lax.scan`` over ``n`` model levels on this backend.
+
+    An XLA while loop on ``mps`` is one host-synchronised dispatch per
+    iteration, which no amount of work inside the body pays for at ~50 levels,
+    so there the scan is unrolled in full. Every other backend compiles the
+    loop itself, and unrolling only costs compile time.
+    """
+    return max(int(n), 1) if jax.default_backend() == "mps" else 1
