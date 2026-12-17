@@ -92,11 +92,14 @@ class CloudParameters:
       cover with respect to the trajectory state it is diagnosed from, other
       than temperature (``COVER_DAMPED_STATE_INPUTS``). The cover is
       rediagnosed from the relative humidity every step and sets the
-      condensation that changes that humidity; linearised, that loop through
-      the humidity has a per-step gain above one, so a multi-step tangent
-      grows without bound although the forward model, whose cover is bounded,
-      is stable. The default 0.5 halves the loop gain, which keeps a 24 h
-      tangent bounded. Temperature keeps its exact derivative: it carries the
+      condensation that changes that humidity; with the exact derivative the
+      multi-step tangent of the coupled model grows without bound within
+      hours although the forward model, whose cover is bounded, is stable.
+      The default 0.5 is the empirical weight at which the tangent stays
+      bounded for a week; the growth is not a per-cell loop gain above one,
+      and no local criterion for keeping the exact derivative has been found
+      (``docs/source/design/bounded_multi_step_derivatives.md``).
+      Temperature keeps its exact derivative: it carries the
       response of the cover to a warming, and it is stable on its own. The
       cover parameters (``crt``, ``crs``, ``nex``, ``csatsc``, ...) keep
       their direct derivative, values are unchanged for every setting, 1.0 is
