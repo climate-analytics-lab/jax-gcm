@@ -17,6 +17,7 @@ replacement for the grey ``radiation_scheme``.
 from pathlib import Path
 from typing import NamedTuple, Optional, Tuple
 import functools
+import inspect
 import warnings
 
 import logging
@@ -41,6 +42,7 @@ from jcm.physics.radiation.radiation_types import (
 from jcm.physics.radiation.grey_two_stream.radiation_scheme import prepare_radiation_state
 from jcm.physics.radiation.mcica import (
     generate_subcolumns_batch,
+    maximum_random_log_probability,
     column_key,
     effective_cloud_fraction,
     effective_cloud_fraction_with_mask_gradient,
@@ -86,6 +88,19 @@ def _greenhouse_gas_mole_fractions(chemistry, forcing):
     )
 
 
+def _require_maximum_random_for_score(overlap: str) -> None:
+    """Raise unless ``overlap`` is the rule the score gradient describes.
+
+    The pattern log-probability is the law of the maximum-random rank chain;
+    under another rule it would be the score of a different sampler than the
+    one that drew the masks.
+    """
+    if overlap != "maximum_random":
+        raise ValueError(
+            "mcica_score_gradient=True needs cloud_overlap='maximum_random' "
+            f"(got {overlap!r}): the pattern log-probability is that rule's.")
+
+
 def _ensure_rrtmgp():
     """Lazily initialise the global RRTMGP instance on first use."""
     global _GLOBAL_RRTMGP_INSTANCE
@@ -101,7 +116,7 @@ def _ensure_rrtmgp():
             "the installed jax-rrtmgp has no column-minor solve "
             "(RRTMGP.compute_heating_rate_zc), which jcm's RRTMGP term "
             "calls. Install a current release:\n"
-            "    pip install 'jax-rrtmgp>=0.8.0'\n"
+            "    pip install 'jax-rrtmgp>=0.9.0'\n"
             "and remove any older jax-rrtmgp checkout from PYTHONPATH.")
     # Constructed under scoped x64-off so the lookup tables load float32 even
     # on x64 hosts (pySES / MAM4-JAX) — see the compute_heating_rate call in
@@ -1562,6 +1577,7 @@ def column_minor_prep(
     *,
     base_seed: int,
     solve_geometry: bool = False,
+    mcica_score_gradient: bool = False,
 ) -> ColumnMinorPrep:
     """Everything before the column-minor solve: inputs in library layout.
 
@@ -1571,6 +1587,15 @@ def column_minor_prep(
     order. Arguments are those of :func:`_radiation_col_minor_rrtmgp` that the
     solve does not own (``compute_cre``, ``lw_solver``, ``gpt_chunk`` and
     ``aerosol_free`` belong to the solve and to :func:`column_minor_post`).
+
+    With ``mcica_score_gradient`` the log-probability of each g-point's
+    sampled cloud pattern under maximum-random overlap
+    (:func:`jcm.physics.radiation.mcica.maximum_random_log_probability`) is
+    added to ``lib_in`` as ``cloud_log_probability_{lw,sw}_per_gpt``, the
+    arguments through which ``RRTMGP.compute_heating_rate_zc`` adds the score
+    derivative of the cloud sampling to each g-point's flux; any other
+    overlap rule raises. The entries are absent by default, so a solve that
+    does not take them sees the same ``lib_in`` keys as without the option.
 
     Semi-public: a run backend may call this, then its own solver on
     ``prep.lib_in``, then :func:`column_minor_post`, and so reuse the
@@ -1724,6 +1749,15 @@ def column_minor_prep(
         cloud_mask_lw_per_gpt=masks_lw_lib,
         cloud_mask_sw_per_gpt=masks_sw_lib,
     )
+
+    if mcica_score_gradient:
+        _require_maximum_random_for_score(overlap_str)
+        cloud_lib_kwargs.update(
+            cloud_log_probability_lw_per_gpt=maximum_random_log_probability(
+                cloud_fraction_rad, masks_lw),
+            cloud_log_probability_sw_per_gpt=maximum_random_log_probability(
+                cloud_fraction_rad, masks_sw),
+        )
 
     rho_in = pressure_levels / (c.rd * temperature)
     dz_lib = _orient_zc(layer_thickness)
@@ -2048,6 +2082,7 @@ def _radiation_col_minor_rrtmgp(
     gpt_chunk: int = DEFAULT_GPT_CHUNK,
     solve_geometry: bool = False,
     aerosol_free: bool = False,
+    mcica_score_gradient: bool = False,
 ) -> Tuple[RadiationTendencies, RadiationData]:
     """All columns at once, in the host's own ``(nlev, nc)`` layout.
 
@@ -2108,6 +2143,7 @@ def _radiation_col_minor_rrtmgp(
         surface_albedo_nir_dir,
         surface_albedo_nir_dif,
         base_seed=base_seed, solve_geometry=solve_geometry,
+        mcica_score_gradient=mcica_score_gradient,
     )
     rrtmgp_output = column_minor_solve(
         prep.lib_in, compute_cre=compute_cre, lw_solver=lw_solver,
@@ -2510,11 +2546,36 @@ class RRTMGPRadiation(PhysicsTerm):
         gpt_chunk: int = DEFAULT_GPT_CHUNK,
         use_scan: bool = DEFAULT_USE_SCAN,
         column_block: int | str | None = DEFAULT_COLUMN_BLOCK,
+        mcica_score_gradient: bool = False,
     ):
         """Hold the scheme-native :class:`RadiationParameters`.
 
         Args:
             params: scheme-native ``RadiationParameters``.
+            mcica_score_gradient: add the likelihood-ratio (score)
+                derivative of the maximum-random cloud sampling. The sampled
+                masks are constants to automatic differentiation, so by
+                default a flux responds to cloud cover only through the
+                dilution of the in-cloud condensate, with the wrong sign.
+                With this on, each g-point's flux carries its departure from
+                the clear-sky flux times the score of its cloud pattern
+                (:func:`jcm.physics.radiation.mcica.maximum_random_log_probability`),
+                which makes the gradient an estimate of the derivative of
+                the flux *expected over cloud draws*. With
+                ``compute_cre=False`` there is no clear-sky flux and the
+                whole flux is weighted: unbiased, several times noisier, and
+                warned about. Forward values are unchanged. It is a
+                first-order estimator with sampling noise: average it over
+                columns, seeds or steps with fresh cloud draws, and do not
+                differentiate it twice. Maximum-random overlap and the
+                column-minor solve (``gas_optics_mode="all_gpts"``,
+                ``use_scan=True``, ``gpt_chunk > 1``, and on CPU an
+                unsharded column axis) only; anything else raises, at
+                construction where it is known then. Uses the pattern
+                log-probability arguments of ``compute_heating_rate_zc``
+                (``jax-rrtmgp`` 0.9.0 and later; construction raises on an
+                older library). Default ``False``. See
+                ``docs/source/design/mcica_score_gradient.md``.
             base_seed: McICA PRNG base seed. The generator folds this
                 with ``model_step`` and the per-column index, so the
                 same ``base_seed`` always produces the same stochastic
@@ -2691,6 +2752,21 @@ class RRTMGPRadiation(PhysicsTerm):
         # without an extra pytree leaf.
         self._base_seed = int(base_seed)
         self._compute_cre = bool(compute_cre)
+        self._mcica_score_gradient = bool(mcica_score_gradient)
+        if self._mcica_score_gradient:
+            method = getattr(RRTMGP, "compute_heating_rate_zc", None)
+            parameters = inspect.signature(method).parameters if method else {}
+            required = {"cloud_log_probability_lw_per_gpt",
+                        "cloud_log_probability_sw_per_gpt"}
+            if not required.issubset(parameters):
+                raise RuntimeError(
+                    "mcica_score_gradient=True needs a jax-rrtmgp whose "
+                    "RRTMGP.compute_heating_rate_zc accepts "
+                    "cloud_log_probability_lw_per_gpt and "
+                    "cloud_log_probability_sw_per_gpt; the installed one does "
+                    "not. Install a current release:\n"
+                    "    pip install 'jax-rrtmgp>=0.9.0'\n"
+                    "and remove any older jax-rrtmgp checkout from PYTHONPATH.")
         self._use_host_effective_radii = bool(use_host_effective_radii)
         if lw_solver not in LW_SOLVERS:
             raise ValueError(
@@ -2701,6 +2777,36 @@ class RRTMGPRadiation(PhysicsTerm):
         self._gas_optics_mode = gas_optics_mode
         self._gpt_chunk, self._use_scan = _check_library_options(
             gas_optics_mode, gpt_chunk, use_scan)
+        if self._mcica_score_gradient:
+            # Everything the option needs that is known here is checked
+            # here, so an unsupported combination fails when the physics is
+            # built rather than at the first radiation call. What is known
+            # only at trace time (a column axis sharded over CPU devices, an
+            # overlap rule bound later) is checked there.
+            unmet = [
+                requirement for requirement, met in (
+                    (f"gas_optics_mode='all_gpts' (got {gas_optics_mode!r})",
+                     gas_optics_mode == "all_gpts"),
+                    ("use_scan=True", self._use_scan),
+                    (f"gpt_chunk > 1 (got {self._gpt_chunk})",
+                     self._gpt_chunk > 1),
+                ) if not met]
+            if unmet:
+                raise ValueError(
+                    "mcica_score_gradient=True needs the column-minor RRTMGP "
+                    "solve, which adds the score to each g-point's flux before "
+                    "the spectral sum; that solve needs "
+                    + ", ".join(unmet) + ".")
+            _require_maximum_random_for_score(cloud_overlap_name(int(
+                self.params.get_value().cloud_overlap)))
+            if not self._compute_cre:
+                warnings.warn(
+                    "mcica_score_gradient=True with compute_cre=False: there "
+                    "is no clear-sky solve to take the score's baseline from, "
+                    "so each g-point's whole flux is weighted instead of its "
+                    "departure from the clear-sky flux. The gradient is still "
+                    "unbiased but several times noisier; set compute_cre=True.",
+                    stacklevel=2)
         # Static at trace time: it selects the column-loop program. The mesh
         # facts are filled by ``cache_coords`` (no mesh: one shard, and the
         # platform is read from the default backend when the solve is traced).
@@ -3029,6 +3135,16 @@ class RRTMGPRadiation(PhysicsTerm):
             and gpt_chunk > 1
             and not (platform == "cpu" and self._column_shards > 1))
 
+        if self._mcica_score_gradient and not column_minor:
+            # The solver options were checked at construction, so what is
+            # left is the layout: a column axis sharded over CPU devices is
+            # solved per column.
+            raise ValueError(
+                "mcica_score_gradient=True needs the column-minor RRTMGP "
+                "solve, which adds the score to each g-point's flux before the "
+                f"spectral sum. This model's columns are sharded over "
+                f"{self._column_shards} {platform} devices, where the term "
+                "uses the per-column solve; run unsharded or on a GPU.")
         if column_minor:
             # Everything stays in the term's own ``(nlev, ncols)`` layout; the
             # per-band aerosol optics are already ``(n_bnd, nlev, ncols)``.
@@ -3049,7 +3165,8 @@ class RRTMGPRadiation(PhysicsTerm):
             ) if n_bnd_lw > 0 else None
             scheme = functools.partial(
                 _radiation_col_minor_rrtmgp, lw_solver=self._lw_solver,
-                gpt_chunk=gpt_chunk, solve_geometry=True)
+                gpt_chunk=gpt_chunk, solve_geometry=True,
+                mcica_score_gradient=self._mcica_score_gradient)
             # Mapped over the trailing column axis, or passed whole (None).
             _in_axes = (
                 -1, -1, -1, -1, -1,
