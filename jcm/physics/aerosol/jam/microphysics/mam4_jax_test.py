@@ -220,6 +220,44 @@ class Mam4JaxAdapterTest(unittest.TestCase):
         self.assertEqual(packed["g_h2so4"], 6)
         self.assertEqual(packed["g_soag"], 9)
 
+    def test_coupled_tracers_include_condensing_gases(self):
+        from jcm.physics.aerosol.jam.microphysics.mam4_jax import Mam4JaxMicrophysics
+
+        term = Mam4JaxMicrophysics()
+        (group,) = term.coupled_tracers()
+        self.assertEqual(set(group), {s.name for s in term.required_tracers()}
+                         | {"g_h2so4", "g_soag"})
+
+    def test_empty_mode_number_has_no_tendency_response(self):
+        from unittest.mock import patch
+
+        from jcm.physics.aerosol.jam.microphysics.mam4_jax import Mam4JaxMicrophysics
+
+        term = Mam4JaxMicrophysics(enable_x64=False, core_dtype="float32")
+        state, diagnostics = _column_state(nlev=1, ncols=3)
+        # Empty, populated only in cloud, and populated in both phases.
+        tracers = dict(state.tracers)
+        for name, value in tracers.items():
+            if name.endswith("_ait"):
+                cloud = name.startswith(("nc_", "mc_"))
+                tracers[name] = value * jnp.array([[1e-25, float(cloud), 1.]])
+
+        def tendency(number):
+            s = state.copy(tracers={**tracers, "n_ait": number})
+            return term(s, diagnostics, None, None)[0].tracers["n_ait"]
+
+        number = tracers["n_ait"]
+        seed = (jnp.ones_like(number),)
+        value, tangent = jax.jvp(tendency, (number,), seed)
+        with patch("jcm.physics.aerosol.jam.microphysics.mam4_jax.held_where",
+                   lambda x, empty: x):
+            reference, unheld = jax.jvp(tendency, (number,), seed)
+        np.testing.assert_array_equal(value, reference)
+        np.testing.assert_array_equal(tangent[:, 1:], unheld[:, 1:])
+        self.assertEqual(float(tangent[0, 0]), 0.)
+        self.assertTrue(np.isfinite(tangent).all())
+        self.assertTrue((tangent[0, 1:] != 0).all())
+
     def test_cam6_preset_selects_astem(self):
         from jcm.physics.aerosol.jam.jam_terms import _resolve_microphysics
         term = _resolve_microphysics("mam4_jax_astem")

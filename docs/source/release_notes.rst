@@ -520,9 +520,11 @@ New capabilities
   a laminar layer, a calm column). The two terms not yet covered are the
   external microphysics cores: the M7 core of ``t63-echam-jam``, whose
   derivatives are held inside the ``m7-jax`` package from the release after the
-  pinned 0.2.0 (#1278), and the MAM4 core of ``t63-echam-jam-mam4``, whose
-  tangent becomes non-finite in near-empty cells a few steps into a cold start
-  (#1279). Every other term of both hosts is covered. An intensive property of a reservoir
+  pinned 0.2.0 (#1278), and the MAM4 core of ``t63-echam-jam-mam4``. Its
+  adapter now holds empty-mode inputs in the derivative and keeps the two
+  condensing gases with the aerosol modes under fixed meteorology. Dilute
+  populated modes remain under investigation (#1279). Every other term of
+  both hosts is covered. An intensive property of a reservoir
   below a named, physically motivated threshold (its single-scattering albedo,
   its effective radius, its activated fraction, a plume's static energy) is a
   constant in the derivative; the model's values are unchanged except where the

@@ -462,6 +462,10 @@ class Mam4JaxMicrophysics(ModalMicrophysicsTerm):
             # silently seeding an unmixed, unmanaged dict.
             self.requires = (*type(self).requires, CARRY_KEY)
 
+    def coupled_tracers(self) -> tuple[tuple[str, ...], ...]:
+        """Keep the modes and the gases left after condensation together."""
+        return (self._q_names,)
+
     def __call__(self, state, diagnostics, forcing, terrain):
         with self.core_precision_scope():
             core_result = self._step(state, diagnostics)
@@ -518,20 +522,25 @@ class Mam4JaxMicrophysics(ModalMicrophysicsTerm):
                 b_qv if src == "qv" else (zero_b if src is None else b_q_fields[src])
                 for src in self._q_slot_sources
             ]
-            b_q = jnp.stack(q_slots, axis=-1)
+            qqcw_slots = [
+                zero_b if src is None else b_qqcw_fields[src]
+                for src in self._qqcw_slot_sources
+            ]
 
-            if self._qqcw_names:
-                qqcw_slots = [
-                    zero_b if src is None else b_qqcw_fields[src]
-                    for src in self._qqcw_slot_sources
-                ]
-                b_qqcw = jnp.stack(qqcw_slots, axis=-1)
-            else:
-                b_qqcw = jnp.zeros((batch_n, self._pcnst), cdt)
+            # calcsize uses both phases. Hold the same inputs in the tendency
+            # subtraction so an empty mode keeps its incoming state tangent.
+            for num, species in zip(self._num_pcnst, self._mode_species):
+                volume = sum((q_slots[j] + qqcw_slots[j]) / density
+                             for j, density, _ in species)
+                number = q_slots[num] + qqcw_slots[num]
+                empty = (volume <= _HOLD_SIZE_VOL) | (number <= _HOLD_NUM)
+                for j in (num, *(idx for idx, _, _ in species)):
+                    q_slots[j] = held_where(q_slots[j], empty)
+                    qqcw_slots[j] = held_where(qqcw_slots[j], empty)
 
             batch_state = {
-                "q": b_q,
-                "qqcw": b_qqcw,
+                "q": jnp.stack(q_slots, axis=-1),
+                "qqcw": jnp.stack(qqcw_slots, axis=-1),
                 "dgncur_a": jnp.broadcast_to(dgnum_cdt, (batch_n, self._ntot)),
                 "t": b_t,
                 "pmid": b_pmid,
@@ -546,12 +555,12 @@ class Mam4JaxMicrophysics(ModalMicrophysicsTerm):
             q_new, qqcw_new = flat_out["q"], flat_out["qqcw"]
 
             b_tends = {
-                name: (q_new[:, idx] - b_q_fields[pos]) / dt
-                for pos, (name, idx) in enumerate(self._q_pack)
+                name: (q_new[:, idx] - q_slots[idx]) / dt
+                for name, idx in self._q_pack
             }
             b_cb = {
-                name: (qqcw_new[:, idx] - b_qqcw_fields[pos]) / dt
-                for pos, (name, idx) in enumerate(self._qqcw_pack)
+                name: (qqcw_new[:, idx] - qqcw_slots[idx]) / dt
+                for name, idx in self._qqcw_pack
             }
 
             # Diagnose updated dry diameters and equilibrium water inside the

@@ -182,10 +182,12 @@ visible instead of being masked to zero.
   below), first at step 8 of a sea-salt emission tangent; the first
   expression to fail is the transfer fraction of
   `mam4_jax/physics/calcsize.py`, a number-to-volume quotient of a dry volume
-  near 1e-45. The adapter in
-  `jcm/physics/aerosol/jam/microphysics/mam4_jax.py` holds the diameter it
-  diagnoses from the core's output but not the core's response to an empty
-  mode's tracers (#1279).
+  near 1e-45. The adapter now holds a mode's mass and number in both the
+  core input and the tendency subtraction when the two phases together
+  have at most 1e-24 m³/kg of dry volume or 1e-3 particles/kg. This preserves
+  the incoming state derivative. Fixed meteorology keeps both condensing
+  gases with the modes. A populated mode can still amplify a perturbation
+  through size and water uptake. Six-hour stability remains open (#1279).
 
 ## How it is checked
 

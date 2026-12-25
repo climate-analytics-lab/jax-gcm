@@ -126,8 +126,9 @@ See {doc}`../design/jam_carbon_aging`.
   core (``m7-jax``) holds the derivatives of its own kernels inside the
   package; at the pinned release its condensation sink, coagulation kernels and
   internal quotients still return non-finite derivatives in near-empty modes
-  (#1278). The MAM4 core (``mam4-jax``) returns a non-finite tangent in cells
-  whose modes hold next to nothing, reached a few steps into a cold start of
+  (#1278). The MAM4 adapter holds the input derivatives of nearly empty
+  modes using the sum of both phases. Size and water uptake in dilute,
+  populated modes can still amplify the tangent on a cold start of
   ``t63-echam-jam-mam4`` (#1279).
 
 - `differentiability` — four derivatives of the M7 host are not the exact ones
