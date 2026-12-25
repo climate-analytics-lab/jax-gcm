@@ -15,6 +15,7 @@ import pytest
 from math import pi
 
 from .cloud_utils import (
+    cdnc_floor,
     eff_ice_crystal_radius,
     minimum_CDNC,
 )
@@ -37,7 +38,7 @@ from .lohmann_2m import (
 )
 from .lohmann_2m_params import CloudParams2M
 from jcm.constants import rhow, alhs, alhc, rv
-from jcm.testing import check_gradients
+from jcm.testing import check_gradients, check_surrogate_gradient
 
 # Parameters are no longer module-level exports of lohmann_2m_params: the
 # scheme reads everything from a threaded ``CloudParams2M`` struct. Tests
@@ -68,6 +69,29 @@ class TestCloudUtils:
         assert got.shape == expected.shape
         assert jnp.allclose(got, expected, rtol=0.0, atol=0.0)
     
+    def test_cdnc_floor_surrogate(self):
+        width = 1e6
+        n = jnp.array([1., 39., 40., 41., 100.]) * width
+        floor = jnp.full_like(n, 40e6)
+
+        def wrapped(x, y):
+            return cdnc_floor(x, y, width)
+
+        def smooth(x, y):
+            return y + width * jax.nn.softplus((x - y) / width)
+
+        check_surrogate_gradient(wrapped, jnp.maximum, smooth, (n, floor))
+        with jax.enable_x64():
+            check_gradients(smooth, (n.astype(jnp.float64), floor.astype(jnp.float64)),
+                            rtol=1e-5)
+        gap = jnp.max(smooth(n, floor) - wrapped(n, floor))
+        np.testing.assert_allclose(gap, width * np.log(2), rtol=1e-5)
+
+    @pytest.mark.parametrize("width", [-1., np.nan, np.inf])
+    def test_invalid_cdnc_floor_width(self, width):
+        with pytest.raises(ValueError, match="cdnc_floor_width"):
+            cdnc_floor(39e6, 40e6, width)
+
     def test_minimum_CDNC(self):
         pxwat = jnp.array([0.0, 1e-6, 1e-4, 1e-2], dtype=jnp.float32)  # [kg/m^3]
         got = minimum_CDNC(pxwat, _P)
@@ -177,6 +201,21 @@ class TestFreezingBelow238K:
             timestep=60.0,  # Time step [s]
             min_liquid_threshold=_P.cqtmin,  # Minimum liquid water threshold [kg/kg]
         )
+
+    def test_excess_gradient_preserves_freezing_mask_and_floor_response(self):
+        inputs = self._base_inputs()
+        inputs["min_cdnc"] = _full(4, 40e6)
+        inputs["droplet_number"] = jnp.array([39e6, 39e6, 41e6, 41e6])
+
+        def crystals(number, floor):
+            args = dict(inputs, droplet_number=number, min_cdnc=floor)
+            return freezing_below_238K(**args, cdnc_floor_width=1e6)[0]
+
+        args = inputs["droplet_number"], inputs["min_cdnc"]
+        np.testing.assert_array_equal(crystals(*args), freezing_below_238K(**inputs)[0])
+        dn, df = jax.grad(lambda n, f: crystals(n, f).sum(), (0, 1))(*args)
+        np.testing.assert_allclose(dn, [0.26894142, 0., 0.73105858, 0.], rtol=1e-6)
+        np.testing.assert_array_equal(df, -dn)
 
     def test_freezing_updates_correctly(self):
         """Test that freezing updates cloud ice, liquid, and droplet properties correctly."""
@@ -1187,6 +1226,24 @@ class TestUpdatePrecipFluxes_2M:
 
 
 class TestUpdateInCloudWater_2M:
+    def test_calibration_can_leave_the_droplet_floor(self):
+        inputs = self._base_inputs(1)
+        params = CloudParams2M.default(cdnc_min_fixed=40., activation_smoothing=0.)
+
+        def droplets(activated, p):
+            args = dict(inputs, activated_cdnc=activated * 1e6, params=p)
+            return update_in_cloud_water(**args)[3][0] / 1e6
+
+        smooth = params.replace(cdnc_floor_width=1e6)
+        assert droplets(39., params) == droplets(39., smooth) == 40.
+        assert jax.grad(droplets)(39., params) == 0.
+        # Fit 42 droplets/cm³ from a start below the 40/cm³ floor.
+        def loss(x):
+            return (droplets(x, smooth) - 42.) ** 2
+
+        step = -jax.grad(loss)(39.)
+        assert loss(39. + step) < loss(39.)
+
     def _base_inputs(self, n=4):
         dt = jnp.array(60.0, dtype=jnp.float32)
         flag_pattern = jnp.array([True, False, True, False], dtype=bool)

@@ -143,6 +143,7 @@ Why a multi-step derivative holds such a factor is in
 
 | Site | Exact value | Surrogate | Width |
 |---|---|---|---|
+| Lohmann 2M droplet floor and excess droplets at freezing (`clouds/cloud_utils.py::cdnc_floor`) | `max(n, f)` | `f + w * softplus((n - f) / w)` | `cdnc_floor_width` in m⁻³, zero by default |
 | Tiedtke ascent test, each interface (`convection/tiedtke_nordeng/switches.py::ascent_test`) | `cuasc`'s `pqu < zqold`, `zbuo > 0`, `pmfu ≥ 0.01·pmfub` (`mo_cuascent.f90:442-451`) | product of a rescaled logistic of the condensate and logistics of `zbuo` and of the flux fraction | `ascent_condensate_width` and `ascent_buoyancy_width` 0 by default (the step, zero derivative: plume on/off gates; positive widths in kg/kg and K select the logistic), `ascent_mass_flux_width` 2e-3 |
 | Tiedtke precipitation onset (`updraft.py`) | `zpbase − paphp1 ≥ zdnoprc` (l.454-455) | logistic of the depth excess | `precip_onset_width` 2000 Pa |
 | Tiedtke cloud-base level (`tiedtke_nordeng.py::_convection_surrogate`) | first reachable condensing, buoyant interface | complete neighboring columns interpolated at the dry parcel's saturation crossing | `cloud_base_interpolation=True` (off by default); no tunable width |

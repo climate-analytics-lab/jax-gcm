@@ -326,6 +326,9 @@ class CloudParams2M:
     # a grid without a spectral truncation.
     defaults_truncation: int | None = struct.field(pytree_node=False, default=63)
 
+    # Width of the droplet floor in the derivative only [m⁻³].
+    cdnc_floor_width: float = struct.field(pytree_node=False, default=0.0)
+
     def __post_init__(self):
         """Normalize ``aerosol_free_freezing`` to its canonical enum member.
 

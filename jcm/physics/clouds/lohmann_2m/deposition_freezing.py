@@ -22,6 +22,7 @@ from ..cloud_utils import (
     LIQUID_PRESENT_HOLD,
     NUMBER_PRESENT_HOLD,
     TKE_LAMINAR_HOLD,
+    cdnc_floor,
     ice_volume_mean_radius_schumann,
     safe_cbrt_quotient,
     threshold_vert_vel,
@@ -465,7 +466,9 @@ def freezing_below_238K(
     cloud_ice: jnp.ndarray,             # pxib
     cloud_liquid: jnp.ndarray,          # pxlb
     timestep: float,                    # zdt
-    min_liquid_threshold: float         # cqtmin
+    min_liquid_threshold: float,        # cqtmin
+    *,
+    cdnc_floor_width: float = 0.0,
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Freezing process below 238K for cloud microphysics.
 
@@ -510,6 +513,8 @@ def freezing_below_238K(
         Time step `zdt` [s] .
     min_liquid_threshold : float
         Minimum threshold for cloud liquid water `cqtmin` [kg/kg].
+    cdnc_floor_width : float
+        Width of the excess-droplet surrogate [m⁻³]. Zero uses the exact slope.
 
     Returns
     -------
@@ -538,7 +543,7 @@ def freezing_below_238K(
     # 4. Update droplet freezing rate and ice crystal number concentration
     # -------------------------------------------------------------------------
     # Excess droplet number above the minimum threshold
-    excess_droplets = jnp.maximum(droplet_number - min_cdnc, 0.0)
+    excess_droplets = cdnc_floor(droplet_number - min_cdnc, 0.0, cdnc_floor_width)
 
     # Update droplet freezing rate
     updated_freezing_rate = droplet_freezing_rate - timestep * excess_droplets

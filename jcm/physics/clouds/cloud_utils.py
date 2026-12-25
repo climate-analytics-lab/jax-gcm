@@ -8,6 +8,7 @@ import jax.numpy as jnp
 
 import jcm.constants as c
 from jcm.guarded_math import guarded_power, guarded_sqrt
+from jcm.physics.surrogate_gradient import with_surrogate_gradient
 from jcm.utils import scan_unroll
 from .lohmann_2m_params import CloudParams2M
 
@@ -845,6 +846,19 @@ def ice_fall_speed_air_density_factor(
 
     """
     return (pressure / 30000.0) ** (-0.178) * (temperature / 233.0) ** (-0.394)
+
+def cdnc_floor(number, minimum, width):
+    """Apply the exact droplet floor with an optional calibration slope [m⁻³]."""
+    if width == 0:
+        return jnp.maximum(number, minimum)
+    if not math.isfinite(width) or width < 0:
+        raise ValueError("cdnc_floor_width must be finite and non-negative")
+
+    def smooth(n, floor):
+        return floor + width * jax.nn.softplus((n - floor) / width)
+
+    return with_surrogate_gradient(jnp.maximum, smooth)(number, minimum)
+
 
 def minimum_CDNC(pxwat, params: CloudParams2M):
     """Set the minimum cloud droplet number concentration, either statically or dynamically.

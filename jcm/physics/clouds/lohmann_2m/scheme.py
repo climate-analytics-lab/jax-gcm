@@ -36,6 +36,7 @@ from ..lohmann_2m_params import AerosolFreeFreezing, CloudParams2M
 from ..cloud_utils import (
     NUMBER_PRESENT_HOLD,
     air_dynamic_viscosity,
+    cdnc_floor,
     convective_detrainment_droplet_number,
     detrained_ice_crystal_number,
     ice_fall_speed_air_density_factor,
@@ -609,7 +610,7 @@ def cloud_microphysics_2m(
     # ``update_in_cloud_water`` (section 5.5), well after both sources
     # above; applying it here (once, after both) rather than at entry
     # reproduces that ordering without re-running the floor twice.
-    cdnc0 = jnp.maximum(cdnc0, cdnc_min)
+    cdnc0 = cdnc_floor(cdnc0, cdnc_min, params.cdnc_floor_width)
 
     # Dynamic viscosity of air for the snow Reynolds number in riming,
     # ECHAM pviscos (mo_cloud_utils.f90::get_util_var, line 132).
@@ -1132,6 +1133,7 @@ def cloud_microphysics_2m(
             zxib, zxlb,
             dt,
             params.cqtmin,
+            cdnc_floor_width=params.cdnc_floor_width,
         )
 
         # --- 6.2 Heterogeneous mixed-phase freezing + WBF --------------
