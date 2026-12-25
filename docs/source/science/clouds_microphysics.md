@@ -697,6 +697,13 @@ soluble-aerosol number from a CCN climatology with a floor of 10⁷ kg⁻¹.
   ECHAM's own row stays in ``ECHAM_CLOUD_DEFAULTS``, and the Fortran comparison
   runs on the constants its reference data recorded. Evidence and the year
   tables: {doc}`../design/jam_aerosol_retune` ("The v3.1 refit").
+- 2M droplet floor, `differentiability` — For calibration near the lower
+  bound, set ``++physics.terms.lohmann_2m_microphysics.params.cdnc_floor_width=1.0e6``
+  on a term-list preset. This gives a width of 1 cm⁻³. The droplet floor
+  after activation and the excess droplets available to freeze use the
+  slope of a softplus in the derivative. The forward values keep the hard
+  floor. A slope below the bound can help a fit leave the floor (#664).
+  Use the default width of zero for the model's local sensitivity.
 - 2M warm autoconversion and droplet floor, `science` — ECHAM-HAM pairs its
   floor ``cdnc_min_fixed`` with ``ccraut`` (``mo_activ.f90::activ_initialize``:
   2.8 at 10 cm⁻³, 10.6 at 40, T63 L47 with AR&G activation). jcm's defaults are

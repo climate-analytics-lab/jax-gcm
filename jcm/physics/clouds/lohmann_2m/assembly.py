@@ -12,6 +12,7 @@ import jcm.constants as c
 
 from ..lohmann_2m_params import CloudParams2M
 from ..cloud_utils import (
+    cdnc_floor,
     eff_ice_crystal_radius,
     eff_liquid_droplet_radius,
     minimum_CDNC,
@@ -441,7 +442,7 @@ def update_in_cloud_water(
 
     # 7) enforce minimum CDNC or set to cqtmin where no meaningful cloud (Fortran MERGE semantics)
     # ztmp1 = max(pcdnc, pcdnc_min)
-    tmp_cdnc_max = jnp.maximum(droplet_number, pcdnc_min)
+    tmp_cdnc_max = cdnc_floor(droplet_number, pcdnc_min, params.cdnc_floor_width)
     # Fortran: pcdnc = MERGE( ztmp1, cqtmin, ll1 ) -> if ll1 True -> tmp_cdnc_max else -> cqtmin
     droplet_number = jnp.where(ll1, tmp_cdnc_max, params.cqtmin)
 
