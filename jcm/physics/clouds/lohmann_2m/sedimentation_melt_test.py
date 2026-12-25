@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 import jcm.constants as c
+from jcm import sensitivity
 from jcm.physics.clouds.lohmann_2m.scheme import cloud_microphysics_2m
 from jcm.physics.clouds.lohmann_2m.sedimentation_melt import (
     _ice_fall_speed,
@@ -306,6 +307,26 @@ def test_inflow_speed_held_column_tendencies_bitwise(dtype):
             assert np.asarray(h).tobytes() == np.asarray(e).tobytes()
         # the trace layer sheds the held-up ice into the clear layer below
         assert float(held[0].dqidt[1]) != 0.0
+
+
+def test_column_eigenvalues_identify_trace_ice_feedback():
+    """Measure the temperature and ice feedback across all three levels (#1284)."""
+    inputs = {k: v[None, :] for k, v in _column(jnp.float32).items()}
+    state = {k: inputs.pop(k) for k in ("temperature_m1", "qi_m1")}
+    dt = jnp.float32(_DT)
+
+    def spectrum(params):
+        def step(s, fixed):
+            t = cloud_microphysics_2m(**s, **fixed, dt=dt, params=params)[0]
+            return dict(temperature_m1=s["temperature_m1"] + dt * t.dtedt,
+                        qi_m1=s["qi_m1"] + dt * t.dqidt)
+
+        return sensitivity.column_eigenvalues(step, state, inputs)
+
+    exact = spectrum(_EXACT)
+    assert exact.shape == (1, 6)
+    assert exact.real.min() < -100.
+    assert abs(spectrum(_ECHAM)).max() < 1.
 
 
 def test_inflow_speed_held_column_derivative():

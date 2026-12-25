@@ -285,6 +285,50 @@ of each leaf. A tangent that grows without bound is the symptom of a derivative
 that is not informative at that horizon, and the monitor says where in the
 state it first happens.
 
+## Which columns amplify a perturbation?
+
+`column_eigenvalues` computes the eigenvalues of the one-step derivative
+for each independent column (#1284). A magnitude above one means growth
+along that mode for the local linear map. A negative real eigenvalue also
+reverses the sign. Repeat the calculation for each term of interest.
+
+For example, take the temperature and ice response of the two-moment
+scheme. Supply `columns` as a dictionary of its input profiles with shape
+`(number_of_columns, number_of_levels)`. Leave out `dt` and `params`.
+The example disables the hold on the speed of incoming ice to measure
+the feedback from the ice already in a layer.
+
+```python
+import jax.numpy as jnp
+from jcm.sensitivity import column_eigenvalues
+from jcm.physics.clouds.lohmann_2m.scheme import cloud_microphysics_2m
+from jcm.physics.clouds.lohmann_2m_params import CloudParams2M
+
+dt = jnp.float32(720)
+params = CloudParams2M.default().replace(sediment_inflow_speed_held=False)
+
+def advance(state, fixed):
+    t = cloud_microphysics_2m(**state, **fixed, dt=dt, params=params)[0]
+    return dict(temperature_m1=state["temperature_m1"] + dt * t.dtedt,
+                qi_m1=state["qi_m1"] + dt * t.dqidt)
+
+state = {k: columns[k] for k in ("temperature_m1", "qi_m1")}
+fixed = {k: v for k, v in columns.items() if k not in state}
+values = column_eigenvalues(advance, state, fixed)
+radius = jnp.max(jnp.abs(values), axis=1)
+print(jnp.where(radius > 1.03)[0], jnp.where(~jnp.isfinite(radius))[0])
+```
+
+The first set of indices flags growth above 3% per step. The second flags
+non-finite results. The three-level example in `sedimentation_melt_test.py`
+shows how to compare the same columns with the hold on and off.
+
+The calculation includes only fields in `state`. To measure a feedback
+through cloud cover carried between steps, include that cover in the state
+and return the updated cover. The derivative follows the configured holds
+and surrogate gradients. A local eigenvalue alone cannot predict the growth
+along a changing trajectory.
+
 ## The sensitivity check
 
 ### Why a single-trajectory finite difference is not a reference
