@@ -395,6 +395,30 @@ def test_monitor_growth_and_leaf_names(setup):
     assert (tan.monitor[:, :, 1] <= tan.monitor[:, :, 0] * (1 + 1e-6)).all()
 
 
+def test_column_eigenvalues_separate_columns_and_include_cross_field_feedback():
+    def step(state, rate):
+        x, y = state["x"], state["y"]
+        return {"x": x - rate * y, "y": y + rate * x}
+
+    # The diagonal alone gives 1. The pair has eigenvalues 1 ± i*rate.
+    columns = {"x": jnp.ones((2, 1)), "y": jnp.zeros((2, 1))}
+    values = S.column_eigenvalues(step, columns, jnp.array([0., 2.]))
+    np.testing.assert_allclose(values.real, np.ones((2, 2)), atol=1e-6)
+    np.testing.assert_allclose(jnp.sort(values.imag), [[0., 0.], [-2., 2.]], atol=1e-6)
+
+
+def test_column_eigenvalues_require_matching_state_fields():
+    columns = {"x": jnp.ones((2, 3))}
+    with pytest.raises(ValueError, match="structure"):
+        S.column_eigenvalues(lambda s: {"y": s["x"]}, columns)
+    with pytest.raises(ValueError, match="shape"):
+        S.column_eigenvalues(lambda s: {"x": s["x"][:, None]}, columns)
+    with pytest.raises(ValueError, match="floating"):
+        S.column_eigenvalues(lambda x: x, jnp.ones((2, 1), dtype=int))
+    with pytest.raises(ValueError, match="column axis"):
+        S.column_eigenvalues(lambda x: x, jnp.float32(1.))
+
+
 def test_monitor_statistics():
     tree = {"a": jnp.asarray([3.0, -4.0, jnp.nan, jnp.inf]),
             "i": np.zeros(2, jax.dtypes.float0)}

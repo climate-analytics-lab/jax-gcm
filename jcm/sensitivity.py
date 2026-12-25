@@ -62,6 +62,7 @@ import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
 from flax import nnx
+from jax.flatten_util import ravel_pytree
 
 from jcm.date import DateData
 from jcm.physics_interface import POST_PHYSICS_STATE_KEY
@@ -73,7 +74,7 @@ __all__ = [
     "parameter_control", "parameter_scale", "forcing_offset", "forcing_scale",
     "forcing_scale_entries", "combine_controls",
     "Rollout", "PrimalResult", "TangentResult", "AdjointResult",
-    "fixed_meteorology",
+    "fixed_meteorology", "column_eigenvalues",
 ]
 
 _NO_TERM = "<physics>"
@@ -533,6 +534,44 @@ def _leaf_names(tree, prefix: str) -> list[str]:
         names = [jax.tree_util.keystr(p)
                  for p, _ in jax.tree_util.tree_flatten_with_path(tree)[0]]
     return [prefix + n for n, v in zip(names, leaves) if _is_float(v)]
+
+
+def column_eigenvalues(step: Callable, columns, *inputs) -> jax.Array:
+    """Eigenvalues of each independent column's one-step Jacobian.
+
+    ``step(state, *inputs)`` advances one column and returns its new state
+    with the same fields and shapes. For a term returning a tendency, form
+    ``state + dt * tendency`` in the step. Include evolving carry in the
+    state to measure its feedback. Extra inputs are held fixed.
+
+    Every array has a leading column axis, removed before calling ``step``.
+    State leaves must be float32 or float64 arrays. The result has shape
+    ``(columns, scalar state entries per column)``, in no particular order.
+    """
+    leaves = jax.tree.leaves(columns)
+    if not leaves or any(getattr(x, "dtype", None) not in (jnp.float32, jnp.float64)
+                         for x in leaves):
+        raise ValueError("Expected floating-point state arrays (float32 or float64)")
+    if any(not x.ndim or not x.size for x in leaves):
+        raise ValueError("Each state field needs a nonempty column axis and data")
+
+    def spectrum(args):
+        state, *fixed = args
+        flat, unpack = ravel_pytree(state)
+
+        def advance(x):
+            updated = step(unpack(x), *fixed)
+            if jax.tree.structure(updated) != jax.tree.structure(state):
+                raise ValueError("Column step changed the state structure")
+            if any(a.shape != b.shape for a, b in zip(
+                    jax.tree.leaves(state), jax.tree.leaves(updated))):
+                raise ValueError("Column step changed a state field shape")
+            return ravel_pytree(updated)[0]
+
+        return jnp.linalg.eigvals(jax.jacfwd(advance)(flat))
+
+    # Keep only one dense Jacobian in memory at a time.
+    return jax.lax.map(spectrum, (columns, *inputs))
 
 
 def _monitor(tree) -> jax.Array:
