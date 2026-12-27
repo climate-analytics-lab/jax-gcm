@@ -40,9 +40,8 @@ never by a bare positional index whose meaning you have assumed.
    axis runs the same way, so ``level[k]`` sits between ``level_i[k]`` and
    ``level_i[k+1]``. Pairing the two — ``-diff(pressure_half)`` as the Δp for a
    ``level`` field — is correct as written and needs no orientation guard. The
-   Dataset is self-consistent; the risk is *your* blind indexing of it. A
-   2026-07-05 "oxidant flip" investigation was a wasted effort caused entirely
-   by reading ``.isel(level=-1)`` as the surface when it was the model top.
+   Dataset is self-consistent; the risk is *your* blind indexing of it:
+   ``.isel(level=-1)`` is the model top, not the surface.
  - **Files written before #710 are the exception**: their interface variables
    are TOA-first while their ``level`` variables are surface-first, and
    ``level_i`` is a bare integer index. Presence of ``ds.level_i.attrs`` (a
@@ -106,10 +105,8 @@ When a piece of work surfaces additional defects or gaps, the default is to **fi
 the same PR** whenever they are related to the work at hand — same subsystem, same
 convention, same failure class, or anything a reviewer would naturally want to see
 together. The maintainer would much rather review one comprehensive PR than a cluster of
-small follow-ups. (The 2026-08 output-convention PR #742 is the canonical example: four
-adjacent gaps were first filed as issues #739/#740/#741/#744 and every one had to be
-folded back into the PR anyway.) The test is: *would the reviewer be surprised to find
-this fix in the PR?* If not, roll it in.
+small follow-ups. The test is: *would the reviewer be surprised to find this fix in the PR?*
+If not, roll it in.
 
 File a GitHub issue **only** for findings genuinely unrelated to the current work — a
 different subsystem, something needing its own validation campaign, or something blocked
