@@ -67,9 +67,7 @@ get_coords(vertical_coords=get_echam_levels(<layers>), spectral_truncation=<T>)"
 `mkjob.py --check` runs (a) for you and prints the command for (b).
 
 Hydra override prefixes are a recurring trap: a key that already exists in the
-composed config takes no `+`; one that does not, requires it. `run=longrun`
-*replaces* the whole run group, so `run.checkpoint_path` needs `+` under it but
-not under the default run config.
+composed config takes no `+`; one that does not, requires it.
 
 ## 3. Environment (baked into generated scripts)
 

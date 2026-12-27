@@ -288,7 +288,7 @@ jcm/                          # Main package
 │       ├── held_suarez_physics.py
 │       └── utils.py             # Coordinate helpers for Held-Suarez
 ├── data/
-│   ├── bc/                   # Boundary condition data (T30 climatology)
+│   ├── bc/                   # Boundary condition data (T30 and T63)
 │   └── test/                 # Test reference data
 └── *_test.py                 # Co-located unit tests
 docs/                         # Sphinx documentation (RST + Furo theme)
@@ -301,7 +301,7 @@ notebooks/                    # Example Jupyter notebooks
 pip install -e .
 ```
 
-Dependencies are in `requirements.txt`: dinosaur, flax, jax-datetime, tree-math, hydra-core, xarray.
+Dependencies are in `requirements.txt`.
 
 ## Testing, linting and the PR workflow
 

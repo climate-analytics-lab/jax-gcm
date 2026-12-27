@@ -28,7 +28,11 @@ repeating, it becomes a config file under `jcm/config/<group>/`.
 | `dycore` | `dinosaur`, `pyses_ne30l47`, `pyses_ne30l95` |
 | `diffusion` | `default`, `strong` |
 | `nudging` | `none`, `era5` |
-| `sensitivity` | `default`, `cloud-parameter`, `convection-parameter`, `seasalt-emission-scale`, `so2-emission-scale`, `sst-offset` |
+| `sensitivity` (only with `run=sensitivity`) | `default`, `cloud-parameter`, `convection-parameter`, `seasalt-emission-scale`, `so2-emission-scale`, `sst-offset` |
+
+Named presets that set several groups at once live in
+`jcm/config/configuration/`; select one with `+configuration=<name>` (the `+`
+is required).
 
 Discover current options rather than trusting this table if it looks stale:
 `ls jcm/config/<group>/`.
@@ -55,7 +59,7 @@ PREFIX=myrun_$TS
 nohup env CUDA_VISIBLE_DEVICES=0 XLA_PYTHON_CLIENT_PREALLOCATE=false \
     $PY -m jcm.main $COMMON \
         run.output_prefix=$PREFIX \
-        +run.checkpoint_path=${PREFIX}.ckpt \
+        run.checkpoint_path=${PREFIX}.ckpt \
     > $REPO/run_logs/${PREFIX}.log 2>&1 &
 echo "$PREFIX PID=$!"
 ```
@@ -109,10 +113,6 @@ A T63L47 ECHAM run started from an isothermal cold start with no sponge
   `IndexError: index 0 is out of bounds for axis 0 with size 0` from
   `predictions.to_xarray()`. This is easy to hit when shortening a run for a
   quick test and forgetting to shorten `save_interval` with it.
-- `run/longrun.yaml` has **no** `checkpoint_path` key, so adding one needs
-  Hydra's add syntax: `+run.checkpoint_path=...`. Plain
-  `run.checkpoint_path=...` fails with `Key 'checkpoint_path' is not in
-  struct`. `run/default.yaml` does define it.
 - **Ozone**: `forcing.ozone_file: auto` is the shipped default and resolves a
   packaged climatology matching the grid (`jcm/data/bc/t63/ozone.nc` — already
   on L47 levels, already S→N). Leave it alone. Confirm in the log:
@@ -143,13 +143,11 @@ tail -F -n 0 run_logs/PREFIX.log 2>/dev/null | grep -E --line-buffered \
 `NaN vars: N/239` is the health-check line. Parse the count — do **not** grep
 for the bare string `nan`, which matches unrelated output.
 
-`specific_humidity` in the saved netCDF and the health report is genuinely in
-**g/kg**, and the `units: 'g/kg'` label is correct — `state_bridge` calls
-`dimensionalize(q, gram/kilogram)` on the way out. Healthy tropical surface
-values are ~20-30 g/kg. (An earlier version of `check_health` assumed kg/kg
-and applied a `*1000`, which double-counted and tripped the `q_max > 100`
-threshold on every chunked run; that conversion was removed. Do not
-reintroduce the assumption in either direction.)
+`specific_humidity` in the saved netCDF is in **kg/kg** (`units: kg kg-1`).
+The health report prints it in g/kg: `check_health` multiplies by 1000, and
+that conversion belongs there. Healthy tropical near-surface values are
+~10-25 g/kg in the report. Files written before v3 hold g/kg; a value above
+0.1 in a file means g/kg (`docs/source/v2_to_v3.rst`).
 
 ## Failure modes worth recognising
 
