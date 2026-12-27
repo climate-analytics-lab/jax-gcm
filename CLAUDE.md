@@ -219,7 +219,7 @@ JAX-GCM (`jcm`) is a fully differentiable General Circulation Model (GCM) for at
 - **Package name:** `jcm`
 - **Python:** >= 3.11 (strict requirement)
 - **License:** Apache 2.0
-- **Status:** Alpha (v1.0.0)
+- **Status:** Beta (current version: `pyproject.toml`)
 
 Note, the latest development work should target the `dev` branch. Clean, working releases are periodically merged into `main` and tagged. 
 
@@ -269,7 +269,7 @@ jcm/                          # Main package
 │   ├── clouds/
 │   │   ├── sundqvist.py         # Sundqvist diagnostic cloud fraction
 │   │   ├── echam_1m.py          # ECHAM 1-moment microphysics
-│   │   ├── lohmann_2m.py        # Lohmann 2-moment microphysics (+ _params, cloud_utils)
+│   │   ├── lohmann_2m/          # Lohmann 2-moment microphysics (+ lohmann_2m_params.py, cloud_utils.py)
 │   │   ├── speedy_humidity.py, speedy_condensation.py
 │   ├── vertical_diffusion/
 │   │   ├── tte_tke/             # TTE-TKE closure
@@ -594,4 +594,3 @@ model = Model(coords=coords, terrain=terrain, physics=speedy_physics())
 - **Dynamic config** (terrain, forcing) can vary per simulation
 - Physics classes implement `cache_coords(coords)` to precompute coordinate-dependent data
 - Data structs use `@classmethod` factories (`.from_coords()`, `.from_file()`, `.aquaplanet()`) for clear construction intent
-- `TerrainData` replaced the old monolithic `Geometry` class — terrain is now separate from coordinate configuration

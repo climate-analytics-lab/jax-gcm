@@ -19,14 +19,16 @@ repeating, it becomes a config file under `jcm/config/<group>/`.
 
 | group | options |
 |---|---|
-| `physics` | `speedy`, `held_suarez`, `echam`, `echam-rrtmgp`, `echam-rrtmgp-2m`, `echam-rrtmgp-2m-cosp`, `echam-strong-conv`, `echam-jam`, `echam-jam-aerocom`, `echam-jam-aerocom-optics`, `echam-jam-aci` |
-| `grid` | `speedy_t31_l8`, `held_suarez_t31_l8`, `echam_t42_l8_sigma`, `echam_t63_l47_hybrid`, `echam_t85_l47_hybrid`, `echam_t63_l95_hybrid`, `echam_t106_l95_hybrid`, `echam_t119_l95_hybrid` |
-| `init` | `isothermal`, `balanced_isothermal`, `jw` |
-| `terrain` | `aquaplanet`, `from_file` |
-| `forcing` | `default`, `from_file` |
-| `run` | `default`, `smoke`, `longrun`, `pyses_year` |
-| `dycore` | `dinosaur`, `pyses_ne30l47` |
+| `physics` | `speedy`, `speedy-forced-flux`, `held_suarez`, `echam` (RRTMGP radiation), `echam-rrtmgp-2m`, `echam-rrtmgp-2m-cosp`, `echam-emulated-2m`, `echam-forced-flux`, `echam-strong-conv`, `echam-jam`, `echam-jam-aerocom`, `echam-jam-aerocom-optics`, `echam-jam-aci`, `echam-jam-m7` |
+| `grid` | `speedy_t31_l8`, `held_suarez_t31_l8`, `echam_t42_l8_sigma`, `echam_t85_l47_hybrid`, and `echam_t{63,106,119,127,255}_l{47,95}_hybrid` |
+| `init` | `isothermal`, `balanced_isothermal`, `jw`, `era5`, `from_state` |
+| `terrain` | `auto`, `aquaplanet`, `from_file` |
+| `forcing` | `default`, `from_file`, `amip`, `era5`, `macv2_sp` |
+| `run` | `default`, `smoke`, `longrun`, `pyses_year`, `sensitivity` |
+| `dycore` | `dinosaur`, `pyses_ne30l47`, `pyses_ne30l95` |
 | `diffusion` | `default`, `strong` |
+| `nudging` | `none`, `era5` |
+| `sensitivity` | `default`, `cloud-parameter`, `convection-parameter`, `seasalt-emission-scale`, `so2-emission-scale`, `sst-offset` |
 
 Discover current options rather than trusting this table if it looks stale:
 `ls jcm/config/<group>/`.
