@@ -133,6 +133,36 @@ python -m jcm.main +configuration=t63-echam-jam \
 In Python it is `RRTMGPRadiation(mcica_score_gradient=True)` or
 `echam_physics(radiation_mcica_score_gradient=True)`.
 
+## Gradient for optically thick cloud cover
+
+Enabling `mcica_score_gradient` also enables the gradient of
+`total_cloud_cover_tau` by default. Read that diagnostic directly in the
+loss. The sigmoid scale defaults to 0.05 in optical-depth units.
+Changing the width alone has no effect when score gradients are off.
+
+To retain only the radiation flux score, use
+`RRTMGPRadiation(mcica_score_gradient=True, visible_cover_gradient_width=None)`.
+On the ECHAM two-moment preset the equivalent overrides are
+
+```bash
+python -m jcm.main +configuration=t63-echam-2m \
+    physics.terms.rrtmgp_radiation.mcica_score_gradient=true \
+    physics.terms.rrtmgp_radiation.visible_cover_gradient_width=null
+```
+
+The forward value still counts sampled subcolumns with optical depth above
+`tau_threshold`. For the derivative, each draw contributes the derivative
+of `sigmoid((tau - tau_threshold) / width)` with its mask held fixed, plus
+a score term for how the probability of that mask changes. Subtracting
+the mean sigmoid of the other draws in the column reduces sampling noise
+without changing the expected score. Both terms reuse the radiation masks.
+
+This estimates a first derivative of **expected smoothed cover**. A smaller
+width sharpens the transition and can concentrate sensitivity in a few
+draws. Finite differences of a single hard-threshold realization can
+disagree with this estimate. The width leaves the flux estimator and
+the physical optical-depth threshold unchanged.
+
 ## What has been measured
 
 **The law and the estimator, by enumeration and by frequency.** Over every

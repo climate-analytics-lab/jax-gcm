@@ -950,3 +950,19 @@ def expected_total_cover(
 
     clear, _ = jax.lax.scan(layer, clear, jnp.arange(1, nlev))
     return 1.0 - clear[nlev]
+
+
+def visible_tangent(tau, logp, threshold, width):
+    """Return zero with the tangent of smoothed expected visible cover.
+
+    Arrays are (independent draws, columns). Subtracting the mean of the
+    other draws from each score weight leaves its expectation unchanged.
+    The ordinary forward value is supplied by the hard diagnostic.
+    """
+    if tau.shape != logp.shape or tau.ndim != 2 or tau.shape[0] < 2 or width <= 0:
+        raise ValueError("Need paired subcolumn arrays, >=2 draws and positive width")
+    stop = jax.lax.stop_gradient
+    smooth = jax.nn.sigmoid((tau - threshold) / width)
+    n = tau.shape[0]
+    weight = stop((smooth - smooth.mean(axis=0)) * (n / (n - 1)))
+    return ((smooth - stop(smooth)) + weight * (logp - stop(logp))).mean(axis=0)

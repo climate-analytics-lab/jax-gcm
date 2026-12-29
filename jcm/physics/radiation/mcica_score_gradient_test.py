@@ -18,6 +18,7 @@ import pytest
 from jcm.physics.radiation.mcica import (
     generate_subcolumns_batch,
     maximum_random_log_probability,
+    visible_tangent,
 )
 
 
@@ -341,3 +342,79 @@ def test_enabled_term_recovers_the_response_to_cloud_cover():
     assert np.all((ratio > 0.6) & (ratio < 1.6)), (with_score, finite_difference)
     assert np.all(np.asarray(pathwise) * finite_difference < 0.0), (
         pathwise, finite_difference)
+
+
+def test_visible_gradient_width_default_and_validation():
+    from jcm.physics.radiation.rrtmgp import RRTMGPRadiation
+
+    term = RRTMGPRadiation(mcica_score_gradient=True)
+    assert term._visible_cover_gradient_width == 0.05
+    for width in (0, -0.1, np.nan, np.inf):
+        with pytest.raises(ValueError, match="finite and positive"):
+            RRTMGPRadiation(mcica_score_gradient=True, visible_cover_gradient_width=width)
+
+
+def test_visible_gradient_matches_expected_smooth_cover():
+    """Integrate all eight outcomes of three independent one-layer draws."""
+    masks = patterns(3)[:, :, 0].T
+
+    def trial(x, mask):
+        cover, path = x
+        logp = maximum_random_log_probability(cover.reshape(1, 1), mask[None, :, None])
+        tau = jnp.where(mask[:, None], path / cover, 0.0)
+        return (tau > 0.3).mean() + visible_tangent(tau, logp, 0.3, 0.05)[0]
+
+    def expected(x):
+        cover, path = x
+        cloudy = jax.nn.sigmoid((path / cover - 0.3) / 0.05)
+        return cover * cloudy + (1 - cover) * jax.nn.sigmoid(-6.0)
+
+    draws = jax.vmap(trial, in_axes=(None, 0))
+    for cover, path in [(0.3, 0.09), (0.7, 0.14), (0.49, 0.6), (0.1, 0.01)]:
+        x = jnp.array([cover, path])
+        prob = jnp.prod(jnp.where(masks, cover, 1 - cover), axis=1)
+        estimate = prob @ jax.jacfwd(draws)(x, masks)
+        np.testing.assert_allclose(estimate, jax.grad(expected)(x), atol=2e-6)
+        hard = (jnp.where(masks, x[1] / x[0], 0.0) > 0.3).mean(axis=1)
+        np.testing.assert_array_equal(draws(x, masks), hard)
+
+
+@pytest.mark.slow
+def test_visible_gradient_through_radiation_term():
+    from flax import nnx
+    from jcm.physics.radiation.rrtmgp import RRTMGPRadiation
+    from jcm.physics.radiation.rrtmgp_test import _RRTMGPTermFixture
+
+    class Fixture(_RRTMGPTermFixture):
+        NLEV = 8
+        NCOLS = 8
+        COMPUTE_CRE = True
+
+    fixture = Fixture()
+    base, state, diag, forcing = fixture._term_and_inputs()
+    diag, state = fixture._seed_aerosol_and_cloud(diag, state)
+    cover = jnp.linspace(0.25, 0.65, Fixture.NLEV)[:, None] * jnp.ones(Fixture.NCOLS)
+
+    def evaluate(**kwargs):
+        term = RRTMGPRadiation(
+            params=base.params.get_value(), compute_cre=True,
+            **kwargs)
+        term._lats = nnx.Variable(jnp.zeros(Fixture.NCOLS))
+        term._lons = nnx.Variable(jnp.zeros(Fixture.NCOLS))
+
+        def diagnostic(scale):
+            clouds = diag["clouds"].copy(cloud_fraction=cover * scale)
+            rad = term(state, {**diag, "clouds": clouds}, forcing, None)[1]["radiation"]
+            return rad.total_cloud_cover_tau
+
+        one = jnp.float32(1.0)
+        return jax.jvp(jax.jit(diagnostic), (one,), (one,))
+
+    original, disabled = evaluate()
+    flux_only, opted_out = evaluate(mcica_score_gradient=True, visible_cover_gradient_width=None)
+    visible, enabled = evaluate(mcica_score_gradient=True)
+    np.testing.assert_array_equal(original, flux_only)
+    np.testing.assert_array_equal(opted_out, 0.0)
+    np.testing.assert_array_equal(original, visible)
+    np.testing.assert_array_equal(disabled, 0.0)
+    assert np.all(np.isfinite(enabled)) and np.any(enabled != 0.0)

@@ -43,6 +43,7 @@ from jcm.physics.radiation.grey_two_stream.radiation_scheme import prepare_radia
 from jcm.physics.radiation.mcica import (
     generate_subcolumns_batch,
     maximum_random_log_probability,
+    visible_tangent,
     column_key,
     effective_cloud_fraction,
     effective_cloud_fraction_with_mask_gradient,
@@ -86,6 +87,13 @@ def _greenhouse_gas_mole_fractions(chemistry, forcing):
         ppmv_to_mole_fraction(forcing.co2_vmr),
         ppmv_to_mole_fraction(forcing.n2o_vmr),
     )
+
+
+def _check_visible_gradient_width(width: float | None) -> None:
+    if width is None:
+        return
+    if not np.isfinite(width) or width <= 0:
+        raise ValueError("visible_cover_gradient_width must be finite and positive")
 
 
 def _require_maximum_random_for_score(overlap: str) -> None:
@@ -731,6 +739,7 @@ def _solar_zenith_angle(cos_zenith: jnp.ndarray) -> jnp.ndarray:
 # always had. See ``docs/source/design/rrtmgp_gpu_performance.md``.
 GAS_OPTICS_MODES = ("per_gpt", "all_gpts")
 DEFAULT_GAS_OPTICS_MODE = "all_gpts"
+DEFAULT_VISIBLE_COVER_GRADIENT_WIDTH = 0.05
 DEFAULT_GPT_CHUNK = 64
 DEFAULT_USE_SCAN = True
 # TPU v5e T63L47 measurements (#1218): 8 g-points take 109.3 ms per
@@ -1578,6 +1587,7 @@ def column_minor_prep(
     base_seed: int,
     solve_geometry: bool = False,
     mcica_score_gradient: bool = False,
+    visible_cover_gradient_width: float | None = DEFAULT_VISIBLE_COVER_GRADIENT_WIDTH,
 ) -> ColumnMinorPrep:
     """Everything before the column-minor solve: inputs in library layout.
 
@@ -1597,10 +1607,15 @@ def column_minor_prep(
     overlap rule raises. The entries are absent by default, so a solve that
     does not take them sees the same ``lib_in`` keys as without the option.
 
+    With the score enabled and a positive width, the same pattern scores
+    also supply the sampling contribution to the derivative of smoothed
+    optically thick cover. The reported cover still uses the hard threshold.
+
     Semi-public: a run backend may call this, then its own solver on
     ``prep.lib_in``, then :func:`column_minor_post`, and so reuse the
     preparation and the packaging while swapping only the solve.
     """
+    _check_visible_gradient_width(visible_cover_gradient_width)
     nc = temperature.shape[1]
     halo = 1
     overlap_str = cloud_overlap_name(int(parameters.cloud_overlap))
@@ -1758,6 +1773,17 @@ def column_minor_prep(
             cloud_log_probability_sw_per_gpt=maximum_random_log_probability(
                 cloud_fraction_rad, masks_sw),
         )
+
+        if visible_cover_gradient_width is not None:
+            total_cloud_cover_tau += visible_tangent(
+                jnp.concatenate([col_tau_lw, col_tau_sw], axis=0),
+                jnp.concatenate([
+                    cloud_lib_kwargs["cloud_log_probability_lw_per_gpt"],
+                    cloud_lib_kwargs["cloud_log_probability_sw_per_gpt"],
+                ], axis=0),
+                parameters.tau_threshold,
+                visible_cover_gradient_width,
+            )
 
     rho_in = pressure_levels / (c.rd * temperature)
     dz_lib = _orient_zc(layer_thickness)
@@ -2083,6 +2109,7 @@ def _radiation_col_minor_rrtmgp(
     solve_geometry: bool = False,
     aerosol_free: bool = False,
     mcica_score_gradient: bool = False,
+    visible_cover_gradient_width: float | None = DEFAULT_VISIBLE_COVER_GRADIENT_WIDTH,
 ) -> Tuple[RadiationTendencies, RadiationData]:
     """All columns at once, in the host's own ``(nlev, nc)`` layout.
 
@@ -2144,6 +2171,7 @@ def _radiation_col_minor_rrtmgp(
         surface_albedo_nir_dif,
         base_seed=base_seed, solve_geometry=solve_geometry,
         mcica_score_gradient=mcica_score_gradient,
+        visible_cover_gradient_width=visible_cover_gradient_width,
     )
     rrtmgp_output = column_minor_solve(
         prep.lib_in, compute_cre=compute_cre, lw_solver=lw_solver,
@@ -2547,6 +2575,7 @@ class RRTMGPRadiation(PhysicsTerm):
         use_scan: bool = DEFAULT_USE_SCAN,
         column_block: int | str | None = DEFAULT_COLUMN_BLOCK,
         mcica_score_gradient: bool = False,
+        visible_cover_gradient_width: float | None = DEFAULT_VISIBLE_COVER_GRADIENT_WIDTH,
     ):
         """Hold the scheme-native :class:`RadiationParameters`.
 
@@ -2576,6 +2605,11 @@ class RRTMGPRadiation(PhysicsTerm):
                 (``jax-rrtmgp`` 0.9.0 and later; construction raises on an
                 older library). Default ``False``. See
                 ``docs/source/design/mcica_score_gradient.md``.
+            visible_cover_gradient_width: optional sigmoid scale in optical
+                depth units for the first derivative of total_cloud_cover_tau.
+                Defaults to 0.05 with mcica_score_gradient=True. Set None to
+                disable the diagnostic gradient while retaining flux scores.
+                Ignored when the score is off. The forward threshold is unchanged.
             base_seed: McICA PRNG base seed. The generator folds this
                 with ``model_step`` and the per-column index, so the
                 same ``base_seed`` always produces the same stochastic
@@ -2753,6 +2787,8 @@ class RRTMGPRadiation(PhysicsTerm):
         self._base_seed = int(base_seed)
         self._compute_cre = bool(compute_cre)
         self._mcica_score_gradient = bool(mcica_score_gradient)
+        _check_visible_gradient_width(visible_cover_gradient_width)
+        self._visible_cover_gradient_width = visible_cover_gradient_width
         if self._mcica_score_gradient:
             method = getattr(RRTMGP, "compute_heating_rate_zc", None)
             parameters = inspect.signature(method).parameters if method else {}
@@ -3166,7 +3202,8 @@ class RRTMGPRadiation(PhysicsTerm):
             scheme = functools.partial(
                 _radiation_col_minor_rrtmgp, lw_solver=self._lw_solver,
                 gpt_chunk=gpt_chunk, solve_geometry=True,
-                mcica_score_gradient=self._mcica_score_gradient)
+                mcica_score_gradient=self._mcica_score_gradient,
+                visible_cover_gradient_width=self._visible_cover_gradient_width)
             # Mapped over the trailing column axis, or passed whole (None).
             _in_axes = (
                 -1, -1, -1, -1, -1,
