@@ -68,6 +68,7 @@ terms:
     # Forward values are unchanged. See
     # docs/source/design/mcica_score_gradient.md.
     mcica_score_gradient: false
+    visible_cover_gradient_width: null
   # ECHAM physc ordering: vdiff (with the surface exchange in its
   # implicit solve) runs BEFORE convection, so the Tiedtke zdqpbl
   # closure reads the SAME-STEP vdiff moisture tendency and delivered
