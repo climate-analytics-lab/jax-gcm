@@ -133,21 +133,22 @@ python -m jcm.main +configuration=t63-echam-jam \
 In Python it is `RRTMGPRadiation(mcica_score_gradient=True)` or
 `echam_physics(radiation_mcica_score_gradient=True)`.
 
-## Optional gradient for optically thick cloud cover
+## Gradient for optically thick cloud cover
 
-The radiation score alone leaves the derivative of `total_cloud_cover_tau`
-at zero. To differentiate this diagnostic, set a positive sigmoid scale in
-optical-depth units. For example, on the ECHAM two-moment preset use
+Enabling `mcica_score_gradient` also enables the gradient of
+`total_cloud_cover_tau` by default. Read that diagnostic directly in the
+loss. The sigmoid scale defaults to 0.05 in optical-depth units.
+Changing the width alone has no effect when score gradients are off.
+
+To retain only the radiation flux score, use
+`RRTMGPRadiation(mcica_score_gradient=True, visible_cover_gradient_width=None)`.
+On the ECHAM two-moment preset the equivalent overrides are
 
 ```bash
 python -m jcm.main +configuration=t63-echam-2m \
     physics.terms.rrtmgp_radiation.mcica_score_gradient=true \
-    physics.terms.rrtmgp_radiation.visible_cover_gradient_width=0.05
+    physics.terms.rrtmgp_radiation.visible_cover_gradient_width=null
 ```
-
-The equivalent Python options are `RRTMGPRadiation(mcica_score_gradient=True,
-visible_cover_gradient_width=0.05)`. The width defaults to `None` (disabled).
-Read `total_cloud_cover_tau` directly in the loss to use its gradient.
 
 The forward value still counts sampled subcolumns with optical depth above
 `tau_threshold`. For the derivative, each draw contributes the derivative

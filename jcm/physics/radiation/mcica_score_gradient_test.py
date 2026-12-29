@@ -344,11 +344,11 @@ def test_enabled_term_recovers_the_response_to_cloud_cover():
         pathwise, finite_difference)
 
 
-def test_visible_gradient_requires_score_and_positive_width():
+def test_visible_gradient_width_default_and_validation():
     from jcm.physics.radiation.rrtmgp import RRTMGPRadiation
 
-    with pytest.raises(ValueError, match="mcica_score_gradient=True"):
-        RRTMGPRadiation(visible_cover_gradient_width=0.05)
+    term = RRTMGPRadiation(mcica_score_gradient=True)
+    assert term._visible_cover_gradient_width == 0.05
     for width in (0, -0.1, np.nan, np.inf):
         with pytest.raises(ValueError, match="finite and positive"):
             RRTMGPRadiation(mcica_score_gradient=True, visible_cover_gradient_width=width)
@@ -395,10 +395,10 @@ def test_visible_gradient_through_radiation_term():
     diag, state = fixture._seed_aerosol_and_cloud(diag, state)
     cover = jnp.linspace(0.25, 0.65, Fixture.NLEV)[:, None] * jnp.ones(Fixture.NCOLS)
 
-    def evaluate(width):
+    def evaluate(**kwargs):
         term = RRTMGPRadiation(
             params=base.params.get_value(), compute_cre=True,
-            mcica_score_gradient=True, visible_cover_gradient_width=width)
+            **kwargs)
         term._lats = nnx.Variable(jnp.zeros(Fixture.NCOLS))
         term._lons = nnx.Variable(jnp.zeros(Fixture.NCOLS))
 
@@ -410,8 +410,11 @@ def test_visible_gradient_through_radiation_term():
         one = jnp.float32(1.0)
         return jax.jvp(jax.jit(diagnostic), (one,), (one,))
 
-    original, disabled = evaluate(None)
-    visible, enabled = evaluate(0.05)
+    original, disabled = evaluate()
+    flux_only, opted_out = evaluate(mcica_score_gradient=True, visible_cover_gradient_width=None)
+    visible, enabled = evaluate(mcica_score_gradient=True)
+    np.testing.assert_array_equal(original, flux_only)
+    np.testing.assert_array_equal(opted_out, 0.0)
     np.testing.assert_array_equal(original, visible)
     np.testing.assert_array_equal(disabled, 0.0)
     assert np.all(np.isfinite(enabled)) and np.any(enabled != 0.0)

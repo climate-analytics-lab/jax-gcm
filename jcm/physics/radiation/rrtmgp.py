@@ -89,11 +89,9 @@ def _greenhouse_gas_mole_fractions(chemistry, forcing):
     )
 
 
-def _check_visible_gradient(score: bool, width: float | None) -> None:
+def _check_visible_gradient_width(width: float | None) -> None:
     if width is None:
         return
-    if not score:
-        raise ValueError("visible_cover_gradient_width requires mcica_score_gradient=True")
     if not np.isfinite(width) or width <= 0:
         raise ValueError("visible_cover_gradient_width must be finite and positive")
 
@@ -741,6 +739,7 @@ def _solar_zenith_angle(cos_zenith: jnp.ndarray) -> jnp.ndarray:
 # always had. See ``docs/source/design/rrtmgp_gpu_performance.md``.
 GAS_OPTICS_MODES = ("per_gpt", "all_gpts")
 DEFAULT_GAS_OPTICS_MODE = "all_gpts"
+DEFAULT_VISIBLE_COVER_GRADIENT_WIDTH = 0.05
 DEFAULT_GPT_CHUNK = 64
 DEFAULT_USE_SCAN = True
 # TPU v5e T63L47 measurements (#1218): 8 g-points take 109.3 ms per
@@ -1588,7 +1587,7 @@ def column_minor_prep(
     base_seed: int,
     solve_geometry: bool = False,
     mcica_score_gradient: bool = False,
-    visible_cover_gradient_width: float | None = None,
+    visible_cover_gradient_width: float | None = DEFAULT_VISIBLE_COVER_GRADIENT_WIDTH,
 ) -> ColumnMinorPrep:
     """Everything before the column-minor solve: inputs in library layout.
 
@@ -1608,7 +1607,7 @@ def column_minor_prep(
     overlap rule raises. The entries are absent by default, so a solve that
     does not take them sees the same ``lib_in`` keys as without the option.
 
-    With a positive ``visible_cover_gradient_width``, the same pattern scores
+    With the score enabled and a positive width, the same pattern scores
     also supply the sampling contribution to the derivative of smoothed
     optically thick cover. The reported cover still uses the hard threshold.
 
@@ -1616,7 +1615,7 @@ def column_minor_prep(
     ``prep.lib_in``, then :func:`column_minor_post`, and so reuse the
     preparation and the packaging while swapping only the solve.
     """
-    _check_visible_gradient(mcica_score_gradient, visible_cover_gradient_width)
+    _check_visible_gradient_width(visible_cover_gradient_width)
     nc = temperature.shape[1]
     halo = 1
     overlap_str = cloud_overlap_name(int(parameters.cloud_overlap))
@@ -2110,7 +2109,7 @@ def _radiation_col_minor_rrtmgp(
     solve_geometry: bool = False,
     aerosol_free: bool = False,
     mcica_score_gradient: bool = False,
-    visible_cover_gradient_width: float | None = None,
+    visible_cover_gradient_width: float | None = DEFAULT_VISIBLE_COVER_GRADIENT_WIDTH,
 ) -> Tuple[RadiationTendencies, RadiationData]:
     """All columns at once, in the host's own ``(nlev, nc)`` layout.
 
@@ -2576,7 +2575,7 @@ class RRTMGPRadiation(PhysicsTerm):
         use_scan: bool = DEFAULT_USE_SCAN,
         column_block: int | str | None = DEFAULT_COLUMN_BLOCK,
         mcica_score_gradient: bool = False,
-        visible_cover_gradient_width: float | None = None,
+        visible_cover_gradient_width: float | None = DEFAULT_VISIBLE_COVER_GRADIENT_WIDTH,
     ):
         """Hold the scheme-native :class:`RadiationParameters`.
 
@@ -2608,8 +2607,9 @@ class RRTMGPRadiation(PhysicsTerm):
                 ``docs/source/design/mcica_score_gradient.md``.
             visible_cover_gradient_width: optional sigmoid scale in optical
                 depth units for the first derivative of total_cloud_cover_tau.
-                Requires mcica_score_gradient=True. The forward threshold is
-                unchanged. None leaves the diagnostic gradient disabled.
+                Defaults to 0.05 with mcica_score_gradient=True. Set None to
+                disable the diagnostic gradient while retaining flux scores.
+                Ignored when the score is off. The forward threshold is unchanged.
             base_seed: McICA PRNG base seed. The generator folds this
                 with ``model_step`` and the per-column index, so the
                 same ``base_seed`` always produces the same stochastic
@@ -2787,7 +2787,7 @@ class RRTMGPRadiation(PhysicsTerm):
         self._base_seed = int(base_seed)
         self._compute_cre = bool(compute_cre)
         self._mcica_score_gradient = bool(mcica_score_gradient)
-        _check_visible_gradient(self._mcica_score_gradient, visible_cover_gradient_width)
+        _check_visible_gradient_width(visible_cover_gradient_width)
         self._visible_cover_gradient_width = visible_cover_gradient_width
         if self._mcica_score_gradient:
             method = getattr(RRTMGP, "compute_heating_rate_zc", None)
