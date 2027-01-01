@@ -17,6 +17,7 @@ import tree_math
 
 import jcm.constants as c
 from jcm.guarded_math import clamped_divide, guarded_power
+from jcm.utils import level_scan
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +212,7 @@ def gru_forward_sequence(
         h_new = gru_cell(x, h, weights)
         return h_new, h_new
 
-    _, hidden_seq = jax.lax.scan(step, h0, x_seq)
+    _, hidden_seq = level_scan(step, h0, x_seq)
     return hidden_seq
 
 

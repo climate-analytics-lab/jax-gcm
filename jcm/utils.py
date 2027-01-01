@@ -909,3 +909,23 @@ def scan_unroll(n: int) -> int:
     loop itself, and unrolling only costs compile time.
     """
     return max(int(n), 1) if jax.default_backend() == "mps" else 1
+
+
+def level_scan(step, init, xs, **kwargs):
+    """``lax.scan`` over model levels, with the loop body checkpointed.
+
+    Same values and derivatives, to rounding, as
+    ``lax.scan(step, init, xs, **kwargs)``.
+    Reverse-mode differentiation of a plain scan saves every intermediate the
+    body's derivative needs, each in its own array with a level axis. A
+    column scheme's body has hundreds of them, and on a GPU each is written
+    and read by its own kernel on every level, which takes far longer than
+    the arithmetic. Checkpointing the body saves its inputs instead and
+    recomputes one level at a time. A checkpoint around the whole scheme does
+    not do this: its recomputation runs the same plain scan.
+
+    Runs that are not differentiated are unaffected. ``prevent_cse=False``
+    because the loop already keeps XLA from merging the recomputation with
+    the original.
+    """
+    return jax.lax.scan(jax.checkpoint(step, prevent_cse=False), init, xs, **kwargs)

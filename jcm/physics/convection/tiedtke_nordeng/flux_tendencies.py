@@ -16,7 +16,7 @@ from jax import lax
 from typing import Tuple
 
 import jcm.constants as c
-from jcm.utils import scan_unroll
+from jcm.utils import level_scan, scan_unroll
 from jcm.guarded_math import clamped_divide, guarded_sqrt, held_below, masked_divide
 from jcm.physics.thermodynamics import moist_isobaric_heat_capacity
 from .tiedtke_nordeng import ConvectionParameters, ConvectionTendencies
@@ -396,7 +396,7 @@ def convective_precip_fluxes(
 
     def run_partition(dn):
         gen = pdmfup + dn
-        return lax.scan(
+        return level_scan(
             partition_step, (jnp.zeros(()), jnp.zeros(())),
             (gen, temperature, humidity, dp_lev),
             unroll=_unroll,
@@ -440,7 +440,7 @@ def convective_precip_fluxes(
             def step(remaining, a):
                 take = jnp.minimum(remaining, a)
                 return remaining - take, take
-            _, forgiven = lax.scan(
+            _, forgiven = level_scan(
                 step, deficit, jnp.flip(avail, axis=0), unroll=_unroll,
             )
             return jnp.flip(forgiven, axis=0)
@@ -544,7 +544,7 @@ def convective_precip_fluxes(
         zpsubcl_new = jnp.where(active, zrfln, zpsubcl)
         return zpsubcl_new, (zdrfl, zpsubcl)
 
-    zpsubcl_final, (zdrfl_per_level, zpsubcl_sav) = lax.scan(
+    zpsubcl_final, (zdrfl_per_level, zpsubcl_sav) = level_scan(
         evap_step, prfl + psfl,
         (k_idx, qs_env, humidity, dp_lev, cevapcu, zcucov_lev),
         unroll=_unroll,

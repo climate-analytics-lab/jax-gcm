@@ -20,7 +20,7 @@ from jax import lax
 from typing import NamedTuple, Tuple
 
 import jcm.constants as c
-from jcm.utils import scan_unroll
+from jcm.utils import level_scan, scan_unroll
 from jcm.guarded_math import clamped_divide
 from jcm.physics.convection.tiedtke_nordeng.cuadjtq import (
     cuadjtq,
@@ -413,7 +413,7 @@ def calculate_downdraft(
                      active, zdmfdp_a, dmfen_a)
         return next_carry, level_out
 
-    _, scan_outs = lax.scan(
+    _, scan_outs = level_scan(
         downdraft_step, init_carry, level_inputs, unroll=scan_unroll(nlev),
     )
     (td_out, qd_out, mfd_out, ud_out, vd_out,

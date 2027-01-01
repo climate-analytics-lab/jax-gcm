@@ -23,7 +23,7 @@ from jax import lax
 from typing import NamedTuple
 
 import jcm.constants as c
-from jcm.utils import scan_unroll
+from jcm.utils import level_scan, scan_unroll
 from jcm.guarded_math import clamped_divide, masked_divide
 from .tiedtke_nordeng import ConvectionParameters
 from .types import PLUME_FLUX_HOLD
@@ -1048,7 +1048,7 @@ def calculate_updraft(
         return lax.cond(should_compute, compute_updraft, skip_updraft)
 
     # Scan bottom to top.
-    (*_rest, kctop, _alive, first_test), scan_outs = lax.scan(
+    (*_rest, kctop, _alive, first_test), scan_outs = level_scan(
         updraft_step, initial, level_inputs, reverse=True,
         unroll=scan_unroll(nlev),
     )
