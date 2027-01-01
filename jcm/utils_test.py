@@ -1040,6 +1040,52 @@ class TestSpectralTruncationOnTotalWavenumber(unittest.TestCase):
                     spectral_truncation(grid, removed, truncation=envelope)).max()), 1e-5)
 
 
+class TestLevelScan(unittest.TestCase):
+    """Tests for level_scan, the scan over levels with a checkpointed body."""
+
+    @staticmethod
+    def _column(scan, x, reverse=False):
+        def step(carry, x_k):
+            a = jnp.sin(carry * x_k)
+            b = jnp.exp(-a * a) * jnp.tanh(x_k + a)
+            new = carry + b * jnp.cos(a * b)
+            return new, new * b
+
+        return scan(step, jnp.ones(x.shape[1:]), x, reverse=reverse)
+
+    def test_same_values_and_gradient_as_lax_scan(self):
+        from jcm.utils import level_scan
+
+        x = jnp.linspace(0.1, 1.0, 47 * 3).reshape(47, 3)
+        for reverse in (False, True):
+            def total(scan, x):
+                final, out = self._column(scan, x, reverse)
+                return jnp.sum(final) + jnp.sum(out ** 2)
+
+            for plain, ours in zip(self._column(jax.lax.scan, x, reverse),
+                                   self._column(level_scan, x, reverse)):
+                np.testing.assert_allclose(ours, plain, rtol=1e-6)
+            plain, ours = (jax.grad(total, argnums=1)(scan, x)
+                           for scan in (jax.lax.scan, level_scan))
+            # float32 rounding is relative to the terms summed, not to the
+            # few elements where they nearly cancel
+            np.testing.assert_allclose(
+                ours, plain, rtol=1e-5, atol=1e-6 * float(jnp.abs(plain).max()))
+
+    def test_reverse_pass_saves_only_the_inputs_of_each_level(self):
+        from jcm.utils import level_scan
+
+        x = jnp.linspace(0.1, 1.0, 47 * 3).reshape(47, 3)
+
+        def saved(scan):
+            _, pullback = jax.vjp(lambda x: self._column(scan, x), x)
+            return sum(leaf.size for leaf in jax.tree_util.tree_leaves(pullback))
+
+        # the carry and the level's x, against every intermediate of the body
+        self.assertLessEqual(saved(level_scan), 2 * x.size)
+        self.assertGreater(saved(jax.lax.scan), 4 * x.size)
+
+
 if __name__ == '__main__':
     unittest.main()
 

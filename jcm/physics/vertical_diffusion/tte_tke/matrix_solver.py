@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 
 import jcm.constants as c
-from jcm.utils import scan_unroll
+from jcm.utils import level_scan, scan_unroll
 from jcm.physics.surface.echam import jsbach_land
 from jcm.physics.surface.slim import slim_land
 from jcm.physics.thermodynamics import jsbach_surface_humidity_boundary
@@ -338,7 +338,7 @@ def forward_sweep(a, b, c, d):
         return (cp_i, dp_i), (cp_i, dp_i, pivot_i)
 
     _unroll = scan_unroll(a.shape[1] - 1)
-    _, (cp_r, dp_r, pv_r) = jax.lax.scan(
+    _, (cp_r, dp_r, pv_r) = level_scan(
         step, (cp_0, dp_0),
         (a_lev[1:], b_lev[1:], c_lev[1:], d_lev[1:]),
         unroll=_unroll,
@@ -359,7 +359,7 @@ def back_substitute(cp, dp, x_bottom):
     cp_lev = jnp.moveaxis(cp[:, :-1], 1, 0)
     dp_lev = jnp.moveaxis(dp[:, :-1], 1, 0)
     _unroll = scan_unroll(cp.shape[1] - 1)
-    _, x_upper = jax.lax.scan(
+    _, x_upper = level_scan(
         step, x_bottom, (cp_lev, dp_lev), reverse=True, unroll=_unroll,
     )
     return jnp.moveaxis(jnp.concatenate([x_upper, x_bottom[None]], axis=0), 0, 1)

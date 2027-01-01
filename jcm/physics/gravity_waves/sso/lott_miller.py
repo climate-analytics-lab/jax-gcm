@@ -85,11 +85,10 @@ Algorithm (column-mode, executed at each grid column):
 from typing import NamedTuple, Tuple
 
 import jax.numpy as jnp
-from jax import lax
 import tree_math
 
 import jcm.constants as c
-from jcm.utils import scan_unroll
+from jcm.utils import level_scan, scan_unroll
 
 # Tunable thresholds taken straight from the ECHAM ``mo_echam_sso_config``
 # PARAMETER block. They protect the algorithm from degenerate inputs
@@ -529,7 +528,7 @@ def _orosetup(
         return (pnu_new, kkenvh_new), None
 
     init_pnu = (jnp.array(0.0), jnp.int32(nlev - 1))
-    (pnu_final, kkenvh), _ = lax.scan(
+    (pnu_final, kkenvh), _ = level_scan(
         cum_pnu_step, init_pnu, (k_int, inc_arr), unroll=_unroll_int,
     )
 
@@ -547,7 +546,7 @@ def _orosetup(
         return (znup_new, kkcrith_new), None
 
     init_kkcrith = (jnp.array(0.0), jnp.int32(nlev - 1))
-    (_, kkcrith), _ = lax.scan(
+    (_, kkcrith), _ = level_scan(
         cum_kkcrith_step, init_kkcrith, (k_int, inc_arr),
         reverse=True, unroll=_unroll_int,
     )
@@ -661,7 +660,7 @@ def _gwprofil(paphm1, prho, pri, pstab, pvph, pdmod, ptau0, pstd, psig,
     # half-level h, compute znorm, zdz2 from current ptau, then update ptau
     # if h < kkcrith via the saturation criterion. ptau[h] depends on
     # ptau[h+1] (one above going UP, but loop is going DOWN) — so this is
-    # sequential and needs lax.scan.
+    # sequential and needs a scan.
     #
     # NOTE: Fortran loops jk = klev, klev-1, ..., 2 (DOWN in 1-based, which
     # is UP in 0-based). At each iteration it reads ptau[jk+1] (already
@@ -703,7 +702,7 @@ def _gwprofil(paphm1, prho, pri, pstab, pvph, pdmod, ptau0, pstd, psig,
         h_levels, prho[1:], pstab[1:], pvph[1:], pri[1:], ptau_init[1:],
     )
     _unroll_sat = scan_unroll(nlev)
-    _, ptau_1_to_nlev = lax.scan(
+    _, ptau_1_to_nlev = level_scan(
         sat_step, ptau_init[nlev], sat_xs, reverse=True, unroll=_unroll_sat,
     )
     ptau_after_sat = jnp.concatenate([ptau_init[:1], ptau_1_to_nlev], axis=0)

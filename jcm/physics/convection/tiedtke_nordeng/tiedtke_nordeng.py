@@ -34,7 +34,7 @@ from jcm.physics.convection.tiedtke_nordeng.cuadjtq import (  # noqa: F401
     saturation_mixing_ratio,
 )
 from jcm.physics.thermodynamics import moist_isobaric_heat_capacity
-from jcm.utils import scan_unroll
+from jcm.utils import level_scan, scan_unroll
 
 # Import updraft, downdraft and flux modules after they're defined
 # This avoids circular imports
@@ -565,7 +565,7 @@ def _calculate_cape_cin(temperature: jnp.ndarray,
         return new_t, new_t
 
     p_pairs = (p_sf[:-1], p_sf[1:], k_levels[:-1])
-    _, parcel_after = lax.scan(
+    _, parcel_after = level_scan(
         _step, cloud_base_temp, p_pairs, unroll=scan_unroll(nlev - 1))
     parcel_temp_moist_sf = jnp.concatenate(
         [cloud_base_temp[jnp.newaxis], parcel_after],

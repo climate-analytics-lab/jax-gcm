@@ -3,12 +3,11 @@
 import math
 from math import pi
 
-import jax
 import jax.numpy as jnp
 
 import jcm.constants as c
 from jcm.guarded_math import guarded_power, guarded_sqrt
-from jcm.utils import scan_unroll
+from jcm.utils import level_scan, scan_unroll
 from .lohmann_2m_params import CloudParams2M
 
 # Presence thresholds below which a reservoir is empty for the radius laws, so
@@ -545,7 +544,7 @@ def cloud_base_search(
         return new_carry, new_carry
 
     init_carry = -jnp.ones(cloud_fraction.shape[1:], dtype=jnp.int32)
-    _, base_level_index = jax.lax.scan(
+    _, base_level_index = level_scan(
         _step, init_carry, (is_cloudy, is_base, levels), reverse=True,
         unroll=scan_unroll(nlev))
 

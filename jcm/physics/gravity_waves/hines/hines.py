@@ -84,7 +84,7 @@ import tree_math
 
 import jcm.constants as c
 from jcm.guarded_math import guarded_sqrt
-from jcm.utils import scan_unroll
+from jcm.utils import level_scan, scan_unroll
 
 # 8-azimuth case uses cos(45°) projections; precompute as a Python float
 # so it folds into XLA constants. ``math`` rather than ``jnp``: a jnp op at
@@ -517,7 +517,7 @@ def _brunt_vaisala(temperature: jnp.ndarray, pressure_full: jnp.ndarray,
         return cur, cur
 
     _unroll = scan_unroll(bvfreq.shape[0] - 1)
-    _, smoothed = lax.scan(
+    _, smoothed = level_scan(
         smooth_step, bvfreq[0], (ratios, bvfreq[1:]), unroll=_unroll,
     )
     return jnp.concatenate([bvfreq[:1], smoothed])
@@ -673,7 +673,7 @@ def _hines_extro_column(
         )
         # Scan from the level just above launch up to index 0 (reverse=True
         # walks the xs bottom-to-top).
-        _, (top_m_alpha, top_sigma_t, top_sigma_a) = lax.scan(
+        _, (top_m_alpha, top_sigma_t, top_sigma_a) = level_scan(
             step, init, level_xs, reverse=True,
             unroll=scan_unroll(launch_idx),
         )
